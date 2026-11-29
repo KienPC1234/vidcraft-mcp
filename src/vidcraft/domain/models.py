@@ -1,0 +1,98 @@
+"""Canonical timeline models. Pydantic v2. timeline.json is the edit state (master §7)."""
+from __future__ import annotations
+
+from typing import Literal
+
+from pydantic import BaseModel, Field
+
+SCHEMA_VERSION = "3.0"
+
+TrackType = Literal["video", "overlay", "audio", "text", "adjustment"]
+
+
+class Timebase(BaseModel):
+    fps_num: int = 30
+    fps_den: int = 1
+
+
+class Canvas(BaseModel):
+    width: int = 1080
+    height: int = 1920
+
+
+class EffectInstance(BaseModel):
+    id: str  # e.g. transition.crossfade, look.warm_vlog, caption.punchy_vi
+    params: dict = Field(default_factory=dict)
+
+
+class Transition(BaseModel):
+    """Transition lives BETWEEN clips (master §9.5), not duplicated in/out."""
+
+    id: str = "transition.cut"
+    left_clip_id: str
+    right_clip_id: str
+    duration_frames: int = 0
+    params: dict = Field(default_factory=dict)
+
+
+class Clip(BaseModel):
+    id: str
+    asset_id: str
+    track_id: str
+    # source interval in source frames + source rate (VFR-safe, master §6)
+    src_in: int = 0
+    src_out: int = 0  # exclusive
+    src_rate_num: int = 30
+    src_rate_den: int = 1
+    # editorial placement in project frames (integers only)
+    start_frame: int = 0
+    duration_frames: int = 0
+    speed: float = 1.0
+    gain_db: float = 0.0
+    transform: dict = Field(default_factory=dict)  # fit/fill, anchor...
+    effects: list[EffectInstance] = Field(default_factory=list)
+    text: str = ""  # only for text track
+    style_id: str = ""
+    enabled: bool = True
+
+
+class Track(BaseModel):
+    id: str
+    type: TrackType
+    clips: list[Clip] = Field(default_factory=list)
+    muted: bool = False
+    locked: bool = False
+
+
+class Project(BaseModel):
+    schema_version: str = SCHEMA_VERSION
+    project_id: str
+    revision: int = 1
+    profile_id: str = "short_vertical"
+    timebase: Timebase = Field(default_factory=Timebase)
+    canvas: Canvas = Field(default_factory=Canvas)
+    tracks: list[Track] = Field(default_factory=list)
+    transitions: list[Transition] = Field(default_factory=list)
+    markers: list[dict] = Field(default_factory=list)
+    policy_id: str = "personal_noncommercial"
+
+    def track(self, track_id: str) -> Track:
+        for t in self.tracks:
+            if t.id == track_id:
+                return t
+        raise KeyError(track_id)
+
+    def find_clip(self, clip_id: str) -> tuple[Track, Clip]:
+        for t in self.tracks:
+            for c in t.clips:
+                if c.id == clip_id:
+                    return t, c
+        raise KeyError(clip_id)
+
+    def duration_frames(self) -> int:
+        end = 0
+        for t in self.tracks:
+            for c in t.clips:
+                if c.enabled:
+                    end = max(end, c.start_frame + c.duration_frames)
+        return end

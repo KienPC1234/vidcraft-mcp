@@ -1,0 +1,118 @@
+"""System diagnostics: hardware, ffmpeg capabilities, storage, quick benchmark.
+
+Best-effort everywhere, no new dependencies (no psutil). Used by the
+Settings GUI diagnostics tab, settings_capabilities tool, and CLI doctor.
+"""
+from __future__ import annotations
+
+import os
+import platform
+import shutil
+import subprocess
+import sys
+import time
+from pathlib import Path
+from typing import Any
+
+from vidcraft.settings import Settings
+
+
+def _run(cmd: list[str], timeout: int = 15) -> tuple[bool, str]:
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, shell=False)
+        return r.returncode == 0, (r.stdout or "")[:4000]
+    except Exception as e:  # noqa: BLE001
+        return False, str(e)[:300]
+
+
+def ffmpeg_caps(s: Settings) -> dict[str, Any]:
+    ok, ver = _run([s.ffmpeg_bin, "-hide_banner", "-version"])
+    first_line = (ver.splitlines() or ["unknown"])[0][:160]
+
+    def _has(what: str, args: list[str]) -> bool:
+        good, out = _run([s.ffmpeg_bin, "-hide_banner", *args])
+        return good and what in out
+
+    # NOTE: never parse the truncated full -filters/-encoders dump; probe each item.
+    enc = {
+        "libx264": _has("libx264", ["-hide_banner", "-h", "encoder=libx264"]),
+        "aac": _has("AAC", ["-hide_banner", "-h", "encoder=aac"]),
+        "nvenc_h264": _has("h264_nvenc", ["-hide_banner", "-h", "encoder=h264_nvenc"]),
+        "qsv_h264": _has("h264_qsv", ["-hide_banner", "-h", "encoder=h264_qsv"]),
+    }
+    return {
+        "available": ok,
+        "version": first_line,
+        "libass": _has("ASS", ["-hide_banner", "-h", "filter=ass"]),
+        "xfade": _has("xfade", ["-hide_banner", "-h", "filter=xfade"]),
+        "encoders": enc,
+    }
+
+
+def hardware() -> dict[str, Any]:
+    gpu: dict[str, Any] = {"hint": "none_detected"}
+    ok, out = _run(["nvidia-smi", "--query-gpu=name,memory.total",
+                    "--format=csv,noheader"], timeout=10)
+    if ok and out.strip():
+        gpu = {"hint": "nvidia", "gpus": [line.strip() for line in out.strip().splitlines()][:4]}
+    return {
+        "os": f"{platform.system()} {platform.release()}",
+        "arch": platform.machine(),
+        "python": sys.version.split()[0],
+        "cpu_count": os.cpu_count() or 0,
+        "gpu": gpu,
+    }
+
+
+def storage(s: Settings) -> dict[str, Any]:
+    info: dict[str, Any] = {}
+    for label, path in (("workspace", s.data_dir), ("cache", s.shared_cache_dir)):
+        try:
+            usage = shutil.disk_usage(path if path.exists() else path.parent)
+            info[label] = {"path": str(path),
+                           "free_gb": round(usage.free / 1e9, 1),
+                           "total_gb": round(usage.total / 1e9, 1)}
+        except Exception:  # noqa: BLE001
+            info[label] = {"path": str(path), "free_gb": -1, "total_gb": -1}
+    info["cache_size_mb"] = _dir_size_mb(s.shared_cache_dir)
+    return info
+
+
+def _dir_size_mb(path: Path, cap_files: int = 5000) -> float:
+    total = 0
+    n = 0
+    if not path.exists():
+        return 0.0
+    for p in path.rglob("*"):
+        if n >= cap_files:
+            break
+        if p.is_file():
+            try:
+                total += p.stat().st_size
+                n += 1
+            except OSError:
+                continue
+    return round(total / 1e6, 1)
+
+
+def quick_bench(s: Settings) -> dict[str, Any]:
+    """~1s 1080x1920 encode. Measures pipeline throughput, not a universal SLA."""
+    import tempfile
+
+    t0 = time.monotonic()
+    with tempfile.TemporaryDirectory() as tmp:
+        out = str(Path(tmp) / "bench.mp4")
+        ok, err = _run([
+            s.ffmpeg_bin, "-y", "-v", "error",
+            "-f", "lavfi", "-i", "color=c=0x5aa9ff:s=1080x1920:r=30:d=1",
+            "-c:v", "libx264", "-preset", "veryfast", "-pix_fmt", "yuv420p", out,
+        ], timeout=60)
+    dt = time.monotonic() - t0
+    return {"ok": ok, "seconds": round(dt, 2), "detail": "" if ok else err[:200]}
+
+
+def collect(s: Settings, bench: bool = False) -> dict[str, Any]:
+    out = {"hardware": hardware(), "ffmpeg": ffmpeg_caps(s), "storage": storage(s)}
+    if bench:
+        out["bench_1080x1920_1s"] = quick_bench(s)
+    return out

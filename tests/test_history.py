@@ -1,0 +1,23 @@
+"""M1 history: branch snapshots + revert keep assets (master §7.5)."""
+from vidcraft.app.service import create_project
+from vidcraft.settings import Settings
+from vidcraft.storage.store import branch_project, list_revisions, load_project, revert_project, save_revision
+from vidcraft.timeline.transaction import apply_ops
+
+
+def test_branch_and_revert(tmp_path):
+    s = Settings(data_dir=tmp_path / "projects")
+    p = create_project(s, "hist", "square_social")
+    nxt, _ = apply_ops(p, [{"op": "insert_clip", "track_id": "V1",
+                            "asset_id": "vid_x", "duration_frames": 60}])
+    nxt.revision = 2
+    save_revision(s, nxt)
+    assert list_revisions(s, p.project_id) == [1, 2]
+    snap = branch_project(s, p.project_id, "hook_A")
+    assert snap.exists()
+    back = revert_project(s, p.project_id, 1)
+    assert back.revision == 1
+    assert back.duration_frames() == 0
+    # revert does not delete snapshots
+    assert list_revisions(s, p.project_id) == [1, 2]
+    _ = load_project(s, p.project_id)

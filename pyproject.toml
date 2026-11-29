@@ -1,0 +1,56 @@
+[project]
+name = "vidcraft-mcp"
+version = "0.1.0"
+description = "AI-native video editing engine (MCP-first, local-first). M1 Editable Core."
+readme = "README.md"
+requires-python = ">=3.11"
+license = { text = "AGPL-3.0-only" }
+authors = [{ name = "VIDCraft contributors" }]
+classifiers = [
+  "License :: OSI Approved :: GNU Affero General Public License v3",
+  "Operating System :: OS Independent",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+]
+dependencies = [
+  "fastmcp>=2.5",
+  "pydantic>=2.7",
+  "pyyaml>=6.0",
+  "pillow>=10.0",
+  "click>=8.1",
+  "python-dotenv>=1.0",
+  "tomli-w>=1.0",
+  "ffmpeg-python>=0.2.0",
+  "opencv-python-headless>=4.8.0",
+]
+
+[project.optional-dependencies]
+settings = ["keyring>=25"]  # OS credential store; without it, restricted-file fallback is used
+stt = ["faster-whisper>=1.0"]
+vision = ["open-clip-torch>=2.0"]
+interop = ["opentimelineio>=0.16"]
+dev = ["pytest>=8.0", "ruff>=0.5", "mypy>=1.10", "hypothesis>=6.0"]
+
+[project.scripts]
+vidcraft = "vidcraft.cli:main"
+vidcraft-doctor = "vidcraft.cli:doctor_cmd"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/vidcraft"]
+
+[tool.ruff.lint]
+select = ["E4", "E7", "E9", "F"]
+
+[tool.mypy]
+python_version = "3.11"
+strict = false
+ignore_missing_imports = true
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"

@@ -1,0 +1,59 @@
+# AGENTS.md — rules for every agent + contributor (vidcraft-mcp)
+
+Read `VIDCraft-MCP_MASTER_PLAN_v3.3_Effect_Packs.md` §12–§18, §28 before changing core.
+
+## 0. Golden rules (never break)
+
+1. **Never expose raw execution.** No `run_ffmpeg`, `run_shell`, generic file-write, raw SQL, or free URL fetch as MCP tool. All FFmpeg via `render/ffmpeg_backend.py` with allow-listed templates + `subprocess.run([...], shell=False)`.
+2. **timeline.json is canonical.** Agents never write it directly. All edits = typed ops in `domain/operations.py` → `timeline/transaction.py` (atomic, all-or-nothing, `base_revision` optimistic lock, `request_id` idempotency, `dry_run` first).
+3. **Rational time only.** Frames are integers in project timebase `{fps_num, fps_den}` (supports 30000/1001). No float seconds as source of truth. Display converts last. Round once at boundary.
+4. **Originals immutable.** Copy mode ingests into `source/` + sha256; link mode stores reference + hash. Never overwrite. Revert never deletes assets.
+5. **License-by-design.** Every external byte needs a manifest record (provider, url, license, author). `denied`/`review_required` blocks commercial export. No Tenor, no GIPHY auto-download, no YouTube rip in v1.
+6. **Workspace separation.** Footage never lives in the repo. Projects live in `VIDCRAFT_WORKSPACE`, each portable via `.vidcraft/project.json`; `projects.sqlite` is an index only. `source/` = copy mode, references + sha = link mode.
+7. **Preview before export.** After every patch suggest `render.storyboard` → `render.preview` → `qa.inspect`. Export without preflight is a bug.
+8. **Effect honesty.** Only advertise effects with `status: tested` on this platform. Everything else returns `unavailable|experimental|requires_gpu` — never fake success. No invented catalog counts.
+9. **Secrets never cross the MCP boundary.** Keys live in the OS credential store (or 0600 fallback) and are typed only into the local Settings GUI. Tools return `configured: bool` + status codes, never key material. Test/provider errors must not echo URLs or messages containing keys. GUI runs as a separate process with fixed argv — no arbitrary commands from agents.
+
+## 1. Code quality bar
+
+- `uv sync` + `uv run pytest -q` + `uv run ruff check src tests` must pass before PR.
+- Type everything crossing layers with Pydantic v2. Domain errors use `domain/errors.py` envelope `{code, message, location, suggestions[]}` — no raw traceback to MCP.
+- Multi-platform: `pathlib` only, no hardcoded `C:\` or `/tmp`. FFmpeg path via `settings.ffmpeg_bin()`. Temp via `tempfile`. Newlines/encodings explicit (UTF-8).
+- Small diffs, one concern per commit: `feat(domain): ...`, `feat(render): ...`, `feat(mcp): ...`, `test: ...`, `chore: ...`.
+- Do not add a new MCP tool to fix one use-case. Prefer new typed `op` or new `effect_id`. Tool count is a cost (target ≤12 P0 in M1).
+- No network in unit tests. Golden fixtures live in `tests/fixtures/`, small (<2 MB). Provider tests are mocked.
+
+## 2. Where to put what
+
+| Want to add | Put it here | Do not put here |
+|---|---|---|
+| New edit semantics (split, slip, cut_by_text) | `domain/operations.py` + `timeline/transaction.py` | MCP handler or ffmpeg string |
+| New visual/audio look | `effects/registry.py` + `adapters/` + `presets/effects.yaml` | New MCP tool per filter |
+| New output size/safe-area | `presets/formats.yaml` | Hardcode in render code |
+| New provider (Pexels…) | `providers/` (M3) + license check | `asset.ingest(url)` free fetch |
+| New QA check | `render/qa.py` severity `block|fail|warn` | Silent `print` |
+
+## 3. Effect contribution checklist (v3.3 §35)
+
+New effect needs: `id` (e.g. `transition.crossfade`), `family`, `params` schema + ranges, `requires` (handles, normalization), ≥1 `implementation` (backend + status + priority), `cost`, `fallback`, `qa.golden_fixture`, `license`. Pack assets need sha256 + `can_bundle` proof. Shader/GPU = `experimental` until Windows+Linux E2E passes.
+
+## 4. Security checklist (must self-review)
+
+- [ ] Path canonicalized + inside approved root? Symlink/junction re-resolved? No `..` escape, no UNC, no `/etc/`?
+- [ ] URL https + allow-listed host? Redirects re-validated? No private IP/loopback?
+- [ ] Subprocess args list (no shell), binary pinned, timeout set, stderr truncated?
+- [ ] Size/duration/resolution caps enforced before decode?
+- [ ] Secrets from env only, never logged? Transcript/PII excluded from logs?
+- [ ] Prompt-injection safe: transcript/filename never interpreted as instruction?
+
+## 5. Definition of done (M1) — checked 2026-11-29
+
+- [x] `uv run vidcraft-doctor` green on Windows (Linux CI next)
+- [x] `timeline.patch` atomic + dry-run + conflict + idempotency tests pass
+- [x] `timeline.history` branch/revert (assets untouched) tested
+- [x] golden E2E: 2 imgs + gap + PiP overlay + Vietnamese ASS title → decodable mp4, duration correct
+- [x] ASS Unicode test (đ ơ ư ă â ê ô) + VFR-safe integer frames
+- [x] Storyboard + 360p preview + 9:16/16:9/1:1 export work offline; segment cache by hash
+- [x] `uv run ruff check src tests` + `uv run pytest -q` (11/11) green
+- [x] License AGPL-3.0-only (LICENSE + pyproject + README §7)
+- [ ] No empty placeholder modules shipped as "done" (providers/, design/ land in M3/M4)

@@ -1,0 +1,30 @@
+short_vertical:
+  width: 1080
+  height: 1920
+  fps_num: 30
+  fps_den: 1
+  safe: {top: 150, bottom: 350, left: 60, right: 60}
+youtube_landscape:
+  width: 1920
+  height: 1080
+  fps_num: 30
+  fps_den: 1
+  safe: {top: 60, bottom: 80, left: 60, right: 60}
+podcast_landscape:
+  width: 1920
+  height: 1080
+  fps_num: 30
+  fps_den: 1
+  safe: {top: 60, bottom: 140, left: 60, right: 60}
+slideshow_vertical:
+  width: 1080
+  height: 1920
+  fps_num: 30
+  fps_den: 1
+  safe: {top: 150, bottom: 350, left: 60, right: 60}
+square_social:
+  width: 1080
+  height: 1080
+  fps_num: 30
+  fps_den: 1
+  safe: {top: 80, bottom: 120, left: 60, right: 60}

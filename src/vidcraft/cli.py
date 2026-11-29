@@ -1,0 +1,178 @@
+"""Human CLI: doctor + demo. Cross-platform (pathlib, no shell=True)."""
+from __future__ import annotations
+
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+import click
+
+from vidcraft.settings import SETTINGS
+
+
+@click.group()
+def main() -> None:
+    """VIDCraft local tools."""
+
+
+@main.command("doctor")
+def doctor_cmd() -> None:
+    """Check python/ffmpeg/env — exit non-zero on fail."""
+    ok = True
+    click.echo(f"python: {sys.version.split()[0]}")
+    for name, b in (("ffmpeg", SETTINGS.ffmpeg_bin), ("ffprobe", SETTINGS.ffprobe_bin)):
+        found = shutil.which(b) if not Path(b).exists() else b
+        has_ass = None
+        if found:
+            try:
+                r = subprocess.run([b, "-hide_banner", "-filters"],
+                                   capture_output=True, text=True, timeout=15, shell=False)
+                has_ass = "ass" in (r.stdout or "")
+            except Exception:  # noqa: BLE001
+                has_ass = False
+        status = "OK" if found else "MISSING"
+        click.echo(f"{name}: {b} [{status}] libass={has_ass}")
+        if not found:
+            ok = False
+    d = SETTINGS.data_dir
+    try:
+        d.mkdir(parents=True, exist_ok=True)
+        probe = d / ".write_test"
+        probe.write_text("ok", encoding="utf-8")
+        probe.unlink()
+        click.echo(f"data_dir: {d} [writable]")
+    except Exception as e:  # noqa: BLE001
+        click.echo(f"data_dir: {d} [FAIL: {e}]")
+        ok = False
+    click.echo(f"workspace: {SETTINGS.data_dir} (VIDCRAFT_WORKSPACE or VIDCRAFT_DATA)")
+    try:
+        from vidcraft.storage import registry as _reg
+
+        rows = _reg.list_all(SETTINGS)
+        click.echo(f"registry: {SETTINGS.registry_path} [{len(rows)} projects]")
+    except Exception as e:  # noqa: BLE001
+        click.echo(f"registry: FAIL {e}")
+    if not ok:
+        raise SystemExit(1)
+    click.echo("doctor: GREEN")
+
+
+@main.command("projects")
+def list_cmd() -> None:
+    """List workspace projects."""
+    from vidcraft.app.service import list_projects
+
+    for r in list_projects(SETTINGS):
+        click.echo(f"{r['project_id']}  {r.get('name','')}  rev={r.get('revision')}  {r.get('path','')}")
+
+
+@main.command("relink")
+@click.argument("project_id")
+@click.option("--root", "roots", multiple=True, help="Extra search folders")
+def relink_cmd(project_id: str, roots: tuple) -> None:
+    """Find moved footage by filename+size and update the manifest."""
+    from vidcraft.app.service import relink_project
+
+    click.echo(relink_project(SETTINGS, project_id, list(roots) or None))
+
+
+@main.command("package")
+@click.argument("project_id")
+@click.option("--out", default="", help="Destination zip path")
+def package_cmd(project_id: str, out: str) -> None:
+    """Zip a portable project (excludes rebuildable caches)."""
+    from vidcraft.app.service import package_project
+
+    click.echo(package_project(SETTINGS, project_id, out))
+
+
+@main.command("cleanup")
+@click.argument("project_id")
+def cleanup_cmd(project_id: str) -> None:
+    """Delete rebuildable working files. Exports and sources are kept."""
+    from vidcraft.app.service import cleanup_project
+
+    click.echo(cleanup_project(SETTINGS, project_id))
+
+
+@main.command("settings")
+@click.option("--tab", default="providers",
+              type=click.Choice(["providers", "ai", "render", "storage", "diagnostics"]))
+def settings_cmd(tab: str) -> None:
+    """Open the VIDCraft Settings GUI (separate process)."""
+    from vidcraft.gui.settings_app import HeadlessError, launch
+
+    try:
+        pid = launch(tab)
+    except HeadlessError as e:
+        click.echo(f"headless: {e}")
+        raise SystemExit(2)
+    click.echo(f"settings GUI launched (pid={pid}, tab={tab})")
+
+
+@main.command("settings-status")
+def settings_status_cmd() -> None:
+    """Show configured/not-configured status. Secrets are never printed."""
+    from vidcraft.config import manager
+    from vidcraft.config.secrets import SecretsStore
+
+    store = SecretsStore()
+    cfg = manager.load()
+    click.echo(f"secrets_backend: {store.backend}")
+    for pid, info in store.status_all().items():
+        state = "configured" if info["configured"] else "not configured"
+        click.echo(f"  {pid}: {state}")
+    click.echo(f"whisper_model: {cfg.ai.whisper_model}")
+    click.echo(f"workspace_override: {manager.effective_workspace(cfg) or '(env/default)'}")
+
+
+@main.command("diagnostics")
+def diagnostics_cmd() -> None:
+    """Hardware, ffmpeg capabilities, storage, quick encode benchmark."""
+    import json
+
+    from vidcraft.config import diagnostics as diag
+
+    click.echo(json.dumps(diag.collect(SETTINGS, bench=True), indent=2))
+
+
+@main.command("demo")
+@click.option("--out", default="", help="Output mp4 path (default: ./projects/demo.mp4)")
+def demo(out: str) -> None:
+    """Offline slideshow demo: 3 generated color images + tone -> 3s 9:16 mp4."""
+    from PIL import Image
+
+    from vidcraft.app.service import asset_paths, create_project
+    from vidcraft.storage.store import load_project, save_revision
+    from vidcraft.render import ffmpeg_backend
+    from vidcraft.timeline.transaction import apply_ops
+
+    s = SETTINGS
+    p = create_project(s, "demo", "short_vertical")
+    work = s.project_dir(p.project_id) / "demo_src"
+    work.mkdir(parents=True, exist_ok=True)
+    colors = [(90, 169, 255), (255, 120, 120), (120, 220, 150)]
+    srcs = []
+    for i, c in enumerate(colors):
+        f = work / f"frame_{i}.png"
+        Image.new("RGB", (1080, 1920), c).save(f)
+        srcs.append(f)
+    # ingest by copy (reuse service)
+    from vidcraft.app.service import ingest_local
+
+    aids = [ingest_local(s, p.project_id, f)["asset_id"] for f in srcs]
+    p = load_project(s, p.project_id)
+    ops = [{"op": "insert_clip", "track_id": "V1", "asset_id": a,
+            "duration_frames": 30} for a in aids]  # 1s each @30fps
+    nxt, _ = apply_ops(p, ops)
+    nxt.revision = p.revision + 1
+    save_revision(s, nxt)
+    dest = Path(out).expanduser() if out else s.project_dir(p.project_id) / "renders" / "demo.mp4"
+    ffmpeg_backend.render_project(s, nxt, asset_paths(s, p.project_id), dest, crf=23, preset="veryfast")
+    click.echo(f"project: {p.project_id}")
+    click.echo(f"output: {dest}")
+
+
+if __name__ == "__main__":
+    main()

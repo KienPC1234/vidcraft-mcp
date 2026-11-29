@@ -1,0 +1,32 @@
+# uv / python
+.venv/
+__pycache__/
+*.pyc
+*.pyo
+dist/
+build/
+*.egg-info/
+
+# vidcraft data (never commit user media)
+projects/
+user_data/
+*.mp4
+*.mov
+*.wav
+*.mp3
+!tests/fixtures/**
+
+# models / caches
+*.onnx
+*.bin
+*.pt
+model-cache/
+
+# os / ide
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+
+# env
+.env
