@@ -3,7 +3,8 @@
 faster-whisper only, fully offline: the model must already be on disk — this
 module never downloads weights. Missing extra or missing weights yield a
 clear NEEDS_EXTRA / NEEDS_MODEL error with setup instructions, never a
-traceback and never a network fetch.
+traceback and never a network fetch. Device auto-selects CUDA float16 when
+ctranslate2 sees a GPU, else CPU int8 (no torch needed either way).
 """
 from __future__ import annotations
 
@@ -12,6 +13,18 @@ from pathlib import Path
 from vidcraft.settings import Settings
 
 MAX_SEC_DEFAULT = 600.0
+
+
+def _pick_device() -> tuple[str, str]:
+    """Prefer CUDA float16 when ctranslate2 sees a GPU, else CPU int8."""
+    try:
+        import ctranslate2
+
+        if int(ctranslate2.get_cuda_device_count() or 0) > 0:
+            return "cuda", "float16"
+    except Exception:  # noqa: BLE001
+        pass
+    return "cpu", "int8"
 
 
 def _load_model(s: Settings, model: str | None):
@@ -27,12 +40,13 @@ def _load_model(s: Settings, model: str | None):
     from faster_whisper import WhisperModel
 
     want = model or s.whisper_model or "tiny"
+    device, compute = _pick_device()
     # local path wins; otherwise only an already-cached checkpoint is used.
     # faster-whisper would download from the Hub on first use — we refuse to
     # trigger that implicitly (license-by-design + offline-first).
     if Path(str(want)).expanduser().exists():
-        return WhisperModel(str(Path(str(want)).expanduser()), device="cpu",
-                            compute_type="int8"), f"path:{want}"
+        return WhisperModel(str(Path(str(want)).expanduser()), device=device,
+                            compute_type=compute), f"path:{want}@{device}"
     try:
         from huggingface_hub import scan_cache_dir  # type: ignore
     except ImportError:
@@ -60,7 +74,7 @@ def _load_model(s: Settings, model: str | None):
                    suggestions=[{"hint": "set WHISPER_MODEL to a local faster-whisper "
                                          "directory, or pre-fetch the checkpoint once "
                                          "with your own tooling"}])
-    return WhisperModel(want, device="cpu", compute_type="int8"), f"cached:{want}"
+    return WhisperModel(want, device=device, compute_type=compute), f"cached:{want}@{device}"
 
 
 def transcribe(s: Settings, project_id: str, asset_id: str,

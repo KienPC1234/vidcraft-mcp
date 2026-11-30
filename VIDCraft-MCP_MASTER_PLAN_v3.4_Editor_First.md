@@ -140,7 +140,8 @@ nested sequences by reference via `mount_sequence` (compile-time inline,
 cycle/depth-gated, shipped, tested), manual multicam via `multicam_group` /
 `multicam_cut` on one video track (shipped, tested), tracked masks via
 `mask_track_add` / `mask_track_clear` with classical `footage_track` assist
-(camera/box, shipped, tested), video motion pan (x/y crop offsets, fill
+(camera/box, shipped, tested), per-clip caption faces via `set_caption_font`
+(shipped, tested), video motion pan (x/y crop offsets, fill
 mode) and opacity fades (shipped, tested), HDR-to-SDR tonemap delivery via
 `transform.tonemap` (shipped, tested; no HDR output claimed), aspect retarget
 with layout pass (retarget exists for canvas; overlay re-layout is P1).
@@ -178,11 +179,12 @@ multi-overlay compositing is P2), blend via ffmpeg `overlay`, alpha PNG/WebP,
 adjustment semantics deferred to effect scopes. SVG import stays out until
 the sanitizer (no scripts, no remotes, no entities) lands with tests.
 
-Text: libass burn-in, any Unicode script, font stack from settings
-(`VIDCRAFT_FONTS` override) with fontconfig fallback QA, safe-area and
-overflow QA, SRT import with skip reporting, sidecar-friendly cue model.
-Kinetic typography beyond pop/fade/slide is P2; ASS is never claimed to be a
-motion-graphics engine.
+Text: libass burn-in, any Unicode script, per-clip faces from ingested
+project fonts (`font_attach` declares the family, fc-scan-verified when
+available, staged to ASS `fontsdir`) or the global stack (`VIDCRAFT_FONTS`
+override) with fontconfig QA, safe-area and overflow QA, SRT import with
+skip reporting, sidecar-friendly cue model. Kinetic typography beyond
+pop/fade/slide is P2; ASS is never claimed to be a motion-graphics engine.
 
 Motion: keyframed motion renders today — overlay x/y/scale/opacity (absolute
 timeline), video x/y pan as crop-window offsets (fill mode; fit mode warns
@@ -231,9 +233,10 @@ only), `effect_inspect`. Render: `render_storyboard`, `render_preview`,
 `render_export`, `job_get`, `job_cancel`. Footage: `footage_analyze`,
 `footage_storyboard`, `footage_inspect`, `footage_select`, `footage_search`
 (keyword/semantic), `footage_track`, `transcript_transcribe` (optional extras
-gated, never default). Settings: `settings_open`, `settings_status`,
-`settings_provider_test`, `settings_capabilities` (ffmpeg filters/encoders
-incl. tonemap/zscale/frei0r/ocio).
+gated, never downloaded, never default). Settings: `settings_open`,
+`settings_status`, `settings_provider_test`, `settings_capabilities` (ffmpeg
+filters/encoders incl. tonemap/zscale/frei0r/ocio, configured providers,
+optional-AI readiness incl. CUDA).
 
 Tools stay stable across P-releases; new capability arrives as typed
 operations, effect ids, or maintain actions, not as new top-level tools

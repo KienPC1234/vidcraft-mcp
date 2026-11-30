@@ -64,6 +64,7 @@ class Clip(BaseModel):
     effects: list[EffectInstance] = Field(default_factory=list)
     text: str = ""  # only for text track
     style_id: str = ""
+    font_family: str = ""  # per-clip caption face; "" = project/global stack
     words: list = Field(default_factory=list)  # [{text,start_ms,end_ms}] karaoke, clip-relative
     enabled: bool = True
 

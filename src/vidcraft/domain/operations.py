@@ -329,10 +329,22 @@ class MaskTrackClear(BaseModel):
     mask_id: str = ""  # empty = all
 
 
+class SetCaptionFont(BaseModel):
+    """Per-clip caption face (project fonts or system stack).
+
+    Family resolves at render: ingested project fonts first (fontsdir),
+    then the global caption stack. Keep to 1..64 chars, no control
+    characters; validated against the project manifest at commit.
+    """
+    op: Literal["set_caption_font"] = "set_caption_font"
+    clip_id: str  # text clip
+    family: str = ""  # empty = clear to stack default
+
+
 Op = Annotated[
     InsertClip | RemoveClip | SplitAt | TrimClip | MoveClip | SetGain | SetEffect | RemoveEffect | SetTransition | AddText
     | ReplaceClip | DuplicateClip | AddMarker | SetSpeed | SetFade | SetTransform | SetLock | ImageAdjust | ImportSrt
-    | RippleDelete | Slip | Slide | Roll | SetEq | SetDucking | SetLoudness | MotionAdd | MotionClear | AddTrack | SetChannels | CaptionWords | JCut | MountSequence | MulticamGroup | MulticamCut | MaskTrackAdd | MaskTrackClear,
+    | RippleDelete | Slip | Slide | Roll | SetEq | SetDucking | SetLoudness | MotionAdd | MotionClear | AddTrack | SetChannels | CaptionWords | JCut | MountSequence | MulticamGroup | MulticamCut | MaskTrackAdd | MaskTrackClear | SetCaptionFont,
     Field(discriminator="op"),
 ]
 

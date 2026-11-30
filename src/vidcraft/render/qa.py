@@ -97,7 +97,11 @@ def preflight(project: Project, assets: dict, asset_meta: dict | None = None,
                 elif not _effect_renders(e.id):
                     warns.append(f"EFFECT_NOT_RENDERED: {c.id} {e.id} renders as no-op")
                 elif e.id == "look.lut" and settings is not None:
-                    warns.extend(_check_lut(e, c.id, settings))
+                    warns.extend(_check_lut(e, c.id, settings, meta, assets))
+            # kind gate: only media kinds render on a track; fonts/LUTs/captions
+            # never decode as picture or sound (fail fast, suggest the fix).
+            if c.asset_id and t.type in ("video", "overlay", "audio"):
+                _check_asset_kind(t, c, meta.get(c.asset_id, {}), blocks, warns)
             # source-range check (speed-aware): trim/speed/replace need real handles
             if c.asset_id and t.type in ("video", "audio"):
                 _check_source_range(c, t.id, meta.get(c.asset_id, {}), fps, blocks, warns)
@@ -190,7 +194,7 @@ def preflight(project: Project, assets: dict, asset_meta: dict | None = None,
         else:
             warns.append("LOUDNESS_SINGLE_PASS: master loudnorm applied in one pass; "
                          "verify with media.scan loudness and human listening")
-    warns.extend(_check_fonts(project, settings))
+    warns.extend(_check_fonts(project, settings, meta, assets))
     return {"ok": not blocks, "blocks": blocks, "warns": warns}
 
 
@@ -290,33 +294,88 @@ def _is_hdr_source(info: dict) -> bool:
     return tr in ("smpte2084", "arib-std-b67", "smpte2084+") or pr == "bt2020"
 
 
-def _check_fonts(project: Project, settings: object | None = None) -> list[str]:
-    """Caption fonts must resolve via fontconfig; libass falls back silently,
+def _check_asset_kind(track, clip, info: dict, blocks: list[str], warns: list[str]) -> None:
+    """Only media kinds render on a track. Fonts/LUTs never decode as picture
+    or sound; video overlays and V1 embedded audio are honest silent-skips
+    (warned, P2), everything else blocks."""
+    kind = (info or {}).get("kind", "")
+    if not kind:
+        return  # unknown (offline/missing): MISSING_ASSET already blocks
+    tid, cid = track.id, clip.id
+    if track.type == "video":
+        if kind not in ("video", "image"):
+            blocks.append(f"ASSET_KIND_MISMATCH: {cid} on video track {tid} "
+                          f"references {kind} {clip.asset_id} (need video|image)")
+        elif kind == "video" and info.get("has_audio"):
+            warns.append(f"AUDIO_OF_VIDEO_IGNORED: {cid} carries audio but the video "
+                         "track renders picture only; put the asset on an audio "
+                         "track to mix its sound")
+    elif track.type == "overlay":
+        if kind == "video":
+            warns.append(f"OVERLAY_VIDEO_SKIPPED: {cid} is video on an overlay track; "
+                         "only the first frame would matter and video overlays are "
+                         "P2 — extract a still or wait")
+        elif kind != "image":
+            blocks.append(f"ASSET_KIND_MISMATCH: {cid} on overlay track {tid} "
+                          f"references {kind} {clip.asset_id} (need image)")
+    elif track.type == "audio" and kind not in ("audio", "video"):
+        blocks.append(f"ASSET_KIND_MISMATCH: {cid} on audio track {tid} "
+                      f"references {kind} {clip.asset_id} (need audio|video)")
+
+
+def _check_fonts(project: Project, settings: object | None = None,
+                 meta: dict | None = None, assets: dict | None = None) -> list[str]:
+    """Caption fonts must resolve: ingested project fonts first (by declared
+    family), then the global stack via fontconfig. libass falls back silently,
     which changes the look without warning. So we warn first.
 
     The stack lives in one place (settings.caption_fonts, VIDCRAFT_FONTS
     override); any resolvable entry silences the check."""
     import shutil
     import subprocess
+    from pathlib import Path
 
-    if not any(t.type == "text" and any(c.enabled and c.text.strip() for c in t.clips)
-               for t in project.tracks):
+    clips = [c for t in project.tracks if t.type == "text" for c in t.clips
+             if c.enabled and (c.text or "").strip()]
+    if not clips:
         return []
+    # project-bundled fonts: declared family -> staged file must exist
+    bundled: dict[str, str] = {}
+    for aid, info in (meta or {}).items():
+        if not isinstance(info, dict) or info.get("kind") != "font":
+            continue
+        fam = str(info.get("font_family", "") or "").strip().lower()
+        if not fam:
+            continue
+        p = (assets or {}).get(aid)
+        if p is not None and Path(p).exists():
+            bundled[fam] = str(p)
     stack = list(getattr(settings, "caption_fonts", None) or ("DejaVu Sans",))
+    required = list(dict.fromkeys(
+        stack + [(getattr(c, "font_family", "") or "").strip() for c in clips if (getattr(c, "font_family", "") or "").strip()]))
     if shutil.which("fc-list") is None:
-        return [f"FONT_UNVERIFIED: no fc-list; cannot confirm {stack[0]} (or fallbacks) resolve"]
+        pending = [n for n in required if n.lower() not in bundled]
+        if not pending:
+            return []
+        return [f"FONT_UNVERIFIED: no fc-list; cannot confirm {pending} resolve "
+                "(project fonts are staged, system faces assumed)"]
     try:
         r = subprocess.run(["fc-list", ":family", "family"], capture_output=True,
                            timeout=15, shell=False)
     except Exception:  # noqa: BLE001
         return ["FONT_UNVERIFIED: fc-list failed; cannot confirm caption fonts resolve"]
     fams = r.stdout.decode("utf-8", errors="replace").lower() if isinstance(r.stdout, bytes) else (r.stdout or "").lower()
-    missing = [name for name in stack if name.lower() not in fams]
-    if len(missing) == len(stack):
-        return [f"FONT_MISSING: none of {stack} found; libass will substitute silently"]
     out = []
-    for name in missing:
-        out.append(f"FONT_FALLBACK: {name} not found; using next stack entry")
+    for i, name in enumerate(required):
+        if name.lower() in bundled or name.lower() in fams:
+            continue
+        if i < len(stack):
+            out.append(f"FONT_FALLBACK: {name} not found; using next stack entry")
+        else:
+            out.append(f"FONT_CLIP_UNRESOLVED: caption family '{name}' matches no project "
+                       "font and no system face; libass will substitute silently")
+    if out and all(n.lower() not in bundled and n.lower() not in fams for n in stack):
+        out.append(f"FONT_MISSING: none of {stack} found; libass will substitute silently")
     return out
 
 
@@ -352,12 +411,24 @@ def post_export(s, path, profile: str = "final") -> dict:
             "issues": issues, "duration_sec": round(dur, 2)}
 
 
-def _check_lut(effect, clip_id: str, settings) -> list[str]:
+def _check_lut(effect, clip_id: str, settings, meta: dict | None = None,
+               assets: dict | None = None) -> list[str]:
     from pathlib import Path
 
     from vidcraft.settings import is_path_allowed
 
     lut = str((effect.params or {}).get("path", ""))
+    if lut.startswith("asset:"):
+        aid = lut.split("asset:", 1)[1].strip()
+        info = (meta or {}).get(aid, {}) if isinstance(meta, dict) else {}
+        if not info:
+            return [f"LUT_ASSET_UNKNOWN: {clip_id} cites un-ingested LUT {aid}"]
+        if info.get("kind") != "lut":
+            return [f"LUT_ASSET_KIND: {clip_id} cites {aid} which is {info.get('kind')}, not a LUT"]
+        p = (assets or {}).get(aid)
+        if p is None or not Path(p).exists():
+            return [f"LUT_ASSET_OFFLINE: {clip_id} cites LUT {aid} whose file is missing (relink first)"]
+        return []
     lp = Path(lut).expanduser()
     if not lut.lower().endswith(".cube") or not lp.exists() or not is_path_allowed(settings, lp):
         return [f"LUT_INVALID: {clip_id} needs an existing .cube under approved roots"]

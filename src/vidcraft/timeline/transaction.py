@@ -50,723 +50,745 @@ def apply_ops(project: Project, ops: list) -> tuple[Project, dict]:
     snapped: list[dict] = []
     asset_edits: list[dict] = []  # image_adjust stacks, persisted to manifest on commit
 
-    for op in ops:
-        kind = op.op if isinstance(op, object) and hasattr(op, "op") else op.get("op")
+    _op_ctx = {"index": -1, "kind": "?"}
+    try:
+        for op_index, op in enumerate(ops):
+            _op_ctx["index"] = op_index
+            kind = op.op if isinstance(op, object) and hasattr(op, "op") else op.get("op")
+            _op_ctx["kind"] = kind if isinstance(kind, str) else str(kind)
 
-        if kind == "insert_clip":
-            tid = op.track_id if hasattr(op, "track_id") else op["track_id"]
-            track = _ensure_unlocked(nxt, tid, "insert_clip")
-            asset_id = op.asset_id if hasattr(op, "asset_id") else op["asset_id"]
-            at = op.at_frame if hasattr(op, "at_frame") else op.get("at_frame")
-            dur = op.duration_frames if hasattr(op, "duration_frames") else op.get("duration_frames")
-            if dur is None or dur <= 0:
-                raise E.err(
-                    "SCHEMA",
-                    "duration_frames must be > 0 (images need explicit duration)",
-                    message_vi="Thiếu duration_frames > 0 (ảnh phải ghi rõ số frames)",
-                    location={"track_id": track.id},
-                    suggestions=[{"op": "insert_clip", "duration_frames": 90}],
-                )
-            if at is None:
-                at = max([c.start_frame + c.duration_frames for c in track.clips], default=0)
-            else:
-                tol = _snap_tol(op)
-                if tol > 0:
-                    fixed, to = _snap_frame(nxt, track.id, int(at), tol)
-                    if fixed != int(at):
-                        snapped.append({"op": "insert_clip", "requested": int(at),
-                                        "applied": fixed, "snapped_to": to})
-                    at = fixed
-            clip = Clip(
-                id=_new_id("clip"),
-                asset_id=asset_id,
-                track_id=track.id,
-                src_in=int(getattr(op, "src_in", 0) or 0),
-                src_out=int(getattr(op, "src_in", 0) or 0) + int(dur),
-                start_frame=int(at),
-                duration_frames=int(dur),
-                text=getattr(op, "text", "") or "",
-                style_id=getattr(op, "style_id", "") or "",
-                enabled=bool(op.enabled if hasattr(op, "enabled") else op.get("enabled", True)),
-            )
-            track.clips.append(clip)
-            touched.append(clip.id)
-
-        elif kind == "remove_clip":
-            _t, c = _must_find_unlocked(nxt, _cid(op), "remove_clip")
-            _t.clips = [x for x in _t.clips if x.id != c.id]
-            _purge_clip_from_groups(nxt, c.id)
-            nxt.transitions = [
-                t
-                for t in nxt.transitions
-                if t.left_clip_id != c.id and t.right_clip_id != c.id
-            ]
-            touched.append(c.id)
-
-        elif kind == "split_at":
-            _t, c = _must_find_unlocked(nxt, _cid(op, "clip_id"), "split_at")
-            at = int(op.at_frame if hasattr(op, "at_frame") else op["at_frame"])
-            if not (c.start_frame < at < c.start_frame + c.duration_frames):
-                raise E.err(
-                    "SCHEMA",
-                    "split point outside clip",
-                    message_vi="Điểm split nằm ngoài clip",
-                    location={"clip_id": c.id},
-                    details={"at_frame": at, "span": [c.start_frame, c.start_frame + c.duration_frames]},
-                )
-            offset = at - c.start_frame
-            right = c.model_copy(deep=True)
-            right.id = _new_id("clip")
-            right.start_frame = at
-            right.duration_frames = c.duration_frames - offset
-            right.src_in = c.src_in + offset
-            c.duration_frames = offset
-            c.src_out = c.src_in + offset
-            _t.clips.append(right)
-            touched += [c.id, right.id]
-
-        elif kind == "trim":
-            _t, c = _must_find_unlocked(nxt, _cid(op), kind)
-            ns = op.start_frame if hasattr(op, "start_frame") else op.get("start_frame")
-            nd = op.duration_frames if hasattr(op, "duration_frames") else op.get("duration_frames")
-            if ns is not None:
-                delta = int(ns) - c.start_frame
-                c.start_frame = int(ns)
-                c.src_in += delta
-                c.duration_frames -= delta
-            if nd is not None:
-                c.duration_frames = int(nd)
-                c.src_out = c.src_in + int(nd)
-            if c.duration_frames <= 0:
-                raise E.err("SCHEMA", "trim results in empty clip", location={"clip_id": c.id})
-            touched.append(c.id)
-
-        elif kind == "move_clip":
-            _t, c = _must_find_unlocked(nxt, _cid(op), kind)
-            to_track = op.to_track_id if hasattr(op, "to_track_id") else op.get("to_track_id")
-            to_frame = op.to_frame if hasattr(op, "to_frame") else op.get("to_frame")
-            if to_track:
-                _ensure_unlocked(nxt, to_track, "move_clip")
-                _t.clips = [x for x in _t.clips if x.id != c.id]
-                dest = nxt.track(to_track)
-                c.track_id = dest.id
-                dest.clips.append(c)
-            if to_frame is not None:
-                c.start_frame = int(to_frame)
-                tol = _snap_tol(op)
-                if tol > 0:
-                    fixed, to = _snap_frame(nxt, c.track_id, c.start_frame, tol,
-                                            exclude_clip_id=c.id)
-                    if fixed != c.start_frame:
-                        snapped.append({"op": "move_clip", "clip_id": c.id,
-                                        "requested": c.start_frame, "applied": fixed,
-                                        "snapped_to": to})
-                    c.start_frame = fixed
-            touched.append(c.id)
-
-        elif kind == "set_gain":
-            _t, c = _must_find_unlocked(nxt, _cid(op), kind)
-            g = float(op.gain_db if hasattr(op, "gain_db") else op["gain_db"])
-            if not -60 <= g <= 24:
-                raise E.err("SCHEMA", "gain_db out of range [-60,24]", location={"clip_id": c.id})
-            c.gain_db = g
-            touched.append(c.id)
-
-        elif kind == "set_effect":
-            _t, c = _must_find_unlocked(nxt, _cid(op), kind)
-            eid = op.effect_id if hasattr(op, "effect_id") else op["effect_id"]
-            params = op.params if hasattr(op, "params") else op.get("params", {})
-            c.effects = [e for e in c.effects if e.id != eid]
-            from vidcraft.domain.models import EffectInstance
-
-            c.effects.append(EffectInstance(id=eid, params=dict(params or {})))
-            touched.append(c.id)
-
-        elif kind == "remove_effect":
-            _t, c = _must_find_unlocked(nxt, _cid(op), kind)
-            eid = op.effect_id if hasattr(op, "effect_id") else op["effect_id"]
-            c.effects = [e for e in c.effects if e.id != eid]
-            touched.append(c.id)
-
-        elif kind == "set_transition":
-            left_id = op.left_clip_id if hasattr(op, "left_clip_id") else op["left_clip_id"]
-            right_id = op.right_clip_id if hasattr(op, "right_clip_id") else op["right_clip_id"]
-            eid = op.effect_id if hasattr(op, "effect_id") else op.get("effect_id", "transition.crossfade")
-            dur = int(op.duration_frames if hasattr(op, "duration_frames") else op.get("duration_frames", 12))
-            if dur < 0:
-                raise E.err("SCHEMA", "transition duration must be >= 0",
-                            location={"left": left_id, "right": right_id})
-            # transitions link two clips: refuse when either side is locked
-            _must_find_unlocked(nxt, left_id, "set_transition")
-            _must_find_unlocked(nxt, right_id, "set_transition")
-            nxt.transitions = [
-                t for t in nxt.transitions if not (t.left_clip_id == left_id and t.right_clip_id == right_id)
-            ]
-            nxt.transitions.append(
-                Transition(id=eid, left_clip_id=left_id, right_clip_id=right_id, duration_frames=dur)
-            )
-            touched.append(f"{left_id}->{right_id}")
-
-        elif kind == "add_text":
-            track_id = op.track_id if hasattr(op, "track_id") else op.get("track_id", "T1")
-            try:
-                track = nxt.track(track_id)
-            except KeyError:
-                track = Track(id=track_id, type="text", clips=[])
-                nxt.tracks.append(track)
-            else:
-                _ensure_unlocked(nxt, track.id, "add_text")
-            text = op.text if hasattr(op, "text") else op["text"]
-            clip = Clip(
-                id=_new_id("txt"),
-                asset_id="",
-                track_id=track.id,
-                start_frame=int(op.start_frame if hasattr(op, "start_frame") else op.get("start_frame", 0)),
-                duration_frames=int(
-                    op.duration_frames if hasattr(op, "duration_frames") else op.get("duration_frames", 60)
-                ),
-                text=text,
-                style_id=op.style_id if hasattr(op, "style_id") else op.get("style_id", ""),
-            )
-            track.clips.append(clip)
-            touched.append(clip.id)
-
-        elif kind == "replace_clip":
-            _t, c = _must_find_unlocked(nxt, _cid(op), "replace_clip")
-            aid = op.asset_id if hasattr(op, "asset_id") else op["asset_id"]
-            c.asset_id = aid
-            c.src_out = c.src_in + c.duration_frames  # handles rechecked at render
-            touched.append(c.id)
-
-        elif kind == "duplicate_clip":
-            _t, c = _must_find_unlocked(nxt, _cid(op), "duplicate_clip")
-            at = op.at_frame if hasattr(op, "at_frame") else op.get("at_frame")
-            if at is None:
-                at = c.start_frame + c.duration_frames
-            else:
-                tol = _snap_tol(op)
-                if tol > 0:
-                    fixed, to = _snap_frame(nxt, c.track_id, int(at), tol)
-                    if fixed != int(at):
-                        snapped.append({"op": "duplicate_clip", "requested": int(at),
-                                        "applied": fixed, "snapped_to": to})
-                    at = fixed
-            dup = c.model_copy(deep=True)
-            dup.id = _new_id("clip")
-            dup.start_frame = int(at)
-            _t.clips.append(dup)
-            touched.append(dup.id)
-
-        elif kind == "add_marker":
-            frame = int(op.frame if hasattr(op, "frame") else op["frame"])
-            if frame < 0:
-                raise E.err("SCHEMA", "marker frame must be >= 0",
-                            location={"frame": frame})
-            nxt.markers.append({
-                "frame": frame,
-                "label": op.label if hasattr(op, "label") else op.get("label", ""),
-                "color": op.color if hasattr(op, "color") else op.get("color", "blue"),
-            })
-            touched.append(f"marker@{frame}")
-
-        elif kind == "set_speed":
-            _t, c = _must_find_unlocked(nxt, _cid(op), "set_speed")
-            r = float(op.rate if hasattr(op, "rate") else op["rate"])
-            if not 0.25 <= r <= 4.0:
-                raise E.err("SCHEMA", f"rate {r} out of range [0.25, 4]",
-                            location={"clip_id": c.id})
-            c.speed = r
-            touched.append(c.id)
-
-        elif kind == "set_fade":
-            _t, c = _must_find_unlocked(nxt, _cid(op), "set_fade")
-            fi = int(op.fade_in_frames if hasattr(op, "fade_in_frames") else op.get("fade_in_frames", 0))
-            fo = int(op.fade_out_frames if hasattr(op, "fade_out_frames") else op.get("fade_out_frames", 0))
-            if fi < 0 or fo < 0 or fi + fo > c.duration_frames:
-                raise E.err("SCHEMA",
-                            f"fades ({fi}+{fo}) exceed clip duration {c.duration_frames}",
-                            location={"clip_id": c.id})
-            c.fade_in_frames = fi
-            c.fade_out_frames = fo
-            touched.append(c.id)
-
-        elif kind == "set_transform":
-            _t, c = _must_find_unlocked(nxt, _cid(op), "set_transform")
-            t = op.transform if hasattr(op, "transform") else op["transform"]
-            if not isinstance(t, dict):
-                raise E.err("SCHEMA", "transform must be an object",
-                            location={"clip_id": c.id})
-            t = dict(t)  # copy: validation normalizes (tonemap, numeric coercion)
-            _validate_transform(t, c.id)
-            merged = {**c.transform, **t}
-            if "tonemap" in t and not t["tonemap"]:
-                merged.pop("tonemap", None)  # explicit off clears a previous flag
-            c.transform = merged
-            touched.append(c.id)
-
-        elif kind == "set_lock":
-            tid = op.track_id if hasattr(op, "track_id") else op["track_id"]
-            try:
-                track = nxt.track(tid)
-            except KeyError:
-                raise E.err("NOT_FOUND", f"Track {tid} not found",
-                            location={"track_id": tid})
-            track.locked = bool(op.locked if hasattr(op, "locked") else op["locked"])
-            touched.append(tid)
-
-        elif kind == "add_track":
-            tid = op.track_id if hasattr(op, "track_id") else op["track_id"]
-            ttype = op.type if hasattr(op, "type") else op["type"]
-            if ttype not in ("video", "overlay", "audio", "text", "adjustment"):
-                raise E.err("SCHEMA", f"Unknown track type '{ttype}'",
-                            location={"track_id": tid})
-            try:
-                nxt.track(tid)
-                raise E.err("SCHEMA", f"Track {tid} already exists",
-                            location={"track_id": tid})
-            except KeyError:
-                pass
-            nxt.tracks.append(Track(id=tid, type=ttype))  # type: ignore[arg-type]
-            touched.append(tid)
-
-        elif kind == "image_adjust":
-            aid = op.asset_id if hasattr(op, "asset_id") else op["asset_id"]
-            mode = op.apply_mode if hasattr(op, "apply_mode") else op.get("apply_mode", "append")
-            if mode not in ("append", "replace"):
-                raise E.err("SCHEMA", "apply_mode must be append|replace",
-                            location={"asset_id": aid})
-            raw = op.operations if hasattr(op, "operations") else op["operations"]
-            stack = validate_image_ops(raw if isinstance(raw, list) else [])
-            asset_edits.append({"asset_id": aid, "stack": stack, "mode": mode})
-            touched.append(aid)
-
-        elif kind == "import_srt":
-            raise E.err("UNSUPPORTED",
-                        "import_srt is expanded server-side (timeline_patch) into add_text ops",
-                        location={}, recoverable=True,
-                        suggestions=[{"hint": "call timeline_patch; the server expands SRT cues"}])
-
-        elif kind == "ripple_delete":
-            track, c = _must_find_unlocked(nxt, _cid(op), "ripple_delete")
-            span = c.duration_frames
-            track.clips = [x for x in track.clips if x.id != c.id]
-            nxt.transitions = [
-                t for t in nxt.transitions
-                if t.left_clip_id != c.id and t.right_clip_id != c.id
-            ]
-            for x in track.clips:
-                if x.start_frame >= c.start_frame + span:
-                    x.start_frame -= span
-                    x.src_in = max(0, x.src_in)  # position shifts; source untouched
-            touched.append(c.id)
-
-        elif kind == "slip":
-            _t, c = _must_find_unlocked(nxt, _cid(op), "slip")
-            d = int(op.delta_frames if hasattr(op, "delta_frames") else op["delta_frames"])
-            if c.src_in + d < 0:
-                raise E.err("SCHEMA", f"slip {d}f runs before source start",
-                            location={"clip_id": c.id})
-            c.src_in += d
-            c.src_out += d
-            touched.append(c.id)
-
-        elif kind == "slide":
-            track, c = _must_find_unlocked(nxt, _cid(op), "slide")
-            d = int(op.delta_frames if hasattr(op, "delta_frames") else op["delta_frames"])
-            if d == 0:
-                touched.append(c.id)
-            else:
-                ordered = sorted(track.clips, key=lambda x: x.start_frame)
-                i = next(k for k, x in enumerate(ordered) if x.id == c.id)
-                prev = ordered[i - 1] if i > 0 else None
-                nxtc = ordered[i + 1] if i + 1 < len(ordered) else None
-                if d > 0:
-                    if nxtc is None or nxtc.start_frame != c.start_frame + c.duration_frames:
-                        raise E.err("SCHEMA", "slide right needs an adjacent next clip",
-                                    location={"clip_id": c.id})
-                    if nxtc.duration_frames - d <= 0:
-                        raise E.err("SCHEMA", "slide exceeds next clip duration",
-                                    location={"clip_id": c.id})
-                    c.start_frame += d
-                    nxtc.start_frame += d
-                    nxtc.duration_frames -= d
-                    nxtc.src_in += d
+            if kind == "insert_clip":
+                tid = op.track_id if hasattr(op, "track_id") else op["track_id"]
+                track = _ensure_unlocked(nxt, tid, "insert_clip")
+                asset_id = op.asset_id if hasattr(op, "asset_id") else op["asset_id"]
+                at = op.at_frame if hasattr(op, "at_frame") else op.get("at_frame")
+                dur = op.duration_frames if hasattr(op, "duration_frames") else op.get("duration_frames")
+                if dur is None or dur <= 0:
+                    raise E.err(
+                        "SCHEMA",
+                        "duration_frames must be > 0 (images need explicit duration)",
+                        message_vi="Thiếu duration_frames > 0 (ảnh phải ghi rõ số frames)",
+                        location={"track_id": track.id},
+                        suggestions=[{"op": "insert_clip", "duration_frames": 90}],
+                    )
+                if at is None:
+                    at = max([c.start_frame + c.duration_frames for c in track.clips], default=0)
                 else:
-                    if prev is None or prev.start_frame + prev.duration_frames != c.start_frame:
-                        raise E.err("SCHEMA", "slide left needs an adjacent previous clip",
-                                    location={"clip_id": c.id})
-                    if prev.duration_frames + d <= 0:
-                        raise E.err("SCHEMA", "slide exceeds previous clip duration",
-                                    location={"clip_id": c.id})
-                    c.start_frame += d
-                    prev.duration_frames += d
+                    tol = _snap_tol(op)
+                    if tol > 0:
+                        fixed, to = _snap_frame(nxt, track.id, int(at), tol)
+                        if fixed != int(at):
+                            snapped.append({"op": "insert_clip", "requested": int(at),
+                                            "applied": fixed, "snapped_to": to})
+                        at = fixed
+                clip = Clip(
+                    id=_new_id("clip"),
+                    asset_id=asset_id,
+                    track_id=track.id,
+                    src_in=int(getattr(op, "src_in", 0) or 0),
+                    src_out=int(getattr(op, "src_in", 0) or 0) + int(dur),
+                    start_frame=int(at),
+                    duration_frames=int(dur),
+                    text=getattr(op, "text", "") or "",
+                    style_id=getattr(op, "style_id", "") or "",
+                    enabled=bool(op.enabled if hasattr(op, "enabled") else op.get("enabled", True)),
+                )
+                track.clips.append(clip)
+                touched.append(clip.id)
+
+            elif kind == "remove_clip":
+                _t, c = _must_find_unlocked(nxt, _cid(op), "remove_clip")
+                _t.clips = [x for x in _t.clips if x.id != c.id]
+                _purge_clip_from_groups(nxt, c.id)
+                nxt.transitions = [
+                    t
+                    for t in nxt.transitions
+                    if t.left_clip_id != c.id and t.right_clip_id != c.id
+                ]
                 touched.append(c.id)
 
-        elif kind == "roll":
-            left_id = op.left_clip_id if hasattr(op, "left_clip_id") else op["left_clip_id"]
-            right_id = op.right_clip_id if hasattr(op, "right_clip_id") else op["right_clip_id"]
-            d = int(op.delta_frames if hasattr(op, "delta_frames") else op["delta_frames"])
-            lt, left = _must_find(nxt, left_id)
-            _rt, right = _must_find(nxt, right_id)
-            if lt.id != _rt.id:
-                raise E.err("SCHEMA", "roll clips must share a track",
-                            location={"left": left_id, "right": right_id})
-            _ensure_unlocked(nxt, lt.id, "roll")
-            if right.start_frame != left.start_frame + left.duration_frames:
-                raise E.err("SCHEMA", "roll clips must be adjacent (no gap)",
-                            location={"left": left_id, "right": right_id})
-            if left.duration_frames + d <= 0 or right.duration_frames - d <= 0:
-                raise E.err("SCHEMA", f"roll {d}f exceeds a side duration",
-                            location={"left": left_id, "right": right_id})
-            if right.src_in + d < 0:
-                raise E.err("SCHEMA", "roll runs before right source start",
-                            location={"right": right_id})
-            left.duration_frames += d
-            left.src_out += d
-            right.start_frame += d
-            right.duration_frames -= d
-            right.src_in += d
-            touched.append(f"{left_id}>{right_id}")
-
-        elif kind == "set_eq":
-            _t, c = _must_find_unlocked(nxt, _cid(op), "set_eq")
-            eq = {
-                "low": float(op.low_db if hasattr(op, "low_db") else op.get("low_db", 0.0)),
-                "mid": float(op.mid_db if hasattr(op, "mid_db") else op.get("mid_db", 0.0)),
-                "high": float(op.high_db if hasattr(op, "high_db") else op.get("high_db", 0.0)),
-                "hp": float(op.hp_hz if hasattr(op, "hp_hz") else op.get("hp_hz", 0.0)),
-                "lp": float(op.lp_hz if hasattr(op, "lp_hz") else op.get("lp_hz", 0.0)),
-                "denoise": float(op.denoise if hasattr(op, "denoise") else op.get("denoise", 0.0)),
-                "comp_threshold": float(op.comp_threshold_db if hasattr(op, "comp_threshold_db") else op.get("comp_threshold_db", -20.0)),
-                "comp_ratio": float(op.comp_ratio if hasattr(op, "comp_ratio") else op.get("comp_ratio", 0.0)),
-                "comp_attack": float(op.comp_attack_ms if hasattr(op, "comp_attack_ms") else op.get("comp_attack_ms", 20.0)),
-                "comp_release": float(op.comp_release_ms if hasattr(op, "comp_release_ms") else op.get("comp_release_ms", 200.0)),
-            }
-            for k in ("low", "mid", "high"):
-                if not -24.0 <= eq[k] <= 24.0:
-                    raise E.err("SCHEMA", f"eq.{k}={eq[k]} out of range [-24, 24] dB",
-                                location={"clip_id": c.id})
-            for k in ("hp", "lp"):
-                if eq[k] < 0 or eq[k] > 20000:
-                    raise E.err("SCHEMA", f"eq.{k}={eq[k]} out of range [0, 20000] Hz",
-                                location={"clip_id": c.id})
-            if eq["hp"] and eq["lp"] and eq["hp"] >= eq["lp"]:
-                raise E.err("SCHEMA", "eq.hp must be below eq.lp",
-                            location={"clip_id": c.id})
-            if not 0.0 <= eq["denoise"] <= 1.0:
-                raise E.err("SCHEMA", f"eq.denoise {eq['denoise']} out of range [0, 1]",
-                            location={"clip_id": c.id})
-            if eq["comp_ratio"] != 0.0 and not 1.0 <= eq["comp_ratio"] <= 20.0:
-                raise E.err("SCHEMA", f"eq.comp_ratio {eq['comp_ratio']} out of range [1, 20] (0 = off)",
-                            location={"clip_id": c.id})
-            if not -60.0 <= eq["comp_threshold"] <= 0.0:
-                raise E.err("SCHEMA", "eq.comp_threshold out of range [-60, 0] dB",
-                            location={"clip_id": c.id})
-            c.eq = eq
-            touched.append(c.id)
-
-        elif kind == "set_ducking":
-            voice = op.voice_track if hasattr(op, "voice_track") else op.get("voice_track", "A1")
-            music = op.music_tracks if hasattr(op, "music_tracks") else op.get("music_tracks", [])
-            if not music:
-                nxt.audio_duck = {}
-            else:
-                thr = float(op.threshold_db if hasattr(op, "threshold_db") else op.get("threshold_db", -20.0))
-                ratio = float(op.ratio if hasattr(op, "ratio") else op.get("ratio", 8.0))
-                atk = float(op.attack_ms if hasattr(op, "attack_ms") else op.get("attack_ms", 20.0))
-                rel = float(op.release_ms if hasattr(op, "release_ms") else op.get("release_ms", 400.0))
-                if not -60.0 <= thr <= 0.0:
-                    raise E.err("SCHEMA", f"threshold_db {thr} out of range [-60, 0]",
-                                location={})
-                if not 1.0 <= ratio <= 20.0:
-                    raise E.err("SCHEMA", f"ratio {ratio} out of range [1, 20]",
-                                location={})
-                nxt.audio_duck = {"voice_track": voice, "music_tracks": list(music),
-                                  "threshold_db": thr, "ratio": ratio,
-                                  "attack_ms": atk, "release_ms": rel}
-            touched.append("audio_duck")
-
-        elif kind == "set_loudness":
-            enabled = op.enabled if hasattr(op, "enabled") else op.get("enabled", True)
-            if not enabled:
-                nxt.audio_loudness = {}
-            else:
-                target = float(op.target_lufs if hasattr(op, "target_lufs") else op.get("target_lufs", -14.0))
-                peak = float(op.true_peak if hasattr(op, "true_peak") else op.get("true_peak", -1.5))
-                if not -30.0 <= target <= -8.0:
-                    raise E.err("SCHEMA", f"target_lufs {target} out of range [-30, -8]",
-                                location={})
-                if not -9.0 <= peak <= -0.1:
-                    raise E.err("SCHEMA", f"true_peak {peak} out of range [-9, -0.1] dBTP",
-                                location={})
-                mode = op.mode if hasattr(op, "mode") else op.get("mode", "single")
-                if mode not in ("single", "two_pass"):
-                    raise E.err("SCHEMA", "loudness mode must be single|two_pass",
-                                location={})
-                nxt.audio_loudness = {"target_lufs": target, "true_peak": peak,
-                                      "mode": mode}
-            touched.append("audio_loudness")
-
-        elif kind == "motion_add":
-            _t, c = _must_find_unlocked(nxt, _cid(op), "motion_add")
-            prop = op.property if hasattr(op, "property") else op["property"]
-            if prop not in ("scale", "x", "y", "opacity"):
-                raise E.err("SCHEMA", f"Unknown motion property '{prop}'",
-                            location={"clip_id": c.id},
-                            suggestions=[{"property": ["scale", "x", "y", "opacity"]}])
-            mode = op.mode if hasattr(op, "mode") else op.get("mode", "append")
-            if mode not in ("append", "replace"):
-                raise E.err("SCHEMA", "motion mode must be append|replace",
-                            location={"clip_id": c.id})
-            raw = op.keyframes if hasattr(op, "keyframes") else op["keyframes"]
-            keys = _validate_keyframes(list(raw) if isinstance(raw, list) else [], prop, c.id)
-            cur = dict(c.motion or {})
-            cur[prop] = keys if mode == "replace" else sorted(
-                (cur.get(prop, []) or []) + keys, key=lambda k: k["frame"])
-            # re-validate merged timeline (no duplicate frames across appends)
-            frames = [k["frame"] for k in cur[prop]]
-            if len(set(frames)) != len(frames):
-                raise E.err("SCHEMA", f"duplicate keyframe frames on {prop}",
-                            location={"clip_id": c.id})
-            c.motion = cur
-            touched.append(c.id)
-
-        elif kind == "motion_clear":
-            _t, c = _must_find_unlocked(nxt, _cid(op), "motion_clear")
-            prop = op.property if hasattr(op, "property") else op.get("property", "")
-            if prop:
-                c.motion = {k: v for k, v in (c.motion or {}).items() if k != prop}
-            else:
-                c.motion = {}
-            touched.append(c.id)
-
-        elif kind == "caption_words":
-            _t, c = _must_find_unlocked(nxt, _cid(op), "caption_words")
-            if _t.type != "text":
-                raise E.err("SCHEMA", "caption_words needs a text-track clip",
-                            location={"clip_id": c.id})
-            raw = op.words if hasattr(op, "words") else op.get("words", [])
-            if not isinstance(raw, list) or not raw:
-                raise E.err("SCHEMA", "caption_words needs a non-empty words list",
-                            location={"clip_id": c.id})
-            mode = op.mode if hasattr(op, "mode") else op.get("mode", "replace")
-            if mode not in ("append", "replace"):
-                raise E.err("SCHEMA", "caption_words mode must be append|replace",
-                            location={"clip_id": c.id})
-            words = _validate_words(raw, c.id)
-            c.words = words if mode == "replace" else sorted(
-                (c.words or []) + words, key=lambda w: w["start_ms"])
-            touched.append(c.id)
-
-        elif kind == "set_channels":
-            _t, c = _must_find_unlocked(nxt, _cid(op), "set_channels")
-            layout = op.layout if hasattr(op, "layout") else op.get("layout", "stereo")
-            if layout not in ("stereo", "mono", "swap", "invert_left", "invert_right"):
-                raise E.err("SCHEMA",
-                            "layout must be stereo|mono|swap|invert_left|invert_right",
-                            location={"clip_id": c.id})
-            c.audio_layout = layout
-            touched.append(c.id)
-
-        elif kind == "mount_sequence":
-            tid = op.track_id if hasattr(op, "track_id") else op["track_id"]
-            track = _ensure_unlocked(nxt, tid, "mount_sequence")
-            if track.type != "video":
-                raise E.err("UNSUPPORTED", "mount_sequence is video-track only in Batch B",
-                            location={"track_id": tid},
-                            suggestions=[{"hint": "mount on V1; overlay mounts are P3"}])
-            target = op.project_id if hasattr(op, "project_id") else op["project_id"]
-            if not target or target == nxt.project_id:
-                raise E.err("SCHEMA", "mount_sequence needs another existing project id",
-                            location={"sequence_id": target or ""},
-                            suggestions=[{"hint": "project_create first, then mount its id"}])
-            dur = int(op.duration_frames if hasattr(op, "duration_frames") else op.get("duration_frames", 0))
-            if dur <= 0:
-                raise E.err("SCHEMA", "mount_sequence duration_frames must be > 0",
-                            location={"sequence_id": target})
-            at = op.at_frame if hasattr(op, "at_frame") else op.get("at_frame")
-            if at is None:
-                at = max([c.start_frame + c.duration_frames for c in track.clips], default=0)
-            else:
-                tol = _snap_tol(op)
-                if tol > 0:
-                    fixed, to = _snap_frame(nxt, track.id, int(at), tol)
-                    if fixed != int(at):
-                        snapped.append({"op": "mount_sequence", "requested": int(at),
-                                        "applied": fixed, "snapped_to": to})
-                    at = fixed
-            src_in = int(op.src_in if hasattr(op, "src_in") else op.get("src_in", 0))
-            if src_in < 0:
-                raise E.err("SCHEMA", "mount_sequence src_in must be >= 0",
-                            location={"sequence_id": target})
-            clip = Clip(
-                id=_new_id("clip"),
-                asset_id="",
-                track_id=track.id,
-                sequence_id=target,
-                src_in=src_in,
-                src_out=src_in + dur,
-                start_frame=int(at),
-                duration_frames=dur,
-            )
-            track.clips.append(clip)
-            touched.append(clip.id)
-
-        elif kind == "multicam_group":
-            ids = list(op.clip_ids if hasattr(op, "clip_ids") else op.get("clip_ids", []))
-            if len(ids) < 2:
-                raise E.err("SCHEMA", "multicam_group needs at least 2 clips",
-                            location={})
-            found = [_must_find_unlocked(nxt, cid, "multicam_group") for cid in ids]
-            tracks = {t.id for t, _c in found}
-            if len(tracks) != 1:
-                raise E.err("SCHEMA", "multicam_group angles must share one track",
-                            location={"clip_ids": ids})
-            t0 = found[0][0]
-            if t0.type != "video":
-                raise E.err("SCHEMA", "multicam_group angles must be video clips",
-                            location={"track_id": t0.id})
-            starts = max(c.start_frame for _t, c in found)
-            ends = min(c.start_frame + c.duration_frames for _t, c in found)
-            if starts >= ends:
-                raise E.err("SCHEMA", "multicam_group angles need a common overlap",
-                            location={"clip_ids": ids},
-                            suggestions=[{"hint": "align the angles on the same range first"}])
-            gid = _new_id("mcam")
-            nxt.multicam_groups.append({"id": gid, "clip_ids": list(ids)})
-            order = {cid: i for i, cid in enumerate(ids)}
-            first = min((c for _t, c in found),
-                        key=lambda c: (c.start_frame, order.get(c.id, 0)))
-            for _t, c in found:
-                c.enabled = (c.id == first.id)
-            touched += [gid] + ids
-
-        elif kind == "multicam_cut":
-            gid = op.group_id if hasattr(op, "group_id") else op["group_id"]
-            f = int(op.at_frame if hasattr(op, "at_frame") else op["at_frame"])
-            angle = op.angle_clip_id if hasattr(op, "angle_clip_id") else op["angle_clip_id"]
-            grp = next((g for g in nxt.multicam_groups if g.get("id") == gid), None)
-            if grp is None:
-                raise E.err("NOT_FOUND", f"Multicam group {gid} not found",
-                            location={"group_id": gid})
-            members = list(grp.get("clip_ids", []) or [])
-            if angle not in members:
-                raise E.err("SCHEMA", "multicam_cut angle must be a member of the group",
-                            location={"group_id": gid, "angle_clip_id": angle})
-            resolved = []
-            for cid in members:
-                t, c = _must_find(nxt, cid)
-                _ensure_unlocked(nxt, t.id, "multicam_cut")
-                if not (c.start_frame < f < c.start_frame + c.duration_frames):
-                    raise E.err("SCHEMA", "multicam_cut frame must lie strictly inside every angle",
-                                location={"group_id": gid, "clip_id": cid},
-                                details={"at_frame": f, "span": [c.start_frame,
-                                                                 c.start_frame + c.duration_frames]},
-                                suggestions=[{"hint": "split_at each angle at this frame first"}])
-                resolved.append((t, c))
-            left_ids, right_ids = [], []
-            for t, c in resolved:
-                off = f - c.start_frame
+            elif kind == "split_at":
+                _t, c = _must_find_unlocked(nxt, _cid(op, "clip_id"), "split_at")
+                at = int(op.at_frame if hasattr(op, "at_frame") else op["at_frame"])
+                if not (c.start_frame < at < c.start_frame + c.duration_frames):
+                    raise E.err(
+                        "SCHEMA",
+                        "split point outside clip",
+                        message_vi="Điểm split nằm ngoài clip",
+                        location={"clip_id": c.id},
+                        details={"at_frame": at, "span": [c.start_frame, c.start_frame + c.duration_frames]},
+                    )
+                offset = at - c.start_frame
                 right = c.model_copy(deep=True)
                 right.id = _new_id("clip")
-                right.start_frame = f
-                right.duration_frames = c.duration_frames - off
-                right.src_in = c.src_in + off
-                right.enabled = (c.id == angle)
-                c.duration_frames = off
-                c.src_out = c.src_in + off
-                t.clips.append(right)
-                left_ids.append(c.id)
-                right_ids.append(right.id)
+                right.start_frame = at
+                right.duration_frames = c.duration_frames - offset
+                right.src_in = c.src_in + offset
+                c.duration_frames = offset
+                c.src_out = c.src_in + offset
+                _t.clips.append(right)
                 touched += [c.id, right.id]
-            grp["clip_ids"] = left_ids
-            ngid = _new_id("mcam")
-            nxt.multicam_groups.append({"id": ngid, "clip_ids": right_ids})
-            touched += [f"multicam_cut:{gid}->{ngid}"]
 
-        elif kind == "mask_track_add":
-            track, c = _must_find_unlocked(nxt, _cid(op), "mask_track_add")
-            if track.type not in ("video", "overlay"):
-                raise E.err("SCHEMA", "mask_track_add needs a video or overlay clip",
-                            location={"clip_id": c.id, "track_id": track.id})
-            shape = op.shape if hasattr(op, "shape") else op.get("shape", "rect")
-            raw = list(op.keyframes if hasattr(op, "keyframes") else op.get("keyframes", []))
-            params = {
-                "feather_px": op.feather_px if hasattr(op, "feather_px") else op.get("feather_px", 20.0),
-                "invert": op.invert if hasattr(op, "invert") else op.get("invert", False),
-                "effect": op.effect if hasattr(op, "effect") else op.get("effect", "darken"),
-                "value": op.value if hasattr(op, "value") else op.get("value", 0.5),
-            }
-            keys = _validate_mask_track(raw, shape, params, c.id)
-            entry = {"id": _new_id("mask"), "shape": shape, "keyframes": keys,
-                     **params}
-            c.masks = list(c.masks or []) + [entry]
-            touched.append(f"{c.id}:{entry['id']}")
+            elif kind == "trim":
+                _t, c = _must_find_unlocked(nxt, _cid(op), kind)
+                ns = op.start_frame if hasattr(op, "start_frame") else op.get("start_frame")
+                nd = op.duration_frames if hasattr(op, "duration_frames") else op.get("duration_frames")
+                if ns is not None:
+                    delta = int(ns) - c.start_frame
+                    c.start_frame = int(ns)
+                    c.src_in += delta
+                    c.duration_frames -= delta
+                if nd is not None:
+                    c.duration_frames = int(nd)
+                    c.src_out = c.src_in + int(nd)
+                if c.duration_frames <= 0:
+                    raise E.err("SCHEMA", "trim results in empty clip", location={"clip_id": c.id})
+                touched.append(c.id)
 
-        elif kind == "mask_track_clear":
-            _t, c = _must_find_unlocked(nxt, _cid(op), "mask_track_clear")
-            mid = op.mask_id if hasattr(op, "mask_id") else op.get("mask_id", "")
-            if mid:
-                c.masks = [m for m in (c.masks or []) if m.get("id") != mid]
-            else:
-                c.masks = []
-            touched.append(c.id)
+            elif kind == "move_clip":
+                _t, c = _must_find_unlocked(nxt, _cid(op), kind)
+                to_track = op.to_track_id if hasattr(op, "to_track_id") else op.get("to_track_id")
+                to_frame = op.to_frame if hasattr(op, "to_frame") else op.get("to_frame")
+                if to_track:
+                    _ensure_unlocked(nxt, to_track, "move_clip")
+                    _t.clips = [x for x in _t.clips if x.id != c.id]
+                    dest = nxt.track(to_track)
+                    c.track_id = dest.id
+                    dest.clips.append(c)
+                if to_frame is not None:
+                    c.start_frame = int(to_frame)
+                    tol = _snap_tol(op)
+                    if tol > 0:
+                        fixed, to = _snap_frame(nxt, c.track_id, c.start_frame, tol,
+                                                exclude_clip_id=c.id)
+                        if fixed != c.start_frame:
+                            snapped.append({"op": "move_clip", "clip_id": c.id,
+                                            "requested": c.start_frame, "applied": fixed,
+                                            "snapped_to": to})
+                        c.start_frame = fixed
+                touched.append(c.id)
 
-        elif kind == "jcut":
-            vid = op.video_clip_id if hasattr(op, "video_clip_id") else op["video_clip_id"]
-            aid_ = op.audio_clip_id if hasattr(op, "audio_clip_id") else op["audio_clip_id"]
-            fv = int(op.at_video_frame if hasattr(op, "at_video_frame") else op["at_video_frame"])
-            fa = int(op.at_audio_frame if hasattr(op, "at_audio_frame") else op["at_audio_frame"])
-            vt, vc = _must_find_unlocked(nxt, vid, "jcut")
-            at_, ac = _must_find_unlocked(nxt, aid_, "jcut")
-            if vt.type != "video":
-                raise E.err("SCHEMA", "jcut video_clip_id must be on a video track",
-                            location={"clip_id": vid, "track_id": vt.id})
-            if at_.type != "audio":
-                raise E.err("SCHEMA", "jcut audio_clip_id must be on an audio track",
-                            location={"clip_id": aid_, "track_id": at_.id})
-            for _c, _f, _name in ((vc, fv, "at_video_frame"), (ac, fa, "at_audio_frame")):
-                if not (_c.start_frame < _f < _c.start_frame + _c.duration_frames):
-                    raise E.err("SCHEMA", f"jcut {_name} outside clip",
-                                location={"clip_id": _c.id},
-                                details={_name: _f, "span": [_c.start_frame,
-                                                             _c.start_frame + _c.duration_frames]})
-            for _c, _f in ((vc, fv), (ac, fa)):
-                off = _f - _c.start_frame
-                right = _c.model_copy(deep=True)
-                right.id = _new_id("clip")
-                right.start_frame = _f
-                right.duration_frames = _c.duration_frames - off
-                right.src_in = _c.src_in + off
-                _c.duration_frames = off
-                _c.src_out = _c.src_in + off
-                if _c.id == vc.id:
-                    vt.clips.append(right)
+            elif kind == "set_gain":
+                _t, c = _must_find_unlocked(nxt, _cid(op), kind)
+                g = float(op.gain_db if hasattr(op, "gain_db") else op["gain_db"])
+                if not -60 <= g <= 24:
+                    raise E.err("SCHEMA", "gain_db out of range [-60,24]", location={"clip_id": c.id})
+                c.gain_db = g
+                touched.append(c.id)
+
+            elif kind == "set_effect":
+                _t, c = _must_find_unlocked(nxt, _cid(op), kind)
+                eid = op.effect_id if hasattr(op, "effect_id") else op["effect_id"]
+                params = op.params if hasattr(op, "params") else op.get("params", {})
+                c.effects = [e for e in c.effects if e.id != eid]
+                from vidcraft.domain.models import EffectInstance
+
+                c.effects.append(EffectInstance(id=eid, params=dict(params or {})))
+                touched.append(c.id)
+
+            elif kind == "remove_effect":
+                _t, c = _must_find_unlocked(nxt, _cid(op), kind)
+                eid = op.effect_id if hasattr(op, "effect_id") else op["effect_id"]
+                c.effects = [e for e in c.effects if e.id != eid]
+                touched.append(c.id)
+
+            elif kind == "set_transition":
+                left_id = op.left_clip_id if hasattr(op, "left_clip_id") else op["left_clip_id"]
+                right_id = op.right_clip_id if hasattr(op, "right_clip_id") else op["right_clip_id"]
+                eid = op.effect_id if hasattr(op, "effect_id") else op.get("effect_id", "transition.crossfade")
+                dur = int(op.duration_frames if hasattr(op, "duration_frames") else op.get("duration_frames", 12))
+                if dur < 0:
+                    raise E.err("SCHEMA", "transition duration must be >= 0",
+                                location={"left": left_id, "right": right_id})
+                # transitions link two clips: refuse when either side is locked
+                _must_find_unlocked(nxt, left_id, "set_transition")
+                _must_find_unlocked(nxt, right_id, "set_transition")
+                nxt.transitions = [
+                    t for t in nxt.transitions if not (t.left_clip_id == left_id and t.right_clip_id == right_id)
+                ]
+                nxt.transitions.append(
+                    Transition(id=eid, left_clip_id=left_id, right_clip_id=right_id, duration_frames=dur)
+                )
+                touched.append(f"{left_id}->{right_id}")
+
+            elif kind == "add_text":
+                track_id = op.track_id if hasattr(op, "track_id") else op.get("track_id", "T1")
+                try:
+                    track = nxt.track(track_id)
+                except KeyError:
+                    track = Track(id=track_id, type="text", clips=[])
+                    nxt.tracks.append(track)
                 else:
-                    at_.clips.append(right)
-                touched += [_c.id, right.id]
-            offset = fa - fv
-            kind_label = "cut_aligned" if offset == 0 else ("j_cut" if offset > 0 else "l_cut")
-            touched.append(f"jcut:{kind_label}:{offset:+d}f")
+                    _ensure_unlocked(nxt, track.id, "add_text")
+                text = op.text if hasattr(op, "text") else op["text"]
+                clip = Clip(
+                    id=_new_id("txt"),
+                    asset_id="",
+                    track_id=track.id,
+                    start_frame=int(op.start_frame if hasattr(op, "start_frame") else op.get("start_frame", 0)),
+                    duration_frames=int(
+                        op.duration_frames if hasattr(op, "duration_frames") else op.get("duration_frames", 60)
+                    ),
+                    text=text,
+                    style_id=op.style_id if hasattr(op, "style_id") else op.get("style_id", ""),
+                )
+                track.clips.append(clip)
+                touched.append(clip.id)
 
-        else:
-            raise E.err("UNSUPPORTED", f"Unknown op {kind}", location={})
+            elif kind == "replace_clip":
+                _t, c = _must_find_unlocked(nxt, _cid(op), "replace_clip")
+                aid = op.asset_id if hasattr(op, "asset_id") else op["asset_id"]
+                c.asset_id = aid
+                c.src_out = c.src_in + c.duration_frames  # handles rechecked at render
+                touched.append(c.id)
 
-    group_of = _group_of(nxt)
-    for t in nxt.tracks:
-        _check_no_overlap(t, group_of)
-        for c in t.clips:
-            if c.duration_frames <= 0:
-                raise E.err("SCHEMA", "Clip has no duration", location={"clip_id": c.id})
-            has_asset = bool(c.asset_id)
-            has_seq = bool(getattr(c, "sequence_id", "") or "")
-            if t.type == "video" and has_asset == has_seq:
-                raise E.err("SCHEMA", "Video clips need exactly one of asset_id / sequence_id",
-                            location={"clip_id": c.id})
-            if has_seq and t.type != "video":
-                raise E.err("SCHEMA", "Sequence mounts live on video tracks only",
-                            location={"clip_id": c.id, "track_id": t.id})
+            elif kind == "duplicate_clip":
+                _t, c = _must_find_unlocked(nxt, _cid(op), "duplicate_clip")
+                at = op.at_frame if hasattr(op, "at_frame") else op.get("at_frame")
+                if at is None:
+                    at = c.start_frame + c.duration_frames
+                else:
+                    tol = _snap_tol(op)
+                    if tol > 0:
+                        fixed, to = _snap_frame(nxt, c.track_id, int(at), tol)
+                        if fixed != int(at):
+                            snapped.append({"op": "duplicate_clip", "requested": int(at),
+                                            "applied": fixed, "snapped_to": to})
+                        at = fixed
+                dup = c.model_copy(deep=True)
+                dup.id = _new_id("clip")
+                dup.start_frame = int(at)
+                _t.clips.append(dup)
+                touched.append(dup.id)
 
+            elif kind == "add_marker":
+                frame = int(op.frame if hasattr(op, "frame") else op["frame"])
+                if frame < 0:
+                    raise E.err("SCHEMA", "marker frame must be >= 0",
+                                location={"frame": frame})
+                nxt.markers.append({
+                    "frame": frame,
+                    "label": op.label if hasattr(op, "label") else op.get("label", ""),
+                    "color": op.color if hasattr(op, "color") else op.get("color", "blue"),
+                })
+                touched.append(f"marker@{frame}")
+
+            elif kind == "set_speed":
+                _t, c = _must_find_unlocked(nxt, _cid(op), "set_speed")
+                r = float(op.rate if hasattr(op, "rate") else op["rate"])
+                if not 0.25 <= r <= 4.0:
+                    raise E.err("SCHEMA", f"rate {r} out of range [0.25, 4]",
+                                location={"clip_id": c.id})
+                c.speed = r
+                touched.append(c.id)
+
+            elif kind == "set_fade":
+                _t, c = _must_find_unlocked(nxt, _cid(op), "set_fade")
+                fi = int(op.fade_in_frames if hasattr(op, "fade_in_frames") else op.get("fade_in_frames", 0))
+                fo = int(op.fade_out_frames if hasattr(op, "fade_out_frames") else op.get("fade_out_frames", 0))
+                if fi < 0 or fo < 0 or fi + fo > c.duration_frames:
+                    raise E.err("SCHEMA",
+                                f"fades ({fi}+{fo}) exceed clip duration {c.duration_frames}",
+                                location={"clip_id": c.id})
+                c.fade_in_frames = fi
+                c.fade_out_frames = fo
+                touched.append(c.id)
+
+            elif kind == "set_transform":
+                _t, c = _must_find_unlocked(nxt, _cid(op), "set_transform")
+                t = op.transform if hasattr(op, "transform") else op["transform"]
+                if not isinstance(t, dict):
+                    raise E.err("SCHEMA", "transform must be an object",
+                                location={"clip_id": c.id})
+                t = dict(t)  # copy: validation normalizes (tonemap, numeric coercion)
+                _validate_transform(t, c.id)
+                merged = {**c.transform, **t}
+                if "tonemap" in t and not t["tonemap"]:
+                    merged.pop("tonemap", None)  # explicit off clears a previous flag
+                c.transform = merged
+                touched.append(c.id)
+
+            elif kind == "set_lock":
+                tid = op.track_id if hasattr(op, "track_id") else op["track_id"]
+                try:
+                    track = nxt.track(tid)
+                except KeyError:
+                    raise E.err("NOT_FOUND", f"Track {tid} not found",
+                                location={"track_id": tid})
+                track.locked = bool(op.locked if hasattr(op, "locked") else op["locked"])
+                touched.append(tid)
+
+            elif kind == "add_track":
+                tid = op.track_id if hasattr(op, "track_id") else op["track_id"]
+                ttype = op.type if hasattr(op, "type") else op["type"]
+                if ttype not in ("video", "overlay", "audio", "text", "adjustment"):
+                    raise E.err("SCHEMA", f"Unknown track type '{ttype}'",
+                                location={"track_id": tid})
+                try:
+                    nxt.track(tid)
+                    raise E.err("SCHEMA", f"Track {tid} already exists",
+                                location={"track_id": tid})
+                except KeyError:
+                    pass
+                nxt.tracks.append(Track(id=tid, type=ttype))  # type: ignore[arg-type]
+                touched.append(tid)
+
+            elif kind == "image_adjust":
+                aid = op.asset_id if hasattr(op, "asset_id") else op["asset_id"]
+                mode = op.apply_mode if hasattr(op, "apply_mode") else op.get("apply_mode", "append")
+                if mode not in ("append", "replace"):
+                    raise E.err("SCHEMA", "apply_mode must be append|replace",
+                                location={"asset_id": aid})
+                raw = op.operations if hasattr(op, "operations") else op["operations"]
+                stack = validate_image_ops(raw if isinstance(raw, list) else [])
+                asset_edits.append({"asset_id": aid, "stack": stack, "mode": mode})
+                touched.append(aid)
+
+            elif kind == "import_srt":
+                raise E.err("UNSUPPORTED",
+                            "import_srt is expanded server-side (timeline_patch) into add_text ops",
+                            location={}, recoverable=True,
+                            suggestions=[{"hint": "call timeline_patch; the server expands SRT cues"}])
+
+            elif kind == "ripple_delete":
+                track, c = _must_find_unlocked(nxt, _cid(op), "ripple_delete")
+                span = c.duration_frames
+                track.clips = [x for x in track.clips if x.id != c.id]
+                nxt.transitions = [
+                    t for t in nxt.transitions
+                    if t.left_clip_id != c.id and t.right_clip_id != c.id
+                ]
+                for x in track.clips:
+                    if x.start_frame >= c.start_frame + span:
+                        x.start_frame -= span
+                        x.src_in = max(0, x.src_in)  # position shifts; source untouched
+                touched.append(c.id)
+
+            elif kind == "slip":
+                _t, c = _must_find_unlocked(nxt, _cid(op), "slip")
+                d = int(op.delta_frames if hasattr(op, "delta_frames") else op["delta_frames"])
+                if c.src_in + d < 0:
+                    raise E.err("SCHEMA", f"slip {d}f runs before source start",
+                                location={"clip_id": c.id})
+                c.src_in += d
+                c.src_out += d
+                touched.append(c.id)
+
+            elif kind == "slide":
+                track, c = _must_find_unlocked(nxt, _cid(op), "slide")
+                d = int(op.delta_frames if hasattr(op, "delta_frames") else op["delta_frames"])
+                if d == 0:
+                    touched.append(c.id)
+                else:
+                    ordered = sorted(track.clips, key=lambda x: x.start_frame)
+                    i = next(k for k, x in enumerate(ordered) if x.id == c.id)
+                    prev = ordered[i - 1] if i > 0 else None
+                    nxtc = ordered[i + 1] if i + 1 < len(ordered) else None
+                    if d > 0:
+                        if nxtc is None or nxtc.start_frame != c.start_frame + c.duration_frames:
+                            raise E.err("SCHEMA", "slide right needs an adjacent next clip",
+                                        location={"clip_id": c.id})
+                        if nxtc.duration_frames - d <= 0:
+                            raise E.err("SCHEMA", "slide exceeds next clip duration",
+                                        location={"clip_id": c.id})
+                        c.start_frame += d
+                        nxtc.start_frame += d
+                        nxtc.duration_frames -= d
+                        nxtc.src_in += d
+                    else:
+                        if prev is None or prev.start_frame + prev.duration_frames != c.start_frame:
+                            raise E.err("SCHEMA", "slide left needs an adjacent previous clip",
+                                        location={"clip_id": c.id})
+                        if prev.duration_frames + d <= 0:
+                            raise E.err("SCHEMA", "slide exceeds previous clip duration",
+                                        location={"clip_id": c.id})
+                        c.start_frame += d
+                        prev.duration_frames += d
+                    touched.append(c.id)
+
+            elif kind == "roll":
+                left_id = op.left_clip_id if hasattr(op, "left_clip_id") else op["left_clip_id"]
+                right_id = op.right_clip_id if hasattr(op, "right_clip_id") else op["right_clip_id"]
+                d = int(op.delta_frames if hasattr(op, "delta_frames") else op["delta_frames"])
+                lt, left = _must_find(nxt, left_id)
+                _rt, right = _must_find(nxt, right_id)
+                if lt.id != _rt.id:
+                    raise E.err("SCHEMA", "roll clips must share a track",
+                                location={"left": left_id, "right": right_id})
+                _ensure_unlocked(nxt, lt.id, "roll")
+                if right.start_frame != left.start_frame + left.duration_frames:
+                    raise E.err("SCHEMA", "roll clips must be adjacent (no gap)",
+                                location={"left": left_id, "right": right_id})
+                if left.duration_frames + d <= 0 or right.duration_frames - d <= 0:
+                    raise E.err("SCHEMA", f"roll {d}f exceeds a side duration",
+                                location={"left": left_id, "right": right_id})
+                if right.src_in + d < 0:
+                    raise E.err("SCHEMA", "roll runs before right source start",
+                                location={"right": right_id})
+                left.duration_frames += d
+                left.src_out += d
+                right.start_frame += d
+                right.duration_frames -= d
+                right.src_in += d
+                touched.append(f"{left_id}>{right_id}")
+
+            elif kind == "set_eq":
+                _t, c = _must_find_unlocked(nxt, _cid(op), "set_eq")
+                eq = {
+                    "low": float(op.low_db if hasattr(op, "low_db") else op.get("low_db", 0.0)),
+                    "mid": float(op.mid_db if hasattr(op, "mid_db") else op.get("mid_db", 0.0)),
+                    "high": float(op.high_db if hasattr(op, "high_db") else op.get("high_db", 0.0)),
+                    "hp": float(op.hp_hz if hasattr(op, "hp_hz") else op.get("hp_hz", 0.0)),
+                    "lp": float(op.lp_hz if hasattr(op, "lp_hz") else op.get("lp_hz", 0.0)),
+                    "denoise": float(op.denoise if hasattr(op, "denoise") else op.get("denoise", 0.0)),
+                    "comp_threshold": float(op.comp_threshold_db if hasattr(op, "comp_threshold_db") else op.get("comp_threshold_db", -20.0)),
+                    "comp_ratio": float(op.comp_ratio if hasattr(op, "comp_ratio") else op.get("comp_ratio", 0.0)),
+                    "comp_attack": float(op.comp_attack_ms if hasattr(op, "comp_attack_ms") else op.get("comp_attack_ms", 20.0)),
+                    "comp_release": float(op.comp_release_ms if hasattr(op, "comp_release_ms") else op.get("comp_release_ms", 200.0)),
+                }
+                for k in ("low", "mid", "high"):
+                    if not -24.0 <= eq[k] <= 24.0:
+                        raise E.err("SCHEMA", f"eq.{k}={eq[k]} out of range [-24, 24] dB",
+                                    location={"clip_id": c.id})
+                for k in ("hp", "lp"):
+                    if eq[k] < 0 or eq[k] > 20000:
+                        raise E.err("SCHEMA", f"eq.{k}={eq[k]} out of range [0, 20000] Hz",
+                                    location={"clip_id": c.id})
+                if eq["hp"] and eq["lp"] and eq["hp"] >= eq["lp"]:
+                    raise E.err("SCHEMA", "eq.hp must be below eq.lp",
+                                location={"clip_id": c.id})
+                if not 0.0 <= eq["denoise"] <= 1.0:
+                    raise E.err("SCHEMA", f"eq.denoise {eq['denoise']} out of range [0, 1]",
+                                location={"clip_id": c.id})
+                if eq["comp_ratio"] != 0.0 and not 1.0 <= eq["comp_ratio"] <= 20.0:
+                    raise E.err("SCHEMA", f"eq.comp_ratio {eq['comp_ratio']} out of range [1, 20] (0 = off)",
+                                location={"clip_id": c.id})
+                if not -60.0 <= eq["comp_threshold"] <= 0.0:
+                    raise E.err("SCHEMA", "eq.comp_threshold out of range [-60, 0] dB",
+                                location={"clip_id": c.id})
+                c.eq = eq
+                touched.append(c.id)
+
+            elif kind == "set_ducking":
+                voice = op.voice_track if hasattr(op, "voice_track") else op.get("voice_track", "A1")
+                music = op.music_tracks if hasattr(op, "music_tracks") else op.get("music_tracks", [])
+                if not music:
+                    nxt.audio_duck = {}
+                else:
+                    thr = float(op.threshold_db if hasattr(op, "threshold_db") else op.get("threshold_db", -20.0))
+                    ratio = float(op.ratio if hasattr(op, "ratio") else op.get("ratio", 8.0))
+                    atk = float(op.attack_ms if hasattr(op, "attack_ms") else op.get("attack_ms", 20.0))
+                    rel = float(op.release_ms if hasattr(op, "release_ms") else op.get("release_ms", 400.0))
+                    if not -60.0 <= thr <= 0.0:
+                        raise E.err("SCHEMA", f"threshold_db {thr} out of range [-60, 0]",
+                                    location={})
+                    if not 1.0 <= ratio <= 20.0:
+                        raise E.err("SCHEMA", f"ratio {ratio} out of range [1, 20]",
+                                    location={})
+                    nxt.audio_duck = {"voice_track": voice, "music_tracks": list(music),
+                                      "threshold_db": thr, "ratio": ratio,
+                                      "attack_ms": atk, "release_ms": rel}
+                touched.append("audio_duck")
+
+            elif kind == "set_loudness":
+                enabled = op.enabled if hasattr(op, "enabled") else op.get("enabled", True)
+                if not enabled:
+                    nxt.audio_loudness = {}
+                else:
+                    target = float(op.target_lufs if hasattr(op, "target_lufs") else op.get("target_lufs", -14.0))
+                    peak = float(op.true_peak if hasattr(op, "true_peak") else op.get("true_peak", -1.5))
+                    if not -30.0 <= target <= -8.0:
+                        raise E.err("SCHEMA", f"target_lufs {target} out of range [-30, -8]",
+                                    location={})
+                    if not -9.0 <= peak <= -0.1:
+                        raise E.err("SCHEMA", f"true_peak {peak} out of range [-9, -0.1] dBTP",
+                                    location={})
+                    mode = op.mode if hasattr(op, "mode") else op.get("mode", "single")
+                    if mode not in ("single", "two_pass"):
+                        raise E.err("SCHEMA", "loudness mode must be single|two_pass",
+                                    location={})
+                    nxt.audio_loudness = {"target_lufs": target, "true_peak": peak,
+                                          "mode": mode}
+                touched.append("audio_loudness")
+
+            elif kind == "motion_add":
+                _t, c = _must_find_unlocked(nxt, _cid(op), "motion_add")
+                prop = op.property if hasattr(op, "property") else op["property"]
+                if prop not in ("scale", "x", "y", "opacity"):
+                    raise E.err("SCHEMA", f"Unknown motion property '{prop}'",
+                                location={"clip_id": c.id},
+                                suggestions=[{"property": ["scale", "x", "y", "opacity"]}])
+                mode = op.mode if hasattr(op, "mode") else op.get("mode", "append")
+                if mode not in ("append", "replace"):
+                    raise E.err("SCHEMA", "motion mode must be append|replace",
+                                location={"clip_id": c.id})
+                raw = op.keyframes if hasattr(op, "keyframes") else op["keyframes"]
+                keys = _validate_keyframes(list(raw) if isinstance(raw, list) else [], prop, c.id)
+                cur = dict(c.motion or {})
+                cur[prop] = keys if mode == "replace" else sorted(
+                    (cur.get(prop, []) or []) + keys, key=lambda k: k["frame"])
+                # re-validate merged timeline (no duplicate frames across appends)
+                frames = [k["frame"] for k in cur[prop]]
+                if len(set(frames)) != len(frames):
+                    raise E.err("SCHEMA", f"duplicate keyframe frames on {prop}",
+                                location={"clip_id": c.id})
+                c.motion = cur
+                touched.append(c.id)
+
+            elif kind == "motion_clear":
+                _t, c = _must_find_unlocked(nxt, _cid(op), "motion_clear")
+                prop = op.property if hasattr(op, "property") else op.get("property", "")
+                if prop:
+                    c.motion = {k: v for k, v in (c.motion or {}).items() if k != prop}
+                else:
+                    c.motion = {}
+                touched.append(c.id)
+
+            elif kind == "caption_words":
+                _t, c = _must_find_unlocked(nxt, _cid(op), "caption_words")
+                if _t.type != "text":
+                    raise E.err("SCHEMA", "caption_words needs a text-track clip",
+                                location={"clip_id": c.id})
+                raw = op.words if hasattr(op, "words") else op.get("words", [])
+                if not isinstance(raw, list) or not raw:
+                    raise E.err("SCHEMA", "caption_words needs a non-empty words list",
+                                location={"clip_id": c.id})
+                mode = op.mode if hasattr(op, "mode") else op.get("mode", "replace")
+                if mode not in ("append", "replace"):
+                    raise E.err("SCHEMA", "caption_words mode must be append|replace",
+                                location={"clip_id": c.id})
+                words = _validate_words(raw, c.id)
+                c.words = words if mode == "replace" else sorted(
+                    (c.words or []) + words, key=lambda w: w["start_ms"])
+                touched.append(c.id)
+
+            elif kind == "set_channels":
+                _t, c = _must_find_unlocked(nxt, _cid(op), "set_channels")
+                layout = op.layout if hasattr(op, "layout") else op.get("layout", "stereo")
+                if layout not in ("stereo", "mono", "swap", "invert_left", "invert_right"):
+                    raise E.err("SCHEMA",
+                                "layout must be stereo|mono|swap|invert_left|invert_right",
+                                location={"clip_id": c.id})
+                c.audio_layout = layout
+                touched.append(c.id)
+
+            elif kind == "mount_sequence":
+                tid = op.track_id if hasattr(op, "track_id") else op["track_id"]
+                track = _ensure_unlocked(nxt, tid, "mount_sequence")
+                if track.type != "video":
+                    raise E.err("UNSUPPORTED", "mount_sequence is video-track only in Batch B",
+                                location={"track_id": tid},
+                                suggestions=[{"hint": "mount on V1; overlay mounts are P3"}])
+                target = op.project_id if hasattr(op, "project_id") else op["project_id"]
+                if not target or target == nxt.project_id:
+                    raise E.err("SCHEMA", "mount_sequence needs another existing project id",
+                                location={"sequence_id": target or ""},
+                                suggestions=[{"hint": "project_create first, then mount its id"}])
+                dur = int(op.duration_frames if hasattr(op, "duration_frames") else op.get("duration_frames", 0))
+                if dur <= 0:
+                    raise E.err("SCHEMA", "mount_sequence duration_frames must be > 0",
+                                location={"sequence_id": target})
+                at = op.at_frame if hasattr(op, "at_frame") else op.get("at_frame")
+                if at is None:
+                    at = max([c.start_frame + c.duration_frames for c in track.clips], default=0)
+                else:
+                    tol = _snap_tol(op)
+                    if tol > 0:
+                        fixed, to = _snap_frame(nxt, track.id, int(at), tol)
+                        if fixed != int(at):
+                            snapped.append({"op": "mount_sequence", "requested": int(at),
+                                            "applied": fixed, "snapped_to": to})
+                        at = fixed
+                src_in = int(op.src_in if hasattr(op, "src_in") else op.get("src_in", 0))
+                if src_in < 0:
+                    raise E.err("SCHEMA", "mount_sequence src_in must be >= 0",
+                                location={"sequence_id": target})
+                clip = Clip(
+                    id=_new_id("clip"),
+                    asset_id="",
+                    track_id=track.id,
+                    sequence_id=target,
+                    src_in=src_in,
+                    src_out=src_in + dur,
+                    start_frame=int(at),
+                    duration_frames=dur,
+                )
+                track.clips.append(clip)
+                touched.append(clip.id)
+
+            elif kind == "multicam_group":
+                ids = list(op.clip_ids if hasattr(op, "clip_ids") else op.get("clip_ids", []))
+                if len(ids) < 2:
+                    raise E.err("SCHEMA", "multicam_group needs at least 2 clips",
+                                location={})
+                found = [_must_find_unlocked(nxt, cid, "multicam_group") for cid in ids]
+                tracks = {t.id for t, _c in found}
+                if len(tracks) != 1:
+                    raise E.err("SCHEMA", "multicam_group angles must share one track",
+                                location={"clip_ids": ids})
+                t0 = found[0][0]
+                if t0.type != "video":
+                    raise E.err("SCHEMA", "multicam_group angles must be video clips",
+                                location={"track_id": t0.id})
+                starts = max(c.start_frame for _t, c in found)
+                ends = min(c.start_frame + c.duration_frames for _t, c in found)
+                if starts >= ends:
+                    raise E.err("SCHEMA", "multicam_group angles need a common overlap",
+                                location={"clip_ids": ids},
+                                suggestions=[{"hint": "align the angles on the same range first"}])
+                gid = _new_id("mcam")
+                nxt.multicam_groups.append({"id": gid, "clip_ids": list(ids)})
+                order = {cid: i for i, cid in enumerate(ids)}
+                first = min((c for _t, c in found),
+                            key=lambda c: (c.start_frame, order.get(c.id, 0)))
+                for _t, c in found:
+                    c.enabled = (c.id == first.id)
+                touched += [gid] + ids
+
+            elif kind == "multicam_cut":
+                gid = op.group_id if hasattr(op, "group_id") else op["group_id"]
+                f = int(op.at_frame if hasattr(op, "at_frame") else op["at_frame"])
+                angle = op.angle_clip_id if hasattr(op, "angle_clip_id") else op["angle_clip_id"]
+                grp = next((g for g in nxt.multicam_groups if g.get("id") == gid), None)
+                if grp is None:
+                    raise E.err("NOT_FOUND", f"Multicam group {gid} not found",
+                                location={"group_id": gid})
+                members = list(grp.get("clip_ids", []) or [])
+                if angle not in members:
+                    raise E.err("SCHEMA", "multicam_cut angle must be a member of the group",
+                                location={"group_id": gid, "angle_clip_id": angle})
+                resolved = []
+                for cid in members:
+                    t, c = _must_find(nxt, cid)
+                    _ensure_unlocked(nxt, t.id, "multicam_cut")
+                    if not (c.start_frame < f < c.start_frame + c.duration_frames):
+                        raise E.err("SCHEMA", "multicam_cut frame must lie strictly inside every angle",
+                                    location={"group_id": gid, "clip_id": cid},
+                                    details={"at_frame": f, "span": [c.start_frame,
+                                                                     c.start_frame + c.duration_frames]},
+                                    suggestions=[{"hint": "split_at each angle at this frame first"}])
+                    resolved.append((t, c))
+                left_ids, right_ids = [], []
+                for t, c in resolved:
+                    off = f - c.start_frame
+                    right = c.model_copy(deep=True)
+                    right.id = _new_id("clip")
+                    right.start_frame = f
+                    right.duration_frames = c.duration_frames - off
+                    right.src_in = c.src_in + off
+                    right.enabled = (c.id == angle)
+                    c.duration_frames = off
+                    c.src_out = c.src_in + off
+                    t.clips.append(right)
+                    left_ids.append(c.id)
+                    right_ids.append(right.id)
+                    touched += [c.id, right.id]
+                grp["clip_ids"] = left_ids
+                ngid = _new_id("mcam")
+                nxt.multicam_groups.append({"id": ngid, "clip_ids": right_ids})
+                touched += [f"multicam_cut:{gid}->{ngid}"]
+
+            elif kind == "mask_track_add":
+                track, c = _must_find_unlocked(nxt, _cid(op), "mask_track_add")
+                if track.type not in ("video", "overlay"):
+                    raise E.err("SCHEMA", "mask_track_add needs a video or overlay clip",
+                                location={"clip_id": c.id, "track_id": track.id})
+                shape = op.shape if hasattr(op, "shape") else op.get("shape", "rect")
+                raw = list(op.keyframes if hasattr(op, "keyframes") else op.get("keyframes", []))
+                params = {
+                    "feather_px": op.feather_px if hasattr(op, "feather_px") else op.get("feather_px", 20.0),
+                    "invert": op.invert if hasattr(op, "invert") else op.get("invert", False),
+                    "effect": op.effect if hasattr(op, "effect") else op.get("effect", "darken"),
+                    "value": op.value if hasattr(op, "value") else op.get("value", 0.5),
+                }
+                keys = _validate_mask_track(raw, shape, params, c.id)
+                entry = {"id": _new_id("mask"), "shape": shape, "keyframes": keys,
+                         **params}
+                c.masks = list(c.masks or []) + [entry]
+                touched.append(f"{c.id}:{entry['id']}")
+
+            elif kind == "mask_track_clear":
+                _t, c = _must_find_unlocked(nxt, _cid(op), "mask_track_clear")
+                mid = op.mask_id if hasattr(op, "mask_id") else op.get("mask_id", "")
+                if mid:
+                    c.masks = [m for m in (c.masks or []) if m.get("id") != mid]
+                else:
+                    c.masks = []
+                touched.append(c.id)
+
+            elif kind == "set_caption_font":
+                _t, c = _must_find_unlocked(nxt, _cid(op), "set_caption_font")
+                if _t.type != "text":
+                    raise E.err("SCHEMA", "set_caption_font needs a text-track clip",
+                                location={"clip_id": c.id, "track_id": _t.id})
+                fam = op.family if hasattr(op, "family") else op.get("family", "")
+                fam = str(fam or "").strip()
+                if len(fam) > 64 or any(ord(ch) < 32 for ch in fam):
+                    raise E.err("SCHEMA", "font family must be 0..64 printable chars",
+                                location={"clip_id": c.id})
+                c.font_family = fam
+                touched.append(c.id)
+
+            elif kind == "jcut":
+                vid = op.video_clip_id if hasattr(op, "video_clip_id") else op["video_clip_id"]
+                aid_ = op.audio_clip_id if hasattr(op, "audio_clip_id") else op["audio_clip_id"]
+                fv = int(op.at_video_frame if hasattr(op, "at_video_frame") else op["at_video_frame"])
+                fa = int(op.at_audio_frame if hasattr(op, "at_audio_frame") else op["at_audio_frame"])
+                vt, vc = _must_find_unlocked(nxt, vid, "jcut")
+                at_, ac = _must_find_unlocked(nxt, aid_, "jcut")
+                if vt.type != "video":
+                    raise E.err("SCHEMA", "jcut video_clip_id must be on a video track",
+                                location={"clip_id": vid, "track_id": vt.id})
+                if at_.type != "audio":
+                    raise E.err("SCHEMA", "jcut audio_clip_id must be on an audio track",
+                                location={"clip_id": aid_, "track_id": at_.id})
+                for _c, _f, _name in ((vc, fv, "at_video_frame"), (ac, fa, "at_audio_frame")):
+                    if not (_c.start_frame < _f < _c.start_frame + _c.duration_frames):
+                        raise E.err("SCHEMA", f"jcut {_name} outside clip",
+                                    location={"clip_id": _c.id},
+                                    details={_name: _f, "span": [_c.start_frame,
+                                                                 _c.start_frame + _c.duration_frames]})
+                for _c, _f in ((vc, fv), (ac, fa)):
+                    off = _f - _c.start_frame
+                    right = _c.model_copy(deep=True)
+                    right.id = _new_id("clip")
+                    right.start_frame = _f
+                    right.duration_frames = _c.duration_frames - off
+                    right.src_in = _c.src_in + off
+                    _c.duration_frames = off
+                    _c.src_out = _c.src_in + off
+                    if _c.id == vc.id:
+                        vt.clips.append(right)
+                    else:
+                        at_.clips.append(right)
+                    touched += [_c.id, right.id]
+                offset = fa - fv
+                kind_label = "cut_aligned" if offset == 0 else ("j_cut" if offset > 0 else "l_cut")
+                touched.append(f"jcut:{kind_label}:{offset:+d}f")
+
+            else:
+                raise E.err("UNSUPPORTED", f"Unknown op {kind}", location={})
+
+        group_of = _group_of(nxt)
+        for t in nxt.tracks:
+            _check_no_overlap(t, group_of)
+            for c in t.clips:
+                if c.duration_frames <= 0:
+                    raise E.err("SCHEMA", "Clip has no duration", location={"clip_id": c.id})
+                has_asset = bool(c.asset_id)
+                has_seq = bool(getattr(c, "sequence_id", "") or "")
+                if t.type == "video" and has_asset == has_seq:
+                    raise E.err("SCHEMA", "Video clips need exactly one of asset_id / sequence_id",
+                                location={"clip_id": c.id})
+                if has_seq and t.type != "video":
+                    raise E.err("SCHEMA", "Sequence mounts live on video tracks only",
+                                location={"clip_id": c.id, "track_id": t.id})
+
+    except E.DomainError as _e:
+        _loc = _e.payload.setdefault("location", {})
+        _loc.setdefault("op_index", _op_ctx["index"])
+        _loc.setdefault("op", _op_ctx["kind"])
+        raise
     impact = {
         "touched": touched,
         "duration_frames": nxt.duration_frames(),

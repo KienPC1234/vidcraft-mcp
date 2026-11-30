@@ -68,16 +68,22 @@ New effect needs: `id` (e.g. `transition.crossfade`), `family`, `params` schema 
 Ripple/slip/slide/roll, per-clip EQ + denoise + compressor + channel layout,
 voice-over-music sidechain ducking, single/two-pass loudnorm, freeze/reverse,
 chroma key, wipe/slide transitions, overlay blend modes and static transforms,
-Ken Burns zoompan, overlay x/y/scale/opacity keyframes, ASS title move/fade
-and manual karaoke, image curves/masked tone/sharpen/denoise/vignette/grain/
-straighten/polygon (Pillow; ffmpeg where filters exist, warned otherwise),
-SRT import, media.scan (silence/black/freeze/loudness), post-export QA,
-project health/retarget, collage grids. Rule: every new effect or op ships
-with a golden test and a QA gate; counts are never the goal.
+Ken Burns zoompan, overlay x/y/scale/opacity keyframes, video motion pan
+and fades, HDR-to-SDR tonemap delivery, ASS title move/fade and karaoke
+in per-project or system fonts (`font_attach` + `set_caption_font`), portable
+per-project LUT assets (`asset:<id>`), image curves/masked-tone/sharpen/
+denoise/vignette/grain/straighten/polygon (Pillow; ffmpeg where filters
+exist, warned otherwise), tracked masks with classical camera/box tracking
+assist, SRT import, media.scan (silence/black/freeze/loudness), post-export
+QA, project health/retarget, collage grids, atomic J/L cuts, nested
+sequences, manual multicam. Rule: every new effect or op ships with a
+golden test and a QA gate; counts are never the goal.
 
 P2 (remaining): variable speed ramps (constant-rate only today), HDR output
 and OCIO (SDR tonemap delivery only; frei0r adapter present but gated on an
-unproven build), ML extras (Whisper/CLIP optional, off by default, local
-weights only, never downloaded). Nested sequences, manual multicam, manual
+unproven build — executable plugins stay system-level, never per-project),
+ML extras (Whisper/CLIP optional, off by default, local weights only, never
+downloaded; CUDA float16 when detected, CPU int8 otherwise; no Vulkan EP
+exists for these stacks). Nested sequences, manual multicam, manual
 tracked masks, and classical camera/box tracking ship tested; tracking
 assists the agent but never auto-edits.

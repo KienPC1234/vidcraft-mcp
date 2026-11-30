@@ -253,6 +253,21 @@ def transcribe_cmd(project_id: str, asset_id: str, model: str, lang: str,
                           indent=2, ensure_ascii=False))
 
 
+@main.command("font-attach")
+@click.argument("project_id")
+@click.argument("family")
+@click.argument("asset_ids", nargs=-1)
+def font_attach_cmd(project_id: str, family: str, asset_ids: tuple) -> None:
+    """Declare the font family for ingested .ttf/.otf assets (fc-scan verified)."""
+    import json
+
+    from vidcraft.app import assets as _assets
+
+    click.echo(json.dumps(_assets.register_font_family(SETTINGS, project_id,
+                                                        list(asset_ids), family),
+                          indent=2, ensure_ascii=False))
+
+
 @main.command("settings")
 @click.option("--tab", default="providers",
               type=click.Choice(["providers", "ai", "render", "storage", "diagnostics"]))

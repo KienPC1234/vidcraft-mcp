@@ -64,6 +64,30 @@ def _karaoke_text(words: list, fallback: str) -> str:
     return "".join(parts) if parts else fallback
 
 
+def _style_line(name: str, font: str, size: int, bold: int, outline_w: int,
+                align: int, back: str, spacing: float, ml: int, mr: int,
+                mv: int) -> str:
+    """One ASS V4+ style row. Punchy vs LowerThird differ in size/weight/
+    outline/alignment/margins; per-family variants inherit their base row."""
+    return (f"Style: {name},{font},{size},&H00FFFFFF,&H000000FF,&H80000000,{back},"
+            f"{bold},0,0,0,100,100,{spacing},0,1,{outline_w},1,{align},"
+            f"{ml},{mr},{mv},1")
+
+
+def _base_rows(base: str) -> tuple:
+    if base == "LowerThird":
+        return (52, -1, 3, 1, "&HA0000000", 0.3, 80, 80, 70)
+    return (72, 1, 4, 5, "&H80000000", 0.5, 60, 60, 90)
+
+
+def _style_name(base: str, family: str) -> str:
+    """ASS style names are [A-Za-z0-9_]; sanitize, keep readable."""
+    if not (family or "").strip():
+        return base
+    safe = "".join(c if (c.isalnum() or c == "_") else "_" for c in family.strip())[:40]
+    return f"{base}_{safe or 'Custom'}"
+
+
 def write_ass(project: Project, out: Path, fonts: list[str] | tuple[str, ...] | None = None) -> Path | None:
     fps = project.timebase.fps_num / max(project.timebase.fps_den, 1)
     events: list[str] = []
@@ -77,7 +101,8 @@ def write_ass(project: Project, out: Path, fonts: list[str] | tuple[str, ...] | 
             end = (c.start_frame + c.duration_frames) / fps
             # escape ASS special chars; keep Unicode intact (NFC preserved by Python str)
             txt = c.text.replace("{", "\\{").replace("}", "\\}").replace("\n", "\\N")
-            style = "LowerThird" if "lower" in (c.style_id or "").lower() else "Punchy"
+            base = "LowerThird" if "lower" in (c.style_id or "").lower() else "Punchy"
+            style = _style_name(base, getattr(c, "font_family", "") or "")
             prefix = _motion_tags(c.motion or {}, c.duration_frames, fps)
             body = _karaoke_text(c.words or [], txt) if getattr(c, "words", None) else txt
             events.append(
@@ -89,6 +114,24 @@ def write_ass(project: Project, out: Path, fonts: list[str] | tuple[str, ...] | 
     # resolved at render time by libass (no hard dependency on one foundry).
     stack = [f.strip() for f in (fonts or ("DejaVu Sans",)) if f and f.strip()]
     primary = stack[0] if stack else "DejaVu Sans"
+    styles = [_style_line("Punchy", primary, *_base_rows("Punchy")),
+              _style_line("LowerThird", primary, *_base_rows("LowerThird"))]
+    seen = {"Punchy", "LowerThird"}
+    for t in project.tracks:
+        if t.type != "text":
+            continue
+        for c in t.clips:
+            if not c.enabled or not (c.text or "").strip():
+                continue
+            fam = (getattr(c, "font_family", "") or "").strip()
+            if not fam:
+                continue
+            base = "LowerThird" if "lower" in (c.style_id or "").lower() else "Punchy"
+            name = _style_name(base, fam)
+            if name not in seen:
+                seen.add(name)
+                styles.append(_style_line(name, fam, *_base_rows(base)))
+    style_block = "\n".join(styles)
     header = """[Script Info]
 ScriptType: v4.00+
 WrapStyle: 0
@@ -99,13 +142,12 @@ PlayResY: {H}
 
 [V4+ Styles]
 Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
-Style: Punchy,{FONT},72,&H00FFFFFF,&H000000FF,&H80000000,&H80000000,1,0,0,0,100,100,0.5,0,1,4,1,5,60,60,90,1
-Style: LowerThird,{FONT},52,&H00FFFFFF,&H000000FF,&H80000000,&HA0000000,-1,0,0,0,100,100,0.3,0,1,3,1,1,80,80,70,1
+{STYLES}
 
 [Events]
 Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
 """.format(W=project.canvas.width, H=project.canvas.height,
-             FONT=primary)
+             STYLES=style_block)
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(header + "\n".join(events) + "\n", encoding="utf-8")
     return out

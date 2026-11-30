@@ -417,7 +417,41 @@ def _apply_mask_tone_ffmpeg(v: Any, item: dict, W: int, H: int) -> Any:
     return ffmpeg.overlay(main, patch, x=ox, y=oy)
 
 
-def _localize_lut_paths(s: Settings, effects: list[dict], tmp: Path) -> list[dict]:
+def _stage_project_fonts(s: Settings, assets: dict[str, Path], meta: dict | None,
+                         tmp: Path) -> str:
+    """Copy ingested project fonts into tmp/fonts/ for the ass `fontsdir`.
+
+    Returns "fonts" (cwd-relative, same proven pattern as subs.ass/LUTs) or
+    "" when the project bundles no fonts. Only assets with a declared
+    font_family are staged; undeclared font files stay inert.
+    """
+    import shutil
+
+    infos = meta or {}
+    staged = 0
+    for aid, info in infos.items():
+        if not isinstance(info, dict) or info.get("kind") != "font":
+            continue
+        if not (info.get("font_family") or "").strip():
+            continue
+        src = assets.get(aid)
+        if src is None or not Path(src).exists():
+            continue
+        dest_dir = tmp / "fonts"
+        dest_dir.mkdir(parents=True, exist_ok=True)
+        dest = dest_dir / f"{aid}{Path(src).suffix.lower() or '.ttf'}"
+        try:
+            if not dest.exists():
+                shutil.copyfile(src, dest)
+            staged += 1
+        except Exception:  # noqa: BLE001 — one bad file never blocks the render
+            continue
+    return "fonts" if staged else ""
+
+
+def _localize_lut_paths(s: Settings, effects: list[dict], tmp: Path,
+                        assets: dict | None = None,
+                        meta: dict | None = None) -> list[dict]:
     """Validate LUTs against the ORIGINAL absolute path, then rewrite relative
     to the graph cwd (tmp/).
 
@@ -436,12 +470,34 @@ def _localize_lut_paths(s: Settings, effects: list[dict], tmp: Path) -> list[dic
         if e.get("id") != "look.lut":
             continue
         lut = str((e.get("params", {}) or {}).get("path", ""))
+        if lut.startswith("asset:"):
+            # portable project LUT: resolve from ingested assets, stage into tmp
+            aid = lut.split("asset:", 1)[1].strip()
+            src = (assets or {}).get(aid)
+            if src is None or not Path(src).exists():
+                raise _err("NOT_FOUND", f"LUT asset {aid} missing (relink first)",
+                           location={"effect": e.get("id")})
+            if meta is not None and (meta.get(aid, {}) or {}).get("kind") != "lut":
+                raise _err("SCHEMA", f"Asset {aid} is not a LUT",
+                           location={"effect": e.get("id")})
+            import shutil as _sh
+
+            dest = tmp / f"{aid}.cube"
+            try:
+                if not dest.exists():
+                    _sh.copyfile(src, dest)
+            except Exception as exc:  # noqa: BLE001
+                raise _err("MEDIA", f"Cannot stage LUT {aid}: {exc}",
+                           location={"effect": e.get("id")}) from exc
+            e["params"]["path"] = dest.name  # cwd-relative, colon-safe
+            continue
         lp = Path(lut).expanduser()
         if not lut.lower().endswith(".cube") or not lp.exists() or not _allowed(s, lp):
             raise _err("POLICY",
                        f"LUT must be an existing .cube file under approved roots: {lut}",
                        location={"effect": e.get("id")},
-                       suggestions=[{"hint": "import the LUT with asset.ingest, then reference it"}])
+                       suggestions=[{"hint": "ingest the LUT (asset_ingest accepts .cube), "
+                                             "then reference it as asset:<asset_id>"}])
         try:
             e["params"]["path"] = os.path.relpath(
                 str(lp.resolve()), str(tmp.resolve()))
@@ -664,7 +720,7 @@ def render_project(s: Settings, project: Project, assets: dict[str, Path], out: 
             stack = info.get("edit_stack", [])
             src_w = int(info.get("width", 0) or 0)
             src_h = int(info.get("height", 0) or 0)
-            effects = _localize_lut_paths(s, n.params["effects"], tmp)
+            effects = _localize_lut_paths(s, n.params["effects"], tmp, assets, meta)
             motion = n.params.get("motion", {}) or {}
             masks = n.params.get("masks", []) or []
             tl = bool(key_extra.get("tonemap_linearize", False))
@@ -736,9 +792,15 @@ def render_project(s: Settings, project: Project, assets: dict[str, Path], out: 
     # T1 text burn via libass (Unicode, any script). No-op when no text clips.
     # Bare filename with cwd=tmp: absolute Windows paths break the ass
     # filter's filename:original_size split (drive-letter colon), even escaped.
+    # Project fonts (ingested .ttf/.otf with declared families) ride along via
+    # fontsdir, same cwd-relative trick.
     ass_path = tmp / "subs.ass"
+    fonts_dir = _stage_project_fonts(s, assets, meta, tmp)
     if write_ass(project, ass_path, fonts=s.caption_fonts) is not None:
-        v = v.filter("ass", "subs.ass")
+        if fonts_dir:
+            v = v.filter("ass", "subs.ass", fontsdir=fonts_dir)
+        else:
+            v = v.filter("ass", "subs.ass")
 
     # Overlays: image PiP composited in track order, each with its own
     # timing window. Static transform (x/y/scale/flip) applies first;

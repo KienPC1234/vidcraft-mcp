@@ -83,7 +83,7 @@ def project_open(project_id: str) -> dict:
 
 class MaintainIn(BaseModel):
     project_id: str
-    action: str = "relink"  # relink|package|cleanup|health|retarget|export_images|collage|transcript_attach
+    action: str = "relink"  # relink|package|cleanup|health|retarget|export_images|collage|transcript_attach|font_attach
     dest: str = ""  # package destination zip / export_images out dir / retarget profile / transcript .srt/.txt path
     search_roots: list[str] = []  # extra relink search folders
     asset_ids: list[str] = []  # export_images selection (empty = all images)
@@ -93,13 +93,15 @@ class MaintainIn(BaseModel):
     gutter: int = 16  # collage gutter px
     text: str = ""  # transcript_attach inline text (when dest is empty)
     lang: str = "en"  # transcript language tag (BCP-47; never assumed, always stored)
+    family: str = ""  # font_attach: family name declared for font asset_ids
 
 
 @mcp.tool()
 def project_maintain(inp: MaintainIn) -> dict:
     """Rare project ops merged in one tool: relink, package, cleanup, health,
     retarget (same-fps profile switch), export_images (standalone photo export),
-    collage, transcript_attach (user-supplied transcript, never ML)."""
+    collage, transcript_attach (user-supplied transcript, never ML),
+    font_attach (declare a family name for ingested font assets)."""
     try:
         if inp.action == "relink":
             return _ok(relink_project(SETTINGS, inp.project_id, inp.search_roots or None))
@@ -134,8 +136,16 @@ def project_maintain(inp: MaintainIn) -> dict:
             return _ok(_tr.attach_transcript(SETTINGS, inp.project_id,
                                              inp.asset_ids[0], text=inp.text,
                                              path=inp.dest, lang=inp.lang))
+        if inp.action == "font_attach":
+            from vidcraft.app import assets as _assets
+
+            if not inp.asset_ids or not inp.family.strip():
+                return {"ok": False, "error": {"code": "SCHEMA",
+                        "message": "font_attach needs asset_ids=[font assets] and family='Name'"}}
+            return _ok(_assets.register_font_family(SETTINGS, inp.project_id,
+                                                     inp.asset_ids, inp.family))
         return {"ok": False, "error": {"code": "SCHEMA",
-                "message": "unknown action (relink|package|cleanup|health|retarget|export_images|collage|transcript_attach)"}}
+                "message": "unknown action (relink|package|cleanup|health|retarget|export_images|collage|transcript_attach|font_attach)"}}
     except Exception as e:  # noqa: BLE001
         return _fail(e)
 
@@ -159,10 +169,14 @@ def asset_ingest(inp: AssetIngestIn) -> dict:
 
 
 @mcp.tool()
-def asset_inspect(project_id: str) -> dict:
-    """List ingested assets + probe metadata."""
+def asset_inspect(project_id: str, kind: str = "") -> dict:
+    """List ingested assets + probe metadata. kind filters (video|audio|image|font|lut|empty = all)."""
     try:
         m = get_assets_manifest(SETTINGS, project_id)
+        if kind:
+            kinds = {k.strip().lower() for k in kind.split(",") if k.strip()}
+            m = {aid: info for aid, info in m.items()
+                 if str(info.get("kind", "")).lower() in kinds}
         return _ok({"assets": list(m.values())}, load_project(SETTINGS, project_id).revision)
     except Exception as e:  # noqa: BLE001
         return _fail(e)
@@ -186,7 +200,11 @@ def timeline_get(project_id: str, summary: bool = True) -> dict:
             return _ok({"project_id": p.project_id, "revision": p.revision,
                         "duration_frames": p.duration_frames(),
                         "tracks": tracks,
-                        "transitions": len(p.transitions),
+                        "transitions": [{"id": tr.id, "left": tr.left_clip_id,
+                                         "right": tr.right_clip_id,
+                                         "dur": tr.duration_frames}
+                                        for tr in p.transitions[:100]],
+                        "markers": (p.markers or [])[:50],
                         "multicam_groups": len(p.multicam_groups or [])}, p.revision)
         return _ok(p.model_dump(), p.revision)
     except Exception as e:  # noqa: BLE001

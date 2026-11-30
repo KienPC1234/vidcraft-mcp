@@ -121,8 +121,46 @@ def quick_bench(s: Settings) -> dict[str, Any]:
     return {"ok": ok, "seconds": round(dt, 2), "detail": "" if ok else err[:200]}
 
 
+def ai_backends() -> dict[str, Any]:
+    """Optional-AI readiness without importing heavy deps.
+
+    Presence only (importlib), except ctranslate2's CUDA count (light import,
+    ships with the stt extra). No torch import here: if torch is present but
+    ctranslate2 is not, CUDA stays "unknown" rather than paying an import.
+    Vulkan is not an inference EP for these stacks (ORT offers CUDA/DirectML/
+    CPU); the honest GPU story is: CUDA where present, CPU int8 otherwise.
+    """
+    import importlib.util as _ilu
+
+    def present(mod: str) -> bool:
+        try:
+            return _ilu.find_spec(mod) is not None
+        except Exception:  # noqa: BLE001
+            return False
+
+    cuda: str = "unknown"
+    try:
+        if present("ctranslate2"):
+            import ctranslate2
+
+            cuda = "yes" if int(ctranslate2.get_cuda_device_count() or 0) > 0 else "no"
+    except Exception:  # noqa: BLE001
+        cuda = "unknown"
+    return {
+        "faster_whisper": present("faster_whisper"),
+        "open_clip": present("open_clip"),
+        "torch": present("torch"),
+        "onnxruntime": present("onnxruntime"),
+        "cuda": cuda,
+        "note": "STT/semantic extras are optional and CPU-first; CUDA float16 "
+                "is used only when detected. No Vulkan inference path exists "
+                "for these stacks (ORT EPs are CUDA/DirectML/CPU).",
+    }
+
+
 def collect(s: Settings, bench: bool = False) -> dict[str, Any]:
-    out = {"hardware": hardware(), "ffmpeg": ffmpeg_caps(s), "storage": storage(s)}
+    out = {"hardware": hardware(), "ffmpeg": ffmpeg_caps(s), "storage": storage(s),
+           "ai": ai_backends()}
     if bench:
         out["bench_1080x1920_1s"] = quick_bench(s)
     return out

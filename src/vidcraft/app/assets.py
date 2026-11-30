@@ -34,6 +34,69 @@ def save_assets_manifest(s: Settings, project_id: str, manifest: dict) -> None:
     write_json(dot_dir(s, project_id) / "assets.json", manifest)
 
 
+def register_font_family(s: Settings, project_id: str, asset_ids: list[str],
+                         family: str) -> dict:
+    """Declare the font family name for ingested font assets.
+
+    Family naming is agent-declared (no fontTools dependency); when `fc-scan`
+    exists the file's real family is read back and a mismatch is reported
+    (warning, not a block — the name still stores so offline machines work).
+    """
+    import shutil
+    import subprocess
+
+    fam = (family or "").strip()
+    if not fam or len(fam) > 64 or any(ord(c) < 32 for c in fam):
+        from vidcraft.domain.errors import err as _err
+
+        raise _err("SCHEMA", "font family must be 1..64 printable chars",
+                   location={"family": family})
+    manifest = get_assets_manifest(s, project_id)
+    done, warnings = [], []
+    for aid in asset_ids:
+        info = manifest.get(aid)
+        if info is None:
+            from vidcraft.domain.errors import err as _err
+
+            raise _err("NOT_FOUND", f"Asset {aid} not ingested",
+                       location={"asset_id": aid})
+        if info.get("kind") != "font":
+            from vidcraft.domain.errors import err as _err
+
+            raise _err("SCHEMA", f"Asset {aid} is {info.get('kind')}, not a font",
+                       location={"asset_id": aid},
+                       suggestions=[{"hint": "ingest a .ttf/.otf/.ttc first"}])
+        p = _resolve_asset(s, project_id, info)
+        if not p.exists():
+            from vidcraft.domain.errors import err as _err
+
+            raise _err("ASSET_OFFLINE", f"Font file for {aid} is offline",
+                       location={"asset_id": aid})
+        scanned: str | None = None  # None = no scanner available
+        if shutil.which("fc-scan") is not None:
+            try:
+                r = subprocess.run(["fc-scan", "--format", "%{family}\\n", str(p)],
+                                   capture_output=True, text=True, timeout=15, shell=False)
+                scanned = ((r.stdout or "").strip().splitlines() or [""])[0].strip() if r.returncode == 0 else ""
+            except Exception:  # noqa: BLE001
+                scanned = ""
+        info["font_family"] = fam
+        if scanned is None:
+            pass  # no scanner on this machine: accept, render falls back if wrong
+        elif not scanned:
+            warnings.append(f"FONT_UNVERIFIED: fc-scan cannot parse {aid}; "
+                            f"family '{fam}' accepted unverified")
+        elif scanned.lower() != fam.lower():
+            warnings.append(f"FONT_NAME_MISMATCH: {aid} declares '{fam}' but the file "
+                            f"reports '{scanned}'; libass matches by declared name")
+        done.append(aid)
+    save_assets_manifest(s, project_id, manifest)
+    out: dict = {"registered": done, "family": fam}
+    if warnings:
+        out["warnings"] = warnings
+    return out
+
+
 def apply_asset_edits(s: Settings, project_id: str, asset_edits: list[dict]) -> list[str]:
     """Persist validated image.edit stacks from a committed timeline.patch.
 
@@ -213,9 +276,19 @@ def ingest_local(s: Settings, project_id: str, src: Path,
         raise err("POLICY", f"File too large ({size_mb:.1f}MB > {s.max_file_mb}MB)", location={"path": str(src)})
 
     ext = rp.suffix.lower()
-    kind = "video" if ext in (".mp4", ".mov", ".mkv", ".webm") else \
-        "audio" if ext in (".mp3", ".wav", ".m4a", ".flac", ".aac") else "image"
-    aid = f"{'img' if kind == 'image' else 'aud' if kind == 'audio' else 'vid'}_{uuid.uuid4().hex[:8]}{ext}"
+    if ext in (".mp4", ".mov", ".mkv", ".webm"):
+        kind = "video"
+    elif ext in (".mp3", ".wav", ".m4a", ".flac", ".aac"):
+        kind = "audio"
+    elif ext in (".ttf", ".otf", ".ttc"):
+        kind = "font"
+    elif ext in (".cube",):
+        kind = "lut"
+    else:
+        kind = "image"
+    prefix = {"video": "vid", "audio": "aud", "image": "img",
+              "font": "fnt", "lut": "lut"}[kind]
+    aid = f"{prefix}_{uuid.uuid4().hex[:8]}{ext}"
     root = s.project_dir(project_id)
     if mode == "copy":
         dest = root / "source" / aid
@@ -235,6 +308,25 @@ def ingest_local(s: Settings, project_id: str, src: Path,
             meta.update(probe(s, dest))
         except Exception as e:  # noqa: BLE001
             meta["probe_error"] = str(e)[:300]
+    elif kind == "lut":
+        # LUTs are data, never executed: validate the header, record the size.
+        try:
+            head = dest.read_bytes()[:4096].decode("utf-8", errors="replace")
+            size = 0
+            for line in head.splitlines():
+                line = line.strip()
+                if line.startswith("LUT_3D_SIZE"):
+                    size = int(line.split()[-1])
+                    break
+            if size <= 0:
+                raise ValueError("no LUT_3D_SIZE header")
+            meta.update({"lut_size": size, "duration": 0})
+        except Exception as e:  # noqa: BLE001
+            raise err("SCHEMA", f"Not a valid .cube LUT: {src.name}",
+                      location={"path": str(src)},
+                      suggestions=[{"hint": "ingest a .cube file with a LUT_3D_SIZE header"}]) from e
+    elif kind == "font":
+        meta.update({"duration": 0})  # family declared via font_attach; verified there
     else:
         try:
             from PIL import Image
@@ -244,7 +336,7 @@ def ingest_local(s: Settings, project_id: str, src: Path,
         except Exception as e:  # noqa: BLE001
             meta["probe_error"] = str(e)[:300]
     try:
-        if kind != "audio":
+        if kind not in ("audio", "font", "lut"):
             make_thumb(s, dest, root / "renders" / "thumbs" / f"{aid}.jpg")
     except Exception:  # noqa: BLE001, S110 — best effort
         pass

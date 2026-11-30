@@ -87,9 +87,9 @@ Copy mode keeps a project self contained for easy transfer. Link mode references
 
 ## MCP tools
 
-Project management: `project_create`, `project_list`, `project_open`, `project_maintain` (relink, package, cleanup, health, retarget, export_images, transcript_attach), `asset_ingest`, `asset_inspect`.
+Project management: `project_create`, `project_list`, `project_open`, `project_maintain` (relink, package, cleanup, health, retarget, export_images, collage, transcript_attach, font_attach), `asset_ingest` (video/audio/image/font/LUT), `asset_inspect` (optional kind filter).
 
-Timeline: `timeline_get` (summary now includes per-track clip ids + spans, so most ops need no full dump), `timeline_patch` (atomic, validated, dry-run capable, ≤200 ops per patch, SRT import, image-stack handling, ripple/slip/slide/roll, `jcut` for J/L cuts, `mount_sequence` for nested projects, `multicam_group`/`multicam_cut`, `mask_track_add`/`mask_track_clear`, video motion pan/fades, `transform.tonemap` for HDR-to-SDR delivery, edge/marker snapping, motion keyframes, karaoke words), `timeline_history` (list, branch, revert).
+Timeline: `timeline_get` (summary now includes per-track clip ids + spans, transitions, markers — most ops need no full dump), `timeline_patch` (atomic, validated, dry-run capable, ≤200 ops per patch with op_index on errors, SRT import, image-stack handling, ripple/slip/slide/roll, `jcut` for J/L cuts, `mount_sequence` for nested projects, `multicam_group`/`multicam_cut`, `mask_track_add`/`mask_track_clear`, `set_caption_font` for per-project/ system faces, video motion pan/fades, `transform.tonemap` for HDR-to-SDR delivery, edge/marker snapping, motion keyframes, karaoke words), `timeline_history` (list, branch, revert).
 
 Effects: `effect_catalog` (only lists effects the backend really renders), `effect_inspect`.
 
@@ -103,7 +103,9 @@ Visual footage: `footage_analyze` (shots, sharpness, exposure, motion, duplicate
 
 Languages: no hardcoded locale. Error `message` is English-canonical with optional `locale` map; transcripts/captions carry BCP-47 `lang` tags; search and renderers are script-agnostic (any Unicode script passes through).
 
-Settings: `settings_open` (launches the GUI), `settings_status`, `settings_provider_test`, `settings_capabilities` (ffmpeg filters/encoders incl. tonemap/zscale/frei0r/ocio, configured providers). These return configured flags and status codes only.
+Settings: `settings_open` (launches the GUI), `settings_status`, `settings_provider_test`, `settings_capabilities` (ffmpeg filters/encoders incl. tonemap/zscale/frei0r/ocio, configured providers, optional-AI readiness incl. CUDA). These return configured flags and status codes only.
+
+Custom resources live in the project, not the repo: ingest `.ttf`/`.otf` fonts (`font_attach` declares the family, fc-scan-verified when available; captions pick them per clip with `set_caption_font`, staged to ASS `fontsdir` at render) and `.cube` LUTs (referenced as `asset:<id>` in `look.lut`, staged portably — package/relocate safe). Executable plugins (frei0r `.so`/shaders) are system-level only by design, never per-project.
 
 ## Settings and secrets
 

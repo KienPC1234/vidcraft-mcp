@@ -67,6 +67,7 @@ def test_diagnostics_shape(tmp_path):
     from vidcraft.settings import Settings
 
     info = diagnostics.collect(Settings(data_dir=tmp_path), bench=False)
-    assert set(info) == {"hardware", "ffmpeg", "storage"}
+    assert set(info) == {"hardware", "ffmpeg", "storage", "ai"}
     assert "encoders" in info["ffmpeg"] and "libass" in info["ffmpeg"]
     assert "cpu_count" in info["hardware"]
+    assert set(info["ai"]) >= {"faster_whisper", "torch", "cuda"}

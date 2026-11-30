@@ -10,6 +10,12 @@ ships experimental until a golden test passes on a linked build, so the
 catalog never advertises what this platform cannot render (AGENTS.md §8).
 On builds without frei0r every path returns unavailable-with-reason —
 never a fake success, never a silent skip.
+
+Deliberately NOT per-project: frei0r loads native .so/.dll plugins
+(FREI0R_PATH). Letting a project bundle executables would be arbitrary code
+execution through the render queue, banned by AGENTS.md §0 rule 1.
+Executable effects stay system-level; per-project customization lives in
+LUT assets, caption fonts, and effect params — data, never code.
 """
 from __future__ import annotations
 
