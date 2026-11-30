@@ -272,13 +272,16 @@ class SetChannels(BaseModel):
 
 
 class SetAudioSpace(BaseModel):
-    """Simple SFX sends per audio clip: echo (0..1 mix) and reverb (0..1 wet),
-    plus echo delay 20..500 ms. All zeros = bypass (default). Classical ffmpeg
-    aecho/areverb-style DSP, no models, no generated library."""
+    """Simple SFX sends per audio clip: echo (0..1 mix) and reverb/room
+    (0..1 wet), plus echo tap spacing 20..500 ms and room damping 0..1
+    (faster tail decay). All zeros = bypass (default). Classical aecho DSP
+    only — universal on every ffmpeg build, no models, no generated library."""
     op: Literal["set_audio_space"] = "set_audio_space"
     clip_id: str
     echo: float = 0.0  # 0..1 feedback-ish mix amount
     reverb: float = 0.0  # 0..1 wet amount
+    room: float = 0.0  # 0..1 small-room density (extra early taps)
+    damping: float = 0.0  # 0..1 tail decay (walls absorb faster)
     delay_ms: float = 180.0  # echo tap spacing 20..500
 
 

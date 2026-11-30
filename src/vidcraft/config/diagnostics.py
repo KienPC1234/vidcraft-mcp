@@ -55,6 +55,9 @@ def ffmpeg_caps(s: Settings) -> dict[str, Any]:
         "zscale": _has_filter(["-hide_banner", "-h", "filter=zscale"]),
         "frei0r": _has_filter(["-hide_banner", "-h", "filter=frei0r"]),
         "ocio": _has_filter(["-hide_banner", "-h", "filter=ocio"]),
+        "aecho": _has_filter(["-hide_banner", "-h", "filter=aecho"]),
+        "areverb": _has_filter(["-hide_banner", "-h", "filter=areverb"]),
+        "adelay": _has_filter(["-hide_banner", "-h", "filter=adelay"]),
         "encoders": enc,
     }
 

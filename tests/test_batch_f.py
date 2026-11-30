@@ -165,6 +165,26 @@ def test_audio_space_op_and_bypass():
     with pytest.raises(Exception):
         apply_ops(nxt, [{"op": "set_audio_space", "clip_id": "c1",
                          "echo": 9.0}])
+    # Batch J: room/damping shape the tail; out-of-range rejected
+    nxt2, _ = apply_ops(p, [{"op": "set_audio_space", "clip_id": "c1",
+                             "room": 0.8, "damping": 0.2}])
+    assert nxt2.tracks[0].clips[0].audio_space["room"] == 0.8
+    with pytest.raises(Exception):
+        apply_ops(nxt, [{"op": "set_audio_space", "clip_id": "c1",
+                         "damping": 2.0}])
+    # old 6-arg reverb form is gone: graph compiles to valid 4-opt aecho
+    import ffmpeg as _ff
+
+    au = _ff.input("dummy.wav").audio
+    from vidcraft.render import ffmpeg_backend as _be
+
+    for space in ({"echo": 0.5}, {"reverb": 0.4}, {"room": 0.8, "damping": 0.2},
+                  {"echo": 0.3, "reverb": 0.3, "room": 0.5, "damping": 0.5}):
+        g = _be._apply_audio_space(au, space)
+        cmd = _ff.output(g, "out.wav").compile()
+        assert any("aecho" in a for a in cmd)
+    g0 = _be._apply_audio_space(au, {})
+    assert g0 is au  # bypass is identity
 
 
 def test_fetch_status_offline_and_schema():

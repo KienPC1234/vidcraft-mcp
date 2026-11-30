@@ -951,18 +951,30 @@ def _apply_clip_eq(au: Any, eq: dict) -> Any:
 
 
 def _apply_audio_space(au: Any, space: dict | None) -> Any:
-    """SFX sends: echo (aecho single tap) + reverb-ish (aecho long tail).
-    All zeros = bypass. Amounts are wet mixes, validated at patch time."""
+    """SFX sends: echo (aecho single tap) + reverb/room tail (aecho taps).
+
+    All zeros = bypass. room adds early small-room taps; damping shortens
+    every tail decay. Pure aecho — renders identically on every ffmpeg build
+    (verified: areverb is absent from stock builds, so it is not used)."""
     sp = space or {}
     echo = float(sp.get("echo", 0.0) or 0.0)
     rev = float(sp.get("reverb", 0.0) or 0.0)
-    if echo <= 0 and rev <= 0:
+    room = float(sp.get("room", 0.0) or 0.0)
+    damp = float(sp.get("damping", 0.0) or 0.0)
+    if echo <= 0 and rev <= 0 and room <= 0:
         return au
     if echo > 0:
         dly = max(20.0, min(500.0, float(sp.get("delay_ms", 180.0) or 180.0)))
         au = au.filter("aecho", 0.8, 0.7, dly, echo * 0.5)
-    if rev > 0:
-        au = au.filter("aecho", 0.8, 0.6, 60, rev * 0.3, 300, rev * 0.2)
+    wet = max(rev, room * 0.8)
+    if wet > 0:
+        d = 1.0 - 0.7 * max(0.0, min(1.0, damp))
+        au = au.filter("aecho", 0.8, 0.6, "60|180",
+                       f"{wet * 0.30 * d:.3f}|{wet * 0.20 * d * d:.3f}")
+        if room > 0:
+            au = au.filter("aecho", 0.8, 0.5,
+                           f"{30 + room * 90:.0f}|{250 + room * 250:.0f}",
+                           f"{room * 0.18 * d:.3f}|{room * 0.12 * d * d:.3f}")
     return au
 
 
