@@ -22,9 +22,11 @@ def _ass_time(sec: float) -> str:
     return f"{h}:{m:02d}:{s:05.2f}"
 
 
-def _motion_tags(motion: dict, dur_frames: int, fps: float) -> str:
-    """ASS override tags from validated keyframes (move and fade).
-    Coordinates are absolute ASS pixels; durations in milliseconds."""
+def _motion_tags(motion: dict, dur_frames: int, fps: float,
+                 base_size: int = 72) -> str:
+    """ASS override tags from validated keyframes: move (absolute pixels),
+    fade (0/1 opacity endpoints), and \t size ramp (first->last scale,
+    same linearization the Ken Burns path uses). Durations in milliseconds."""
     tags = ""
     mo = motion or {}
     xs = mo.get("x", [])
@@ -46,6 +48,12 @@ def _motion_tags(motion: dict, dur_frames: int, fps: float) -> str:
             last_down and last_down["frame"] < dur_frames) else 0
         if fade_in > 0 or fade_out > 0:
             tags += f"\\fad({fade_in},{fade_out})"
+    sc = mo.get("scale", [])
+    if len(sc) >= 2:
+        fs_end = max(8, round(base_size * float(sc[-1]["value"])))
+        dur_ms = int(dur_frames / fps * 1000)
+        if fs_end != base_size and dur_ms > 0:
+            tags += f"\\t(0,{dur_ms},\\fs{fs_end})"
     return ("{" + tags + "}") if tags else ""
 
 
@@ -103,7 +111,8 @@ def write_ass(project: Project, out: Path, fonts: list[str] | tuple[str, ...] | 
             txt = c.text.replace("{", "\\{").replace("}", "\\}").replace("\n", "\\N")
             base = "LowerThird" if "lower" in (c.style_id or "").lower() else "Punchy"
             style = _style_name(base, getattr(c, "font_family", "") or "")
-            prefix = _motion_tags(c.motion or {}, c.duration_frames, fps)
+            base_size = _base_rows(base)[0]
+            prefix = _motion_tags(c.motion or {}, c.duration_frames, fps, base_size)
             body = _karaoke_text(c.words or [], txt) if getattr(c, "words", None) else txt
             events.append(
                 f"Dialogue: 0,{_ass_time(start)},{_ass_time(end)},{style},,{0},{0},{0},,{prefix}{body}"

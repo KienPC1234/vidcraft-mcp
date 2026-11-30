@@ -42,3 +42,13 @@ def test_ass_move_and_fad():
     assert "\\move(100,900,500,900,0,2000)" in tags
     assert "\\fad(500,500)" in tags
     assert _motion_tags({}, 60, 30.0) == ""
+
+
+def test_ass_scale_ramp():
+    # Batch K: scale on text renders as a \t size ramp (was a silent no-op).
+    motion = {"scale": [{"frame": 0, "value": 1.0}, {"frame": 60, "value": 1.5}]}
+    tags = _motion_tags(motion, 60, 30.0)
+    assert "\\t(0,2000,\\fs108)" in tags  # 72 * 1.5
+    assert _motion_tags(motion, 60, 30.0, 52).endswith("\\fs78)}")
+    flat = {"scale": [{"frame": 0, "value": 1.0}, {"frame": 60, "value": 1.0}]}
+    assert _motion_tags(flat, 60, 30.0) == ""  # no change, no tag

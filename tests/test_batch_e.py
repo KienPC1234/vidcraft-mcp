@@ -136,14 +136,18 @@ def test_kind_gates():
     rep3 = QA.preflight(v, {"a": "x.mp4"},
                         {"a": {"kind": "video", "has_audio": True}}, None)
     assert any("AUDIO_OF_VIDEO_IGNORED" in w for w in rep3["warns"])
-    # video asset on overlay warns (P2), font on overlay blocks
+    # video asset on overlay renders (Batch G); its audio is ignored with
+    # a warn (same rule as V1), font on overlay blocks
     o = Project(project_id="e", timebase=Timebase(fps_num=30, fps_den=1),
                 canvas=Canvas(width=640, height=640),
                 tracks=[Track(id="V2", type="overlay", clips=[
                     Clip(id="o0", asset_id="v", track_id="V2", enabled=True,
                          start_frame=0, duration_frames=30)])])
     rep4 = QA.preflight(o, {"v": "x.mp4"}, {"v": {"kind": "video"}}, None)
-    assert any("OVERLAY_VIDEO_SKIPPED" in w for w in rep4["warns"])
+    assert rep4["ok"] and not any("OVERLAY_VIDEO" in w for w in rep4["warns"])
+    rep5 = QA.preflight(o, {"v": "x.mp4"},
+                        {"v": {"kind": "video", "has_audio": True}}, None)
+    assert any("OVERLAY_VIDEO_AUDIO_IGNORED" in w for w in rep5["warns"])
 
 
 def test_op_index_on_error():
