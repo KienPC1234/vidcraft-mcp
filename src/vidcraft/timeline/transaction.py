@@ -12,14 +12,25 @@ def _new_id(prefix: str) -> str:
     return f"{prefix}_{uuid.uuid4().hex[:8]}"
 
 
-def _check_no_overlap(track: Track) -> None:
+def _group_of(project: Project) -> dict[str, str]:
+    """clip_id -> multicam group id (angles of one take may overlap)."""
+    out: dict[str, str] = {}
+    for g in project.multicam_groups or []:
+        for cid in g.get("clip_ids", []) or []:
+            out[cid] = g.get("id", "")
+    return out
+
+
+def _check_no_overlap(track: Track, group_of: dict[str, str] | None = None) -> None:
     if track.type in ("audio", "text", "overlay"):
         return  # mixed (audio), stacked (overlay) or concurrent (captions) by design
+    group_of = group_of or {}
     spans = sorted(
         [(c.start_frame, c.start_frame + c.duration_frames, c.id) for c in track.clips if c.enabled],
     )
-    for (s1, e1, i1), (s2, e2, _i2) in zip(spans, spans[1:]):
-        if s2 < e1:
+    for (s1, e1, i1), (s2, e2, i2) in zip(spans, spans[1:]):
+        same_group = group_of.get(i1) and group_of.get(i1) == group_of.get(i2)
+        if s2 < e1 and not same_group:
             raise E.err(
                 "OVERLAP",
                 f"Clips overlap on track {track.id}",
@@ -28,6 +39,8 @@ def _check_no_overlap(track: Track) -> None:
                 details={"span_a": [s1, e1], "span_b": [s2, e2]},
                 suggestions=[{"op": "move_clip", "hint": "move second clip to end frame"}],
             )
+        # same-group angles share a take: only one may be enabled per range;
+        # group/cut ops enforce this, manual enable flips are caught by QA.
 
 
 def apply_ops(project: Project, ops: list) -> tuple[Project, dict]:
@@ -74,6 +87,7 @@ def apply_ops(project: Project, ops: list) -> tuple[Project, dict]:
                 duration_frames=int(dur),
                 text=getattr(op, "text", "") or "",
                 style_id=getattr(op, "style_id", "") or "",
+                enabled=bool(op.enabled if hasattr(op, "enabled") else op.get("enabled", True)),
             )
             track.clips.append(clip)
             touched.append(clip.id)
@@ -81,6 +95,7 @@ def apply_ops(project: Project, ops: list) -> tuple[Project, dict]:
         elif kind == "remove_clip":
             _t, c = _must_find_unlocked(nxt, _cid(op), "remove_clip")
             _t.clips = [x for x in _t.clips if x.id != c.id]
+            _purge_clip_from_groups(nxt, c.id)
             nxt.transitions = [
                 t
                 for t in nxt.transitions
@@ -549,6 +564,122 @@ def apply_ops(project: Project, ops: list) -> tuple[Project, dict]:
             c.audio_layout = layout
             touched.append(c.id)
 
+        elif kind == "mount_sequence":
+            tid = op.track_id if hasattr(op, "track_id") else op["track_id"]
+            track = _ensure_unlocked(nxt, tid, "mount_sequence")
+            if track.type != "video":
+                raise E.err("UNSUPPORTED", "mount_sequence is video-track only in Batch B",
+                            location={"track_id": tid},
+                            suggestions=[{"hint": "mount on V1; overlay mounts are P3"}])
+            target = op.project_id if hasattr(op, "project_id") else op["project_id"]
+            if not target or target == nxt.project_id:
+                raise E.err("SCHEMA", "mount_sequence needs another existing project id",
+                            location={"sequence_id": target or ""},
+                            suggestions=[{"hint": "project_create first, then mount its id"}])
+            dur = int(op.duration_frames if hasattr(op, "duration_frames") else op.get("duration_frames", 0))
+            if dur <= 0:
+                raise E.err("SCHEMA", "mount_sequence duration_frames must be > 0",
+                            location={"sequence_id": target})
+            at = op.at_frame if hasattr(op, "at_frame") else op.get("at_frame")
+            if at is None:
+                at = max([c.start_frame + c.duration_frames for c in track.clips], default=0)
+            else:
+                tol = _snap_tol(op)
+                if tol > 0:
+                    fixed, to = _snap_frame(nxt, track.id, int(at), tol)
+                    if fixed != int(at):
+                        snapped.append({"op": "mount_sequence", "requested": int(at),
+                                        "applied": fixed, "snapped_to": to})
+                    at = fixed
+            src_in = int(op.src_in if hasattr(op, "src_in") else op.get("src_in", 0))
+            if src_in < 0:
+                raise E.err("SCHEMA", "mount_sequence src_in must be >= 0",
+                            location={"sequence_id": target})
+            clip = Clip(
+                id=_new_id("clip"),
+                asset_id="",
+                track_id=track.id,
+                sequence_id=target,
+                src_in=src_in,
+                src_out=src_in + dur,
+                start_frame=int(at),
+                duration_frames=dur,
+            )
+            track.clips.append(clip)
+            touched.append(clip.id)
+
+        elif kind == "multicam_group":
+            ids = list(op.clip_ids if hasattr(op, "clip_ids") else op.get("clip_ids", []))
+            if len(ids) < 2:
+                raise E.err("SCHEMA", "multicam_group needs at least 2 clips",
+                            location={})
+            found = [_must_find_unlocked(nxt, cid, "multicam_group") for cid in ids]
+            tracks = {t.id for t, _c in found}
+            if len(tracks) != 1:
+                raise E.err("SCHEMA", "multicam_group angles must share one track",
+                            location={"clip_ids": ids})
+            t0 = found[0][0]
+            if t0.type != "video":
+                raise E.err("SCHEMA", "multicam_group angles must be video clips",
+                            location={"track_id": t0.id})
+            starts = max(c.start_frame for _t, c in found)
+            ends = min(c.start_frame + c.duration_frames for _t, c in found)
+            if starts >= ends:
+                raise E.err("SCHEMA", "multicam_group angles need a common overlap",
+                            location={"clip_ids": ids},
+                            suggestions=[{"hint": "align the angles on the same range first"}])
+            gid = _new_id("mcam")
+            nxt.multicam_groups.append({"id": gid, "clip_ids": list(ids)})
+            order = {cid: i for i, cid in enumerate(ids)}
+            first = min((c for _t, c in found),
+                        key=lambda c: (c.start_frame, order.get(c.id, 0)))
+            for _t, c in found:
+                c.enabled = (c.id == first.id)
+            touched += [gid] + ids
+
+        elif kind == "multicam_cut":
+            gid = op.group_id if hasattr(op, "group_id") else op["group_id"]
+            f = int(op.at_frame if hasattr(op, "at_frame") else op["at_frame"])
+            angle = op.angle_clip_id if hasattr(op, "angle_clip_id") else op["angle_clip_id"]
+            grp = next((g for g in nxt.multicam_groups if g.get("id") == gid), None)
+            if grp is None:
+                raise E.err("NOT_FOUND", f"Multicam group {gid} not found",
+                            location={"group_id": gid})
+            members = list(grp.get("clip_ids", []) or [])
+            if angle not in members:
+                raise E.err("SCHEMA", "multicam_cut angle must be a member of the group",
+                            location={"group_id": gid, "angle_clip_id": angle})
+            resolved = []
+            for cid in members:
+                t, c = _must_find(nxt, cid)
+                _ensure_unlocked(nxt, t.id, "multicam_cut")
+                if not (c.start_frame < f < c.start_frame + c.duration_frames):
+                    raise E.err("SCHEMA", "multicam_cut frame must lie strictly inside every angle",
+                                location={"group_id": gid, "clip_id": cid},
+                                details={"at_frame": f, "span": [c.start_frame,
+                                                                 c.start_frame + c.duration_frames]},
+                                suggestions=[{"hint": "split_at each angle at this frame first"}])
+                resolved.append((t, c))
+            left_ids, right_ids = [], []
+            for t, c in resolved:
+                off = f - c.start_frame
+                right = c.model_copy(deep=True)
+                right.id = _new_id("clip")
+                right.start_frame = f
+                right.duration_frames = c.duration_frames - off
+                right.src_in = c.src_in + off
+                right.enabled = (c.id == angle)
+                c.duration_frames = off
+                c.src_out = c.src_in + off
+                t.clips.append(right)
+                left_ids.append(c.id)
+                right_ids.append(right.id)
+                touched += [c.id, right.id]
+            grp["clip_ids"] = left_ids
+            ngid = _new_id("mcam")
+            nxt.multicam_groups.append({"id": ngid, "clip_ids": right_ids})
+            touched += [f"multicam_cut:{gid}->{ngid}"]
+
         elif kind == "jcut":
             vid = op.video_clip_id if hasattr(op, "video_clip_id") else op["video_clip_id"]
             aid_ = op.audio_clip_id if hasattr(op, "audio_clip_id") else op["audio_clip_id"]
@@ -589,11 +720,20 @@ def apply_ops(project: Project, ops: list) -> tuple[Project, dict]:
         else:
             raise E.err("UNSUPPORTED", f"Unknown op {kind}", location={})
 
+    group_of = _group_of(nxt)
     for t in nxt.tracks:
-        _check_no_overlap(t)
+        _check_no_overlap(t, group_of)
         for c in t.clips:
             if c.duration_frames <= 0:
                 raise E.err("SCHEMA", "Clip has no duration", location={"clip_id": c.id})
+            has_asset = bool(c.asset_id)
+            has_seq = bool(getattr(c, "sequence_id", "") or "")
+            if t.type == "video" and has_asset == has_seq:
+                raise E.err("SCHEMA", "Video clips need exactly one of asset_id / sequence_id",
+                            location={"clip_id": c.id})
+            if has_seq and t.type != "video":
+                raise E.err("SCHEMA", "Sequence mounts live on video tracks only",
+                            location={"clip_id": c.id, "track_id": t.id})
 
     impact = {
         "touched": touched,
@@ -727,6 +867,16 @@ def _validate_words(raw: list, clip_id: str) -> list[dict]:
 
 def _cid(op, key: str = "clip_id") -> str:
     return op.__getattribute__(key) if hasattr(op, key) else op[key]
+
+
+def _purge_clip_from_groups(nxt: Project, clip_id: str) -> None:
+    """Drop a removed clip from multicam groups; dissolve groups below 2."""
+    kept = []
+    for g in nxt.multicam_groups or []:
+        ids = [cid for cid in (g.get("clip_ids", []) or []) if cid != clip_id]
+        if len(ids) >= 2:
+            kept.append({"id": g.get("id", ""), "clip_ids": ids})
+    nxt.multicam_groups = kept
 
 
 def _snap_tol(op) -> int:

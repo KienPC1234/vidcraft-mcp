@@ -16,6 +16,8 @@ class InsertClip(BaseModel):
     text: str = ""
     style_id: str = ""
     snap_frames: int = 0  # >0: snap at_frame to nearest edge/marker within tolerance
+    enabled: bool = True  # False stages the clip without rendering it
+    # (disabled clips are exempt from overlap; multicam_group manages flags)
 
 
 class RemoveClip(BaseModel):
@@ -268,10 +270,43 @@ class JCut(BaseModel):
     at_audio_frame: int  # project frame inside the audio clip
 
 
+class MountSequence(BaseModel):
+    """Reference another project as a clip (no copy). Pure window into the
+    mounted timeline: speed must be 1 (no rate field), transform/effects on
+    the mount itself are rejected (P3). Nested text/transitions flatten to
+    cuts with QA warns; nested video/audio/overlay inline."""
+    op: Literal["mount_sequence"] = "mount_sequence"
+    track_id: str  # must be a video track
+    project_id: str  # mounted (nested) project id; must exist, no cycles
+    at_frame: int | None = None  # None = append
+    duration_frames: int = 0  # >0 required (parent frames)
+    src_in: int = 0  # offset into the mounted timeline (nested frames)
+    snap_frames: int = 0  # >0: snap at_frame to nearest edge/marker
+
+
+class MulticamGroup(BaseModel):
+    """Declare overlapping video clips on one track as angles of one take.
+    The earliest clip stays enabled (active angle); ties break by list order
+    so the first id in clip_ids wins when angles share a start. The rest are
+    disabled so the render stays valid. Returns the group id in impact.touched."""
+    op: Literal["multicam_group"] = "multicam_group"
+    clip_ids: list[str]  # >= 2, same video track, common overlap required
+
+
+class MulticamCut(BaseModel):
+    """Split every angle of a group at one frame; only the chosen angle stays
+    enabled after the cut. The group splits into left/right groups so each
+    range keeps exactly one active angle."""
+    op: Literal["multicam_cut"] = "multicam_cut"
+    group_id: str
+    at_frame: int  # must lie strictly inside every angle clip
+    angle_clip_id: str  # chosen angle (left-half id or original id)
+
+
 Op = Annotated[
     InsertClip | RemoveClip | SplitAt | TrimClip | MoveClip | SetGain | SetEffect | RemoveEffect | SetTransition | AddText
     | ReplaceClip | DuplicateClip | AddMarker | SetSpeed | SetFade | SetTransform | SetLock | ImageAdjust | ImportSrt
-    | RippleDelete | Slip | Slide | Roll | SetEq | SetDucking | SetLoudness | MotionAdd | MotionClear | AddTrack | SetChannels | CaptionWords | JCut,
+    | RippleDelete | Slip | Slide | Roll | SetEq | SetDucking | SetLoudness | MotionAdd | MotionClear | AddTrack | SetChannels | CaptionWords | JCut | MountSequence | MulticamGroup | MulticamCut,
     Field(discriminator="op"),
 ]
 

@@ -89,7 +89,7 @@ Copy mode keeps a project self contained for easy transfer. Link mode references
 
 Project management: `project_create`, `project_list`, `project_open`, `project_maintain` (relink, package, cleanup, health, retarget, export_images, transcript_attach), `asset_ingest`, `asset_inspect`.
 
-Timeline: `timeline_get`, `timeline_patch` (atomic, validated, dry-run capable, SRT import, image-stack handling, ripple/slip/slide/roll, `jcut` for J/L cuts, edge/marker snapping, motion keyframes, karaoke words), `timeline_history` (list, branch, revert).
+Timeline: `timeline_get`, `timeline_patch` (atomic, validated, dry-run capable, SRT import, image-stack handling, ripple/slip/slide/roll, `jcut` for J/L cuts, `mount_sequence` for nested projects, `multicam_group`/`multicam_cut`, edge/marker snapping, motion keyframes, karaoke words), `timeline_history` (list, branch, revert).
 
 Effects: `effect_catalog` (only lists effects the backend really renders), `effect_inspect`.
 

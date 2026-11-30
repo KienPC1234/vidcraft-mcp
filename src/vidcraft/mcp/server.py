@@ -234,6 +234,12 @@ def timeline_patch(inp: PatchIn) -> dict:
         nxt, impact = apply_ops(p, ops)
         if srt_cues:
             impact["srt_cues_imported"] = srt_cues
+        # strict sequence gate (missing refs, cycles, depth) — commit AND dry-run
+        from vidcraft.app import sequences as _seq
+        from vidcraft.domain.sequences import collect_refs as _collect_refs
+
+        _seq.check_project(SETTINGS, nxt)
+        impact["sequence_refs"] = sorted(_collect_refs(nxt))
         if inp.dry_run:
             return _ok({"dry_run": True, "impact": impact, "would_be_revision": p.revision + 1}, p.revision,
                        next_actions=["timeline_patch(commit)", "render_storyboard"])
@@ -412,7 +418,9 @@ def render_storyboard(project_id: str, n: int = 6) -> dict:
         p = load_project(SETTINGS, project_id)
         assets = asset_paths(SETTINGS, project_id)
         meta = get_assets_manifest(SETTINGS, project_id)
-        pre = qa.preflight(p, {k: str(v) for k, v in assets.items()}, meta, SETTINGS)
+        seq = _seq_context(p)
+        pre = qa.preflight(p, {k: str(v) for k, v in assets.items()}, meta, SETTINGS,
+                           seq=seq or None)
         if not pre["ok"]:
             return {"ok": False, "error": {"code": "PREFLIGHT", "message": "; ".join(pre["blocks"])}}
         preview = SETTINGS.project_dir(project_id) / "renders" / f"preview_r{p.revision}.mp4"
@@ -430,34 +438,81 @@ def render_storyboard(project_id: str, n: int = 6) -> dict:
         return _fail(e)
 
 
+def _seq_context(p) -> dict:
+    """Nested-sequence render context (projects + merged assets/meta).
+    Empty mounts -> {} (falsy, no I/O). Raises DomainError on bad refs."""
+    from vidcraft.app import sequences as _seq
+
+    ctx = _seq.build_render_context(SETTINGS, p)
+    if not ctx["projects"]:
+        return {}
+    return ctx
+
+
 def _queue_render(project_id: str, p, assets: dict, meta: dict, out: Path,
                   crf: int, preset: str, kind: str) -> dict:
     """Shared submit path: preflight already passed by the caller."""
     from vidcraft.storage import jobs as _jm
 
-    if out.exists():
+    seq = _seq_context(p)
+    seq_tag = ""
+    if seq:
+        merged_assets = dict(assets)
+        merged_assets.update(seq["assets"])
+        merged_meta = dict(meta)
+        merged_meta.update(seq["meta"])
+        assets, meta = merged_assets, merged_meta
+        seq_tag = "|seq:" + ",".join(sorted(f"{pid}@r{pr.revision}"
+                                            for pid, pr in seq["projects"].items()))
+    key = f"{kind}|{project_id}|r{p.revision}|{preset}|{crf}{seq_tag}"
+
+    if out.exists() and not seq:
         # identical output already on disk: completed instantly, no re-encode.
+        # With mounts, the shortcut additionally requires matching nested
+        # revisions (sidecar below) — a nested edit must never serve stale bytes.
         rec = submit(SETTINGS, project_id, f"render.{kind}", p.revision,
-                     f"{kind}|{project_id}|r{p.revision}|{preset}|{crf}|cached",
+                     f"{key}|cached",
                      0.1, lambda ctx: {"preview" if kind == "preview" else "export":
                                        str(out), "revision": p.revision, "cached": True})
         rec = dict(rec)
         rec["note"] = "output already existed for this revision; no re-encode"
         rec["next_actions"] = ["render_storyboard", "render_export"]
         return _ok(rec, p.revision)
+    if out.exists() and seq:
+        import json as _json
+
+        sidecar = out.with_suffix(".seqrev.json")
+        try:
+            recorded = _json.loads(sidecar.read_text(encoding="utf-8")) if sidecar.exists() else {}
+        except Exception:  # noqa: BLE001 — unreadable sidecar means re-render
+            recorded = {}
+        if recorded.get("key") == key:
+            rec = submit(SETTINGS, project_id, f"render.{kind}", p.revision,
+                         f"{key}|cached",
+                         0.1, lambda ctx: {"preview" if kind == "preview" else "export":
+                                           str(out), "revision": p.revision, "cached": True})
+            rec = dict(rec)
+            rec["note"] = "output already existed for these nested revisions; no re-encode"
+            rec["next_actions"] = ["render_storyboard", "render_export"]
+            return _ok(rec, p.revision)
 
     total_sec = max(0.1, p.duration_frames() / (p.timebase.fps_num / max(p.timebase.fps_den, 1)))
     n_seg = sum(1 for t in p.tracks for c in t.clips
                 if c.enabled and t.type in ("video", "audio"))
-    key = f"{kind}|{project_id}|r{p.revision}|{preset}|{crf}"
 
     def _work(ctx):
+        import json as _json
+
         mgr = _jm._MANAGER
         out_path = ffmpeg_backend.render_project(
             SETTINGS, p, assets, out, crf=crf, preset=preset, asset_meta=meta,
             progress=ctx.progress,
             cancel=lambda: ctx.cancelled,
-            on_proc=lambda proc: mgr.register_proc(ctx.job_id, proc))
+            on_proc=lambda proc: mgr.register_proc(ctx.job_id, proc),
+            sequences=seq["projects"] if seq else None)
+        if seq:
+            out.with_suffix(".seqrev.json").write_text(
+                _json.dumps({"key": key}, ensure_ascii=False), encoding="utf-8")
         return {"preview" if kind == "preview" else "export": str(out_path),
                 "revision": p.revision}
 
@@ -479,7 +534,9 @@ def render_preview(project_id: str) -> dict:
         p = load_project(SETTINGS, project_id)
         assets = asset_paths(SETTINGS, project_id)
         meta = get_assets_manifest(SETTINGS, project_id)
-        pre = qa.preflight(p, {k: str(v) for k, v in assets.items()}, meta, SETTINGS)
+        seq = _seq_context(p)
+        pre = qa.preflight(p, {k: str(v) for k, v in assets.items()}, meta, SETTINGS,
+                           seq=seq or None)
         if not pre["ok"]:
             return {"ok": False, "error": {"code": "PREFLIGHT", "message": "; ".join(pre["blocks"])}}
         out = SETTINGS.project_dir(project_id) / "renders" / f"preview_r{p.revision}.mp4"
@@ -500,7 +557,9 @@ def render_export(project_id: str) -> dict:
         p = load_project(SETTINGS, project_id)
         assets = asset_paths(SETTINGS, project_id)
         meta = get_assets_manifest(SETTINGS, project_id)
-        pre = qa.preflight(p, {k: str(v) for k, v in assets.items()}, meta, SETTINGS)
+        seq = _seq_context(p)
+        pre = qa.preflight(p, {k: str(v) for k, v in assets.items()}, meta, SETTINGS,
+                           seq=seq or None)
         if not pre["ok"]:
             return {"ok": False, "error": {"code": "PREFLIGHT", "message": "; ".join(pre["blocks"])}}
         out = SETTINGS.project_dir(project_id) / "exports" / f"export_r{p.revision}.mp4"
@@ -650,7 +709,8 @@ def qa_inspect(inp: QAInspectIn) -> dict:
         p = load_project(SETTINGS, inp.project_id)
         assets = asset_paths(SETTINGS, inp.project_id)
         meta = get_assets_manifest(SETTINGS, inp.project_id)
-        pre = _qa.preflight(p, {k: str(v) for k, v in assets.items()}, meta, SETTINGS)
+        pre = _qa.preflight(p, {k: str(v) for k, v in assets.items()}, meta, SETTINGS,
+                            seq=_seq_context(p) or None)
         out: dict = {"preflight": pre}
         if inp.artifact:
             art = Path(inp.artifact).expanduser()

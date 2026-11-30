@@ -36,9 +36,15 @@ _NATIVE_XFADE_MAP = {
 
 
 def preflight(project: Project, assets: dict, asset_meta: dict | None = None,
-              settings: object | None = None) -> dict:
+              settings: object | None = None,
+              seq: dict | None = None) -> dict:
     """Static gates. asset_meta (manifest) enables source-range and handle
-    checks; without it those checks are skipped, never faked."""
+    checks; without it those checks are skipped, never faked.
+
+    seq (Batch B) carries nested-sequence context:
+    {"projects": {pid: Project}, "assets": {aid: path}, "meta": {aid: info}}.
+    Without it, mounts get SEQUENCES_UNVERIFIED (warn) instead of checks.
+    """
     blocks: list[str] = []
     warns: list[str] = []
     meta = asset_meta or {}
@@ -131,9 +137,10 @@ def preflight(project: Project, assets: dict, asset_meta: dict | None = None,
                     )
             except KeyError:
                 blocks.append(f"BAD_TRANSITION_REF: {tr.left_clip_id}->{tr.right_clip_id}")
-    # empty timeline guard
     if project.duration_frames() <= 0:
         blocks.append("EMPTY_TIMELINE: duration is 0")
+    _check_multicam(project, blocks, warns)
+    _check_sequences(project, seq, blocks, warns)
     duck = project.audio_duck or {}
     if duck:
         voice = [c for t in project.tracks if t.id == duck.get("voice_track")
@@ -146,6 +153,95 @@ def preflight(project: Project, assets: dict, asset_meta: dict | None = None,
                      "verify with media.scan loudness and human listening")
     warns.extend(_check_fonts(project))
     return {"ok": not blocks, "blocks": blocks, "warns": warns}
+
+
+def _check_multicam(project: Project, blocks: list[str], warns: list[str]) -> None:
+    """Multicam structural gates. Ambiguity warns (render picks the enabled
+    angle); dangling refs block (the group no longer describes real clips)."""
+    by_id: dict[str, object] = {}
+    for t in project.tracks:
+        for c in t.clips:
+            by_id[c.id] = (t, c)
+    for g in project.multicam_groups or []:
+        gid = g.get("id", "")
+        members = [cid for cid in (g.get("clip_ids", []) or [])]
+        missing = [cid for cid in members if cid not in by_id]
+        if missing:
+            blocks.append(f"MULTICAM_DANGLING_REF: group {gid} cites missing {missing}")
+            continue
+        if len(members) < 2:
+            blocks.append(f"MULTICAM_TOO_SMALL: group {gid} needs at least 2 angles")
+            continue
+        tracks = {by_id[cid][0].id for cid in members}
+        if len(tracks) != 1:
+            blocks.append(f"MULTICAM_SPLIT_TRACKS: group {gid} spans tracks {sorted(tracks)}")
+            continue
+        clips = [by_id[cid][1] for cid in members]
+        starts = {c.start_frame for c in clips}
+        if len(starts) > 1:
+            warns.append(f"MULTICAM_UNSYNCED: group {gid} angles start at {sorted(starts)}; "
+                         "align starts for sample-accurate switching")
+        # more than one enabled angle over a common range = ambiguous take
+        lo = max(c.start_frame for c in clips)
+        hi = min(c.start_frame + c.duration_frames for c in clips)
+        if lo < hi:
+            live = [c.id for c in clips if c.enabled]
+            if len(live) > 1:
+                warns.append(f"MULTICAM_AMBIGUOUS: group {gid} has {len(live)} enabled angles "
+                             f"over [{lo}, {hi}); render concatenates — cut to one angle")
+
+
+def _check_sequences(project: Project, seq: dict | None,
+                     blocks: list[str], warns: list[str]) -> None:
+    """Nested-sequence gates. Flattening (text/transitions/policies) always
+    warns; unresolvable refs always block."""
+    import math
+    from fractions import Fraction
+
+    mounts = [(t, c) for t in project.tracks for c in t.clips
+              if getattr(c, "sequence_id", "") or ""]
+    if not mounts:
+        return
+    if seq is None:
+        warns.append("SEQUENCES_UNVERIFIED: mounts present but no sequence context "
+                     "passed; mount checks skipped (server always passes context)")
+        return
+    projects = seq.get("projects", {}) or {}
+    for _t, c in mounts:
+        sid = c.sequence_id
+        if sid not in projects:
+            blocks.append(f"SEQUENCES_UNRESOLVED: {c.id} mounts unknown project {sid}")
+            continue
+        nested = projects[sid]
+        pf = Fraction(project.timebase.fps_num, max(project.timebase.fps_den, 1))
+        nf = Fraction(nested.timebase.fps_num, max(nested.timebase.fps_den, 1))
+        need = math.ceil(Fraction(c.duration_frames) * nf / pf)
+        lo, hi = c.src_in, c.src_in + need
+        total = nested.duration_frames()
+        if total > 0 and c.src_in >= total:
+            blocks.append(f"SEQUENCES_RANGE_SHORT: {c.id} starts at nested frame "
+                          f"{c.src_in} but {sid} is only {total}f long")
+            continue
+        # window content scan (transitive mounts count as video content)
+        nvtrack = next((t for t in nested.tracks if t.type == "video"), None)
+        nclips = [x for x in (nvtrack.clips if nvtrack else []) if x.enabled]
+        has_video = any(x.start_frame < hi and x.start_frame + x.duration_frames > lo
+                        for x in nclips)
+        if not has_video:
+            warns.append(f"SEQUENCES_EMPTY_RANGE: {c.id} mounts [{lo}, {hi}) of {sid} "
+                         "with no video — renders as a black gap")
+        ntext = [x for t in nested.tracks if t.type == "text" for x in t.clips
+                 if x.enabled and x.text.strip()]
+        if ntext:
+            warns.append(f"SEQUENCES_TEXT_FLATTENED: {sid} has {len(ntext)} caption clip(s); "
+                         "nested captions do not burn into the parent (parent text only)")
+        ntr = getattr(nested, "transitions", []) or []
+        if ntr:
+            warns.append(f"SEQUENCES_TRANSITIONS_FLATTENED: {sid} has {len(ntr)} transition(s); "
+                         "nested transitions render as hard cuts inside mounts")
+        if (getattr(nested, "audio_duck", {}) or {}) or (getattr(nested, "audio_loudness", {}) or {}):
+            warns.append("SEQUENCES_AUDIO_POLICY_PARENT_WINS: nested mix policy ignored; "
+                         "only the parent audio_duck/loudness applies")
 
 
 def _check_fonts(project: Project) -> list[str]:

@@ -5,7 +5,7 @@ open-source. This revision replaces the v3.3 priority order: build a real
 editing core for video, photo, and audio first; machine-learning models come
 later as optional extras, never as default dependencies.
 
-Date: 30/11/2026 — Status: living spec. M0/M1 core, P1 editor ops, background job queue, and the visual footage engine (footage.analyze/storyboard/inspect/select, no ML) are implemented and golden-tested; M3 providers and M4 packs remain planned.
+Date: 30/11/2026 — Status: living spec. M0/M1 core, P1 editor ops, Batch A (auto-deinterlace, transcript search, snapping, J/L), Batch B (nested sequences, manual multicam), background job queue, and the visual footage engine (footage.analyze/storyboard/inspect/select, no ML) are implemented and golden-tested; M3 providers and M4 packs remain planned.
 Every claim about what exists is verified by the test suite in this repo.
 Anything without a test is marked planned, not shipped.
 
@@ -136,9 +136,10 @@ P1 next: ripple insert/delete with locked-track and sync protection, slip,
 slide, roll (all shipped, tested), J/L audio overlap editing via atomic
 `jcut` (video/audio split at different frames, shipped, tested), edge/marker
 snapping via `snap_frames` on insert/move/duplicate (shipped, tested),
-nested sequences (reference, no copy), manual multicam anchors, aspect
-retarget with layout pass (retarget exists for canvas; overlay re-layout
-is P1).
+nested sequences by reference via `mount_sequence` (compile-time inline,
+cycle/depth-gated, shipped, tested), manual multicam via `multicam_group` /
+`multicam_cut` on one video track (shipped, tested), aspect retarget with
+layout pass (retarget exists for canvas; overlay re-layout is P1).
 
 P2 later: variable speed curves, freeze beyond hold, tracked masks, optical
 flow, chroma key, frei0r adapter only if the linked build is proven.

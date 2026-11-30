@@ -39,6 +39,11 @@ class Clip(BaseModel):
     id: str
     asset_id: str
     track_id: str
+    # nested sequence mount (Batch B): exactly one of asset_id / sequence_id
+    # is set on video clips. sequence range reuses src_in/src_out, counted in
+    # the MOUNTED project's timebase; mount clips are pure windows (speed 1,
+    # no transform/effects — styling mounts is P3, rejected at patch time).
+    sequence_id: str = ""
     # source interval in source frames + source rate (VFR-safe, master §6)
     src_in: int = 0
     src_out: int = 0  # exclusive
@@ -80,6 +85,10 @@ class Project(BaseModel):
     tracks: list[Track] = Field(default_factory=list)
     transitions: list[Transition] = Field(default_factory=list)
     markers: list[dict] = Field(default_factory=list)
+    # manual multicam (Batch B): [{id, clip_ids}] — angles of one take.
+    # Angles share a video track and may overlap each other (only each other);
+    # exactly one angle is enabled per range (enforced by group/cut ops).
+    multicam_groups: list[dict] = Field(default_factory=list)
     policy_id: str = "personal_noncommercial"
     # project-level audio policy (P1): duck voice-over-music, loudness target
     audio_duck: dict = Field(default_factory=dict)  # {voice_track, music_tracks[], threshold_db, ratio, attack_ms, release_ms}

@@ -438,7 +438,8 @@ def _apply_clip_effect(v: Any, e: dict) -> Any:
 def render_project(s: Settings, project: Project, assets: dict[str, Path], out: Path,
                    crf: int = 18, preset: str = "medium",
                    asset_meta: dict | None = None,
-                   progress=None, cancel=None, on_proc=None) -> Path:
+                   progress=None, cancel=None, on_proc=None,
+                   sequences: dict[str, Project] | None = None) -> Path:
     """M1 renderer. Renders EXACTLY what compiler.compile_project emits.
 
     Two stages: (1) per-segment cached mp4s (speed/transform/stack aware),
@@ -467,7 +468,7 @@ def render_project(s: Settings, project: Project, assets: dict[str, Path], out: 
                 pass
 
     meta = asset_meta or {}
-    plan = compiler.compile_project(project)
+    plan = compiler.compile_project(project, sequences)
     fps = plan.fps_num / max(plan.fps_den, 1)
     W, H = plan.width, plan.height
     plan_fps = f"{plan.fps_num}/{plan.fps_den}"
