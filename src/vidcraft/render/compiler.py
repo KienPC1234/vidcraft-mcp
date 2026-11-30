@@ -92,6 +92,22 @@ def compile_project(p: Project, sequences: dict[str, Project] | None = None) -> 
                             "transform": dict(c.transform or {})},
                     start_frame=c.start_frame, duration_frames=c.duration_frames,
                 ))
+                if c.asset_id:
+                    # Overlay video may carry sound: emit a bed node; the
+                    # backend keeps it only when the manifest confirms a
+                    # video asset with an audio stream (else picture-only,
+                    # same as before — never a loud failure on images).
+                    audio.append(IRNode(
+                        id=f"{c.id}~audio", kind="audio",
+                        params={"asset_id": c.asset_id, "gain_db": 0.0,
+                                "speed": c.speed, "track_id": t.id,
+                                "src_in": c.src_in,
+                                "speed_curve": [dict(k) for k in (c.speed_curve or [])],
+                                "speed_interp": getattr(c, "speed_interp", "linear") or "linear",
+                                "motion": {}, "overlay_audio": True,
+                                "fade_in_frames": 0, "fade_out_frames": 0},
+                        start_frame=c.start_frame, duration_frames=c.duration_frames,
+                    ))
         elif t.type == "audio":
             for c in sorted([c for c in t.clips if c.enabled], key=lambda c: c.start_frame):
                 audio.append(IRNode(
@@ -215,6 +231,35 @@ def _inline_sequence(parent: Project, mount: Clip,
 
     overlays.extend(_inline_tracks(nested, "overlay", mount, pf, nf, zero, lo, hi, sid))
     audios.extend(_inline_tracks(nested, "audio", mount, pf, nf, zero, lo, hi, sid))
+    # Nested overlay video may carry sound: same bed-node rule as direct
+    # overlays (backend keeps it only with manifest proof of audio).
+    for t in nested.tracks:
+        if t.type != "overlay":
+            continue
+        for c in sorted([c for c in t.clips if c.enabled], key=lambda c: c.start_frame):
+            if not c.asset_id:
+                continue
+            a, b = max(c.start_frame, lo), min(c.start_frame + c.duration_frames, hi)
+            if b <= a:
+                continue
+            ps = nested_to_parent(a, zero, pf, nf)
+            pe = nested_to_parent(b, zero, pf, nf)
+            if pe <= ps:
+                continue
+            audios.append(IRNode(
+                id=f"{mount.id}~{c.id}~audio", kind="audio",
+                params={"asset_id": c.asset_id, "gain_db": 0.0,
+                        "speed": c.speed, "track_id": f"{t.id}~{sid}",
+                        "src_in": c.src_in + (a - c.start_frame),
+                        "speed_curve": _remap_curve(
+                            getattr(c, "speed_curve", []) or [],
+                            getattr(c, "speed_interp", "linear") or "linear",
+                            c.start_frame, a, b, ps, pe, pf, nf, zero),
+                        "speed_interp": getattr(c, "speed_interp", "linear") or "linear",
+                        "motion": {}, "overlay_audio": True,
+                        "fade_in_frames": 0, "fade_out_frames": 0},
+                start_frame=ps, duration_frames=pe - ps,
+            ))
     return video, overlays, audios
 
 

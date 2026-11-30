@@ -147,7 +147,7 @@ def test_kind_gates():
     assert rep4["ok"] and not any("OVERLAY_VIDEO" in w for w in rep4["warns"])
     rep5 = QA.preflight(o, {"v": "x.mp4"},
                         {"v": {"kind": "video", "has_audio": True}}, None)
-    assert any("OVERLAY_VIDEO_AUDIO_IGNORED" in w for w in rep5["warns"])
+    assert rep5["ok"] and not any("OVERLAY_VIDEO" in w for w in rep5["warns"])
 
 
 def test_op_index_on_error():

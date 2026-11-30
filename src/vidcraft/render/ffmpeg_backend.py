@@ -645,6 +645,15 @@ def render_project(s: Settings, project: Project, assets: dict[str, Path], out: 
 
     meta = asset_meta or {}
     plan = compiler.compile_project(project, sequences)
+    # Overlay-audio bed nodes survive only with manifest proof of a sounding
+    # video asset; otherwise the overlay stays picture-only (images, silent
+    # clips, or manifest-less direct calls keep the old behavior exactly).
+    plan.audio_nodes = [
+        a for a in plan.audio_nodes
+        if not (a.params.get("overlay_audio", False) or False)
+        or ((meta.get(a.params.get("asset_id", ""), {}) or {}).get("kind") == "video"
+            and (meta.get(a.params.get("asset_id", ""), {}) or {}).get("has_audio"))
+    ]
     from vidcraft.render import frei0r as _frei0r
 
     need_frei0r = sorted({e.get("id", "") for n in plan.nodes
@@ -1112,9 +1121,16 @@ def _mix_audio_bed(s: Settings, plan, assets: dict[str, Path],
                 in_off += pc["read_sec"]
             au = ffmpeg.concat(*parts, v=0, a=1) if len(parts) > 1 else parts[0]
         else:
+            # Constant rate: the decode is windowed to the clip (src_in honored,
+            # timeline duration enforced). Previously the full source played
+            # from the clip start and leaked past the clip end — fixed here.
             rate = float(a.params.get("speed", 1.0) or 1.0)
             au = ffmpeg.input(str(asrc)).audio
             au = _atempo_chain(au, rate)
+            start = float(a.params.get("src_in", 0) or 0) / fps / max(rate, 1e-6)
+            au = au.filter("atrim", start=round(start, 4),
+                           duration=round(a.duration_frames / fps, 4))
+            au = au.filter("asetpts", "PTS-STARTPTS")
         au = _apply_channel_layout(au, a.params.get("layout", "stereo") or "stereo")
         au = _apply_clip_eq(au, a.params.get("eq", {}) or {})
         au = _apply_audio_space(au, a.params.get("audio_space", {}) or {})

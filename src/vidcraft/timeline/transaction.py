@@ -85,12 +85,12 @@ def apply_ops(project: Project, ops: list) -> tuple[Project, dict]:
                     id=_new_id("clip"),
                     asset_id=asset_id,
                     track_id=track.id,
-                    src_in=int(getattr(op, "src_in", 0) or 0),
-                    src_out=int(getattr(op, "src_in", 0) or 0) + int(dur),
+                    src_in=int(op.src_in if hasattr(op, "src_in") else op.get("src_in", 0) or 0),
+                    src_out=int(op.src_in if hasattr(op, "src_in") else op.get("src_in", 0) or 0) + int(dur),
                     start_frame=int(at),
                     duration_frames=int(dur),
-                    text=getattr(op, "text", "") or "",
-                    style_id=getattr(op, "style_id", "") or "",
+                    text=op.text if hasattr(op, "text") else op.get("text", "") or "",
+                    style_id=op.style_id if hasattr(op, "style_id") else op.get("style_id", "") or "",
                     enabled=bool(op.enabled if hasattr(op, "enabled") else op.get("enabled", True)),
                 )
                 track.clips.append(clip)
