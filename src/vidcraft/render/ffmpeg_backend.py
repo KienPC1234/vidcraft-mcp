@@ -861,16 +861,37 @@ def render_project(s: Settings, project: Project, assets: dict[str, Path], out: 
             pip = ffmpeg.input(str(osrc)).video
         else:
             dur = ov.duration_frames / fps
-            rate = float(ov.params.get("speed", 1.0) or 1.0)
-            read_len = dur * rate
-            opts: dict[str, Any] = {}
-            if int(ov.params.get("src_in", 0) or 0) > 0:
-                opts["ss"] = f"{int(ov.params['src_in']) / fps:.3f}"
-            opts["t"] = f"{read_len:.3f}"
-            pip = ffmpeg.input(str(osrc), **opts).video
-            if rate != 1.0:
-                pip = pip.filter("setpts", f"PTS/{rate}")
-            pip = pip.filter("fps", fps=plan_fps).filter("format", "yuv420p")
+            curve = ov.params.get("speed_curve", []) or []
+            interp = ov.params.get("speed_interp", "linear") or "linear"
+            if curve:
+                # Overlay ramp: same mean-rate pieces as V1; overlay motion is
+                # absolute-timeline so it applies after concat, unchanged.
+                from vidcraft.render import motion as _ramp
+
+                parts, in_off = [], 0.0
+                for pc in _ramp.ramp_pieces(curve, interp, ov.duration_frames, fps):
+                    ss = int(ov.params.get("src_in", 0) or 0) / fps + in_off
+                    po: dict[str, Any] = {"t": f"{pc['read_sec']:.3f}"}
+                    if ss > 0:
+                        po["ss"] = f"{ss:.3f}"
+                    part = ffmpeg.input(str(osrc), **po).video
+                    if pc["rate"] != 1.0:
+                        part = part.filter("setpts", f"PTS/{pc['rate']}")
+                    parts.append(part.filter("fps", fps=plan_fps)
+                                 .filter("format", "yuv420p"))
+                    in_off += pc["read_sec"]
+                pip = ffmpeg.concat(*parts) if len(parts) > 1 else parts[0]
+            else:
+                rate = float(ov.params.get("speed", 1.0) or 1.0)
+                read_len = dur * rate
+                opts: dict[str, Any] = {}
+                if int(ov.params.get("src_in", 0) or 0) > 0:
+                    opts["ss"] = f"{int(ov.params['src_in']) / fps:.3f}"
+                opts["t"] = f"{read_len:.3f}"
+                pip = ffmpeg.input(str(osrc), **opts).video
+                if rate != 1.0:
+                    pip = pip.filter("setpts", f"PTS/{rate}")
+                pip = pip.filter("fps", fps=plan_fps).filter("format", "yuv420p")
         pw = _overlay_width(om, start, end, fps, float(tf.get("scale", 1.0) or 1.0))
         pip = pip.filter("scale", pw, -1)
         if str(tf.get("flip", "none")) in ("h", "hv"):

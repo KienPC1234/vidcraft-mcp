@@ -288,10 +288,9 @@ def apply_ops(project: Project, ops: list) -> tuple[Project, dict]:
 
             elif kind == "set_speed_curve":
                 track, c = _must_find_unlocked(nxt, _cid(op), "set_speed_curve")
-                if track.type == "overlay":
-                    raise E.err("UNSUPPORTED", "speed ramps on overlays defer to P-next; "
-                                              "ramp the source project instead",
-                                location={"clip_id": c.id}, recoverable=True)
+                if track.type not in ("video", "audio", "overlay"):
+                    raise E.err("SCHEMA", "speed_curve needs a video, audio, or overlay clip",
+                                location={"clip_id": c.id, "track_id": track.id})
                 if getattr(c, "sequence_id", "") or "":
                     raise E.err("UNSUPPORTED", "speed ramps inside mounts defer to P-next",
                                 location={"clip_id": c.id}, recoverable=True)

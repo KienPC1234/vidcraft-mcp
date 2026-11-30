@@ -119,10 +119,10 @@ def test_ramp_gates():
             Clip(id="c2", asset_id="a2", track_id="O1",
                  start_frame=0, duration_frames=60, src_in=0, src_out=60)]),
     ])
-    # overlay ramp rejected
-    with pytest.raises(Exception):
-        apply_ops(p, [{"op": "set_speed_curve", "clip_id": "c2", "keyframes": [
-            {"frame": 0, "rate": 1.0}, {"frame": 60, "rate": 2.0}]}])
+    # overlay ramp allowed since N2 (output window unchanged)
+    q0, _ = apply_ops(p, [{"op": "set_speed_curve", "clip_id": "c2", "keyframes": [
+        {"frame": 0, "rate": 1.0}, {"frame": 60, "rate": 2.0}]}])
+    assert q0.track("O1").clips[0].speed_curve[1]["rate"] == 2.0
     # bad rate rejected with op_index
     with pytest.raises(Exception):
         apply_ops(p, [{"op": "set_speed_curve", "clip_id": "c1", "keyframes": [

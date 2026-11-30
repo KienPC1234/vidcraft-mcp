@@ -59,6 +59,8 @@ def compile_project(p: Project, sequences: dict[str, Project] | None = None) -> 
                     id=c.id, kind="overlay",
                     params={"asset_id": c.asset_id,
                             "src_in": c.src_in, "speed": c.speed,
+                            "speed_curve": [dict(k) for k in (c.speed_curve or [])],
+                            "speed_interp": getattr(c, "speed_interp", "linear") or "linear",
                             "motion": dict(c.motion or {}),
                             "transform": dict(c.transform or {})},
                     start_frame=c.start_frame, duration_frames=c.duration_frames,

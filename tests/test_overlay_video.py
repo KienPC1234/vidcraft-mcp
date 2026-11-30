@@ -48,3 +48,28 @@ def test_video_overlay_renders(tmp_path):
     ffmpeg_backend.render_project(s, nxt, asset_paths(s, p.project_id), out,
                                   crf=30, preset="veryfast")
     assert abs(_dur(s, out) - 2.0) < 0.4
+
+
+def test_overlay_video_ramp_renders(tmp_path):
+    # N2: ramps work on overlay video too (output window unchanged).
+    s = Settings(data_dir=tmp_path / "ws")
+    p = create_project(s, "ovr", "square_social")
+    base = ingest_local(s, p.project_id, _color_video(s, tmp_path / "base.mp4", "blue"))["asset_id"]
+    pip = ingest_local(s, p.project_id, _color_video(s, tmp_path / "pip.mp4", "red", dur=4.0))["asset_id"]
+    p = load_project(s, p.project_id)
+    nxt, _ = apply_ops(p, [
+        {"op": "insert_clip", "track_id": "V1", "asset_id": base, "duration_frames": 60},
+        {"op": "add_track", "track_id": "O1", "type": "overlay"},
+        {"op": "insert_clip", "track_id": "O1", "asset_id": pip, "duration_frames": 60},
+    ])
+    ocid = nxt.track("O1").clips[0].id
+    nxt2, _ = apply_ops(nxt, [
+        {"op": "set_speed_curve", "clip_id": ocid, "keyframes": [
+            {"frame": 0, "rate": 0.5}, {"frame": 60, "rate": 1.5}]},
+    ])
+    nxt2.revision = p.revision + 1
+    save_revision(s, nxt2)
+    out = s.project_dir(p.project_id) / "renders" / "ovr.mp4"
+    ffmpeg_backend.render_project(s, nxt2, asset_paths(s, p.project_id), out,
+                                  crf=30, preset="veryfast")
+    assert abs(_dur(s, out) - 2.0) < 0.4
