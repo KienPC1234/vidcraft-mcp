@@ -123,9 +123,9 @@ def retarget_cmd(project_id: str, profile: str) -> None:
 @main.command("scan")
 @click.argument("project_id")
 @click.argument("asset_id")
-@click.option("--kinds", default="silence", help="Comma list: silence,black,freeze")
+@click.option("--kinds", default="silence", help="Comma list: silence,black,freeze,loudness")
 def scan_cmd(project_id: str, asset_id: str, kinds: str) -> None:
-    """Signal-based findings (silence/black/freeze) as edit suggestions. Never cuts."""
+    """Signal-based findings (silence/black/freeze/loudness) as suggestions. Never auto-cuts."""
     import json
 
     from vidcraft.app.service import asset_paths
@@ -136,6 +136,44 @@ def scan_cmd(project_id: str, asset_id: str, kinds: str) -> None:
         raise SystemExit(f"asset {asset_id} missing (relink first)")
     click.echo(json.dumps(_scan.scan_media(SETTINGS, src, kinds.split(",")),
                           indent=2, ensure_ascii=False))
+
+
+@main.command("collage")
+@click.argument("project_id")
+@click.option("--cols", default=2, type=int)
+@click.option("--out", default="", help="Output filename in renders/")
+def collage_cmd(project_id: str, cols: int, out: str) -> None:
+    """Photo grid from ingested images (Pillow path, no video needed)."""
+    import json
+
+    from vidcraft.app.service import collage_grids, get_assets_manifest
+
+    aids = [aid for aid, info in get_assets_manifest(SETTINGS, project_id).items()
+            if info.get("kind") == "image"]
+    click.echo(json.dumps(collage_grids(SETTINGS, project_id, aids, cols, out_name=out or ""),
+                          indent=2, ensure_ascii=False))
+
+
+@main.command("qa")
+@click.argument("project_id")
+@click.option("--artifact", default="", help="Rendered file for post-export checks")
+def qa_cmd(project_id: str, artifact: str) -> None:
+    """Static preflight plus optional post-export verification."""
+    import json
+
+    from vidcraft.app.service import asset_paths, get_assets_manifest
+    from vidcraft.render import qa as _qa
+    from vidcraft.storage.store import load_project
+
+    p = load_project(SETTINGS, project_id)
+    assets = asset_paths(SETTINGS, project_id)
+    meta = get_assets_manifest(SETTINGS, project_id)
+    report: dict = {"preflight": _qa.preflight(p, {k: str(v) for k, v in assets.items()}, meta, SETTINGS)}
+    if artifact:
+        from pathlib import Path as _P
+
+        report["post_export"] = _qa.post_export(SETTINGS, _P(artifact).expanduser())
+    click.echo(json.dumps(report, indent=2, ensure_ascii=False, default=str))
 
 
 @main.command("settings")

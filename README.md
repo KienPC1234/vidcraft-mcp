@@ -89,13 +89,15 @@ Copy mode keeps a project self contained for easy transfer. Link mode references
 
 Project management: `project_create`, `project_list`, `project_open`, `project_maintain` (relink, package, cleanup, health, retarget, export_images), `asset_ingest`, `asset_inspect`.
 
-Timeline: `timeline_get`, `timeline_patch` (atomic, validated, dry-run capable, SRT import and image-stack handling), `timeline_history` (list, branch, revert).
+Timeline: `timeline_get`, `timeline_patch` (atomic, validated, dry-run capable, SRT import, image-stack handling, ripple/slip/slide/roll, motion keyframes, karaoke words), `timeline_history` (list, branch, revert).
 
 Effects: `effect_catalog` (only lists effects the backend really renders), `effect_inspect`.
 
 Render: `render_storyboard` (instant from cached preview), `render_preview` and `render_export` (queue on a one-worker background queue and return immediately with a time estimate; identical requests coalesce), `job_get` (poll no faster than `poll_interval_ms`), `job_cancel` (kills the running ffmpeg).
 
 Media analysis: `media_scan` (silence, black, freeze, loudness suggestions; suggestions only, never auto-cut).
+
+QA: `qa_inspect` (static preflight plus optional post-export verification of black frames, frozen ranges, and audio clipping).
 
 Visual footage: `footage_analyze` (shots, sharpness, exposure, motion, duplicates — cached technical report), `footage_storyboard` (adaptive contact sheet the agent looks at), `footage_inspect` (dense frame strip over a range), `footage_select` (rule-based candidate cuts, always requires_review). Classical CV only; the agent's own vision does the understanding.
 

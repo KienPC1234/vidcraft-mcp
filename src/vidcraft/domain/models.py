@@ -51,12 +51,14 @@ class Clip(BaseModel):
     gain_db: float = 0.0
     fade_in_frames: int = 0  # audio bed fades, frames
     fade_out_frames: int = 0
+    audio_layout: str = "stereo"  # stereo | mono | swap | invert_left | invert_right
     eq: dict = Field(default_factory=dict)  # {low,mid,high} dB + {hp,lp} Hz
     motion: dict = Field(default_factory=dict)  # {prop: [{frame,value,interp}]}
     transform: dict = Field(default_factory=dict)  # fit/fill, x/y, scale, rotation, flip
     effects: list[EffectInstance] = Field(default_factory=list)
     text: str = ""  # only for text track
     style_id: str = ""
+    words: list = Field(default_factory=list)  # [{text,start_ms,end_ms}] karaoke, clip-relative
     enabled: bool = True
 
 

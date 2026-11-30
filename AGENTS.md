@@ -61,11 +61,17 @@ New effect needs: `id` (e.g. `transition.crossfade`), `family`, `params` schema 
 - [x] Background job queue: single worker, progress, estimate, coalescing, kill-on-cancel
 - [x] No empty placeholder modules shipped as "done" (providers/, design/ land in M3/M4)
 
-## 6. P1 editor scope (in progress, v3.4 §3-§11)
+## 6. P1 editor scope (shipped, tested)
 
-Shipped with tests: ripple/slip/slide/roll, per-clip EQ + bus ducking (sidechain)
-+ single-pass loudnorm, image curves + masked tone (Pillow + ffmpeg paths),
-V1 Ken Burns zoompan, overlay x/y/scale/opacity keyframes, ASS \move + \fad,
-SRT import, media.scan (silence/black/freeze/loudness), project health/retarget,
-add_track. Rule: every new effect or op ships with a golden test and a QA
-gate; counts are never the goal.
+Ripple/slip/slide/roll, per-clip EQ + denoise + compressor + channel layout,
+voice-over-music sidechain ducking, single/two-pass loudnorm, freeze/reverse,
+chroma key, wipe/slide transitions, overlay blend modes and static transforms,
+Ken Burns zoompan, overlay x/y/scale/opacity keyframes, ASS title move/fade
+and manual karaoke, image curves/masked tone/sharpen/denoise/vignette/grain/
+straighten/polygon (Pillow; ffmpeg where filters exist, warned otherwise),
+SRT import, media.scan (silence/black/freeze/loudness), post-export QA,
+project health/retarget, collage grids. Rule: every new effect or op ships
+with a golden test and a QA gate; counts are never the goal.
+
+P2 (not started): nested sequences, multicam, tracked masks, optical-flow
+reframes, HDR/OCIO, ML extras (Whisper/CLIP optional, off by default).

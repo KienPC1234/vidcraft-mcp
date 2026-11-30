@@ -139,6 +139,51 @@ def asset_paths(s: Settings, project_id: str) -> dict[str, Path]:
     return {aid: _resolve_asset(s, project_id, info) for aid, info in m.items()}
 
 
+def collage_grids(s: Settings, project_id: str, asset_ids: list[str],
+                  cols: int = 2, gutter: int = 16, max_w: int = 1920,
+                  out_name: str = "") -> dict:
+    """Photo grid: fit each image into uniform cells on a dark backdrop.
+    Sources are only read; the collage is a new deliverable under renders/."""
+    from PIL import Image
+
+    manifest = get_assets_manifest(s, project_id)
+    paths: list[Path] = []
+    for aid in asset_ids:
+        info = manifest.get(aid)
+        if info is None or info.get("kind") != "image":
+            continue
+        p = _resolve_asset(s, project_id, info)
+        if p.exists():
+            paths.append(p)
+    if not paths:
+        from vidcraft.domain.errors import err as _err
+
+        raise _err("NOT_FOUND", "No readable images for collage",
+                   location={"project_id": project_id})
+    cols = max(1, min(4, int(cols)))
+    gutter = max(0, min(128, int(gutter)))
+    cw = max(64, (min(max_w, 1920) - gutter * (cols + 1)) // cols)
+    cells = []
+    for p in paths:
+        with Image.open(p) as im:
+            im = im.convert("RGB")
+            im.thumbnail((cw, cw * 4), Image.LANCZOS)
+            cells.append(im.copy())
+    ch = max(im.height for im in cells)
+    rows = (len(cells) + cols - 1) // cols
+    sheet = Image.new("RGB", (cols * cw + gutter * (cols + 1),
+                              rows * ch + gutter * (rows + 1)), (16, 16, 16))
+    for i, im in enumerate(cells):
+        r, c = divmod(i, cols)
+        x = gutter + c * (cw + gutter) + (cw - im.width) // 2
+        y = gutter + r * (ch + gutter) + (ch - im.height) // 2
+        sheet.paste(im, (x, y))
+    out = s.project_dir(project_id) / "renders" / (out_name or "collage.jpg")
+    out.parent.mkdir(parents=True, exist_ok=True)
+    sheet.save(out, "JPEG", quality=90)
+    return {"collage": str(out), "images": len(cells), "cols": cols}
+
+
 def ingest_local(s: Settings, project_id: str, src: Path,
                  mode: str = "copy") -> dict:
     try:

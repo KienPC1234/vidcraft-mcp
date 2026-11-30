@@ -83,12 +83,14 @@ def project_open(project_id: str) -> dict:
 
 class MaintainIn(BaseModel):
     project_id: str
-    action: str = "relink"  # relink | package | cleanup | health | retarget | export_images
+    action: str = "relink"  # relink|package|cleanup|health|retarget|export_images|collage
     dest: str = ""  # package destination zip / export_images out dir / retarget profile
     search_roots: list[str] = []  # extra relink search folders
     asset_ids: list[str] = []  # export_images selection (empty = all images)
     format: str = "JPEG"  # export_images format
     quality: int = 85  # export_images quality
+    cols: int = 2  # collage columns
+    gutter: int = 16  # collage gutter px
 
 
 @mcp.tool()
@@ -112,8 +114,16 @@ def project_maintain(inp: MaintainIn) -> dict:
                                      if info.get("kind") == "image"]
             return _ok(export_edited_images(SETTINGS, inp.project_id, aids,
                                             inp.format, inp.quality, inp.dest))
+        if inp.action == "collage":
+            from vidcraft.app.service import collage_grids
+
+            aids = inp.asset_ids or [aid for aid, info in
+                                     get_assets_manifest(SETTINGS, inp.project_id).items()
+                                     if info.get("kind") == "image"]
+            return _ok(collage_grids(SETTINGS, inp.project_id, aids,
+                                     inp.cols, inp.gutter, out_name=inp.dest or ""))
         return {"ok": False, "error": {"code": "SCHEMA",
-                "message": "unknown action (relink|package|cleanup|health|retarget|export_images)"}}
+                "message": "unknown action (relink|package|cleanup|health|retarget|export_images|collage)"}}
     except Exception as e:  # noqa: BLE001
         return _fail(e)
 
@@ -608,6 +618,37 @@ def footage_select(inp: FootageSelectIn) -> dict:
 
         return _ok(_ft.select(SETTINGS, inp.project_id, inp.asset_id,
                               inp.min_len_sec, inp.max_clips, inp.min_sharpness))
+    except Exception as e:  # noqa: BLE001
+        return _fail(e)
+
+
+class QAInspectIn(BaseModel):
+    project_id: str
+    artifact: str = ""  # optional rendered file to post-verify (exports/...)
+    profile: str = "final"
+
+
+@mcp.tool()
+def qa_inspect(inp: QAInspectIn) -> dict:
+    """Static preflight plus optional post-export verification of a rendered
+    file (black/frozen ranges, audio clipping). Warn-only after export."""
+    try:
+        from vidcraft.render import qa as _qa
+
+        p = load_project(SETTINGS, inp.project_id)
+        assets = asset_paths(SETTINGS, inp.project_id)
+        meta = get_assets_manifest(SETTINGS, inp.project_id)
+        pre = _qa.preflight(p, {k: str(v) for k, v in assets.items()}, meta, SETTINGS)
+        out: dict = {"preflight": pre}
+        if inp.artifact:
+            art = Path(inp.artifact).expanduser()
+            if not art.exists():
+                return {"ok": False, "error": {"code": "NOT_FOUND",
+                        "message": f"Artifact not found: {inp.artifact}"}}
+            post = _qa.post_export(SETTINGS, art, inp.profile)
+            out["post_export"] = post
+            return _ok(out, p.revision)
+        return _ok(out, p.revision)
     except Exception as e:  # noqa: BLE001
         return _fail(e)
 

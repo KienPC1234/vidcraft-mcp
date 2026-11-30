@@ -23,6 +23,10 @@ IMAGE_OPS: dict[str, dict] = {
     "crop_rect": {"params": {}},
     "curves": {"params": {}},
     "masked_tone": {"params": {}},
+    "sharpen": {"params": {"amount": (0.0, 5.0), "radius": (0.0, 10.0)}},
+    "denoise": {"params": {"strength": (0.0, 1.0)}},
+    "vignette": {"params": {"strength": (0.0, 1.0)}},
+    "grain": {"params": {"amount": (0.0, 1.0)}},
 }
 
 
@@ -57,6 +61,9 @@ def validate_image_ops(operations: list[dict]) -> list[dict]:
                           f"operations[{i}].{name}.{pname}={v} out of range [{lo},{hi}]",
                           location={"index": i, "op": name})
             params[pname] = v
+        if name == "rotate":
+            v = float(params["degrees"])
+            params["auto_crop"] = bool((item.get("params", {}) or {}).get("auto_crop", False))
         if name == "flip":
             d = str(item.get("params", {}).get("direction", "h")).lower()
             if d not in ("h", "v", "hv"):
@@ -91,6 +98,37 @@ def normalize_stack(stack: list[dict]) -> list[dict]:
     return sorted(stack, key=lambda o: 0 if o["op"] in GEOMETRY_OPS else 1)
 
 
+def inscribed_scale(w: int, h: int, degrees: float) -> float:
+    """Largest centered axis-aligned crop (original aspect) fully inside a
+    frame rotated by degrees. Binary search; shared by the Pillow and ffmpeg
+    executors so both agree on geometry."""
+    import math
+
+    a = math.radians(abs(float(degrees)) % 90.0)
+    if a < 1e-9 or w <= 0 or h <= 0:
+        return 1.0
+    ca, sa = math.cos(a), math.sin(a)
+
+    def inside(scale: float) -> bool:
+        cw, ch = w * scale / 2.0, h * scale / 2.0
+        for sx, sy in ((1, 1), (1, -1), (-1, 1), (-1, -1)):
+            px, py = sx * cw, sy * ch
+            if abs(px * ca + py * sa) > w / 2.0 + 0.5:
+                return False
+            if abs(-px * sa + py * ca) > h / 2.0 + 0.5:
+                return False
+        return True
+
+    lo, hi = 0.0, 1.0
+    for _ in range(24):
+        mid = (lo + hi) / 2.0
+        if inside(mid):
+            lo = mid
+        else:
+            hi = mid
+    return max(0.05, lo)
+
+
 def _validate_curve_points(pts, index: int) -> list[list[float]]:
     if not isinstance(pts, (list, tuple)) or not 2 <= len(pts) <= 16:
         raise err("SCHEMA", "curves needs 2..16 [x, y] points in 0..1",
@@ -111,9 +149,9 @@ def _validate_curve_points(pts, index: int) -> list[list[float]]:
 
 def _validate_mask(p: dict, index: int) -> dict:
     shape = p.get("shape", "ellipse")
-    if shape not in ("ellipse", "rect", "linear"):
-        raise err("SCHEMA", "mask shape must be ellipse|rect|linear "
-                            "(polygon is Pillow-only; use image export, not timeline)",
+    if shape not in ("ellipse", "rect", "linear", "polygon"):
+        raise err("SCHEMA", "mask shape must be ellipse|rect|linear|polygon "
+                            "(polygon renders in the Pillow path; video warns and skips)",
                   location={"index": index, "op": "masked_tone"})
     effect = p.get("effect", "darken")
     if effect not in ("brighten", "darken", "blur"):
@@ -137,6 +175,20 @@ def _validate_mask(p: dict, index: int) -> dict:
                   location={"index": index, "op": "masked_tone"})
     out: dict = {"shape": shape, "feather_px": feather, "effect": effect,
                  "value": value, "invert": bool(p.get("invert", False))}
+    if shape == "polygon":
+        pts = p.get("points")
+        if (not isinstance(pts, (list, tuple)) or len(pts) < 3 or len(pts) > 64
+                or any(not isinstance(q, (list, tuple)) or len(q) != 2
+                       or not all(isinstance(v, (int, float)) and 0.0 <= v <= 1.0 for v in q)
+                       for q in pts)):
+            raise err("SCHEMA", "polygon needs 3..64 [x,y] points in 0..1",
+                      location={"index": index, "op": "masked_tone"})
+        out["points"] = [[float(v) for v in q] for q in pts]
+        out["feather_px"] = feather
+        out["invert"] = bool(p.get("invert", False))
+        out["effect"] = effect
+        out["value"] = value
+        return out
     if shape in ("ellipse", "rect"):
         r = p.get("rect_norm")
         if (not isinstance(r, (list, tuple)) or len(r) != 4

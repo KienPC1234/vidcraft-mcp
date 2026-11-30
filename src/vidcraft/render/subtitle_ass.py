@@ -23,8 +23,8 @@ def _ass_time(sec: float) -> str:
 
 
 def _motion_tags(motion: dict, dur_frames: int, fps: float) -> str:
-    """ASS override tags from validated keyframes. \move between first/last
-    x/y; \fad from 0/1 opacity endpoints. Positions are absolute ASS pixels."""
+    """ASS override tags from validated keyframes (move and fade).
+    Coordinates are absolute ASS pixels; durations in milliseconds."""
     tags = ""
     mo = motion or {}
     xs = mo.get("x", [])
@@ -49,6 +49,21 @@ def _motion_tags(motion: dict, dur_frames: int, fps: float) -> str:
     return ("{" + tags + "}") if tags else ""
 
 
+def _karaoke_text(words: list, fallback: str) -> str:
+    """Word-by-word sweep (\\kf) from manual timings. Durations are centiseconds
+    from the event start; validated upstream, clamped here defensively."""
+    parts = []
+    for w in words:
+        try:
+            cs = max(1, int(round((float(w["end_ms"]) - float(w["start_ms"])) / 10.0)))
+            txt = str(w.get("text", "")).replace("{", "\\{").replace("}", "\\}")
+        except (KeyError, TypeError, ValueError):
+            continue
+        if txt:
+            parts.append(f"{{\\kf{cs}}}{txt}")
+    return "".join(parts) if parts else fallback
+
+
 def write_ass(project: Project, out: Path) -> Path | None:
     fps = project.timebase.fps_num / max(project.timebase.fps_den, 1)
     events: list[str] = []
@@ -64,8 +79,9 @@ def write_ass(project: Project, out: Path) -> Path | None:
             txt = c.text.replace("{", "\\{").replace("}", "\\}").replace("\n", "\\N")
             style = "LowerThird" if "lower" in (c.style_id or "").lower() else "Punchy"
             prefix = _motion_tags(c.motion or {}, c.duration_frames, fps)
+            body = _karaoke_text(c.words or [], txt) if getattr(c, "words", None) else txt
             events.append(
-                f"Dialogue: 0,{_ass_time(start)},{_ass_time(end)},{style},,{0},{0},{0},,{prefix}{txt}"
+                f"Dialogue: 0,{_ass_time(start)},{_ass_time(end)},{style},,{0},{0},{0},,{prefix}{body}"
             )
     if not events:
         return None

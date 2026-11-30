@@ -89,7 +89,7 @@ def test_set_ducking_and_loudness_validation():
         apply_ops(p, [{"op": "set_ducking", "voice_track": "A1",
                         "music_tracks": ["A2"], "ratio": 99}])
     n3, _ = apply_ops(p, [{"op": "set_loudness", "target_lufs": -16.0, "true_peak": -1.0}])
-    assert n3.audio_loudness == {"target_lufs": -16.0, "true_peak": -1.0}
+    assert n3.audio_loudness == {"target_lufs": -16.0, "true_peak": -1.0, "mode": "single"}
     n4, _ = apply_ops(n3, [{"op": "set_loudness", "enabled": False}])
     assert n4.audio_loudness == {}
     with pytest.raises(DomainError):
@@ -118,3 +118,55 @@ def test_motion_add_clear_validation():
     cleared, _ = apply_ops(ok, [{"op": "motion_clear", "clip_id": cid, "property": "scale"}])
     assert "scale" not in cleared.tracks[0].clips[0].motion
     assert "opacity" in cleared.tracks[0].clips[0].motion
+
+
+def test_add_track_and_locked_track_guard():
+    p = _proj()
+    nxt, _ = apply_ops(p, [{"op": "add_track", "track_id": "V2", "type": "overlay"}])
+    assert nxt.track("V2").type == "overlay"
+    with pytest.raises(DomainError):
+        apply_ops(nxt, [{"op": "add_track", "track_id": "V2", "type": "overlay"}])
+    with pytest.raises(DomainError):
+        apply_ops(nxt, [{"op": "add_track", "track_id": "X1", "type": "nope"}])
+    locked, _ = apply_ops(nxt, [{"op": "set_lock", "track_id": "V2", "locked": True}])
+    with pytest.raises(DomainError):
+        apply_ops(locked, [{"op": "insert_clip", "track_id": "V2",
+                            "asset_id": "x", "duration_frames": 10}])
+
+
+def test_set_channels_and_eq_extended_validation():
+    p = _proj()
+    cid = p.tracks[1].clips[0].id
+    nxt, _ = apply_ops(p, [{"op": "set_channels", "clip_id": cid, "layout": "mono"}])
+    assert nxt.tracks[1].clips[0].audio_layout == "mono"
+    with pytest.raises(DomainError):
+        apply_ops(p, [{"op": "set_channels", "clip_id": cid, "layout": "5.1"}])
+    nxt, _ = apply_ops(p, [{"op": "set_eq", "clip_id": cid, "denoise": 0.5,
+                            "comp_ratio": 4.0, "comp_threshold_db": -18.0}])
+    assert nxt.tracks[1].clips[0].eq["denoise"] == 0.5
+    with pytest.raises(DomainError):
+        apply_ops(p, [{"op": "set_eq", "clip_id": cid, "denoise": 2.0}])
+    with pytest.raises(DomainError):
+        apply_ops(p, [{"op": "set_eq", "clip_id": cid, "comp_ratio": 99}])
+
+
+def test_caption_words_validation():
+    p = _proj()
+    nxt, _ = apply_ops(p, [{"op": "add_text", "track_id": "T1", "text": "Hi",
+                            "start_frame": 0, "duration_frames": 60}])
+    tcid = nxt.tracks[2].clips[0].id
+    ok, _ = apply_ops(nxt, [{"op": "caption_words", "clip_id": tcid, "words": [
+        {"text": "Hi", "start_ms": 0, "end_ms": 500},
+        {"text": "there", "start_ms": 500, "end_ms": 1500}]}])
+    assert len(ok.tracks[2].clips[0].words) == 2
+    with pytest.raises(DomainError):  # overlapping words
+        apply_ops(nxt, [{"op": "caption_words", "clip_id": tcid, "words": [
+            {"text": "a", "start_ms": 0, "end_ms": 600},
+            {"text": "b", "start_ms": 500, "end_ms": 900}]}])
+    with pytest.raises(DomainError):  # wrong track kind
+        apply_ops(nxt, [{"op": "caption_words",
+                         "clip_id": nxt.tracks[0].clips[0].id, "words": [
+            {"text": "a", "start_ms": 0, "end_ms": 100}]}])
+    with pytest.raises(DomainError):  # empty text
+        apply_ops(nxt, [{"op": "caption_words", "clip_id": tcid, "words": [
+            {"text": " ", "start_ms": 0, "end_ms": 100}]}])

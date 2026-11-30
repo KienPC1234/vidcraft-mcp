@@ -177,7 +177,8 @@ class Roll(BaseModel):
 
 
 class SetEq(BaseModel):
-    """Per-clip 3-band EQ + filters. dB gains, Hz cutoffs; 0 = bypass."""
+    """Per-clip 3-band EQ + classic cleanup: denoise 0..1 (afftdn),
+    compressor (ratio 0 = off), high/low-pass Hz. Zero/omitted = bypass."""
     op: Literal["set_eq"] = "set_eq"
     clip_id: str
     low_db: float = 0.0
@@ -185,6 +186,11 @@ class SetEq(BaseModel):
     high_db: float = 0.0
     hp_hz: float = 0.0
     lp_hz: float = 0.0
+    denoise: float = 0.0
+    comp_threshold_db: float = -20.0
+    comp_ratio: float = 0.0
+    comp_attack_ms: float = 20.0
+    comp_release_ms: float = 200.0
 
 
 class SetDucking(BaseModel):
@@ -199,11 +205,14 @@ class SetDucking(BaseModel):
 
 
 class SetLoudness(BaseModel):
-    """Single-pass loudnorm target on the master bus. enabled=False clears."""
+    """Loudness target on the master bus. Single-pass by default
+    (documented approximation); two_pass measures the bed first, then
+    applies linear gain — slower but exact within meter tolerance."""
     op: Literal["set_loudness"] = "set_loudness"
     target_lufs: float = -14.0
     true_peak: float = -1.5
     enabled: bool = True
+    mode: str = "single"  # single | two_pass
 
 
 class Keyframe(BaseModel):
@@ -225,13 +234,29 @@ class MotionAdd(BaseModel):
 class MotionClear(BaseModel):
     op: Literal["motion_clear"] = "motion_clear"
     clip_id: str
-    property: str = ""  # empty = all properties
+    property: str = ""  # empty = all
+
+
+class CaptionWords(BaseModel):
+    """Manual karaoke timings for a text clip. Word timestamps are supplied
+    (transcript alignment is P3), never guessed by the backend."""
+    op: Literal["caption_words"] = "caption_words"
+    clip_id: str
+    words: list[dict]  # [{text, start_ms, end_ms}] relative to clip start
+    mode: str = "replace"  # replace | append
+
+
+class SetChannels(BaseModel):
+    """Downmix/swap/invert audio channels. mono sums to dual-mono."""
+    op: Literal["set_channels"] = "set_channels"
+    clip_id: str
+    layout: str = "stereo"  # stereo | mono | swap | invert_left | invert_right
 
 
 Op = Annotated[
     InsertClip | RemoveClip | SplitAt | TrimClip | MoveClip | SetGain | SetEffect | RemoveEffect | SetTransition | AddText
     | ReplaceClip | DuplicateClip | AddMarker | SetSpeed | SetFade | SetTransform | SetLock | ImageAdjust | ImportSrt
-    | RippleDelete | Slip | Slide | Roll | SetEq | SetDucking | SetLoudness | MotionAdd | MotionClear | AddTrack,
+    | RippleDelete | Slip | Slide | Roll | SetEq | SetDucking | SetLoudness | MotionAdd | MotionClear | AddTrack | SetChannels | CaptionWords,
     Field(discriminator="op"),
 ]
 

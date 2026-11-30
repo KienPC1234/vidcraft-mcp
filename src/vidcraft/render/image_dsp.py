@@ -23,8 +23,23 @@ def apply_stack(img: Image.Image, stack: list[dict]) -> Image.Image:
             img = img.crop((int(x * W), int(y * H),
                             int((x + w) * W), int((y + h) * H)))
         elif name == "rotate":
-            img = img.rotate(-p["degrees"], expand=True,
-                             resample=Image.BICUBIC, fillcolor=(0, 0, 0))
+            img = _straighten(img, p["degrees"], bool(p.get("auto_crop", False)))
+        elif name == "sharpen":
+            from PIL import ImageFilter as _IF
+
+            img = img.filter(_IF.UnsharpMask(radius=max(0.1, p["radius"]),
+                                             percent=int(max(0.0, p["amount"]) * 100),
+                                             threshold=0))
+        elif name == "denoise":
+            from PIL import ImageFilter as _IF
+
+            r = max(0.0, min(1.0, p["strength"])) * 2.0
+            if r > 0:
+                img = img.filter(_IF.GaussianBlur(r))
+        elif name == "vignette":
+            img = _vignette(img, p["strength"])
+        elif name == "grain":
+            img = _grain(img, p["amount"])
         elif name == "flip":
             d = p.get("direction", "h")
             if d in ("h", "hv"):
@@ -47,7 +62,71 @@ def apply_stack(img: Image.Image, stack: list[dict]) -> Image.Image:
             img = _apply_curves(img, p["channel"], p["points"])
         elif name == "masked_tone":
             img = _apply_masked_tone(img, p)
+        elif name == "sharpen":
+            from PIL import ImageFilter as _IF
+
+            img = img.filter(_IF.UnsharpMask(radius=max(0.5, p.get("radius", 2.0)),
+                                             percent=int(max(0.0, p.get("amount", 1.0)) * 100),
+                                             threshold=0))
+        elif name == "denoise":
+            from PIL import ImageFilter as _IF
+
+            r = max(0.0, min(1.0, p.get("strength", 0.0))) * 2.0
+            if r > 0:
+                img = img.filter(_IF.GaussianBlur(r))
+        elif name == "vignette":
+            img = _apply_masked_tone(img, {"shape": "ellipse",
+                                           "rect_norm": [0.0, 0.0, 1.0, 1.0],
+                                           "feather_px": 60,
+                                           "invert": True, "effect": "darken",
+                                           "value": 1.4 * max(0.0, min(1.0, p.get("strength", 0.5)))})
+        elif name == "grain":
+            img = _grain(img, p.get("amount", 0.3))
     return img
+
+
+def _straighten(img: Image.Image, degrees: float, auto_crop: bool) -> Image.Image:
+    """Rotate (Pillow is CCW-positive, so negate to match ffmpeg's CW sense)
+    and optionally crop away the empty corners (straighten)."""
+    out = img.rotate(-degrees, expand=True, resample=Image.BICUBIC, fillcolor=(0, 0, 0))
+    if not auto_crop or abs(degrees) < 1e-9:
+        return out
+    from vidcraft.domain.image_edits import inscribed_scale
+
+    s = inscribed_scale(*img.size, degrees)
+    W, H = out.size
+    cw, ch = max(1, int(img.size[0] * s) - 2), max(1, int(img.size[1] * s) - 2)
+    left, top = (W - cw) // 2, (H - ch) // 2
+    return out.crop((left, top, left + cw, top + ch))
+
+
+def _vignette(img: Image.Image, strength: float) -> Image.Image:
+    """Darken the corners with a smooth radial falloff (0 = off)."""
+    if strength <= 0:
+        return img
+    import math
+
+    base = img.convert("RGB")
+    W, H = base.size
+    ys, xs = np.mgrid[0:H, 0:W].astype(np.float32)
+    dx = (xs - W / 2.0) / (W / 2.0)
+    dy = (ys - H / 2.0) / (H / 2.0)
+    dist = np.sqrt(dx * dx + dy * dy) / math.sqrt(2.0)
+    shade = np.clip(1.0 - np.clip(dist, 0.0, 1.0) ** 2 * min(1.0, max(0.0, strength)), 0.0, 1.0)
+    a = (np.asarray(base).astype(np.float32) * shade[:, :, None]).astype(np.uint8)
+    return Image.fromarray(a, "RGB")
+
+
+def _grain(img: Image.Image, amount: float) -> Image.Image:
+    """Monochrome film grain. amount in [0, 1]; deterministic seed per size
+    so previews and exports match."""
+    if amount <= 0:
+        return img
+    rng = np.random.default_rng(1234)
+    a = np.asarray(img.convert("RGB")).astype(np.float32)
+    noise = rng.normal(0.0, 1.0, a.shape[:2])[..., None]
+    a = np.clip(a + noise * 18.0 * min(1.0, max(0.0, amount)), 0, 255)
+    return Image.fromarray(a.astype(np.uint8), "RGB")
 
 
 def _warm(img: Image.Image, w: float) -> Image.Image:
@@ -91,11 +170,19 @@ def _mask_layer(img: Image.Image, p: dict) -> Image.Image:
         lo, hi = float(proj.min()), float(proj.max())
         ramp = ((proj - lo) / (hi - lo or 1.0) * 255.0).astype(np.uint8)
         mask = Image.fromarray(ramp, "L")
+    elif shape == "polygon":
+        pts = [(float(q[0]) * W, float(q[1]) * H) for q in p.get("points", [])]
+        if len(pts) >= 3:
+            d.polygon(pts, fill=255)
     else:
         x, y, w, h = p["rect_norm"]
         box = [int(x * W), int(y * H), int((x + w) * W), int((y + h) * H)]
         if shape == "ellipse":
             d.ellipse(box, fill=255)
+        elif shape == "polygon":
+            pts = [(int(q[0] * W), int(q[1] * H)) for q in p.get("points", [])]
+            if len(pts) >= 3:
+                d.polygon(pts, fill=255)
         else:
             d.rectangle(box, fill=255)
     feather = int(p.get("feather_px", 20))

@@ -18,7 +18,7 @@ params:
   duration_frames: {type: int, min: 1, max: 60, default: 12}
 requires: {media: [video, image], source_handles: true}
 implementations:
-  - {backend: ffmpeg_xfade_fade, status: experimental, priority: 10}
+  - {backend: ffmpeg_xfade_fade, status: tested, priority: 10}
 cost: {cpu: low, preview: low}
 fallback: [transition.cut]
 qa: {check: [boundaries, frame_count, no_black_gap]}
@@ -29,9 +29,87 @@ label: Dip to black
 family: transition
 params:
   duration_frames: {type: int, min: 1, max: 60, default: 12}
-requires: {media: [video, image], source_handles: false}
+requires: {media: [video, image], source_handles: true}
 implementations:
-  - {backend: ffmpeg_fade, status: experimental, priority: 10}
+  - {backend: ffmpeg_xfade_fadeblack, status: tested, priority: 10}
+cost: {cpu: low, preview: low}
+fallback: [transition.cut]
+qa: {check: [boundaries]}
+---
+id: transition.wipe_left
+version: 1.0.0
+label: Wipe left
+family: transition
+params:
+  duration_frames: {type: int, min: 1, max: 60, default: 12}
+requires: {media: [video, image], source_handles: true}
+implementations:
+  - {backend: ffmpeg_xfade_wipeleft, status: tested, priority: 10}
+cost: {cpu: low, preview: low}
+fallback: [transition.cut]
+qa: {check: [boundaries]}
+---
+id: transition.wipe_right
+version: 1.0.0
+label: Wipe right
+family: transition
+params:
+  duration_frames: {type: int, min: 1, max: 60, default: 12}
+requires: {media: [video, image], source_handles: true}
+implementations:
+  - {backend: ffmpeg_xfade_wiperight, status: tested, priority: 10}
+cost: {cpu: low, preview: low}
+fallback: [transition.cut]
+qa: {check: [boundaries]}
+---
+id: transition.wipe_up
+version: 1.0.0
+label: Wipe up
+family: transition
+params:
+  duration_frames: {type: int, min: 1, max: 60, default: 12}
+requires: {media: [video, image], source_handles: true}
+implementations:
+  - {backend: ffmpeg_xfade_wipeup, status: tested, priority: 10}
+cost: {cpu: low, preview: low}
+fallback: [transition.cut]
+qa: {check: [boundaries]}
+---
+id: transition.wipe_down
+version: 1.0.0
+label: Wipe down
+family: transition
+params:
+  duration_frames: {type: int, min: 1, max: 60, default: 12}
+requires: {media: [video, image], source_handles: true}
+implementations:
+  - {backend: ffmpeg_xfade_wipedown, status: tested, priority: 10}
+cost: {cpu: low, preview: low}
+fallback: [transition.cut]
+qa: {check: [boundaries]}
+---
+id: transition.slide_left
+version: 1.0.0
+label: Slide left
+family: transition
+params:
+  duration_frames: {type: int, min: 1, max: 60, default: 12}
+requires: {media: [video, image], source_handles: true}
+implementations:
+  - {backend: ffmpeg_xfade_slideleft, status: tested, priority: 10}
+cost: {cpu: low, preview: low}
+fallback: [transition.cut]
+qa: {check: [boundaries]}
+---
+id: transition.slide_right
+version: 1.0.0
+label: Slide right
+family: transition
+params:
+  duration_frames: {type: int, min: 1, max: 60, default: 12}
+requires: {media: [video, image], source_handles: true}
+implementations:
+  - {backend: ffmpeg_xfade_slideright, status: tested, priority: 10}
 cost: {cpu: low, preview: low}
 fallback: [transition.cut]
 qa: {check: [boundaries]}
@@ -139,7 +217,6 @@ cost: {cpu: low, preview: low}
 fallback: []
 qa: {check: []}
 ---
----
 id: text.static_title
 version: 1.0.0
 label: Static title
@@ -182,14 +259,41 @@ fallback: []
 qa: {check: [duration, audio_sync]}
 ---
 id: time.freeze
-version: 1.0.0
+version: 1.1.0
 label: Freeze frame
 family: time
 params:
   hold_frames: {type: int, min: 1, max: 300, default: 30}
-requires: {media: [video], source_handles: false}
+requires: {media: [video], source_handles: true}
 implementations:
-  - {backend: ffmpeg_tpad, status: experimental, priority: 5}
+  - {backend: ffmpeg_select_loop, status: tested, priority: 10}
 cost: {cpu: low, preview: low}
 fallback: []
 qa: {check: [duration]}
+---
+id: time.reverse
+version: 1.0.0
+label: Reverse clip
+family: time
+params: {}
+requires: {media: [video], source_handles: false}
+implementations:
+  - {backend: ffmpeg_reverse, status: tested, priority: 10}
+cost: {cpu: medium, preview: medium}
+fallback: []
+qa: {check: [duration]}
+---
+id: key.chroma
+version: 1.0.0
+label: Chroma key
+family: key
+params:
+  color: {type: str, default: green}
+  similarity: {type: float, min: 0.01, max: 1.0, default: 0.3}
+  blend: {type: float, min: 0.0, max: 1.0, default: 0.1}
+requires: {media: [video, image], source_handles: false}
+implementations:
+  - {backend: ffmpeg_chromakey, status: tested, priority: 10}
+cost: {cpu: medium, preview: medium}
+fallback: [look.saturation]
+qa: {check: [edge_quality]}

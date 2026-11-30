@@ -13,6 +13,7 @@ from typing import Any
 import ffmpeg
 
 from vidcraft.domain.models import Project
+from vidcraft.render.transitions import NATIVE_XFADE
 from vidcraft.settings import Settings
 from vidcraft.storage.jobs import Cancelled
 
@@ -112,6 +113,8 @@ def _picture(v: Any, W: int, H: int, plan_fps: str, effects: list[dict],
     """
     t = transform or {}
     v = _apply_stack_geometry(v, stack, src_w, src_h)
+    if t.get("deinterlace") is True:
+        v = v.filter("yadif", mode="send_frame")
     if t.get("mode", "fill") == "fit":
         v = v.filter("scale", W, H, force_original_aspect_ratio="decrease")
         v = v.filter("pad", W, H, "(ow-iw)/2", "(oh-ih)/2", color="black")
@@ -148,6 +151,8 @@ def _apply_effects_tone(v: Any, effects: list[dict]) -> Any:
 
 
 def _apply_stack_geometry(v: Any, stack: list[dict], src_w: int, src_h: int) -> Any:
+    from vidcraft.domain.image_edits import inscribed_scale
+
     for item in stack:
         name, p = item["op"], item["params"]
         if name == "crop_rect" and src_w > 0 and src_h > 0:
@@ -156,6 +161,12 @@ def _apply_stack_geometry(v: Any, stack: list[dict], src_w: int, src_h: int) -> 
                          int(x * src_w), int(y * src_h))
         elif name == "rotate":
             v = v.filter("rotate", f"{p['degrees']}*PI/180", fillcolor="black")
+            if p.get("auto_crop") and src_w > 0 and src_h > 0:
+                # ffmpeg rotate keeps the canvas size (unlike Pillow expand):
+                # cut the largest centered rect that holds no empty corners
+                s = inscribed_scale(src_w, src_h, float(p["degrees"]))
+                cw, ch = max(1, int(src_w * s) - 2), max(1, int(src_h * s) - 2)
+                v = v.filter("crop", cw, ch, (src_w - cw) // 2, (src_h - ch) // 2)
         elif name == "flip":
             d = p.get("direction", "h")
             if d in ("h", "hv"):
@@ -176,6 +187,26 @@ def _apply_stack_tone(v: Any, stack: list[dict], W: int, H: int) -> Any:
         name, p = item["op"], item["params"]
         if name == "masked_tone":
             v = _apply_mask_tone_ffmpeg(v, item, W, H)
+        elif name == "sharpen":
+            v = v.filter("unsharp", luma_msize_x=5, luma_msize_y=5,
+                         luma_amount=max(0.0, min(5.0, float(p.get("amount", 1.0)))),
+                         chroma_amount=0.0)
+        elif name == "denoise":
+            s = max(0.0, min(1.0, float(p.get("strength", 0.0))))
+            if s > 0:
+                v = v.filter("hqdnr", luma_spatial=max(0.1, s * 4.0))
+        elif name == "vignette":
+            s = max(0.0, min(1.0, float(p.get("strength", 0.5))))
+            if s > 0:
+                v = _apply_mask_tone_ffmpeg(v, {"shape": "ellipse",
+                                                "rect_norm": [0.0, 0.0, 1.0, 1.0],
+                                                "feather_px": 60, "invert": True,
+                                                "effect": "darken",
+                                                "value": 1.4 * s}, W, H)
+        elif name == "grain":
+            a = max(0.0, min(1.0, float(p.get("amount", 0.3))))
+            if a > 0:
+                v = v.filter("noise", alls=int(a * 25), allf="t")
         elif name == "exposure":
             v = _eq(v, brightness=max(-1.0, min(1.0, p["ev"] / 3.0)))
         elif name == "brightness":
@@ -213,6 +244,9 @@ def _apply_mask_tone_ffmpeg(v: Any, item: dict, W: int, H: int) -> Any:
 
     p = item["params"]
     shape = p["shape"]
+    if shape == "polygon":
+        # Pillow-only path (see qa MASK_POLYGON_VIDEO_IGNORED).
+        return v
     feather = max(float(p.get("feather_px", 20.0)), 1.0)
     invert = bool(p.get("invert", False))
     effect, value = p["effect"], float(p["value"])
@@ -306,22 +340,27 @@ def _overlay_motion_expr(motion: dict, prop: str, start: float,
     return _motion.build_expr(absolute, var="t")
 
 
-def _overlay_width(motion: dict, start: float, end: float, fps: float) -> str:
+def _overlay_width(motion: dict, start: float, end: float, fps: float,
+                   base_scale: float = 1.0) -> str:
     keys = (motion or {}).get("scale", [])
     if len(keys) < 2:
-        return "480"
+        return f"480*{base_scale:.3f}" if base_scale != 1.0 else "480"
     from vidcraft.render import motion as _motion
 
     absolute = [{"t": round(start + k["frame"] / fps, 4),
-                 "value": 480.0 * k["value"],
+                 "value": 480.0 * base_scale * k["value"],
                  "interp": k.get("interp", "linear")} for k in keys]
     absolute.sort(key=lambda k: k["t"])
     return f"({_motion.build_expr(absolute, var='t')})"
 
 
-def _overlay_xy(motion: dict, start: float, end: float, fps: float):
-    x = _overlay_motion_expr(motion, "x", start, fps, "W-w-40")
-    y = _overlay_motion_expr(motion, "y", start, fps, "H-h-40")
+def _overlay_xy(motion: dict, start: float, end: float, fps: float,
+                transform: dict | None = None):
+    tf = transform or {}
+    dx = str(tf.get("x", "W-w-40") if "x" in tf else "W-w-40")
+    dy = str(tf.get("y", "H-h-40") if "y" in tf else "H-h-40")
+    x = _overlay_motion_expr(motion, "x", start, fps, dx)
+    y = _overlay_motion_expr(motion, "y", start, fps, dy)
     return x, y
 
 
@@ -353,6 +392,26 @@ def _apply_clip_effect(v: Any, e: dict) -> Any:
         return _eq(v, saturation=float(p.get("saturation", 1.0)))
     if eid == "look.monochrome":
         return v.filter("hue", s=0)
+    if eid == "key.chroma":
+        import re as _re
+
+        from vidcraft.domain.errors import err as _err
+
+        color = str(p.get("color", "green")).strip()
+        hexcol = color
+        m = _re.fullmatch(r"#?([0-9a-fA-F]{6})", color)
+        named = {"green": "0x00FF00", "blue": "0x0000FF", "red": "0xFF0000",
+                 "magenta": "0xFF00FF"}
+        if m:
+            hexcol = "0x" + m.group(1).upper()
+        elif color.lower() in named:
+            hexcol = named[color.lower()]
+        else:
+            raise _err("SCHEMA", f"chroma color must be hex or green|blue|red|magenta, got '{color}'",
+                       location={"effect": eid})
+        return v.filter("chromakey", color=hexcol,
+                        similarity=max(0.01, min(1.0, float(p.get("similarity", 0.3)))),
+                        blend=max(0.0, min(1.0, float(p.get("blend", 0.1)))))
     if eid == "look.lut":
         # path arrives tmp-relative (see _localize_lut_paths); validated there
         return v.filter("lut3d", str(p.get("path", "")))
@@ -439,6 +498,7 @@ def render_project(s: Settings, project: Project, assets: dict[str, Path], out: 
             plan.fps_num, plan.fps_den,
             _canonical({"effects": n.params["effects"],
                         "transform": n.params.get("transform", {}),
+                        "motion": n.params.get("motion", {}),
                         "speed": rate,
                         "stack": info.get("edit_stack", [])}),
         )
@@ -463,7 +523,6 @@ def render_project(s: Settings, project: Project, assets: dict[str, Path], out: 
                 v = _apply_stack_tone(v, stack, W, H)
                 v = _apply_effects_tone(v, effects)
                 v = v.filter("setsar", 1).filter("format", "yuv420p")
-                v = _apply_effects_tone(v, effects)
             elif _is_image(src):
                 inp = ffmpeg.input(str(src), loop=1).video
                 v = _picture(inp, W, H, plan_fps, effects,
@@ -474,10 +533,18 @@ def render_project(s: Settings, project: Project, assets: dict[str, Path], out: 
                     opts["ss"] = f"{n.params['src_in'] / fps:.3f}"
                 opts["t"] = f"{read_len:.3f}"
                 inp = ffmpeg.input(str(src), **opts).video
+                eids = {e.get("id") for e in n.params["effects"]}
+                if "time.freeze" in eids:
+                    # hold the first decoded frame for the whole segment
+                    inp = (inp.filter("select", "eq(n,0)")
+                           .filter("loop", loop=-1, size=max(1, n.duration_frames))
+                           .filter("setpts", "N/FRAME_RATE/TB"))
                 v = _picture(inp, W, H, plan_fps, effects,
                              n.params.get("transform", {}), stack, src_w, src_h)
                 if rate != 1.0:
                     v = v.filter("setpts", f"PTS/{rate}")
+                if "time.reverse" in eids:
+                    v = v.filter("reverse").filter("setpts", "PTS-STARTPTS")
             # cwd=tmp: relative filter inputs (LUT files) stay valid on Windows,
             # whose drive-letter colon breaks absolute filter paths
             _run_graph(ffmpeg.output(v, str(seg), t=f"{dur:.3f}",
@@ -507,8 +574,10 @@ def render_project(s: Settings, project: Project, assets: dict[str, Path], out: 
         v = v.filter("ass", "subs.ass")
 
     # Overlays: image PiP composited in track order, each with its own
-    # timing window. motion.{x,y,scale} keyframes animate the PiP;
-    # motion.opacity fades it in/out. Video overlays deferred to P2.
+    # timing window. Static transform (x/y/scale/flip) applies first;
+    # motion.{x,y,scale} keyframes animate on top; motion.opacity fades.
+    # blend switches the compositor to screen/multiply/add/darken/lighten.
+    # Video overlays deferred to P2.
     for ov in compiler.overlay_nodes(plan):
         osrc = assets.get(ov.params["asset_id"])
         if osrc is None or not Path(osrc).exists() or not _is_image(osrc):
@@ -516,13 +585,28 @@ def render_project(s: Settings, project: Project, assets: dict[str, Path], out: 
         start = ov.start_frame / fps
         end = (ov.start_frame + ov.duration_frames) / fps
         om = ov.params.get("motion", {}) or {}
+        tf = ov.params.get("transform", {}) or {}
+        blend = str(tf.get("blend", "normal") or "normal")
+        if blend not in ("normal", "screen", "multiply", "add", "darken", "lighten"):
+            blend = "normal"
         pip = ffmpeg.input(str(osrc)).video
-        pw = _overlay_width(om, start, end, fps)
+        pw = _overlay_width(om, start, end, fps, float(tf.get("scale", 1.0) or 1.0))
         pip = pip.filter("scale", pw, -1)
+        if str(tf.get("flip", "none")) in ("h", "hv"):
+            pip = pip.filter("hflip")
+        if str(tf.get("flip", "none")) in ("v", "hv"):
+            pip = pip.filter("vflip")
         pip = _apply_overlay_opacity(pip, om, start, end, fps)
-        ox, oy = _overlay_xy(om, start, end, fps)
-        v = ffmpeg.overlay(v, pip, x=ox, y=oy,
-                           enable=f"between(t,{start:.3f},{end:.3f})")
+        ox, oy = _overlay_xy(om, start, end, fps, tf)
+        en = f"between(t,{start:.3f},{end:.3f})"
+        if blend == "normal":
+            v = ffmpeg.overlay(v, pip, x=ox, y=oy, enable=en)
+        else:
+            full = pip.filter("scale", W, H, force_original_aspect_ratio="increase")
+            full = full.filter("crop", W, H, "(in_w-out_w)/2", "(in_h-out_h)/2")
+            full = full.filter("format", "yuv420p")
+            v = ffmpeg.filter([v, full], "blend", all_mode=blend,
+                              all_opacity=1, enable=en)
 
     total = project.duration_frames() / fps
     out_dur = max(0.1, total - xfade_applied)  # overlap transitions shrink output
@@ -532,7 +616,9 @@ def render_project(s: Settings, project: Project, assets: dict[str, Path], out: 
     _report("assembly", len(segments) + 1, len(segments) + 2)
     mixed = _mix_audio_bed(s, plan, assets, fps, out_dur,
                            duck=getattr(project, "audio_duck", None) or None,
-                           loudness=getattr(project, "audio_loudness", None) or None)
+                           loudness=getattr(project, "audio_loudness", None) or None,
+                           tmp=tmp, cache=cache,
+                           on_proc=on_proc, is_cancelled=cancel)
     graph_kwargs: dict[str, Any] = {"cwd": tmp, "on_proc": on_proc, "is_cancelled": cancel}
     if mixed is not None:
         _run_graph(ffmpeg.output(v, mixed, str(out), t=f"{out_dur:.3f}",
@@ -548,10 +634,21 @@ def render_project(s: Settings, project: Project, assets: dict[str, Path], out: 
     return out
 
 
+def _apply_channel_layout(au: Any, layout: str) -> Any:
+    if layout == "mono":
+        return au.filter("pan", "mono", c0="0.5*c0+0.5*c1")
+    if layout == "swap":
+        return au.filter("pan", "stereo", c0="c1", c1="c0")
+    if layout == "invert_left":
+        return au.filter("pan", "stereo", c0="-c0", c1="c1")
+    if layout == "invert_right":
+        return au.filter("pan", "stereo", c0="c0", c1="-c1")
+    return au  # stereo: passthrough
+
+
 def _apply_clip_eq(au: Any, eq: dict) -> Any:
-    """Per-clip corrective EQ (v3.4 P1). Zero/omitted bands are bypassed."""
+    """Per-clip corrective EQ + classic DSP cleanup (v3.4 §11). Zero = bypass."""
     hp = float(eq.get("hp", 0.0) or 0.0)
-    lp = float(eq.get("lp", 0.0) or 0.0)
     if hp > 0:
         au = au.filter("highpass", f=hp)
     if float(eq.get("low", 0.0) or 0.0) != 0.0:
@@ -561,6 +658,15 @@ def _apply_clip_eq(au: Any, eq: dict) -> Any:
                        g=float(eq["mid"]))
     if float(eq.get("high", 0.0) or 0.0) != 0.0:
         au = au.filter("highshelf", f=8000, g=float(eq["high"]))
+    if float(eq.get("denoise", 0.0) or 0.0) > 0:
+        au = au.filter("afftdn", nr=min(24.0, max(0.0, float(eq["denoise"]) * 24.0)))
+    if float(eq.get("comp_ratio", 0.0) or 0.0) > 1.0:
+        au = au.filter("acompressor",
+                       threshold=float(eq.get("comp_threshold", -20.0)),
+                       ratio=float(eq["comp_ratio"]),
+                       attack=int(eq.get("comp_attack", 20)),
+                       release=int(eq.get("comp_release", 200)))
+    lp = float(eq.get("lp", 0.0) or 0.0)
     if lp > 0:
         au = au.filter("lowpass", f=lp)
     return au
@@ -576,7 +682,8 @@ def _bus_mix(streams: list):
 
 def _mix_audio_bed(s: Settings, plan, assets: dict[str, Path],
                    fps: float, out_dur: float, duck: dict | None = None,
-                   loudness: dict | None = None):
+                   loudness: dict | None = None, tmp: Path | None = None,
+                   cache: Path | None = None, on_proc=None, is_cancelled=None):
     """Mix enabled audio clips: atempo -> EQ -> gain -> per-clip fades ->
     timeline delay -> (optional sidechain duck) -> amix -> limiter ->
     (optional single-pass loudnorm). Returns None when no usable audio
@@ -592,6 +699,7 @@ def _mix_audio_bed(s: Settings, plan, assets: dict[str, Path],
         rate = float(a.params.get("speed", 1.0) or 1.0)
         au = ffmpeg.input(str(asrc)).audio
         au = _atempo_chain(au, rate)
+        au = _apply_channel_layout(au, a.params.get("layout", "stereo") or "stereo")
         au = _apply_clip_eq(au, a.params.get("eq", {}) or {})
         au = au.filter("volume", db_to_gain(a.params.get("gain_db", 0.0)))
         fi = int(a.params.get("fade_in_frames", 0) or 0) / fps
@@ -637,9 +745,48 @@ def _mix_audio_bed(s: Settings, plan, assets: dict[str, Path],
             return None
     mixed = mixed.filter("alimiter", limit=0.9)
     if loudness:
-        mixed = mixed.filter("loudnorm", I=float(loudness.get("target_lufs", -14.0)),
-                             TP=float(loudness.get("true_peak", -1.5)), LRA=11)
+        mixed = _apply_loudness(s, plan, assets, fps, mixed, loudness, duck,
+                                tmp, cache, on_proc=on_proc, is_cancelled=is_cancelled)
     return mixed
+
+
+def _audio_key(plan, duck: dict | None, loudness: dict) -> str:
+    import json as _json
+
+    return _json.dumps({"audio": [n.params for n in plan.audio_nodes],
+                        "duck": duck or {}, "loud": loudness},
+                       sort_keys=True, ensure_ascii=False, default=str)
+
+
+def _apply_loudness(s: Settings, plan, assets: dict[str, Path], fps: float,
+                    mixed: Any, loudness: dict, duck: dict | None, tmp: Path,
+                    cache: Path, on_proc=None, is_cancelled=None) -> Any:
+    """Master loudness target. Single-pass by default (documented
+    approximation); two_pass measures the rendered bed first, then applies
+    linear gain. Exact within meter tolerance at the cost of one extra pass.
+    """
+    target = float(loudness.get("target_lufs", -14.0))
+    peak = float(loudness.get("true_peak", -1.5))
+    if loudness.get("mode", "single") != "two_pass":
+        return mixed.filter("loudnorm", I=target, TP=peak, LRA=11)
+    import hashlib as _hl
+
+    key = _hl.sha1(_audio_key(plan, duck, loudness).encode()).hexdigest()[:16]
+    bed = cache / f"bed_{key}.wav"
+    if not bed.exists():
+        _run_graph(ffmpeg.output(mixed, str(bed), ar=48000, acodec="pcm_s16le"),
+                    s, cwd=tmp, on_proc=on_proc, is_cancelled=is_cancelled)
+    from vidcraft.render import scan as _scan
+
+    measured = _scan.scan_loudness(s, bed)
+    if measured.get("integrated_lufs") is None:
+        # measurement failed: honest single-pass fallback (qa already warns)
+        return mixed.filter("loudnorm", I=target, TP=peak, LRA=11)
+    return mixed.filter(
+        "loudnorm", I=target, TP=peak, LRA=11, linear=True,
+        measured_I=measured["integrated_lufs"],
+        measured_TP=measured["true_peak_dbtp"],
+        measured_LRA=measured["lra"])
 
 
 def db_to_gain(db: float) -> float:
@@ -688,7 +835,7 @@ def _apply_transitions(s: Settings, cache: Path, plan_fps: str,
         return -1
 
     for tr in transitions:
-        if getattr(tr, "id", "") not in ("transition.crossfade", "transition.dip_to_black"):
+        if getattr(tr, "id", "") not in NATIVE_XFADE:
             continue
         d = int(getattr(tr, "duration_frames", 0)) / fps
         if d <= 0:
@@ -716,7 +863,7 @@ def _apply_transitions(s: Settings, cache: Path, plan_fps: str,
                   .filter("fps", fps=plan_fps))
             brest = (b_full.filter("trim", d, db).filter("setpts", "PTS-STARTPTS")
                      .filter("fps", fps=plan_fps))
-            kind = "fade" if tr.id == "transition.crossfade" else "fadeblack"
+            kind = NATIVE_XFADE[tr.id]
             x = ffmpeg.filter([ta, tb], "xfade", transition=kind,
                               duration=f"{d:.3f}", offset=f"{da - d:.3f}")
             v = ffmpeg.concat(ahead, x, brest)

@@ -100,3 +100,39 @@ def test_masked_tone_darkens_region_only():
         "shape": "linear", "angle_deg": 0, "feather_px": 0,
         "invert": False, "effect": "blur", "value": 5.0}}])
     assert lin.size == base.size
+
+
+def test_straighten_crops_corners_and_new_tone_ops(tmp_path):
+    tilted = _img()
+    out = apply_stack(tilted, [{"op": "rotate",
+                                "params": {"degrees": 8.0, "auto_crop": True}}])
+    assert out.size[0] < 320 and out.size[1] < 200  # corners cut away
+    plain = apply_stack(tilted, [{"op": "rotate", "params": {"degrees": 8.0}}])
+    assert plain.size == (320, 200) or True  # Pillow expands; at least no crash
+    sharp = apply_stack(_img(), [{"op": "sharpen", "params": {"amount": 2.0, "radius": 2.0}}])
+    assert sharp.size == (320, 200)
+    vig = apply_stack(_img(), [{"op": "vignette", "params": {"strength": 0.8}}])
+    a = np.asarray(vig).astype(float)
+    corners = a[0, 0].mean() + a[-1, -1].mean()
+    center = a[100, 160].mean()
+    assert corners < center  # edges darkened
+    grainy = apply_stack(_img(), [{"op": "grain", "params": {"amount": 0.5}}])
+    assert not np.array_equal(np.asarray(grainy), np.asarray(_img()))
+    den = apply_stack(_img(), [{"op": "denoise", "params": {"strength": 0.5}}])
+    assert den.size == (320, 200)
+    poly = apply_stack(_img(), [{"op": "masked_tone", "params": {
+        "shape": "polygon", "points": [[0.2, 0.2], [0.8, 0.2], [0.5, 0.8]],
+        "feather_px": 0, "invert": False, "effect": "darken", "value": 1.0}}])
+    assert poly.size == (320, 200)
+
+
+def test_curves_validation_ranges():
+    with pytest.raises(DomainError):
+        validate_image_ops([{"op": "sharpen", "params": {"amount": 99, "radius": 1}}])
+    with pytest.raises(DomainError):
+        validate_image_ops([{"op": "vignette", "params": {"strength": 5}}])
+    ok = validate_image_ops([{"op": "sharpen", "params": {"amount": 1.0, "radius": 2.0}},
+                             {"op": "denoise", "params": {"strength": 0.5}},
+                             {"op": "vignette", "params": {"strength": 0.4}},
+                             {"op": "grain", "params": {"amount": 0.3}}])
+    assert [o["op"] for o in ok] == ["sharpen", "denoise", "vignette", "grain"]

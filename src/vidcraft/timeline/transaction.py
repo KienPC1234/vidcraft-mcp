@@ -391,6 +391,11 @@ def apply_ops(project: Project, ops: list) -> tuple[Project, dict]:
                 "high": float(op.high_db if hasattr(op, "high_db") else op.get("high_db", 0.0)),
                 "hp": float(op.hp_hz if hasattr(op, "hp_hz") else op.get("hp_hz", 0.0)),
                 "lp": float(op.lp_hz if hasattr(op, "lp_hz") else op.get("lp_hz", 0.0)),
+                "denoise": float(op.denoise if hasattr(op, "denoise") else op.get("denoise", 0.0)),
+                "comp_threshold": float(op.comp_threshold_db if hasattr(op, "comp_threshold_db") else op.get("comp_threshold_db", -20.0)),
+                "comp_ratio": float(op.comp_ratio if hasattr(op, "comp_ratio") else op.get("comp_ratio", 0.0)),
+                "comp_attack": float(op.comp_attack_ms if hasattr(op, "comp_attack_ms") else op.get("comp_attack_ms", 20.0)),
+                "comp_release": float(op.comp_release_ms if hasattr(op, "comp_release_ms") else op.get("comp_release_ms", 200.0)),
             }
             for k in ("low", "mid", "high"):
                 if not -24.0 <= eq[k] <= 24.0:
@@ -402,6 +407,15 @@ def apply_ops(project: Project, ops: list) -> tuple[Project, dict]:
                                 location={"clip_id": c.id})
             if eq["hp"] and eq["lp"] and eq["hp"] >= eq["lp"]:
                 raise E.err("SCHEMA", "eq.hp must be below eq.lp",
+                            location={"clip_id": c.id})
+            if not 0.0 <= eq["denoise"] <= 1.0:
+                raise E.err("SCHEMA", f"eq.denoise {eq['denoise']} out of range [0, 1]",
+                            location={"clip_id": c.id})
+            if eq["comp_ratio"] != 0.0 and not 1.0 <= eq["comp_ratio"] <= 20.0:
+                raise E.err("SCHEMA", f"eq.comp_ratio {eq['comp_ratio']} out of range [1, 20] (0 = off)",
+                            location={"clip_id": c.id})
+            if not -60.0 <= eq["comp_threshold"] <= 0.0:
+                raise E.err("SCHEMA", "eq.comp_threshold out of range [-60, 0] dB",
                             location={"clip_id": c.id})
             c.eq = eq
             touched.append(c.id)
@@ -440,7 +454,12 @@ def apply_ops(project: Project, ops: list) -> tuple[Project, dict]:
                 if not -9.0 <= peak <= -0.1:
                     raise E.err("SCHEMA", f"true_peak {peak} out of range [-9, -0.1] dBTP",
                                 location={})
-                nxt.audio_loudness = {"target_lufs": target, "true_peak": peak}
+                mode = op.mode if hasattr(op, "mode") else op.get("mode", "single")
+                if mode not in ("single", "two_pass"):
+                    raise E.err("SCHEMA", "loudness mode must be single|two_pass",
+                                location={})
+                nxt.audio_loudness = {"target_lufs": target, "true_peak": peak,
+                                      "mode": mode}
             touched.append("audio_loudness")
 
         elif kind == "motion_add":
@@ -476,154 +495,33 @@ def apply_ops(project: Project, ops: list) -> tuple[Project, dict]:
                 c.motion = {}
             touched.append(c.id)
 
-        elif kind == "ripple_delete":
-            track, c = _must_find_unlocked(nxt, _cid(op), "ripple_delete")
-            span = c.duration_frames
-            end = c.start_frame + span
-            track.clips = [x for x in track.clips if x.id != c.id]
-            nxt.transitions = [
-                t for t in nxt.transitions
-                if t.left_clip_id != c.id and t.right_clip_id != c.id
-            ]
-            for x in track.clips:
-                if x.start_frame >= end:
-                    x.start_frame -= span
-            touched.append(c.id)
-
-        elif kind == "slip":
-            _t, c = _must_find_unlocked(nxt, _cid(op), "slip")
-            d = int(op.delta_frames if hasattr(op, "delta_frames") else op["delta_frames"])
-            if c.src_in + d < 0:
-                raise E.err("SCHEMA", f"slip {d}f runs before source start",
+        elif kind == "caption_words":
+            _t, c = _must_find_unlocked(nxt, _cid(op), "caption_words")
+            if _t.type != "text":
+                raise E.err("SCHEMA", "caption_words needs a text-track clip",
                             location={"clip_id": c.id})
-            c.src_in += d  # upper bound validated at render/qa with asset duration
-            touched.append(c.id)
-
-        elif kind == "slide":
-            track, c = _must_find_unlocked(nxt, _cid(op), "slide")
-            d = int(op.delta_frames if hasattr(op, "delta_frames") else op["delta_frames"])
-            if d != 0:
-                ordered = sorted(track.clips, key=lambda x: x.start_frame)
-                i = next(k for k, x in enumerate(ordered) if x.id == c.id)
-                if d > 0:
-                    nxtc = ordered[i + 1] if i + 1 < len(ordered) else None
-                    if nxtc is None or nxtc.start_frame != c.start_frame + c.duration_frames:
-                        raise E.err("SCHEMA", "slide right needs an adjacent next clip",
-                                    location={"clip_id": c.id})
-                    if nxtc.duration_frames - d <= 0:
-                        raise E.err("SCHEMA", "slide exceeds next clip duration",
-                                    location={"clip_id": c.id})
-                    c.start_frame += d
-                    nxtc.start_frame += d
-                    nxtc.duration_frames -= d
-                    nxtc.src_in += d
-                else:
-                    prev = ordered[i - 1] if i > 0 else None
-                    if prev is None or prev.start_frame + prev.duration_frames != c.start_frame:
-                        raise E.err("SCHEMA", "slide left needs an adjacent previous clip",
-                                    location={"clip_id": c.id})
-                    if prev.duration_frames + d <= 0:
-                        raise E.err("SCHEMA", "slide exceeds previous clip duration",
-                                    location={"clip_id": c.id})
-                    c.start_frame += d
-                    prev.duration_frames += d
-            touched.append(c.id)
-
-        elif kind == "roll":
-            left_id = op.left_clip_id if hasattr(op, "left_clip_id") else op["left_clip_id"]
-            right_id = op.right_clip_id if hasattr(op, "right_clip_id") else op["right_clip_id"]
-            d = int(op.delta_frames if hasattr(op, "delta_frames") else op["delta_frames"])
-            if d != 0:
-                lt, left = _must_find(nxt, left_id)
-                rt, right = _must_find(nxt, right_id)
-                if lt.id != rt.id:
-                    raise E.err("SCHEMA", "roll clips must share a track",
-                                location={"left": left_id, "right": right_id})
-                _ensure_unlocked(nxt, lt.id, "roll")
-                if right.start_frame != left.start_frame + left.duration_frames:
-                    raise E.err("SCHEMA", "roll clips must be adjacent (no gap)",
-                                location={"left": left_id, "right": right_id})
-                if left.duration_frames + d <= 0 or right.duration_frames - d <= 0:
-                    raise E.err("SCHEMA", f"roll {d}f exceeds a side duration",
-                                location={"left": left_id, "right": right_id})
-                if right.src_in + d < 0:
-                    raise E.err("SCHEMA", "roll runs before right source start",
-                                location={"right": right_id})
-                left.duration_frames += d
-                left.src_out += d
-                right.start_frame += d
-                right.duration_frames -= d
-                right.src_in += d
-            touched.append(f"{left_id}>{right_id}")
-
-        elif kind == "set_eq":
-            _t, c = _must_find_unlocked(nxt, _cid(op), "set_eq")
-            eq = {
-                "low": float(op.low_db if hasattr(op, "low_db") else op.get("low_db", 0.0)),
-                "mid": float(op.mid_db if hasattr(op, "mid_db") else op.get("mid_db", 0.0)),
-                "high": float(op.high_db if hasattr(op, "high_db") else op.get("high_db", 0.0)),
-                "hp": float(op.hp_hz if hasattr(op, "hp_hz") else op.get("hp_hz", 0.0)),
-                "lp": float(op.lp_hz if hasattr(op, "lp_hz") else op.get("lp_hz", 0.0)),
-            }
-            for k in ("low", "mid", "high"):
-                if not -24.0 <= eq[k] <= 24.0:
-                    raise E.err("SCHEMA", f"eq.{k}={eq[k]} out of range [-24, 24] dB",
-                                location={"clip_id": c.id})
-            for k in ("hp", "lp"):
-                if eq[k] < 0 or eq[k] > 20000:
-                    raise E.err("SCHEMA", f"eq.{k}={eq[k]} out of range [0, 20000] Hz",
-                                location={"clip_id": c.id})
-            if eq["hp"] and eq["lp"] and eq["hp"] >= eq["lp"]:
-                raise E.err("SCHEMA", "eq.hp must be below eq.lp",
+            raw = op.words if hasattr(op, "words") else op.get("words", [])
+            if not isinstance(raw, list) or not raw:
+                raise E.err("SCHEMA", "caption_words needs a non-empty words list",
                             location={"clip_id": c.id})
-            c.eq = eq
+            mode = op.mode if hasattr(op, "mode") else op.get("mode", "replace")
+            if mode not in ("append", "replace"):
+                raise E.err("SCHEMA", "caption_words mode must be append|replace",
+                            location={"clip_id": c.id})
+            words = _validate_words(raw, c.id)
+            c.words = words if mode == "replace" else sorted(
+                (c.words or []) + words, key=lambda w: w["start_ms"])
             touched.append(c.id)
 
-        elif kind == "set_ducking":
-            voice = op.voice_track if hasattr(op, "voice_track") else op.get("voice_track", "A1")
-            music = op.music_tracks if hasattr(op, "music_tracks") else op.get("music_tracks", [])
-            if not music:
-                nxt.audio_duck = {}
-            else:
-                thr = float(op.threshold_db if hasattr(op, "threshold_db") else op.get("threshold_db", -20.0))
-                ratio = float(op.ratio if hasattr(op, "ratio") else op.get("ratio", 8.0))
-                atk = float(op.attack_ms if hasattr(op, "attack_ms") else op.get("attack_ms", 20.0))
-                rel = float(op.release_ms if hasattr(op, "release_ms") else op.get("release_ms", 400.0))
-                if not -60.0 <= thr <= 0.0:
-                    raise E.err("SCHEMA", f"threshold_db {thr} out of range [-60, 0]",
-                                location={})
-                if not 1.0 <= ratio <= 20.0:
-                    raise E.err("SCHEMA", f"ratio {ratio} out of range [1, 20]",
-                                location={})
-                if not 1.0 <= atk <= 1000.0 or not 10.0 <= rel <= 5000.0:
-                    raise E.err("SCHEMA", "attack 1..1000 ms, release 10..5000 ms",
-                                location={})
-                nxt.audio_duck = {"voice_track": voice, "music_tracks": list(music),
-                                  "threshold_db": thr, "ratio": ratio,
-                                  "attack_ms": atk, "release_ms": rel}
-            touched.append("audio_duck")
-
-        elif kind == "set_loudness":
-            enabled = op.enabled if hasattr(op, "enabled") else op.get("enabled", True)
-            if not enabled:
-                nxt.audio_loudness = {}
-            else:
-                target = float(op.target_lufs if hasattr(op, "target_lufs") else op.get("target_lufs", -14.0))
-                peak = float(op.true_peak if hasattr(op, "true_peak") else op.get("true_peak", -1.5))
-                if not -30.0 <= target <= -8.0:
-                    raise E.err("SCHEMA", f"target_lufs {target} out of range [-30, -8]",
-                                location={})
-                if not -9.0 <= peak <= -0.1:
-                    raise E.err("SCHEMA", f"true_peak {peak} out of range [-9, -0.1] dBTP",
-                                location={})
-                nxt.audio_loudness = {"target_lufs": target, "true_peak": peak}
-            touched.append("audio_loudness")
-
-        elif kind == "import_srt":
-            raise E.err("UNSUPPORTED",
-                        "import_srt is expanded server-side (timeline_patch) into add_text ops",
-                        location={}, recoverable=True,
-                        suggestions=[{"hint": "call timeline_patch; the server expands SRT cues"}])
+        elif kind == "set_channels":
+            _t, c = _must_find_unlocked(nxt, _cid(op), "set_channels")
+            layout = op.layout if hasattr(op, "layout") else op.get("layout", "stereo")
+            if layout not in ("stereo", "mono", "swap", "invert_left", "invert_right"):
+                raise E.err("SCHEMA",
+                            "layout must be stereo|mono|swap|invert_left|invert_right",
+                            location={"clip_id": c.id})
+            c.audio_layout = layout
+            touched.append(c.id)
 
         else:
             raise E.err("UNSUPPORTED", f"Unknown op {kind}", location={})
@@ -647,6 +545,7 @@ _TRANSFORM_RANGES = {
     "scale": (0.1, 8.0), "scale_x": (0.1, 8.0), "scale_y": (0.1, 8.0),
     "rotation_deg": (-180.0, 180.0), "x": (-8192.0, 8192.0), "y": (-8192.0, 8192.0),
 }
+_TRANSFORM_BLENDS = ("normal", "screen", "multiply", "add", "darken", "lighten")
 
 
 _MOTION_RANGES = {
@@ -700,7 +599,8 @@ def _validate_keyframes(raw: list, prop: str, clip_id: str) -> list[dict]:
 
 
 def _validate_transform(t: dict, clip_id: str) -> None:
-    allowed = {"mode", "x", "y", "scale", "scale_x", "scale_y", "rotation_deg", "flip"}
+    allowed = {"mode", "x", "y", "scale", "scale_x", "scale_y", "rotation_deg",
+               "flip", "deinterlace", "blend"}
     for k in t:
         if k not in allowed:
             raise E.err("SCHEMA", f"Unknown transform key '{k}'",
@@ -711,6 +611,13 @@ def _validate_transform(t: dict, clip_id: str) -> None:
                     location={"clip_id": clip_id})
     if "flip" in t and t["flip"] not in ("none", "h", "v", "hv"):
         raise E.err("SCHEMA", "transform.flip must be none|h|v|hv",
+                    location={"clip_id": clip_id})
+    if "blend" in t and t["blend"] not in ("normal", "screen", "multiply",
+                                           "add", "darken", "lighten"):
+        raise E.err("SCHEMA", "transform.blend must be normal|screen|multiply|add|darken|lighten",
+                    location={"clip_id": clip_id})
+    if "deinterlace" in t and not isinstance(t["deinterlace"], bool):
+        raise E.err("SCHEMA", "transform.deinterlace must be true/false",
                     location={"clip_id": clip_id})
     for k, (lo, hi) in _TRANSFORM_RANGES.items():
         if k in t:
@@ -723,6 +630,35 @@ def _validate_transform(t: dict, clip_id: str) -> None:
                 raise E.err("SCHEMA", f"transform.{k}={v} out of range [{lo},{hi}]",
                             location={"clip_id": clip_id})
             t[k] = v
+
+
+def _validate_words(raw: list, clip_id: str) -> list[dict]:
+    """Manual karaoke timings: non-empty text, ordered, non-overlapping.
+    The backend never invents word boundaries."""
+    if not isinstance(raw, list) or not raw:
+        raise E.err("SCHEMA", "caption_words needs a non-empty words list",
+                    location={"clip_id": clip_id})
+    clean = []
+    for i, w in enumerate(raw):
+        if not isinstance(w, dict):
+            raise E.err("SCHEMA", "words[%d] must be {text, start_ms, end_ms}" % i,
+                        location={"clip_id": clip_id})
+        try:
+            st, en = float(w["start_ms"]), float(w["end_ms"])
+        except (KeyError, TypeError, ValueError):
+            raise E.err("SCHEMA", "words[%d] needs numeric start_ms/end_ms" % i,
+                        location={"clip_id": clip_id})
+        txt = str(w.get("text", ""))
+        if not txt.strip() or en <= st or st < 0:
+            raise E.err("SCHEMA", "words[%d] has empty text or bad range" % i,
+                        location={"clip_id": clip_id})
+        clean.append({"text": txt, "start_ms": st, "end_ms": en})
+    clean.sort(key=lambda w: w["start_ms"])
+    for a, b in zip(clean, clean[1:]):
+        if b["start_ms"] < a["end_ms"]:
+            raise E.err("SCHEMA", "karaoke words must not overlap",
+                        location={"clip_id": clip_id})
+    return clean
 
 
 def _cid(op, key: str = "clip_id") -> str:

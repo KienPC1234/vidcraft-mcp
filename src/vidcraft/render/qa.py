@@ -16,6 +16,25 @@ def _effect_renders(effect_id: str) -> bool:
         return True
 
 
+def _transition_backend(transition_id: str) -> str | None:
+    """Native xfade name, or None when the backend only does a hard cut."""
+    from vidcraft.render.transitions import NATIVE_XFADE
+
+    return NATIVE_XFADE.get(transition_id)
+
+
+_NATIVE_XFADE_MAP = {
+    "transition.crossfade": "fade",
+    "transition.dip_to_black": "fadeblack",
+    "transition.wipe_left": "wipeleft",
+    "transition.wipe_right": "wiperight",
+    "transition.wipe_up": "wipeup",
+    "transition.wipe_down": "wipedown",
+    "transition.slide_left": "slideleft",
+    "transition.slide_right": "slideright",
+}
+
+
 def preflight(project: Project, assets: dict, asset_meta: dict | None = None,
               settings: object | None = None) -> dict:
     """Static gates. asset_meta (manifest) enables source-range and handle
@@ -52,6 +71,12 @@ def preflight(project: Project, assets: dict, asset_meta: dict | None = None,
             # source-range check (speed-aware): trim/speed/replace need real handles
             if c.asset_id and t.type in ("video", "audio"):
                 _check_source_range(c, t.id, meta.get(c.asset_id, {}), fps, blocks, warns)
+            for _op in (meta.get(c.asset_id, {}) or {}).get("edit_stack", []) or []:
+                if isinstance(_op, dict) and _op.get("op") == "masked_tone" and \
+                        (_op.get("params", {}) or {}).get("shape") == "polygon":
+                    warns.append(f"MASK_POLYGON_VIDEO_IGNORED: {c.id} polygon masks "
+                                 "apply in Pillow export only, skipped in video")
+                    break
             # text overflow guard: >3 lines or >60 chars on one card likely overflows 9:16 safe
             if t.type == "text" and c.text:
                 lines = c.text.split("\n")
@@ -66,6 +91,9 @@ def preflight(project: Project, assets: dict, asset_meta: dict | None = None,
     for tr in project.transitions:
         if tr.duration_frames < 0:
             blocks.append(f"BAD_TRANSITION: {tr.left_clip_id}->{tr.right_clip_id}")
+        if _transition_backend(tr.id) is None:
+            warns.append(f"TRANSITION_NOT_RENDERED_AS_NAMED: {tr.id} has no tested "
+                         "backend; rendered as a hard cut")
         if tr.duration_frames > 0:
             # handle + adjacency check: xfade needs consecutive clips with handles (v3.4 §10.3)
             try:
@@ -102,7 +130,64 @@ def preflight(project: Project, assets: dict, asset_meta: dict | None = None,
     if project.audio_loudness:
         warns.append("LOUDNESS_SINGLE_PASS: master loudnorm applied in one pass; "
                      "verify with media.scan loudness and human listening")
+    warns.extend(_check_fonts(project))
     return {"ok": not blocks, "blocks": blocks, "warns": warns}
+
+
+def _check_fonts(project: Project) -> list[str]:
+    """Caption fonts must resolve via fontconfig; libass falls back silently,
+    which changes the look without warning. So we warn first."""
+    import shutil
+    import subprocess
+
+    if not any(t.type == "text" and any(c.enabled and c.text.strip() for c in t.clips)
+               for t in project.tracks):
+        return []
+    if shutil.which("fc-list") is None:
+        return ["FONT_UNVERIFIED: no fc-list; cannot confirm caption fonts resolve"]
+    try:
+        r = subprocess.run(["fc-list", ":family", "family"], capture_output=True,
+                           timeout=15, shell=False)
+    except Exception:  # noqa: BLE001
+        return ["FONT_UNVERIFIED: fc-list failed; cannot confirm caption fonts resolve"]
+    fams = r.stdout.decode("utf-8", errors="replace").lower() if isinstance(r.stdout, bytes) else (r.stdout or "").lower()
+    out = []
+    for name in ("DejaVu Sans",):
+        if name.lower() not in fams:
+            out.append(f"FONT_MISSING: {name} not found; libass will substitute silently")
+    return out
+
+
+def post_export(s, path, profile: str = "final") -> dict:
+    """Post-render verification of the actual file: black/frozen ranges and
+    audio clipping. Warn-only; gates stay in preflight where fixes are cheap.
+    Skips gracefully when the file is too long for in-RAM audio analysis."""
+    from vidcraft.media import audio_dsp as _dsp
+    from vidcraft.render import frames as _frames
+    from vidcraft.render import scan as _scan
+
+    issues: list[dict] = []
+    try:
+        dur = _frames.duration_sec(path)
+    except Exception:  # noqa: BLE001
+        return {"ok": False, "issues": [{"kind": "UNREADABLE", "detail": str(path)}]}
+    for r in _scan.scan_black(s, path):
+        issues.append({"kind": "black_range", **r})
+    for r in _scan.scan_freeze(s, path):
+        issues.append({"kind": "frozen_range", **r})
+    if dur <= _dsp.MAX_ANALYZE_SEC:
+        try:
+            data, _sr = _dsp.decode_mono(s, path)
+            rep = {"clipped": bool((abs(data) >= 1.0).any())}
+            if rep["clipped"]:
+                issues.append({"kind": "audio_clipped", "detail": "samples at/above 0 dBFS"})
+        except Exception as e:  # noqa: BLE001
+            issues.append({"kind": "audio_unchecked", "detail": str(e)[:200]})
+    else:
+        issues.append({"kind": "audio_skipped",
+                       "detail": f"file longer than {_dsp.MAX_ANALYZE_SEC:.0f}s; spot-check manually"})
+    return {"ok": not any(i["kind"] in ("black_range", "frozen_range", "audio_clipped") for i in issues),
+            "issues": issues, "duration_sec": round(dur, 2)}
 
 
 def _check_lut(effect, clip_id: str, settings) -> list[str]:

@@ -48,7 +48,7 @@ def compile_project(p: Project) -> RenderPlan:
                     id=c.id, kind="audio",
                     params={"asset_id": c.asset_id, "gain_db": c.gain_db,
                             "speed": c.speed, "track_id": t.id,
-                            "eq": dict(c.eq or {}),
+                            "eq": dict(c.eq or {}), "layout": c.audio_layout,
                             "fade_in_frames": c.fade_in_frames,
                             "fade_out_frames": c.fade_out_frames},
                     start_frame=c.start_frame, duration_frames=c.duration_frames,

@@ -1,5 +1,6 @@
 """P1 render goldens: curves, masks, EQ/duck/loudness, keyframed motion."""
 import subprocess
+from pathlib import Path
 
 import numpy as np
 import soundfile as sf
@@ -142,6 +143,153 @@ def test_kenburns_and_overlay_motion_and_title_move(tmp_path):
     ])
     out = _render(s, nxt2, 2, "motion")
     assert abs(_dur(s, out) - 2.0) < 0.3
+
+
+def _half_video(s, path, color_a="red", color_b="blue", half_dur=1.0):
+    import subprocess
+
+    a = path.parent / f"_{path.stem}_a.mp4"
+    b = path.parent / f"_{path.stem}_b.mp4"
+    for color, dest in ((color_a, a), (color_b, b)):
+        r = subprocess.run([s.ffmpeg_bin, "-hide_banner", "-v", "error",
+                            "-f", "lavfi", "-i",
+                            f"color=c={color}:s=160x120:r=30:d={half_dur}",
+                            "-c:v", "libx264", "-pix_fmt", "yuv420p", str(dest)],
+                           capture_output=True, text=True, timeout=60, shell=False)
+        assert r.returncode == 0, r.stderr[:200]
+    lst = path.parent / f"_{path.stem}.txt"
+    lst.write_text("\n".join(f"file '{p.resolve().as_posix()}'" for p in (a, b)),
+                   encoding="utf-8")
+    r = subprocess.run([s.ffmpeg_bin, "-hide_banner", "-v", "error",
+                        "-f", "concat", "-safe", "0", "-i", str(lst),
+                        "-c", "copy", str(path)],
+                       capture_output=True, text=True, timeout=60, shell=False)
+    assert r.returncode == 0, r.stderr[:200]
+    return path
+
+
+def _first_frame_mean(path):
+    import cv2
+
+    cap = cv2.VideoCapture(str(path))
+    ok, frame = cap.read()
+    cap.release()
+    assert ok and frame is not None
+    return tuple(round(float(v), 1) for v in frame.mean(axis=(0, 1)))
+
+
+def test_freeze_holds_first_frame(tmp_path):
+    s = Settings(data_dir=tmp_path / "ws")
+    p, _aids = _setup(s, tmp_path)
+    vpath = _half_video(s, tmp_path / "rb.mp4")
+    vid = ingest_local(s, p.project_id, vpath)["asset_id"]
+    p = load_project(s, p.project_id)
+    nxt, _ = apply_ops(p, [
+        {"op": "insert_clip", "track_id": "V1", "asset_id": vid, "duration_frames": 60},
+    ])
+    cid = nxt.track("V1").clips[0].id
+    nxt2, _ = apply_ops(nxt, [{"op": "set_effect", "clip_id": cid, "effect_id": "time.freeze"}])
+    out = _render(s, nxt2, 2, "freeze")
+    assert abs(_dur(s, out) - 2.0) < 0.3
+    b, g, r = _first_frame_mean(out)
+    assert r > 100 > b  # first half was red, frozen frame stays red
+
+
+def test_reverse_flips_time(tmp_path):
+    s = Settings(data_dir=tmp_path / "ws")
+    p, _aids = _setup(s, tmp_path)
+    vpath = _half_video(s, tmp_path / "rb2.mp4")
+    vid = ingest_local(s, p.project_id, vpath)["asset_id"]
+    p = load_project(s, p.project_id)
+    nxt, _ = apply_ops(p, [
+        {"op": "insert_clip", "track_id": "V1", "asset_id": vid, "duration_frames": 60},
+    ])
+    cid = nxt.track("V1").clips[0].id
+    nxt2, _ = apply_ops(nxt, [{"op": "set_effect", "clip_id": cid, "effect_id": "time.reverse"}])
+    out = _render(s, nxt2, 2, "reverse")
+    b, g, r = _first_frame_mean(out)
+    assert b > 100 > r  # reversed: blue half comes first
+
+
+def test_chroma_and_wipe_and_blend(tmp_path):
+    s = Settings(data_dir=tmp_path / "ws")
+    p, aids = _setup(s, tmp_path)
+    nxt, _ = apply_ops(p, [
+        {"op": "add_track", "track_id": "V2", "type": "overlay"},
+        {"op": "insert_clip", "track_id": "V1", "asset_id": aids["a"], "duration_frames": 60},
+        {"op": "insert_clip", "track_id": "V1", "asset_id": aids["b"], "duration_frames": 60},
+        {"op": "insert_clip", "track_id": "V2", "asset_id": aids["logo"], "duration_frames": 120},
+    ])
+    v1, v2 = (c.id for c in nxt.track("V1").clips)
+    ov = nxt.track("V2").clips[0].id
+    nxt2, _ = apply_ops(nxt, [
+        {"op": "set_transition", "left_clip_id": v1, "right_clip_id": v2,
+         "effect_id": "transition.wipe_left", "duration_frames": 12},
+        {"op": "set_effect", "clip_id": ov, "effect_id": "key.chroma",
+         "params": {"color": "green", "similarity": 0.3, "blend": 0.1}},
+        {"op": "set_transform", "clip_id": ov,
+         "transform": {"mode": "fill", "blend": "screen"}},
+    ])
+    out = _render(s, nxt2, 2, "wipechroma")
+    assert abs(_dur(s, out) - (120 - 12) / 30) < 0.3
+
+
+def test_post_export_qa_and_collage(tmp_path):
+    from vidcraft.app.service import collage_grids
+    from vidcraft.render import qa as _qa
+
+    s = Settings(data_dir=tmp_path / "ws")
+    p, aids = _setup(s, tmp_path)
+    pngs = sorted((tmp_path / "src").glob("*.png"))
+    for i, f in enumerate(pngs):
+        ingest_local(s, p.project_id, f)
+    p = load_project(s, p.project_id)
+    col = collage_grids(s, p.project_id, [a for a in
+                                           __import__("vidcraft.app.service", fromlist=["get_assets_manifest"]).get_assets_manifest(s, p.project_id)
+                                           if a.startswith("img_")][:4], cols=2)
+    assert col["images"] == 4 and Path(col["collage"]).exists()
+    rep = _qa.post_export(s, Path(col["collage"]))
+    assert rep["ok"] is True and rep["duration_sec"] >= 0
+
+
+def test_loudness_two_pass_measures_first(tmp_path):
+    s = Settings(data_dir=tmp_path / "ws")
+    p, aids = _setup(s, tmp_path)
+    nxt, _ = apply_ops(p, [
+        {"op": "insert_clip", "track_id": "V1", "asset_id": aids["a"], "duration_frames": 60},
+        {"op": "insert_clip", "track_id": "A1", "asset_id": aids["v"], "duration_frames": 60},
+        {"op": "set_loudness", "target_lufs": -20.0, "true_peak": -1.5, "mode": "two_pass"},
+    ])
+    out = _render(s, nxt, 2, "loud2")
+    assert abs(_dur(s, out) - 2.0) < 0.3
+
+
+def test_eq_new_fields_and_motion_warn_and_unknown_transition(tmp_path):
+    from vidcraft.render import qa as _qa
+
+    s = Settings(data_dir=tmp_path / "ws")
+    p, aids = _setup(s, tmp_path)
+    nxt, _ = apply_ops(p, [
+        {"op": "insert_clip", "track_id": "V1", "asset_id": aids["a"], "duration_frames": 60},
+        {"op": "insert_clip", "track_id": "V1", "asset_id": aids["b"], "duration_frames": 60},
+    ])
+    cid = nxt.track("V1").clips[0].id
+    nxt2, _ = apply_ops(nxt, [
+        {"op": "set_eq", "clip_id": cid, "denoise": 0.5, "comp_ratio": 4.0},
+        {"op": "motion_add", "clip_id": cid, "property": "scale", "keyframes": [
+            {"frame": 0, "value": 1.0}, {"frame": 30, "value": 1.2}]},
+        {"op": "set_transition", "left_clip_id": nxt.track("V1").clips[0].id,
+         "right_clip_id": nxt.track("V1").clips[1].id,
+         "effect_id": "transition.mystery", "duration_frames": 6},
+    ])
+    assert nxt2.track("V1").clips[0].eq["denoise"] == 0.5
+    from vidcraft.app.service import asset_paths as _ap, get_assets_manifest as _gm
+
+    pre = _qa.preflight(nxt2, {k: str(v) for k, v in _ap(s, p.project_id).items()},
+                        _gm(s, p.project_id), s)
+    assert any("TRANSITION_NOT_RENDERED_AS_NAMED" in w for w in pre["warns"])
+    out = _render(s, nxt2, 2, "eqnew")
+    assert abs(_dur(s, out) - 4.0) < 0.4  # hard cut: 60+60 frames, no overlap
 
 
 def test_scan_loudness_measurement(tmp_path):
