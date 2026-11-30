@@ -13,8 +13,11 @@ Master design document: `VIDCraft-MCP_MASTER_PLAN_v3.3_Effect_Packs.md`.
 * Atomic timeline editing with revisions, dry-run, branches, and one-click revert
 * Frame-accurate timing on integer frames, including 30000/1001 NTSC rates
 * Image and video tracks with gaps, PiP overlays, and Unicode burned-in titles (Vietnamese fully supported)
-* Basic looks: cover/fit framing, brightness/contrast, saturation, all cache friendly
-* Audio bed mixing with per-clip gain, normalization ready
+* Per-clip transform (fit/fill, pan, zoom, rotate, flip), constant speed, fades, user LUTs, monochrome
+* Non-destructive photo edit stacks shared by the video path and a Pillow exporter, plus reference look matching without ML
+* Audio bed mixing with per-clip gain, fades, pitch-safe speed, and a peak limiter; classical silence/black/freeze scan for suggestions
+* Manual captions plus SRT import with skip reporting; no speech recognition in the core
+* Real crossfade and dip transitions with handle validation; honest cut fallback with reasons
 * Storyboard and low-res preview in seconds, full export on demand
 * Workspace model: source code stays in the repo, projects live in a user folder with a portable manifest, copy or link ingest modes, relink, packaging, and cache cleanup
 * Settings GUI (Tkinter, separate process) plus a secrets store backed by the OS credential locker, with a restricted file fallback
@@ -84,13 +87,15 @@ Copy mode keeps a project self contained for easy transfer. Link mode references
 
 ## MCP tools
 
-Project management: `project_create`, `project_list`, `project_open`, `project_maintain` (relink, package, cleanup), `asset_ingest`, `asset_inspect`.
+Project management: `project_create`, `project_list`, `project_open`, `project_maintain` (relink, package, cleanup, health, retarget, export_images), `asset_ingest`, `asset_inspect`.
 
-Timeline: `timeline_get`, `timeline_patch` (atomic, validated, dry-run capable), `timeline_history` (list, branch, revert).
+Timeline: `timeline_get`, `timeline_patch` (atomic, validated, dry-run capable, SRT import and image-stack handling), `timeline_history` (list, branch, revert).
 
 Effects: `effect_catalog` (only lists effects the backend really renders), `effect_inspect`.
 
 Render: `render_storyboard`, `render_preview`, `render_export`, `job_get`, `job_cancel`.
+
+Media analysis: `media_scan` (silence, black, freeze suggestions; suggestions only, never auto-cut).
 
 Settings: `settings_open` (launches the GUI), `settings_status`, `settings_provider_test`, `settings_capabilities`. These return configured flags and status codes only.
 

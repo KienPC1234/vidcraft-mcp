@@ -80,8 +80,70 @@ class AddText(BaseModel):
     style_id: str = "caption.punchy_vi"
 
 
+class ReplaceClip(BaseModel):
+    op: Literal["replace_clip"] = "replace_clip"
+    clip_id: str
+    asset_id: str  # keep timing, swap source; handles revalidated at render
+
+
+class DuplicateClip(BaseModel):
+    op: Literal["duplicate_clip"] = "duplicate_clip"
+    clip_id: str
+    at_frame: int | None = None  # None = append after original, ripple-checked
+
+
+class AddMarker(BaseModel):
+    op: Literal["add_marker"] = "add_marker"
+    frame: int
+    label: str = ""
+    color: str = "blue"
+
+
+class SetSpeed(BaseModel):
+    op: Literal["set_speed"] = "set_speed"
+    clip_id: str
+    rate: float  # 0.25..4; images always safe, video needs source handles
+
+
+class SetFade(BaseModel):
+    op: Literal["set_fade"] = "set_fade"
+    clip_id: str
+    fade_in_frames: int = 0
+    fade_out_frames: int = 0
+
+
+class SetTransform(BaseModel):
+    op: Literal["set_transform"] = "set_transform"
+    clip_id: str
+    transform: dict  # {mode, x, y, scale, scale_x, scale_y, rotation_deg, flip}
+
+
+class SetLock(BaseModel):
+    op: Literal["set_lock"] = "set_lock"
+    track_id: str
+    locked: bool
+
+
+class ImageAdjust(BaseModel):
+    """Non-destructive asset edit-stack op. Applied to the manifest on commit,
+    validated here (ranges, known op ids). Timeline untouched."""
+    op: Literal["image_adjust"] = "image_adjust"
+    asset_id: str
+    operations: list[dict]  # [{op: exposure|brightness|..., params...}]
+    apply_mode: str = "append"  # append | replace
+
+
+class ImportSrt(BaseModel):
+    """Import user SRT cues. Expanded server-side to add_text ops (never ML)."""
+    op: Literal["import_srt"] = "import_srt"
+    track_id: str = "T1"
+    path: str  # must live under approved roots
+    style_id: str = "caption.punchy_vi"
+
+
 Op = Annotated[
-    InsertClip | RemoveClip | SplitAt | TrimClip | MoveClip | SetGain | SetEffect | RemoveEffect | SetTransition | AddText,
+    InsertClip | RemoveClip | SplitAt | TrimClip | MoveClip | SetGain | SetEffect | RemoveEffect | SetTransition | AddText
+    | ReplaceClip | DuplicateClip | AddMarker | SetSpeed | SetFade | SetTransform | SetLock | ImageAdjust | ImportSrt,
     Field(discriminator="op"),
 ]
 

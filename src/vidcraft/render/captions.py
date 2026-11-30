@@ -1,0 +1,73 @@
+"""Caption helpers: SRT import (user cues, never ML) + cue expansion to ops.
+
+v3.4 §12: captions come from manual text, imported SRT/VTT/ASS, or user-timed
+scripts. No transcript guessing without timestamps.
+"""
+from __future__ import annotations
+
+import re
+from pathlib import Path
+
+_TS = re.compile(
+    r"(\d+):(\d{2}):(\d{2})[,.](\d{1,3})\s*-->\s*(\d+):(\d{2}):(\d{2})[,.](\d{1,3})"
+)
+
+
+def _to_ms(h: str, m: str, s: str, ms: str) -> int:
+    return (int(h) * 3600 + int(m) * 60 + int(s)) * 1000 + int(ms.ljust(3, "0")[:3])
+
+
+def parse_srt(text: str) -> list[dict]:
+    """Parse SubRip into [{start_ms, end_ms, text}]. Strict-ish, junk-tolerant.
+
+    Malformed blocks are skipped (reported), never crash the patch path.
+    Returns (cues, skipped) — caller decides whether skipped > 0 is a warning.
+    """
+    cues: list[dict] = []
+    skipped = 0
+    blocks = re.split(r"\r?\n\r?\n", text.strip())
+    for block in blocks:
+        lines = [ln.strip() for ln in block.strip().splitlines() if ln.strip() != ""]
+        if not lines:
+            continue
+        # optional numeric counter first line
+        if lines[0].isdigit():
+            lines = lines[1:]
+        if not lines:
+            skipped += 1
+            continue
+        m = _TS.match(lines[0])
+        if not m or len(lines) < 2:
+            skipped += 1
+            continue
+        start = _to_ms(*m.groups()[:4])
+        end = _to_ms(*m.groups()[4:])
+        body = "\n".join(lines[1:])
+        if end <= start or not body:
+            skipped += 1
+            continue
+        cues.append({"start_ms": start, "end_ms": end, "text": body})
+    cues.sort(key=lambda c: c["start_ms"])
+    return cues, skipped
+
+
+def read_srt_file(path: Path, max_kb: int = 1024) -> str:
+    if path.stat().st_size > max_kb * 1024:
+        from vidcraft.domain.errors import err as _err
+
+        raise _err("POLICY", f"SRT too large (> {max_kb} KB)", location={"path": str(path)})
+    return path.read_text(encoding="utf-8-sig")
+
+
+def cues_to_ops(cues: list[dict], track_id: str, fps_num: int, fps_den: int,
+                style_id: str = "caption.punchy_vi") -> list[dict]:
+    """Cue timings (ms) -> add_text ops in project frames. No word guessing."""
+    fps = fps_num / max(fps_den, 1)
+    ops = []
+    for c in cues:
+        start_frame = int(round(c["start_ms"] / 1000.0 * fps))
+        dur = max(1, int(round((c["end_ms"] - c["start_ms"]) / 1000.0 * fps)))
+        ops.append({"op": "add_text", "track_id": track_id, "text": c["text"],
+                    "start_frame": start_frame, "duration_frames": dur,
+                    "style_id": style_id})
+    return ops

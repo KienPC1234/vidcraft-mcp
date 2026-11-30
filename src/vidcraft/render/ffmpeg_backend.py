@@ -54,42 +54,155 @@ def _seg_hash(asset_key: str, src_in: int, dur: int, W: int, H: int,
     return h.hexdigest()[:16]
 
 
-def _picture(v: Any, W: int, H: int, plan_fps: str, effects: list[dict]) -> Any:
+def _picture(v: Any, W: int, H: int, plan_fps: str, effects: list[dict],
+               transform: dict | None, stack: list[dict],
+               src_w: int, src_h: int) -> Any:
     """Per-segment picture chain. Only registry-tested effect ids land here.
 
-    transform.fill (cover + crop) is the default. transform.fit letterboxes.
-    Unknown ids are rejected loudly at patch time, never silently ignored.
+    Order (v3.4 §4.2): source-space stack crop/rotate/flip -> cover|fit base ->
+    user transform (zoom/pan/rotate/flip) -> tone (stack, then clip effects) ->
+    normalize. Unknown ids are rejected loudly at patch time, never silently.
     """
-    fit = any(e.get("id") == "transform.fit" for e in effects)
-    if fit:
+    t = transform or {}
+    v = _apply_stack_geometry(v, stack, src_w, src_h)
+    if t.get("mode", "fill") == "fit":
         v = v.filter("scale", W, H, force_original_aspect_ratio="decrease")
         v = v.filter("pad", W, H, "(ow-iw)/2", "(oh-ih)/2", color="black")
     else:
         v = v.filter("scale", W, H, force_original_aspect_ratio="increase")
+        # pan offsets in pixels; default centers the crop window
+        v = v.filter("crop", W, H,
+                     t.get("x", "(in_w-out_w)/2"), t.get("y", "(in_h-out_h)/2"))
+    sx = float(t.get("scale_x", t.get("scale", 1.0)))
+    sy = float(t.get("scale_y", t.get("scale", 1.0)))
+    if sx != 1.0 or sy != 1.0:
+        v = v.filter("scale", f"iw*{sx:.4f}", f"ih*{sy:.4f}")
+        v = v.filter("crop", W, H)  # re-center after zoom
+    rot = float(t.get("rotation_deg", 0.0))
+    if rot:
+        v = v.filter("rotate", f"{rot}*PI/180", fillcolor="black")
+        v = v.filter("scale", W, H, force_original_aspect_ratio="increase")
         v = v.filter("crop", W, H)
+    flip = str(t.get("flip", "none"))
+    if flip in ("h", "hv"):
+        v = v.filter("hflip")
+    if flip in ("v", "hv"):
+        v = v.filter("vflip")
+    v = _apply_stack_tone(v, stack)
     for e in effects:
-        eid = e.get("id", "")
-        p = e.get("params", {})
-        if eid == "look.brightness_contrast":
-            v = v.filter("eq", brightness=float(p.get("brightness", 0.0)),
-                         contrast=float(p.get("contrast", 1.0)))
-        elif eid == "look.saturation":
-            v = v.filter("eq", saturation=float(p.get("saturation", 1.0)))
+        v = _apply_clip_effect(v, e)
     return v.filter("setsar", 1).filter("fps", fps=plan_fps).filter("format", "yuv420p")
 
 
+def _apply_stack_geometry(v: Any, stack: list[dict], src_w: int, src_h: int) -> Any:
+    for item in stack:
+        name, p = item["op"], item["params"]
+        if name == "crop_rect" and src_w > 0 and src_h > 0:
+            x, y, w, h = p["rect_norm"]
+            v = v.filter("crop", int(w * src_w), int(h * src_h),
+                         int(x * src_w), int(y * src_h))
+        elif name == "rotate":
+            v = v.filter("rotate", f"{p['degrees']}*PI/180", fillcolor="black")
+        elif name == "flip":
+            d = p.get("direction", "h")
+            if d in ("h", "hv"):
+                v = v.filter("hflip")
+            if d in ("v", "hv"):
+                v = v.filter("vflip")
+    return v
+
+
+def _eq(v: Any, brightness: float = 0.0, contrast: float = 1.0,
+        saturation: float = 1.0) -> Any:
+    return v.filter("eq", brightness=round(brightness, 4),
+                    contrast=round(contrast, 4), saturation=round(saturation, 4))
+
+
+def _apply_stack_tone(v: Any, stack: list[dict]) -> Any:
+    for item in stack:
+        name, p = item["op"], item["params"]
+        if name == "exposure":
+            v = _eq(v, brightness=max(-1.0, min(1.0, p["ev"] / 3.0)))
+        elif name == "brightness":
+            v = _eq(v, brightness=p["value"])
+        elif name == "contrast":
+            v = _eq(v, contrast=p["value"])
+        elif name == "saturation":
+            v = _eq(v, saturation=p["value"])
+        elif name == "grayscale":
+            v = v.filter("hue", s=0)
+        elif name == "warm":
+            w = p["value"]  # normalized UI delta, NOT Kelvin
+            v = v.filter("colorbalance", rs=round(0.12 * w, 4),
+                         bs=round(-0.12 * w, 4))
+    return v
+
+
+def _localize_lut_paths(s: Settings, effects: list[dict], tmp: Path) -> list[dict]:
+    """Validate LUTs against the ORIGINAL absolute path, then rewrite relative
+    to the graph cwd (tmp/).
+
+    Absolute Windows paths break the lut3d filename parse (drive-letter
+    colon), the same class of bug as the ASS filename. Validation must see
+    the absolute path; the filter must see the relative one.
+    """
+    import copy
+    import os
+
+    from vidcraft.domain.errors import err as _err
+    from vidcraft.settings import is_path_allowed as _allowed
+
+    out = copy.deepcopy(effects)
+    for e in out:
+        if e.get("id") != "look.lut":
+            continue
+        lut = str((e.get("params", {}) or {}).get("path", ""))
+        lp = Path(lut).expanduser()
+        if not lut.lower().endswith(".cube") or not lp.exists() or not _allowed(s, lp):
+            raise _err("POLICY",
+                       f"LUT must be an existing .cube file under approved roots: {lut}",
+                       location={"effect": e.get("id")},
+                       suggestions=[{"hint": "import the LUT with asset.ingest, then reference it"}])
+        try:
+            e["params"]["path"] = os.path.relpath(
+                str(lp.resolve()), str(tmp.resolve()))
+        except (OSError, ValueError):
+            raise _err("POLICY", f"LUT path cannot be relativized: {lut}",
+                       location={"effect": e.get("id")})
+    return out
+
+
+def _apply_clip_effect(v: Any, e: dict) -> Any:
+    eid = e.get("id", "")
+    p = e.get("params", {})
+    if eid == "look.brightness_contrast":
+        return _eq(v, brightness=float(p.get("brightness", 0.0)),
+                   contrast=float(p.get("contrast", 1.0)))
+    if eid == "look.saturation":
+        return _eq(v, saturation=float(p.get("saturation", 1.0)))
+    if eid == "look.monochrome":
+        return v.filter("hue", s=0)
+    if eid == "look.lut":
+        # path arrives tmp-relative (see _localize_lut_paths); validated there
+        return v.filter("lut3d", str(p.get("path", "")))
+    return v
+
+
 def render_project(s: Settings, project: Project, assets: dict[str, Path], out: Path,
-                   crf: int = 18, preset: str = "medium") -> Path:
+                   crf: int = 18, preset: str = "medium",
+                   asset_meta: dict | None = None) -> Path:
     """M1 renderer. Renders EXACTLY what compiler.compile_project emits.
 
-    Two stages: (1) per-segment cached mp4s, (2) ONE assembly graph
-    (concat demuxer + ASS burn + PiP overlay + audio bed + loudness-safe mix)
-    so the picture is encoded once, not once per layer.
-    Transitions render as cuts (qa.preflight warns); xfade is M4.
+    Two stages: (1) per-segment cached mp4s (speed/transform/stack aware),
+    (2) ONE assembly graph (xfade transitions + ASS burn + PiP overlay +
+    mixed audio bed with fades/limiter) so the picture is encoded once.
+    Transitions without sufficient handles render as cuts (qa warns); xfade
+    details and limits are documented in the v3.4 plan.
     """
     from vidcraft.render import compiler
     from vidcraft.render.subtitle_ass import write_ass
 
+    meta = asset_meta or {}
     plan = compiler.compile_project(project)
     fps = plan.fps_num / max(plan.fps_den, 1)
     W, H = plan.width, plan.height
@@ -104,6 +217,8 @@ def render_project(s: Settings, project: Project, assets: dict[str, Path], out: 
     tmp.mkdir(parents=True, exist_ok=True)
 
     seg_files: list[Path] = []
+    seg_durs: list[float] = []  # seconds, post-speed
+    seg_kinds: list[str] = []  # "gap" | "clip:<id>" for transition folding
     for n in segments:
         if n.kind == "gap":
             gap_dur = n.duration_frames / fps
@@ -114,28 +229,58 @@ def render_project(s: Settings, project: Project, assets: dict[str, Path], out: 
                 _run_graph(ffmpeg.output(color, str(gap),
                                          vcodec="libx264", pix_fmt="yuv420p"), s)
             seg_files.append(gap)
+            seg_durs.append(gap_dur)
+            seg_kinds.append("gap")
             continue
-        src = assets.get(n.params["asset_id"])
+        aid = n.params["asset_id"]
+        src = assets.get(aid)
         if src is None or not Path(src).exists():
-            raise RuntimeError(f"Missing asset {n.params['asset_id']}")
+            raise RuntimeError(f"Missing asset {aid}")
+        info = meta.get(aid, {})
+        rate = float(n.params.get("speed", 1.0) or 1.0)
         dur = n.duration_frames / fps
+        read_len = dur * rate
         st = Path(src).stat()
-        key = _seg_hash(f"{src}|{st.st_mtime_ns}|{st.st_size}",
-                        n.params["src_in"], n.duration_frames, W, H,
-                        plan.fps_num, plan.fps_den, repr(sorted(n.params["effects"])))
+        key = _seg_hash(
+            f"{src}|{st.st_mtime_ns}|{st.st_size}",
+            n.params["src_in"], n.duration_frames, W, H,
+            plan.fps_num, plan.fps_den,
+            _canonical({"effects": n.params["effects"],
+                        "transform": n.params.get("transform", {}),
+                        "speed": rate,
+                        "stack": info.get("edit_stack", [])}),
+        )
         seg = cache / f"seg_{key}.mp4"
         if not seg.exists():
+            stack = info.get("edit_stack", [])
+            src_w = int(info.get("width", 0) or 0)
+            src_h = int(info.get("height", 0) or 0)
+            effects = _localize_lut_paths(s, n.params["effects"], tmp)
             if _is_image(src):
                 inp = ffmpeg.input(str(src), loop=1).video
+                v = _picture(inp, W, H, plan_fps, effects,
+                             n.params.get("transform", {}), stack, src_w, src_h)
             else:
                 opts: dict[str, Any] = {}
                 if n.params["src_in"] > 0:
                     opts["ss"] = f"{n.params['src_in'] / fps:.3f}"
+                opts["t"] = f"{read_len:.3f}"
                 inp = ffmpeg.input(str(src), **opts).video
-            v = _picture(inp, W, H, plan_fps, n.params["effects"])
+                v = _picture(inp, W, H, plan_fps, effects,
+                             n.params.get("transform", {}), stack, src_w, src_h)
+                if rate != 1.0:
+                    v = v.filter("setpts", f"PTS/{rate}")
+            # cwd=tmp: relative filter inputs (LUT files) stay valid on Windows,
+            # whose drive-letter colon breaks absolute filter paths
             _run_graph(ffmpeg.output(v, str(seg), t=f"{dur:.3f}",
-                                     vcodec="libx264", pix_fmt="yuv420p"), s)
+                                     vcodec="libx264", pix_fmt="yuv420p"), s, cwd=tmp)
         seg_files.append(seg)
+        seg_durs.append(dur)
+        seg_kinds.append(f"clip:{n.id}")
+
+    seg_files, seg_durs, xfade_applied = _apply_transitions(
+        s, cache, plan_fps, seg_files, seg_durs, seg_kinds,
+        project.transitions, fps)
 
     list_file = tmp / "concat.txt"
     list_file.write_text("\n".join(f"file '{p.resolve().as_posix()}'" for p in seg_files),
@@ -162,30 +307,137 @@ def render_project(s: Settings, project: Project, assets: dict[str, Path], out: 
         break  # M1: first overlay only; multi-overlay compositing is M4
 
     total = project.duration_frames() / fps
-    v = v.filter("tpad", stop=-1, stop_mode="clone", stop_duration=f"{total:.3f}")
+    out_dur = max(0.1, total - xfade_applied)  # overlap transitions shrink output
+    v = v.filter("tpad", stop=-1, stop_mode="clone", stop_duration=f"{out_dur:.3f}")
 
-    atrack_clips = [n for n in plan.audio_nodes]
-    if atrack_clips:
-        a = atrack_clips[0]
-        asrc = assets.get(a.params["asset_id"])
-        if asrc is not None and Path(asrc).exists():
-            au = (ffmpeg.input(str(asrc)).audio
-                  .filter("atrim", end=f"{total:.3f}")
-                  .filter("asetpts", "PTS-STARTPTS")
-                  .filter("volume", db_to_gain(a.params.get("gain_db", 0.0))))
-            _run_graph(ffmpeg.output(v, au, str(out), t=f"{total:.3f}",
-                                     vcodec="libx264", crf=crf, preset=preset,
-                                     acodec="aac", **{"b:a": "192k", "ar": "48000"},
-                                     movflags="+faststart"), s, cwd=tmp)
-            return out
-    _run_graph(ffmpeg.output(v, str(out), t=f"{total:.3f}",
+    mixed = _mix_audio_bed(s, plan, assets, fps, out_dur)
+    if mixed is not None:
+        _run_graph(ffmpeg.output(v, mixed, str(out), t=f"{out_dur:.3f}",
+                                 vcodec="libx264", crf=crf, preset=preset,
+                                 acodec="aac", **{"b:a": "192k", "ar": "48000"},
+                                 movflags="+faststart"), s, cwd=tmp)
+        return out
+    _run_graph(ffmpeg.output(v, str(out), t=f"{out_dur:.3f}",
                              vcodec="libx264", crf=crf, preset=preset,
                              movflags="+faststart"), s, cwd=tmp)
     return out
 
 
+def _mix_audio_bed(s: Settings, plan, assets: dict[str, Path],
+                   fps: float, out_dur: float):
+    """Mix all enabled audio clips on one bus: atempo -> gain -> per-clip
+    fades -> timeline delay -> amix -> peak-safety limiter. Returns None when
+    no usable audio (caller renders silent)."""
+    streams = []
+    for a in plan.audio_nodes:
+        asrc = assets.get(a.params["asset_id"])
+        if asrc is None or not Path(asrc).exists():
+            continue
+        rate = float(a.params.get("speed", 1.0) or 1.0)
+        au = ffmpeg.input(str(asrc)).audio
+        au = _atempo_chain(au, rate)
+        au = au.filter("volume", db_to_gain(a.params.get("gain_db", 0.0)))
+        fi = int(a.params.get("fade_in_frames", 0) or 0) / fps
+        fo = int(a.params.get("fade_out_frames", 0) or 0) / fps
+        if fi > 0:
+            au = au.filter("afade", t="in", st=0, d=f"{fi:.3f}")
+        if fo > 0:
+            start = max(0.0, a.duration_frames / fps - fo)
+            au = au.filter("afade", t="out", st=f"{start:.3f}", d=f"{fo:.3f}")
+        au = au.filter("adelay", f"{int(a.start_frame / fps * 1000)}|{int(a.start_frame / fps * 1000)}")
+        streams.append(au)
+    if not streams:
+        return None
+    if len(streams) == 1:
+        mixed = streams[0]
+    else:
+        mixed = ffmpeg.filter(streams, "amix", inputs=len(streams), normalize=0)
+    return mixed.filter("alimiter", limit=0.9)
+
+
 def db_to_gain(db: float) -> float:
     return 10.0 ** (db / 20.0)
+
+
+def _canonical(obj: Any) -> str:
+    """Stable string for cache keys (dicts are not sortable)."""
+    import json
+
+    return json.dumps(obj, sort_keys=True, ensure_ascii=True, default=str)
+
+
+def _atempo_chain(v: Any, rate: float) -> Any:
+    """Pitch-safe tempo for 0.25..4 (atempo accepts 0.5..100 per stage)."""
+    r = rate
+    stages = []
+    while r < 0.5:
+        stages.append(0.5)
+        r /= 0.5
+    stages.append(r)
+    for s in stages:
+        v = v.filter("atempo", round(s, 4))
+    return v
+
+
+def _apply_transitions(s: Settings, cache: Path, plan_fps: str,
+                       files: list[Path], durs: list[float], kinds: list[str],
+                       transitions: list, fps: float):
+    """Fold adjacent xfade/dip transitions into the segment list.
+
+    Overlap model: out = A[0:da-d] + xfade(A_tail, B_head) + B[d:].
+    Output shrinks by d per applied transition. Non-adjacent pairs (gap in
+    between), insufficient handles, or unknown kinds keep a hard cut
+    (qa.preflight warns). Returns (files, durs, applied_seconds).
+    """
+    items = [{"kind": k, "file": f, "dur": d}
+             for f, d, k in zip(files, durs, kinds)]
+    applied = 0.0
+
+    def find_clip(cid: str) -> int:
+        for i, it in enumerate(items):
+            if it["kind"] == f"clip:{cid}":
+                return i
+        return -1
+
+    for tr in transitions:
+        if getattr(tr, "id", "") not in ("transition.crossfade", "transition.dip_to_black"):
+            continue
+        d = int(getattr(tr, "duration_frames", 0)) / fps
+        if d <= 0:
+            continue
+        li = find_clip(tr.left_clip_id)
+        ri = find_clip(tr.right_clip_id)
+        if li < 0 or ri != li + 1:
+            continue  # gap between sides, or already merged
+        A, B = items[li], items[ri]
+        da, db = A["dur"], B["dur"]
+        if da <= d or db <= d:
+            continue  # insufficient handles -> hard cut, qa warns
+        key = _seg_hash(f"xfade|{A['file']}|{B['file']}|{d:.3f}|{tr.id}",
+                        0, tr.duration_frames, 0, 0, 0, 1)
+        X = cache / f"x_{key}.mp4"
+        if not X.exists():
+            a_full = ffmpeg.input(str(A["file"])).video
+            b_full = ffmpeg.input(str(B["file"])).video
+            # trim resets timestamps but not the frame rate; xfade demands CFR
+            ahead = (a_full.filter("trim", 0, da - d).filter("setpts", "PTS-STARTPTS")
+                     .filter("fps", fps=plan_fps))
+            ta = (a_full.filter("trim", da - d, da).filter("setpts", "PTS-STARTPTS")
+                  .filter("fps", fps=plan_fps))
+            tb = (b_full.filter("trim", 0, d).filter("setpts", "PTS-STARTPTS")
+                  .filter("fps", fps=plan_fps))
+            brest = (b_full.filter("trim", d, db).filter("setpts", "PTS-STARTPTS")
+                     .filter("fps", fps=plan_fps))
+            kind = "fade" if tr.id == "transition.crossfade" else "fadeblack"
+            x = ffmpeg.filter([ta, tb], "xfade", transition=kind,
+                              duration=f"{d:.3f}", offset=f"{da - d:.3f}")
+            v = ffmpeg.concat(ahead, x, brest)
+            _run_graph(ffmpeg.output(v, str(X), vcodec="libx264",
+                                     pix_fmt="yuv420p"), s)
+        items[li:ri + 1] = [{"kind": f"xfade:{tr.left_clip_id}>{tr.right_clip_id}",
+                             "file": X, "dur": da + db - d}]
+        applied += d
+    return [it["file"] for it in items], [it["dur"] for it in items], applied
 
 
 def storyboard(s: Settings, video: Path, out: Path, n: int = 6) -> Path:

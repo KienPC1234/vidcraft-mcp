@@ -16,11 +16,16 @@ def _effect_renders(effect_id: str) -> bool:
         return True
 
 
-def preflight(project: Project, assets: dict) -> dict:
+def preflight(project: Project, assets: dict, asset_meta: dict | None = None,
+              settings: object | None = None) -> dict:
+    """Static gates. asset_meta (manifest) enables source-range and handle
+    checks; without it those checks are skipped, never faked."""
     blocks: list[str] = []
     warns: list[str] = []
+    meta = asset_meta or {}
     if not project.tracks:
         blocks.append("EMPTY_PROJECT: no tracks")
+    fps = project.timebase.fps_num / max(project.timebase.fps_den, 1)
     for t in project.tracks:
         for c in t.clips:
             if c.duration_frames <= 0:
@@ -31,31 +36,46 @@ def preflight(project: Project, assets: dict) -> dict:
                 if e.id.startswith("shader.") or e.id.startswith("gpu."):
                     warns.append(f"GPU_EFFECT_NO_FALLBACK_YET: {c.id} {e.id}")
                 elif not _effect_renders(e.id):
-                    warns.append(f"EFFECT_NOT_RENDERED: {c.id} {e.id} renders as no-op in M1")
-            # text overflow guard: >3 lines or >120 chars on one card likely overflows 9:16 safe
+                    warns.append(f"EFFECT_NOT_RENDERED: {c.id} {e.id} renders as no-op")
+                elif e.id == "look.lut" and settings is not None:
+                    warns.extend(_check_lut(e, c.id, settings))
+            # source-range check (speed-aware): trim/speed/replace need real handles
+            if c.asset_id and t.type in ("video", "audio"):
+                _check_source_range(c, t.id, meta.get(c.asset_id, {}), fps, blocks, warns)
+            # text overflow guard: >3 lines or >60 chars on one card likely overflows 9:16 safe
             if t.type == "text" and c.text:
                 lines = c.text.split("\n")
                 if len(lines) > 3 or any(len(x) > 60 for x in lines):
                     warns.append(f"TEXT_OVERFLOW_RISK: {c.id} ({len(lines)} lines) may exceed safe area")
+    # overlapping audio clips mix on one bus (M1); report partial coverage honestly
+    audio_clips = [c for t in project.tracks if t.type == "audio"
+                   for c in t.clips if c.enabled]
+    if len(audio_clips) > 1:
+        warns.append(f"AUDIO_MIX_MULTI: {len(audio_clips)} audio clips mix on one bus; "
+                     "per-bus routing is P1")
     for tr in project.transitions:
         if tr.duration_frames < 0:
             blocks.append(f"BAD_TRANSITION: {tr.left_clip_id}->{tr.right_clip_id}")
         if tr.duration_frames > 0:
-            # handle check: transition needs source handles on both sides (master §9.5)
+            # handle + adjacency check: xfade needs consecutive clips with handles (v3.4 §10.3)
             try:
                 _l_track, left = project.find_clip(tr.left_clip_id)
                 _r_track, right = project.find_clip(tr.right_clip_id)
                 need = tr.duration_frames
-                # M1 renders transitions as cuts, so insufficient handles = warn, not block
                 if left.duration_frames < need or right.duration_frames < need:
                     warns.append(
-                        f"TRANSITION_HANDLE_SHORT_M1_AS_CUT: {tr.left_clip_id}->{tr.right_clip_id} "
+                        f"TRANSITION_HANDLE_SHORT_AS_CUT: {tr.left_clip_id}->{tr.right_clip_id} "
                         f"needs {need}f handles"
+                    )
+                elif right.start_frame != left.start_frame + left.duration_frames:
+                    warns.append(
+                        f"TRANSITION_GAP_AS_CUT: {tr.left_clip_id}->{tr.right_clip_id} "
+                        "sides are not adjacent (gap between); rendered as cut"
                     )
                 else:
                     warns.append(
-                        f"TRANSITION_AS_CUT_M1: {tr.left_clip_id}->{tr.right_clip_id} "
-                        "rendered as cut; xfade lands in M4"
+                        f"TRANSITION_XFADE: {tr.left_clip_id}->{tr.right_clip_id} "
+                        "video crossfades; audio bed mixes without crossfade (P1)"
                     )
             except KeyError:
                 blocks.append(f"BAD_TRANSITION_REF: {tr.left_clip_id}->{tr.right_clip_id}")
@@ -63,3 +83,32 @@ def preflight(project: Project, assets: dict) -> dict:
     if project.duration_frames() <= 0:
         blocks.append("EMPTY_TIMELINE: duration is 0")
     return {"ok": not blocks, "blocks": blocks, "warns": warns}
+
+
+def _check_lut(effect, clip_id: str, settings) -> list[str]:
+    from pathlib import Path
+
+    from vidcraft.settings import is_path_allowed
+
+    lut = str((effect.params or {}).get("path", ""))
+    lp = Path(lut).expanduser()
+    if not lut.lower().endswith(".cube") or not lp.exists() or not is_path_allowed(settings, lp):
+        return [f"LUT_INVALID: {clip_id} needs an existing .cube under approved roots"]
+    return []
+
+
+def _check_source_range(clip, track_id: str, info: dict, fps: float,
+                        blocks: list[str], warns: list[str]) -> None:
+    """Speed-aware handle check against ingested duration. Skipped when the
+    manifest has no duration (honest unknown, not assumed)."""
+    dur_sec = info.get("duration")
+    if not dur_sec or dur_sec <= 0:
+        return
+    rate = float(getattr(clip, "speed", 1.0) or 1.0)
+    need_src = clip.src_in + clip.duration_frames * rate  # source frames
+    have_src = float(dur_sec) * fps
+    if need_src - have_src > 1.0:
+        blocks.append(f"SOURCE_HANDLE_SHORT: {clip.id} needs {need_src:.0f}f "
+                      f"at {rate}x but asset has {have_src:.0f}f")
+    if getattr(clip, "src_in", 0) < 0:
+        blocks.append(f"SOURCE_NEGATIVE_IN: {clip.id}")

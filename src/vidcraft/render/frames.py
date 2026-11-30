@@ -61,3 +61,18 @@ def black_ratio(frame: np.ndarray) -> float:
     """Fraction of near-black pixels (luma < 16). For QA gates, not taste."""
     gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
     return float(np.mean(gray < 16))
+
+
+def sharpness_laplacian(frame: np.ndarray) -> float:
+    """Variance of Laplacian (focus proxy). Compares shots relatively;
+    never an absolute aesthetic score."""
+    gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+    return round(float(cv2.Laplacian(gray, cv2.CV_64F).var()), 2)
+
+
+def luma_histogram(frame: np.ndarray, bins: int = 64) -> list[float]:
+    """Normalized luma histogram for exposure/clipping review (v3.4 §13.3)."""
+    gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+    hist, _ = np.histogram(gray, bins=bins, range=(0, 255))
+    total = hist.sum() or 1
+    return [round(float(v) / float(total), 5) for v in hist]

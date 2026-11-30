@@ -116,17 +116,29 @@ qa: {check: [no_clipping]}
 ---
 id: look.lut
 version: 1.0.0
-label: LUT (3D cube)
+label: LUT (3D cube, user file)
 family: look
 params:
-  name: {type: str, default: none}
-  strength: {type: float, min: 0.0, max: 1.0, default: 0.8}
+  path: {type: str, default: ""}
 requires: {media: [video, image], source_handles: false}
 implementations:
-  - {backend: ffmpeg_lut3d, status: experimental, priority: 5}
+  - {backend: ffmpeg_lut3d, status: tested, priority: 10}
 cost: {cpu: medium, preview: medium}
 fallback: [look.brightness_contrast]
-qa: {check: [color_space]}
+qa: {check: [color_space, file_under_approved_roots]}
+---
+id: look.monochrome
+version: 1.0.0
+label: Monochrome
+family: look
+params: {}
+requires: {media: [video, image], source_handles: false}
+implementations:
+  - {backend: ffmpeg_hue_s0, status: tested, priority: 10}
+cost: {cpu: low, preview: low}
+fallback: []
+qa: {check: []}
+---
 ---
 id: text.static_title
 version: 1.0.0

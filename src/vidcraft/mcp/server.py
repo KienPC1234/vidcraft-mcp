@@ -10,12 +10,15 @@ from vidcraft.app.service import (
     asset_paths,
     cleanup_project,
     create_project,
+    export_edited_images,
     get_assets_manifest,
     ingest_local,
     list_projects,
     open_project,
     package_project,
+    project_health,
     relink_project,
+    retarget_project,
 )
 from vidcraft.domain.errors import DomainError
 from vidcraft.domain.operations import Op
@@ -80,14 +83,18 @@ def project_open(project_id: str) -> dict:
 
 class MaintainIn(BaseModel):
     project_id: str
-    action: str = "relink"  # relink | package | cleanup
-    dest: str = ""  # package destination zip
+    action: str = "relink"  # relink | package | cleanup | health | retarget | export_images
+    dest: str = ""  # package destination zip / export_images out dir / retarget profile
     search_roots: list[str] = []  # extra relink search folders
+    asset_ids: list[str] = []  # export_images selection (empty = all images)
+    format: str = "JPEG"  # export_images format
+    quality: int = 85  # export_images quality
 
 
 @mcp.tool()
 def project_maintain(inp: MaintainIn) -> dict:
-    """Rare project ops merged in one tool: relink moved footage, package portable zip, cleanup caches."""
+    """Rare project ops merged in one tool: relink, package, cleanup, health,
+    retarget (same-fps profile switch), export_images (standalone photo export)."""
     try:
         if inp.action == "relink":
             return _ok(relink_project(SETTINGS, inp.project_id, inp.search_roots or None))
@@ -95,8 +102,18 @@ def project_maintain(inp: MaintainIn) -> dict:
             return _ok(package_project(SETTINGS, inp.project_id, inp.dest))
         if inp.action == "cleanup":
             return _ok(cleanup_project(SETTINGS, inp.project_id))
+        if inp.action == "health":
+            return _ok(project_health(SETTINGS, inp.project_id))
+        if inp.action == "retarget":
+            return _ok(retarget_project(SETTINGS, inp.project_id, inp.dest))
+        if inp.action == "export_images":
+            aids = inp.asset_ids or [aid for aid, info in
+                                     get_assets_manifest(SETTINGS, inp.project_id).items()
+                                     if info.get("kind") == "image"]
+            return _ok(export_edited_images(SETTINGS, inp.project_id, aids,
+                                            inp.format, inp.quality, inp.dest))
         return {"ok": False, "error": {"code": "SCHEMA",
-                "message": f"unknown action {inp.action} (relink|package|cleanup)"}}
+                "message": "unknown action (relink|package|cleanup|health|retarget|export_images)"}}
     except Exception as e:  # noqa: BLE001
         return _fail(e)
 
@@ -156,17 +173,33 @@ class PatchIn(BaseModel):
 
 @mcp.tool()
 def timeline_patch(inp: PatchIn) -> dict:
-    """Atomic patch: all ops or none. Schema-validated, conflicts detected."""
+    """Atomic patch: all ops or none. Schema-validated, conflicts detected.
+
+    import_srt ops are expanded server-side to add_text first; image_adjust
+    stacks persist to the asset manifest only on commit (never on dry-run).
+    """
     try:
+        from vidcraft.app.service import apply_asset_edits, expand_import_srt
+
         p = load_project(SETTINGS, inp.project_id)
         if inp.base_revision != p.revision:
             return {"ok": False, "error": {"code": "CONFLICT", "message": "Stale base_revision",
                     "details": {"current_revision": p.revision, "base_revision": inp.base_revision},
                     "recoverable": True,
                     "suggestions": [{"action": "timeline_get then retry with fresh base_revision"}]}}
-        # schema gate first: unknown ops / bad params rejected with field errors
+        # server-side macro expansion before validation
+        raw_ops: list[dict] = []
+        srt_cues = 0
+        for op in inp.ops:
+            if isinstance(op, dict) and op.get("op") == "import_srt":
+                expanded, skipped = expand_import_srt(SETTINGS, inp.project_id, op)
+                raw_ops.extend(expanded)
+                srt_cues += len(expanded)
+            else:
+                raw_ops.append(op)
+        # schema gate: unknown ops / bad params rejected with field errors
         try:
-            ops: list[Op] = TypeAdapter(list[Op]).validate_python(inp.ops)
+            ops: list[Op] = TypeAdapter(list[Op]).validate_python(raw_ops)
         except ValidationError as ve:
             return {"ok": False, "error": {"code": "SCHEMA",
                     "message": f"Invalid ops: {ve.errors(include_url=False)[:3]}",
@@ -177,11 +210,16 @@ def timeline_patch(inp: PatchIn) -> dict:
             if op.op == "set_effect":
                 require_tested(op.effect_id)
         nxt, impact = apply_ops(p, ops)
+        if srt_cues:
+            impact["srt_cues_imported"] = srt_cues
         if inp.dry_run:
             return _ok({"dry_run": True, "impact": impact, "would_be_revision": p.revision + 1}, p.revision,
                        next_actions=["timeline_patch(commit)", "render_storyboard"])
+        manifest_touched = apply_asset_edits(SETTINGS, inp.project_id, impact.get("asset_edits", []))
         nxt.revision = p.revision + 1
         save_revision(SETTINGS, nxt)
+        if manifest_touched:
+            impact["asset_stacks_updated"] = manifest_touched
         return _ok({"new_revision": nxt.revision, "impact": impact}, nxt.revision,
                    next_actions=["render_storyboard", "render_preview"])
     except Exception as e:  # noqa: BLE001
@@ -347,12 +385,14 @@ def render_storyboard(project_id: str, n: int = 6) -> dict:
     try:
         p = load_project(SETTINGS, project_id)
         assets = asset_paths(SETTINGS, project_id)
-        pre = qa.preflight(p, {k: str(v) for k, v in assets.items()})
+        meta = get_assets_manifest(SETTINGS, project_id)
+        pre = qa.preflight(p, {k: str(v) for k, v in assets.items()}, meta, SETTINGS)
         if not pre["ok"]:
             return {"ok": False, "error": {"code": "PREFLIGHT", "message": "; ".join(pre["blocks"])}}
         preview = SETTINGS.project_dir(project_id) / "renders" / f"preview_r{p.revision}.mp4"
         if not preview.exists():
-            ffmpeg_backend.render_project(SETTINGS, p, assets, preview, crf=30, preset="veryfast")
+            ffmpeg_backend.render_project(SETTINGS, p, assets, preview,
+                                          crf=30, preset="veryfast", asset_meta=meta)
         sheet = SETTINGS.project_dir(project_id) / "renders" / f"storyboard_r{p.revision}.jpg"
         ffmpeg_backend.storyboard(SETTINGS, preview, sheet, n=min(max(n, 1), 12))
         return _ok({"sheet": str(sheet), "video": str(preview)}, p.revision,
@@ -366,9 +406,11 @@ def render_preview(project_id: str) -> dict:
     try:
         p = load_project(SETTINGS, project_id)
         assets = asset_paths(SETTINGS, project_id)
+        meta = get_assets_manifest(SETTINGS, project_id)
         out = SETTINGS.project_dir(project_id) / "renders" / f"preview_r{p.revision}.mp4"
-        ffmpeg_backend.render_project(SETTINGS, p, assets, out, crf=30, preset="veryfast")
-        warns = qa.preflight(p, {k: str(v) for k, v in assets.items()})["warns"]
+        ffmpeg_backend.render_project(SETTINGS, p, assets, out,
+                                      crf=30, preset="veryfast", asset_meta=meta)
+        warns = qa.preflight(p, {k: str(v) for k, v in assets.items()}, meta, SETTINGS)["warns"]
         job = submit_completed(SETTINGS, project_id, "render.preview",
                                {"preview": str(out)}, p.revision)
         return _ok({"preview": str(out), "job_id": job["job_id"]}, p.revision,
@@ -382,15 +424,46 @@ def render_export(project_id: str) -> dict:
     try:
         p = load_project(SETTINGS, project_id)
         assets = asset_paths(SETTINGS, project_id)
-        pre = qa.preflight(p, {k: str(v) for k, v in assets.items()})
+        meta = get_assets_manifest(SETTINGS, project_id)
+        pre = qa.preflight(p, {k: str(v) for k, v in assets.items()}, meta, SETTINGS)
         if not pre["ok"]:
             return {"ok": False, "error": {"code": "PREFLIGHT", "message": "; ".join(pre["blocks"])}}
         out = SETTINGS.project_dir(project_id) / "exports" / f"export_r{p.revision}.mp4"
-        ffmpeg_backend.render_project(SETTINGS, p, assets, out, crf=18, preset="medium")
+        ffmpeg_backend.render_project(SETTINGS, p, assets, out,
+                                      crf=18, preset="medium", asset_meta=meta)
         job = submit_completed(SETTINGS, project_id, "render.export",
                                {"export": str(out), "revision": p.revision}, p.revision)
         return _ok({"export": str(out), "revision": p.revision, "job_id": job["job_id"]},
                    p.revision, warnings=pre["warns"])
+    except Exception as e:  # noqa: BLE001
+        return _fail(e)
+
+
+class MediaScanIn(BaseModel):
+    project_id: str = Field(description="Project containing the asset")
+    asset_id: str = Field(description="Ingested asset id to analyze")
+    kinds: list[str] = Field(default=["silence"],
+                             description="Subset of silence|black|freeze (classical DSP, no ML)")
+
+
+@mcp.tool()
+def media_scan(inp: MediaScanIn) -> dict:
+    """Signal-based media findings (silence/black/freeze ranges) as edit
+    suggestions. Nothing is cut automatically; agent dry-runs, user approves."""
+    try:
+        from vidcraft.render import scan as _scan
+
+        allowed = {"silence", "black", "freeze"}
+        kinds = [k for k in inp.kinds if k in allowed]
+        if not kinds:
+            return {"ok": False, "error": {"code": "SCHEMA",
+                    "message": "kinds must be a non-empty subset of silence|black|freeze"}}
+        paths = asset_paths(SETTINGS, inp.project_id)
+        src = paths.get(inp.asset_id)
+        if src is None or not Path(src).exists():
+            return {"ok": False, "error": {"code": "NOT_FOUND",
+                    "message": f"Asset {inp.asset_id} missing (relink first)"}}
+        return _ok(_scan.scan_media(SETTINGS, src, kinds))
     except Exception as e:  # noqa: BLE001
         return _fail(e)
 

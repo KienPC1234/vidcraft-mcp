@@ -47,9 +47,11 @@ class Clip(BaseModel):
     # editorial placement in project frames (integers only)
     start_frame: int = 0
     duration_frames: int = 0
-    speed: float = 1.0
+    speed: float = 1.0  # 0.25..4 constant rate; images always safe, video needs handles
     gain_db: float = 0.0
-    transform: dict = Field(default_factory=dict)  # fit/fill, anchor...
+    fade_in_frames: int = 0  # audio bed fades, frames
+    fade_out_frames: int = 0
+    transform: dict = Field(default_factory=dict)  # fit/fill, x/y, scale, rotation, flip
     effects: list[EffectInstance] = Field(default_factory=list)
     text: str = ""  # only for text track
     style_id: str = ""

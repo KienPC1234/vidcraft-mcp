@@ -18,9 +18,14 @@ def test_core_catalog_only_lists_rendered_effects():
 
 def test_experimental_blocked():
     with pytest.raises(Exception):
-        require_tested("look.lut")  # experimental in M1
+        require_tested("transform.ken_burns")  # zoompan not implemented yet
     with pytest.raises(Exception):
         require_tested("transition.crossfade")  # cut-fallback only, lands in M4
+
+
+def test_newly_tested_effects():
+    require_tested("look.lut")  # user .cube via lut3d, path validated
+    require_tested("look.monochrome")
 
 
 def test_unknown_effect():

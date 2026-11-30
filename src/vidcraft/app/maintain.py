@@ -1,4 +1,4 @@
-"""Project maintenance: relink moved footage, portable packaging, cache cleanup."""
+"""Project maintenance: relink, package, cleanup, health, retarget."""
 from __future__ import annotations
 
 import shutil
@@ -8,7 +8,7 @@ from pathlib import Path
 from vidcraft.app.assets import _resolve_asset, get_assets_manifest, save_assets_manifest
 from vidcraft.domain.errors import err
 from vidcraft.settings import Settings
-from vidcraft.storage.store import load_project
+from vidcraft.storage.store import load_project, read_manifest, write_manifest
 
 
 def relink_project(s: Settings, project_id: str,
@@ -124,3 +124,75 @@ def cleanup_project(s: Settings, project_id: str) -> dict:
             except OSError:
                 continue
     return {"removed_files": removed, "freed_bytes": freed}
+
+
+def project_health(s: Settings, project_id: str) -> dict:
+    """Read-only project checkup: offline assets, probe errors, dangling refs,
+    missing exports, revision count. No repairs (relink/package do that)."""
+    try:
+        p = load_project(s, project_id)
+    except FileNotFoundError:
+        raise err("NOT_FOUND", f"Project {project_id} not found",
+                  location={"project_id": project_id})
+    manifest = get_assets_manifest(s, project_id)
+    issues: list[dict] = []
+    for aid, info in manifest.items():
+        if not _resolve_asset(s, project_id, info).exists():
+            issues.append({"severity": "block", "code": "ASSET_OFFLINE",
+                           "asset_id": aid, "hint": "project_maintain(relink)"})
+        elif info.get("probe_error"):
+            issues.append({"severity": "warn", "code": "PROBE_PARTIAL",
+                           "asset_id": aid, "detail": str(info["probe_error"])[:200]})
+    known = set(manifest)
+    for t in p.tracks:
+        for c in t.clips:
+            if c.asset_id and c.asset_id not in known and t.type != "text":
+                issues.append({"severity": "block", "code": "DANGLING_REF",
+                               "clip_id": c.id, "asset_id": c.asset_id})
+    root = s.project_dir(project_id)
+    has_export = any((root / "exports").glob("*.mp4")) if (root / "exports").exists() else False
+    from vidcraft.storage.store import list_revisions
+
+    return {"project_id": project_id, "revision": p.revision,
+            "issues": issues, "issue_count": len(issues),
+            "assets": len(manifest), "has_export": has_export,
+            "revisions": len(list_revisions(s, project_id))}
+
+
+def retarget_project(s: Settings, project_id: str, profile: str) -> dict:
+    """Switch output canvas/profile. Same-FPS only (P0 scope); frame counts
+    are untouched, overlays/titles keep timeline positions."""
+    from vidcraft.app.projects import _formats
+    from vidcraft.domain.models import Canvas
+    from vidcraft.storage import registry as _reg
+    from vidcraft.storage.store import save_revision
+
+    try:
+        p = load_project(s, project_id)
+    except FileNotFoundError:
+        raise err("NOT_FOUND", f"Project {project_id} not found",
+                  location={"project_id": project_id})
+    fmts = _formats()
+    if profile not in fmts:
+        raise err("SCHEMA", f"Unknown profile {profile}",
+                  location={"profile": profile},
+                  suggestions=[{"profile": k} for k in sorted(fmts)][:5])
+    f = fmts[profile]
+    if int(f.get("fps_num", 30)) != p.timebase.fps_num or \
+            int(f.get("fps_den", 1)) != p.timebase.fps_den:
+        raise err("UNSUPPORTED", "retarget across frame rates is P2 (retime policy)",
+                  location={"profile": profile},
+                  suggestions=[{"hint": "pick a profile with the same fps"}])
+    old = (p.canvas.width, p.canvas.height)
+    p.canvas = Canvas(width=int(f.get("width", 1080)), height=int(f.get("height", 1080)))
+    p.profile_id = profile
+    p.revision += 1
+    save_revision(s, p)
+    m = read_manifest(s, project_id)
+    write_manifest(s, project_id, {**m, "profile_id": profile,
+        "canvas": {"width": p.canvas.width, "height": p.canvas.height},
+        "current_revision": p.revision})
+    _reg.upsert(s, project_id, m.get("name", project_id),
+                m.get("media_mode", "copy"), profile, p.revision)
+    return {"project_id": project_id, "revision": p.revision,
+            "canvas_from": list(old), "canvas_to": [p.canvas.width, p.canvas.height]}

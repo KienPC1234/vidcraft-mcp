@@ -34,6 +34,98 @@ def save_assets_manifest(s: Settings, project_id: str, manifest: dict) -> None:
     write_json(dot_dir(s, project_id) / "assets.json", manifest)
 
 
+def apply_asset_edits(s: Settings, project_id: str, asset_edits: list[dict]) -> list[str]:
+    """Persist validated image.edit stacks from a committed timeline.patch.
+
+    Called AFTER the timeline transaction validates (dry-run never reaches
+    here). Each asset keeps an edit_stack_version for cache invalidation.
+    """
+    from vidcraft.domain.image_edits import normalize_stack, validate_image_ops
+
+    manifest = get_assets_manifest(s, project_id)
+    touched = []
+    for ae in asset_edits:
+        aid = ae["asset_id"]
+        info = manifest.get(aid)
+        if info is None:
+            from vidcraft.domain.errors import err as _err
+
+            raise _err("NOT_FOUND", f"Asset {aid} has no manifest entry "
+                                    "(ingest it before image_adjust)",
+                       location={"asset_id": aid})
+        stack = validate_image_ops(ae["stack"])  # re-validate at commit boundary
+        if ae.get("mode", "append") == "replace":
+            info["edit_stack"] = stack
+        else:
+            info["edit_stack"] = normalize_stack(
+                (info.get("edit_stack", []) or []) + stack)
+        info["edit_stack_version"] = int(info.get("edit_stack_version", 0)) + 1
+        touched.append(aid)
+    if touched:
+        save_assets_manifest(s, project_id, manifest)
+    return touched
+
+
+def export_edited_images(s: Settings, project_id: str, asset_ids: list[str],
+                         fmt: str = "JPEG", quality: int = 85,
+                         out_dir: str = "") -> dict:
+    """Standalone photo export (v3.4 W4): apply each asset's edit stack with
+    the Pillow executor and write NEW files. Sources are never overwritten."""
+    from PIL import Image
+
+    from vidcraft.render.image_dsp import apply_stack, export_image
+
+    manifest = get_assets_manifest(s, project_id)
+    root = s.project_dir(project_id)
+    dest_dir = Path(out_dir).expanduser() if out_dir else root / "exports" / "photos"
+    done, skipped = [], []
+    for aid in asset_ids:
+        info = manifest.get(aid)
+        if info is None:
+            skipped.append({"asset_id": aid, "reason": "unknown asset"})
+            continue
+        src = _resolve_asset(s, project_id, info)
+        if not src.exists():
+            skipped.append({"asset_id": aid, "reason": "offline"})
+            continue
+        try:
+            with Image.open(src) as im:
+                edited = apply_stack(im.convert("RGB"), info.get("edit_stack", []) or [])
+            out = export_image(edited, dest_dir / f"{aid}.{fmt.lower().replace('jpeg', 'jpg')}",
+                               fmt, quality)
+            done.append({"asset_id": aid, "file": str(out)})
+        except Exception as e:  # noqa: BLE001
+            skipped.append({"asset_id": aid, "reason": str(e)[:200]})
+    return {"exported": done, "skipped": skipped, "dir": str(dest_dir)}
+
+
+def expand_import_srt(s: Settings, project_id: str, op: dict) -> tuple[list[dict], int]:
+    """Expand an import_srt op into validated add_text ops (never ML-guessed).
+
+    Path must live under approved roots. Returns (ops, skipped_cues).
+    """
+    from vidcraft.render.captions import cues_to_ops, parse_srt, read_srt_file
+
+    raw = str(op.get("path", ""))
+    rp = Path(raw).expanduser()
+    if not is_path_allowed(s, rp) or not rp.exists():
+        from vidcraft.domain.errors import err as _err
+
+        raise _err("POLICY", f"SRT outside approved roots or missing: {raw}",
+                   location={"path": raw},
+                   suggestions=[{"hint": "place the SRT in the workspace first"}])
+    cues, skipped = parse_srt(read_srt_file(rp))
+    if not cues:
+        from vidcraft.domain.errors import err as _err
+
+        raise _err("SCHEMA", f"No valid cues in {raw} (skipped {skipped})",
+                   location={"path": raw})
+    project = load_project(s, project_id)
+    ops = cues_to_ops(cues, op.get("track_id", "T1"), project.timebase.fps_num,
+                      project.timebase.fps_den, op.get("style_id", "caption.punchy_vi"))
+    return ops, skipped
+
+
 def _resolve_asset(s: Settings, project_id: str, info: dict) -> Path:
     """Portable relative ref first, legacy absolute path as fallback."""
     rel = info.get("rel", "")
@@ -111,6 +203,15 @@ def ingest_local(s: Settings, project_id: str, src: Path,
             make_thumb(s, dest, root / "renders" / "thumbs" / f"{aid}.jpg")
     except Exception:  # noqa: BLE001, S110 — best effort
         pass
+    if kind == "audio" or meta.get("has_audio"):
+        try:
+            from vidcraft.media.proxy import make_waveform
+
+            wv = root / "renders" / "waves" / f"{aid}.png"
+            if make_waveform(s, dest, wv):
+                meta["waves"] = str(wv)
+        except Exception:  # noqa: BLE001 — best effort
+            pass
     saved = get_assets_manifest(s, project_id)
     saved[aid] = meta
     save_assets_manifest(s, project_id, saved)

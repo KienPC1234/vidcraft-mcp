@@ -45,7 +45,10 @@ def compile_project(p: Project) -> RenderPlan:
             for c in sorted([c for c in t.clips if c.enabled], key=lambda c: c.start_frame):
                 audio.append(IRNode(
                     id=c.id, kind="audio",
-                    params={"asset_id": c.asset_id, "gain_db": c.gain_db},
+                    params={"asset_id": c.asset_id, "gain_db": c.gain_db,
+                            "speed": c.speed,
+                            "fade_in_frames": c.fade_in_frames,
+                            "fade_out_frames": c.fade_out_frames},
                     start_frame=c.start_frame, duration_frames=c.duration_frames,
                 ))
         elif t.type == "text":
@@ -66,6 +69,7 @@ def _video_node(p: Project, c: Clip) -> IRNode:
             "asset_id": c.asset_id,
             "src_in": c.src_in,
             "duration_frames": c.duration_frames,
+            "speed": c.speed,
             "effects": [e.model_dump() for e in c.effects],
             "transform": dict(c.transform or {}),
         },

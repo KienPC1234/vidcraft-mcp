@@ -96,6 +96,48 @@ def cleanup_cmd(project_id: str) -> None:
     click.echo(cleanup_project(SETTINGS, project_id))
 
 
+@main.command("health")
+@click.argument("project_id")
+def health_cmd(project_id: str) -> None:
+    """Read-only project checkup: offline assets, dangling refs, revisions."""
+    import json
+
+    from vidcraft.app.service import project_health
+
+    click.echo(json.dumps(project_health(SETTINGS, project_id), indent=2, ensure_ascii=False))
+
+
+@main.command("retarget")
+@click.argument("project_id")
+@click.argument("profile")
+def retarget_cmd(project_id: str, profile: str) -> None:
+    """Switch output canvas/profile (same fps only)."""
+    import json
+
+    from vidcraft.app.service import retarget_project
+
+    click.echo(json.dumps(retarget_project(SETTINGS, project_id, profile),
+                          indent=2, ensure_ascii=False))
+
+
+@main.command("scan")
+@click.argument("project_id")
+@click.argument("asset_id")
+@click.option("--kinds", default="silence", help="Comma list: silence,black,freeze")
+def scan_cmd(project_id: str, asset_id: str, kinds: str) -> None:
+    """Signal-based findings (silence/black/freeze) as edit suggestions. Never cuts."""
+    import json
+
+    from vidcraft.app.service import asset_paths
+    from vidcraft.render import scan as _scan
+
+    src = asset_paths(SETTINGS, project_id).get(asset_id)
+    if src is None or not src.exists():
+        raise SystemExit(f"asset {asset_id} missing (relink first)")
+    click.echo(json.dumps(_scan.scan_media(SETTINGS, src, kinds.split(",")),
+                          indent=2, ensure_ascii=False))
+
+
 @main.command("settings")
 @click.option("--tab", default="providers",
               type=click.Choice(["providers", "ai", "render", "storage", "diagnostics"]))

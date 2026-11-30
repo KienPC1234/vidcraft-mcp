@@ -23,10 +23,13 @@ dependencies = [
   "tomli-w>=1.0",
   "ffmpeg-python>=0.2.0",
   "opencv-python-headless>=4.8.0",
+  "numpy>=1.26",
+  "soundfile>=0.12",
 ]
 
 [project.optional-dependencies]
 settings = ["keyring>=25"]  # OS credential store; without it, restricted-file fallback is used
+image-large = ["pyvips>=2.2"]  # optional batch/large-image backend (POC §25 before default use)
 stt = ["faster-whisper>=1.0"]
 vision = ["open-clip-torch>=2.0"]
 interop = ["opentimelineio>=0.16"]
