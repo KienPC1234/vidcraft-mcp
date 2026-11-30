@@ -295,8 +295,9 @@ def _check_sequences(project: Project, seq: dict | None,
             for x in t.clips:
                 if (getattr(x, "speed_curve", []) or []) and x.enabled \
                         and x.start_frame < hi and x.start_frame + x.duration_frames > lo:
-                    blocks.append(f"RAMP_NESTED_UNSUPPORTED: {c.id} mounts {sid} range "
-                                  f"with a speed ramp on {x.id}; bake the ramp first")
+                    warns.append(f"RAMP_NESTED_REMAPPED: {c.id} mounts {sid} range "
+                                 f"with a speed ramp on {x.id}; keyframes remap to "
+                                 "parent frames (one rounding per boundary)")
 
 
 def _is_hdr_source(info: dict) -> bool:

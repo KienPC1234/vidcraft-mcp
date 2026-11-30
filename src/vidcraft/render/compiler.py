@@ -26,6 +26,33 @@ def _fps(p: Project) -> Fraction:
     return Fraction(p.timebase.fps_num, max(p.timebase.fps_den, 1))
 
 
+def _remap_curve(curve: list, interp: str, cs: int, a: int, b: int,
+                 ps: int, pe: int, pf: Fraction, nf: Fraction,
+                 zero: Fraction) -> list[dict]:
+    """Remap nested ramp keyframes into the parent node's frame space.
+
+    Rates are unitless (unchanged); frames map through nested_to_parent with
+    the repo's one-rounding-per-boundary rule. Edge rates are synthesized at
+    the node bounds so a window holding a constant edge rate still ramps
+    correctly instead of collapsing to speed=1."""
+    from vidcraft.render import motion as _motion
+
+    if not curve:
+        return []
+    keys = list(curve)
+    ra = _motion.ramp_rate_at(keys, a - cs, interp)
+    rb = _motion.ramp_rate_at(keys, b - cs, interp)
+    out = [{"frame": 0, "rate": ra}]
+    for k in keys:
+        nfr = cs + int(k["frame"])
+        if a < nfr < b:
+            out.append({"frame": nested_to_parent(nfr, zero, pf, nf) - ps,
+                        "rate": float(k["rate"])})
+    out.append({"frame": pe - ps, "rate": rb})
+    out.sort(key=lambda k: k["frame"])
+    return out
+
+
 def compile_project(p: Project, sequences: dict[str, Project] | None = None) -> RenderPlan:
     seqs = sequences or {}
     nodes: list[IRNode] = []
@@ -157,8 +184,11 @@ def _inline_sequence(parent: Project, mount: Clip,
                                 params={"fill": "black"},
                                 start_frame=cursor, duration_frames=ps - cursor))
         if getattr(nc, "speed_curve", []) or []:
-            raise RuntimeError(f"speed ramp inside mounts is P-next ({nc.id}); "
-                               "bake the ramp in the nested project first")
+            curve = _remap_curve(nc.speed_curve,
+                                 getattr(nc, "speed_interp", "linear") or "linear",
+                                 nc.start_frame, a, b, ps, pe, pf, nf, zero)
+        else:
+            curve = []
         video.append(IRNode(
             id=f"{mount.id}~{nc.id}",
             kind="video",
@@ -167,6 +197,8 @@ def _inline_sequence(parent: Project, mount: Clip,
                 "src_in": nc.src_in + (a - nc.start_frame),
                 "duration_frames": pe - ps,
                 "speed": nc.speed,
+                "speed_curve": curve,
+                "speed_interp": getattr(nc, "speed_interp", "linear") or "linear",
                 "effects": [e.model_dump() for e in nc.effects],
                 "transform": dict(nc.transform or {}),
                 "motion": dict(nc.motion or {}),
@@ -204,13 +236,16 @@ def _inline_tracks(nested: Project, kind: str, mount: Clip,
             if pe <= ps:
                 continue
             if kind == "audio":
-                if getattr(c, "speed_curve", []) or []:
-                    raise RuntimeError(f"speed ramp inside mounts is P-next ({c.id})")
                 out.append(IRNode(
                     id=f"{mount.id}~{c.id}", kind="audio",
                     params={"asset_id": c.asset_id, "gain_db": c.gain_db,
                             "speed": c.speed, "track_id": f"{t.id}~{sid}",
-                            "src_in": c.src_in,
+                            "src_in": c.src_in + (a - c.start_frame),
+                            "speed_curve": _remap_curve(
+                                getattr(c, "speed_curve", []) or [],
+                                getattr(c, "speed_interp", "linear") or "linear",
+                                c.start_frame, a, b, ps, pe, pf, nf, zero),
+                            "speed_interp": getattr(c, "speed_interp", "linear") or "linear",
                             "motion": dict(c.motion or {}),
                             "eq": dict(c.eq or {}), "layout": c.audio_layout,
                             "audio_space": dict(c.audio_space or {}),
@@ -222,7 +257,12 @@ def _inline_tracks(nested: Project, kind: str, mount: Clip,
                 out.append(IRNode(
                     id=f"{mount.id}~{c.id}", kind="overlay",
                     params={"asset_id": c.asset_id,
-                            "src_in": c.src_in, "speed": c.speed,
+                            "src_in": c.src_in + (a - c.start_frame), "speed": c.speed,
+                            "speed_curve": _remap_curve(
+                                getattr(c, "speed_curve", []) or [],
+                                getattr(c, "speed_interp", "linear") or "linear",
+                                c.start_frame, a, b, ps, pe, pf, nf, zero),
+                            "speed_interp": getattr(c, "speed_interp", "linear") or "linear",
                             "motion": dict(c.motion or {}),
                             "transform": dict(c.transform or {})},
                     start_frame=ps, duration_frames=pe - ps,

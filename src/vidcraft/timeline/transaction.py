@@ -292,7 +292,8 @@ def apply_ops(project: Project, ops: list) -> tuple[Project, dict]:
                     raise E.err("SCHEMA", "speed_curve needs a video, audio, or overlay clip",
                                 location={"clip_id": c.id, "track_id": track.id})
                 if getattr(c, "sequence_id", "") or "":
-                    raise E.err("UNSUPPORTED", "speed ramps inside mounts defer to P-next",
+                    raise E.err("SCHEMA", "speed_curve on a mount clip itself is meaningless; "
+                                          "ramp the nested project's clips instead",
                                 location={"clip_id": c.id}, recoverable=True)
                 eids = {e.id for e in (c.effects or [])}
                 if eids & {"time.freeze", "time.reverse"}:

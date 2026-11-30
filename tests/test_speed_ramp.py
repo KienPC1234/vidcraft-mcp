@@ -141,3 +141,56 @@ def test_ramp_gates():
             {"frame": 0, "rate": 1.0}, {"frame": 60, "rate": 2.0}]},
             {"op": "set_effect", "clip_id": "c1", "effect_id": "time.freeze",
              "params": {"hold_frames": 30}}])
+    # mount clip itself cannot ramp (ramp the nested clips instead)
+    import copy as _copy
+
+    pm = _copy.deepcopy(p)
+    pm.track("V1").clips[0].sequence_id = "nested_x"
+    with pytest.raises(Exception):
+        apply_ops(pm, [{"op": "set_speed_curve", "clip_id": "c1", "keyframes": [
+            {"frame": 0, "rate": 1.0}, {"frame": 60, "rate": 2.0}]}])
+
+
+def test_nested_ramp_renders(tmp_path):
+    # N3: a ramp inside a mounted project remaps to parent frames.
+    from vidcraft.app.projects import create_project as _mk
+    from vidcraft.app.service import asset_paths as _ap, get_assets_manifest as _gm
+
+    s = Settings(data_dir=tmp_path / "ws")
+    nested = _mk(s, "nramp", "square_social")
+    vid = ingest_local(s, nested.project_id,
+                       _color_video(s, tmp_path / "nsrc.mp4", dur=6.0))["asset_id"]
+    nested = load_project(s, nested.project_id)
+    nn, _ = apply_ops(nested, [
+        {"op": "insert_clip", "track_id": "V1", "asset_id": vid, "duration_frames": 90},
+    ])
+    ncid = nn.track("V1").clips[0].id
+    nn2, _ = apply_ops(nn, [
+        {"op": "set_speed_curve", "clip_id": ncid, "keyframes": [
+            {"frame": 0, "rate": 0.5}, {"frame": 90, "rate": 1.5}]},
+    ])
+    nn2.revision = nested.revision + 1
+    save_revision(s, nn2)
+    parent = _mk(s, "pramp", "square_social")
+    parent = load_project(s, parent.project_id)
+    pn, _ = apply_ops(parent, [{"op": "mount_sequence", "track_id": "V1",
+                                "project_id": nested.project_id,
+                                "duration_frames": 90}])
+    pn.revision = parent.revision + 1
+    save_revision(s, pn)
+    from vidcraft.app.sequences import build_render_context as _ctx
+
+    ctx = _ctx(s, pn)
+    assets = dict(_ap(s, pn.project_id))
+    assets.update(ctx["assets"])
+    meta = dict(_gm(s, pn.project_id))
+    meta.update(ctx["meta"])
+    pre = QA.preflight(pn, {k: str(v) for k, v in assets.items()}, meta, s,
+                       seq=ctx or None)
+    assert pre["ok"], pre["blocks"]
+    assert any("RAMP_NESTED_REMAPPED" in w for w in pre["warns"])
+    out = s.project_dir(pn.project_id) / "renders" / "nramp.mp4"
+    ffmpeg_backend.render_project(s, pn, assets, out, crf=30, preset="veryfast",
+                                  asset_meta=meta,
+                                  sequences=ctx["projects"] or None)
+    assert abs(_dur(s, out) - 3.0) < 0.4
