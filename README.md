@@ -95,7 +95,9 @@ Effects: `effect_catalog` (only lists effects the backend really renders), `effe
 
 Render: `render_storyboard` (instant from cached preview), `render_preview` and `render_export` (queue on a one-worker background queue and return immediately with a time estimate; identical requests coalesce), `job_get` (poll no faster than `poll_interval_ms`), `job_cancel` (kills the running ffmpeg).
 
-Media analysis: `media_scan` (silence, black, freeze suggestions; suggestions only, never auto-cut).
+Media analysis: `media_scan` (silence, black, freeze, loudness suggestions; suggestions only, never auto-cut).
+
+Visual footage: `footage_analyze` (shots, sharpness, exposure, motion, duplicates — cached technical report), `footage_storyboard` (adaptive contact sheet the agent looks at), `footage_inspect` (dense frame strip over a range), `footage_select` (rule-based candidate cuts, always requires_review). Classical CV only; the agent's own vision does the understanding.
 
 Settings: `settings_open` (launches the GUI), `settings_status`, `settings_provider_test`, `settings_capabilities`. These return configured flags and status codes only.
 

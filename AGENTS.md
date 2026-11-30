@@ -14,6 +14,7 @@ Read `VIDCraft-MCP_MASTER_PLAN_v3.3_Effect_Packs.md` §12–§18, §28 before ch
 8. **Effect honesty.** Only advertise effects with `status: tested` on this platform. Everything else returns `unavailable|experimental|requires_gpu` — never fake success. No invented catalog counts.
 9. **Secrets never cross the MCP boundary.** Keys live in the OS credential store (or 0600 fallback) and are typed only into the local Settings GUI. Tools return `configured: bool` + status codes, never key material. Test/provider errors must not echo URLs or messages containing keys. GUI runs as a separate process with fixed argv — no arbitrary commands from agents.
 10. **Long work never blocks an MCP call.** Renders run on the single background worker with segment progress, time estimates, and request coalescing; tools return immediately with a job handle and a poll interval. No polling faster than `poll_interval_ms`. Cancel kills the worker process; partial outputs are never presented as done.
+11. **Vision reports measurements, never taste.** Blur/exposure/motion/duplicates are signals with thresholds documented in code, not verdicts. The engine never auto-deletes footage and never invents semantic labels; `confidence` and descriptions belong to the reviewing agent. New detectors ship with a golden fixture, not a claim.
 
 ## 1. Code quality bar
 

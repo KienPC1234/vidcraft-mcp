@@ -5,7 +5,7 @@ open-source. This revision replaces the v3.3 priority order: build a real
 editing core for video, photo, and audio first; machine-learning models come
 later as optional extras, never as default dependencies.
 
-Date: 30/11/2026 · Status: DESIGN SPEC with an implemented M0/M1 core.
+Date: 30/11/2026 — Status: living spec. M0/M1 core, P1 editor ops, background job queue, and the visual footage engine (footage.analyze/storyboard/inspect/select, no ML) are implemented and golden-tested; M3 providers and M4 packs remain planned.
 Every claim about what exists is verified by the test suite in this repo.
 Anything without a test is marked planned, not shipped.
 

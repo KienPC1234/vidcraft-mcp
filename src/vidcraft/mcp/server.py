@@ -495,7 +495,7 @@ class MediaScanIn(BaseModel):
     project_id: str = Field(description="Project containing the asset")
     asset_id: str = Field(description="Ingested asset id to analyze")
     kinds: list[str] = Field(default=["silence"],
-                             description="Subset of silence|black|freeze (classical DSP, no ML)")
+                             description="Subset of silence|black|freeze|loudness (classical DSP, no ML)")
 
 
 @mcp.tool()
@@ -516,6 +516,98 @@ def media_scan(inp: MediaScanIn) -> dict:
             return {"ok": False, "error": {"code": "NOT_FOUND",
                     "message": f"Asset {inp.asset_id} missing (relink first)"}}
         return _ok(_scan.scan_media(SETTINGS, src, kinds))
+    except Exception as e:  # noqa: BLE001
+        return _fail(e)
+
+
+class FootageAnalyzeIn(BaseModel):
+    project_id: str
+    asset_id: str
+    kinds: list[str] = Field(default=["shots", "quality", "motion", "duplicates"],
+                             description="Subset of shots|quality|motion|duplicates|frozen|black")
+    per_shot_samples: int = Field(default=5, ge=1, le=12)
+
+
+@mcp.tool()
+def footage_analyze(inp: FootageAnalyzeIn) -> dict:
+    """Coarse technical scan of a video/image asset: shot boundaries, per-shot
+    sharpness/exposure, motion peaks, near-duplicates. Cached per asset.
+    Measurements only — blurred or shaky does NOT mean bad."""
+    try:
+        from vidcraft.media import footage as _ft
+
+        allowed = {"shots", "quality", "motion", "duplicates", "frozen", "black"}
+        kinds = [k for k in inp.kinds if k in allowed] or ["shots"]
+        return _ok(_ft.analyze(SETTINGS, inp.project_id, inp.asset_id,
+                               kinds, inp.per_shot_samples))
+    except Exception as e:  # noqa: BLE001
+        return _fail(e)
+
+
+class FootageStoryboardIn(BaseModel):
+    project_id: str
+    asset_id: str
+    max_frames: int = Field(default=12, ge=1, le=24)
+    inline: bool = Field(default=False, description="Embed PNG base64 for VLM "
+                         "inspection. Costs tokens; prefer file first.")
+
+
+@mcp.tool()
+def footage_storyboard(inp: FootageStoryboardIn) -> dict:
+    """Adaptive contact sheet: representative frame per shot with timestamps
+    and quality flags. The agent looks at this to understand silent footage.
+    Returns a file path; inline=true embeds base64 for VLM-capable clients."""
+    try:
+        from vidcraft.media import footage as _ft
+
+        return _ok(_ft.storyboard(SETTINGS, inp.project_id, inp.asset_id,
+                                  inp.max_frames, inline=inp.inline))
+    except Exception as e:  # noqa: BLE001
+        return _fail(e)
+
+
+class FootageInspectIn(BaseModel):
+    project_id: str
+    asset_id: str
+    start_sec: float = Field(description="Range start in seconds")
+    end_sec: float = Field(description="Range end in seconds")
+    n: int = Field(default=12, ge=2, le=24)
+    inline: bool = False
+
+
+@mcp.tool()
+def footage_inspect(inp: FootageInspectIn) -> dict:
+    """Dense frame strip over [start, end] with per-frame sharpness/exposure/
+    motion. Use after the storyboard to understand an action inside a shot
+    before proposing a cut."""
+    try:
+        from vidcraft.media import footage as _ft
+
+        return _ok(_ft.inspect_range(SETTINGS, inp.project_id, inp.asset_id,
+                                     inp.start_sec, inp.end_sec, inp.n,
+                                     inline=inp.inline))
+    except Exception as e:  # noqa: BLE001
+        return _fail(e)
+
+
+class FootageSelectIn(BaseModel):
+    project_id: str
+    asset_id: str
+    min_len_sec: float = 1.5
+    max_clips: int = Field(default=8, ge=1, le=20)
+    min_sharpness: float = 0.0
+
+
+@mcp.tool()
+def footage_select(inp: FootageSelectIn) -> dict:
+    """Propose candidate sub-clips from technically sound segments, each with
+    a why_* rationale and requires_review=true. Meaning is decided by the
+    reviewing agent, never by a score."""
+    try:
+        from vidcraft.media import footage as _ft
+
+        return _ok(_ft.select(SETTINGS, inp.project_id, inp.asset_id,
+                              inp.min_len_sec, inp.max_clips, inp.min_sharpness))
     except Exception as e:  # noqa: BLE001
         return _fail(e)
 
