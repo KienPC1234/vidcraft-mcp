@@ -51,6 +51,8 @@ class Clip(BaseModel):
     gain_db: float = 0.0
     fade_in_frames: int = 0  # audio bed fades, frames
     fade_out_frames: int = 0
+    eq: dict = Field(default_factory=dict)  # {low,mid,high} dB + {hp,lp} Hz
+    motion: dict = Field(default_factory=dict)  # {prop: [{frame,value,interp}]}
     transform: dict = Field(default_factory=dict)  # fit/fill, x/y, scale, rotation, flip
     effects: list[EffectInstance] = Field(default_factory=list)
     text: str = ""  # only for text track
@@ -77,6 +79,9 @@ class Project(BaseModel):
     transitions: list[Transition] = Field(default_factory=list)
     markers: list[dict] = Field(default_factory=list)
     policy_id: str = "personal_noncommercial"
+    # project-level audio policy (P1): duck voice-over-music, loudness target
+    audio_duck: dict = Field(default_factory=dict)  # {voice_track, music_tracks[], threshold_db, ratio, attack_ms, release_ms}
+    audio_loudness: dict = Field(default_factory=dict)  # {target_lufs, true_peak}
 
     def track(self, track_id: str) -> Track:
         for t in self.tracks:

@@ -14,6 +14,7 @@ import ffmpeg
 
 from vidcraft.domain.models import Project
 from vidcraft.settings import Settings
+from vidcraft.storage.jobs import Cancelled
 
 _IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".bmp"}
 
@@ -22,17 +23,63 @@ def _is_image(p: Path) -> bool:
     return p.suffix.lower() in _IMAGE_EXTS
 
 
-def _run(cmd: list[str], timeout: int = 600, cwd: Path | None = None) -> None:
+def _run(cmd: list[str], timeout: int = 600, cwd: Path | None = None,
+         on_proc=None, is_cancelled=None) -> None:
+    """Blocking run that can be killed on cancellation (job manager).
+
+    on_proc(proc|None) registers the child so cancel kills the process tree
+    instead of waiting for ffmpeg to finish. is_cancelled() is polled.
+    """
     try:
-        r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout,
-                           shell=False, cwd=str(cwd) if cwd else None)
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                shell=False, cwd=str(cwd) if cwd else None)
     except FileNotFoundError as e:
         raise RuntimeError("ffmpeg not found. Install FFmpeg 7 (see README).") from e
-    if r.returncode != 0:
-        raise RuntimeError(f"ffmpeg failed: {(r.stderr or '')[-2000:]}")
+    if on_proc is not None:
+        try:
+            on_proc(proc)
+        except Exception:  # noqa: BLE001
+            pass
+    try:
+        import time as _time
+
+        start = _time.monotonic()
+        while True:
+            rc = proc.poll()
+            if rc is not None:
+                break
+            if is_cancelled is not None and is_cancelled():
+                try:
+                    proc.kill()
+                except Exception:  # noqa: BLE001
+                    pass
+                raise Cancelled("cancel requested during ffmpeg run")
+            if _time.monotonic() - start > timeout:
+                try:
+                    proc.kill()
+                except Exception:  # noqa: BLE001
+                    pass
+                raise RuntimeError(f"ffmpeg timed out after {timeout}s")
+            _time.sleep(0.2)
+        _, serr = proc.communicate()
+    finally:
+        if on_proc is not None:
+            try:
+                on_proc(None)
+            except Exception:  # noqa: BLE001
+                pass
+    if proc.returncode != 0:
+        if is_cancelled is not None:
+            try:
+                if is_cancelled():
+                    raise Cancelled("ffmpeg killed on cancel request")
+            except Cancelled:
+                raise
+        raise RuntimeError(f"ffmpeg failed: {(serr or b'').decode(errors='replace')[-2000:]}")
 
 
-def _run_graph(stream: Any, s: Settings, timeout: int = 600, cwd: Path | None = None) -> None:
+def _run_graph(stream: Any, s: Settings, timeout: int = 600, cwd: Path | None = None,
+               on_proc=None, is_cancelled=None) -> None:
     """Compile an ffmpeg-python graph and run it with OUR pinned binary.
 
     compile() output always starts with the exe name; swapping argv[0] keeps
@@ -42,7 +89,7 @@ def _run_graph(stream: Any, s: Settings, timeout: int = 600, cwd: Path | None = 
     cmd = list(stream.compile())
     cmd[0] = s.ffmpeg_bin
     cmd[1:1] = ["-hide_banner", "-y", "-v", "error"]
-    _run(cmd, timeout=timeout, cwd=cwd)
+    _run(cmd, timeout=timeout, cwd=cwd, on_proc=on_proc, is_cancelled=is_cancelled)
 
 
 def _seg_hash(asset_key: str, src_in: int, dur: int, W: int, H: int,
@@ -190,7 +237,8 @@ def _apply_clip_effect(v: Any, e: dict) -> Any:
 
 def render_project(s: Settings, project: Project, assets: dict[str, Path], out: Path,
                    crf: int = 18, preset: str = "medium",
-                   asset_meta: dict | None = None) -> Path:
+                   asset_meta: dict | None = None,
+                   progress=None, cancel=None, on_proc=None) -> Path:
     """M1 renderer. Renders EXACTLY what compiler.compile_project emits.
 
     Two stages: (1) per-segment cached mp4s (speed/transform/stack aware),
@@ -198,9 +246,25 @@ def render_project(s: Settings, project: Project, assets: dict[str, Path], out: 
     mixed audio bed with fades/limiter) so the picture is encoded once.
     Transitions without sufficient handles render as cuts (qa warns); xfade
     details and limits are documented in the v3.4 plan.
+
+    progress(stage, done, total) reports segment-level progress for job
+    polling. cancel() is polled between stages and inside ffmpeg runs;
+    cancellation raises storage.jobs.Cancelled.
     """
     from vidcraft.render import compiler
     from vidcraft.render.subtitle_ass import write_ass
+    from vidcraft.storage.jobs import Cancelled as _Cancelled
+
+    def _check():
+        if cancel is not None and cancel():
+            raise _Cancelled("cancel requested between render stages")
+
+    def _report(stage: str, done: int, total: int) -> None:
+        if progress is not None:
+            try:
+                progress(stage, done, total)
+            except Exception:  # noqa: BLE001 — progress must never break a render
+                pass
 
     meta = asset_meta or {}
     plan = compiler.compile_project(project)
@@ -219,7 +283,10 @@ def render_project(s: Settings, project: Project, assets: dict[str, Path], out: 
     seg_files: list[Path] = []
     seg_durs: list[float] = []  # seconds, post-speed
     seg_kinds: list[str] = []  # "gap" | "clip:<id>" for transition folding
-    for n in segments:
+    total_units = len(segments) + 2  # segments + transitions + assembly
+    for i, n in enumerate(segments):
+        _check()
+        _report("segments", i, total_units)
         if n.kind == "gap":
             gap_dur = n.duration_frames / fps
             gap = cache / f"gap_{n.duration_frames}_{W}x{H}.mp4"
@@ -227,7 +294,8 @@ def render_project(s: Settings, project: Project, assets: dict[str, Path], out: 
                 color = ffmpeg.input(
                     f"color=c=black:s={W}x{H}:r={plan_fps}:d={gap_dur:.3f}", f="lavfi")
                 _run_graph(ffmpeg.output(color, str(gap),
-                                         vcodec="libx264", pix_fmt="yuv420p"), s)
+                                         vcodec="libx264", pix_fmt="yuv420p"), s,
+                           on_proc=on_proc, is_cancelled=cancel)
             seg_files.append(gap)
             seg_durs.append(gap_dur)
             seg_kinds.append("gap")
@@ -273,14 +341,18 @@ def render_project(s: Settings, project: Project, assets: dict[str, Path], out: 
             # cwd=tmp: relative filter inputs (LUT files) stay valid on Windows,
             # whose drive-letter colon breaks absolute filter paths
             _run_graph(ffmpeg.output(v, str(seg), t=f"{dur:.3f}",
-                                     vcodec="libx264", pix_fmt="yuv420p"), s, cwd=tmp)
+                                     vcodec="libx264", pix_fmt="yuv420p"), s, cwd=tmp,
+                       on_proc=on_proc, is_cancelled=cancel)
         seg_files.append(seg)
         seg_durs.append(dur)
         seg_kinds.append(f"clip:{n.id}")
 
+    _check()
+    _report("transitions", len(segments), total_units)
     seg_files, seg_durs, xfade_applied = _apply_transitions(
         s, cache, plan_fps, seg_files, seg_durs, seg_kinds,
-        project.transitions, fps)
+        project.transitions, fps,
+        on_proc=on_proc, is_cancelled=cancel)
 
     list_file = tmp / "concat.txt"
     list_file.write_text("\n".join(f"file '{p.resolve().as_posix()}'" for p in seg_files),
@@ -310,16 +382,21 @@ def render_project(s: Settings, project: Project, assets: dict[str, Path], out: 
     out_dur = max(0.1, total - xfade_applied)  # overlap transitions shrink output
     v = v.filter("tpad", stop=-1, stop_mode="clone", stop_duration=f"{out_dur:.3f}")
 
+    _check()
+    _report("assembly", len(segments) + 1, len(segments) + 2)
     mixed = _mix_audio_bed(s, plan, assets, fps, out_dur)
+    graph_kwargs: dict[str, Any] = {"cwd": tmp, "on_proc": on_proc, "is_cancelled": cancel}
     if mixed is not None:
         _run_graph(ffmpeg.output(v, mixed, str(out), t=f"{out_dur:.3f}",
                                  vcodec="libx264", crf=crf, preset=preset,
                                  acodec="aac", **{"b:a": "192k", "ar": "48000"},
-                                 movflags="+faststart"), s, cwd=tmp)
+                                 movflags="+faststart"), s, **graph_kwargs)
+        _report("done", len(segments) + 2, len(segments) + 2)
         return out
     _run_graph(ffmpeg.output(v, str(out), t=f"{out_dur:.3f}",
                              vcodec="libx264", crf=crf, preset=preset,
-                             movflags="+faststart"), s, cwd=tmp)
+                             movflags="+faststart"), s, **graph_kwargs)
+    _report("done", len(segments) + 2, len(segments) + 2)
     return out
 
 
@@ -381,7 +458,8 @@ def _atempo_chain(v: Any, rate: float) -> Any:
 
 def _apply_transitions(s: Settings, cache: Path, plan_fps: str,
                        files: list[Path], durs: list[float], kinds: list[str],
-                       transitions: list, fps: float):
+                       transitions: list, fps: float,
+                       on_proc=None, is_cancelled=None):
     """Fold adjacent xfade/dip transitions into the segment list.
 
     Overlap model: out = A[0:da-d] + xfade(A_tail, B_head) + B[d:].
@@ -433,7 +511,8 @@ def _apply_transitions(s: Settings, cache: Path, plan_fps: str,
                               duration=f"{d:.3f}", offset=f"{da - d:.3f}")
             v = ffmpeg.concat(ahead, x, brest)
             _run_graph(ffmpeg.output(v, str(X), vcodec="libx264",
-                                     pix_fmt="yuv420p"), s)
+                                     pix_fmt="yuv420p"), s,
+                       on_proc=on_proc, is_cancelled=is_cancelled)
         items[li:ri + 1] = [{"kind": f"xfade:{tr.left_clip_id}>{tr.right_clip_id}",
                              "file": X, "dur": da + db - d}]
         applied += d

@@ -93,7 +93,7 @@ Timeline: `timeline_get`, `timeline_patch` (atomic, validated, dry-run capable, 
 
 Effects: `effect_catalog` (only lists effects the backend really renders), `effect_inspect`.
 
-Render: `render_storyboard`, `render_preview`, `render_export`, `job_get`, `job_cancel`.
+Render: `render_storyboard` (instant from cached preview), `render_preview` and `render_export` (queue on a one-worker background queue and return immediately with a time estimate; identical requests coalesce), `job_get` (poll no faster than `poll_interval_ms`), `job_cancel` (kills the running ffmpeg).
 
 Media analysis: `media_scan` (silence, black, freeze suggestions; suggestions only, never auto-cut).
 

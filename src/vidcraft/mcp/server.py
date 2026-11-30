@@ -25,7 +25,7 @@ from vidcraft.domain.operations import Op
 from vidcraft.effects.registry import catalog_list, inspect_effect, require_tested
 from vidcraft.render import ffmpeg_backend, qa
 from vidcraft.settings import SETTINGS
-from vidcraft.storage.jobs import cancel_job, get_job, submit_completed
+from vidcraft.storage.jobs import cancel_job, estimate_render, get_job, submit
 from vidcraft.storage.store import branch_project, list_revisions, load_project, revert_project, save_revision
 from vidcraft.timeline.transaction import apply_ops
 
@@ -278,7 +278,8 @@ def timeline_history(inp: HistoryIn) -> dict:
 
 @mcp.tool()
 def job_get(project_id: str, job_id: str) -> dict:
-    """Poll a job handle (M1 jobs complete inline)."""
+    """Poll a background job: status, segment progress, estimate, artifacts.
+    Poll no faster than poll_interval_ms in the response."""
     try:
         return _ok({"job": get_job(SETTINGS, project_id, job_id)})
     except Exception as e:  # noqa: BLE001
@@ -287,7 +288,8 @@ def job_get(project_id: str, job_id: str) -> dict:
 
 @mcp.tool()
 def job_cancel(project_id: str, job_id: str) -> dict:
-    """Cancel a job (M1 sync jobs: no-op with clear note)."""
+    """Cancel a queued/running job. Running ffmpeg is killed and partial
+    outputs are left out of the artifacts (never presented as done)."""
     try:
         return _ok(cancel_job(SETTINGS, project_id, job_id))
     except Exception as e:  # noqa: BLE001
@@ -381,7 +383,9 @@ def settings_capabilities() -> dict:
 
 @mcp.tool()
 def render_storyboard(project_id: str, n: int = 6) -> dict:
-    """Render contact sheet from current timeline (needs a preview/export first or auto quick-export)."""
+    """Contact sheet from current timeline. Instant when the cached preview for
+    this revision exists; otherwise queues a preview job instead of blocking
+    (poll job_get, then call again)."""
     try:
         p = load_project(SETTINGS, project_id)
         assets = asset_paths(SETTINGS, project_id)
@@ -391,8 +395,11 @@ def render_storyboard(project_id: str, n: int = 6) -> dict:
             return {"ok": False, "error": {"code": "PREFLIGHT", "message": "; ".join(pre["blocks"])}}
         preview = SETTINGS.project_dir(project_id) / "renders" / f"preview_r{p.revision}.mp4"
         if not preview.exists():
-            ffmpeg_backend.render_project(SETTINGS, p, assets, preview,
-                                          crf=30, preset="veryfast", asset_meta=meta)
+            queued = _queue_render(project_id, p, assets, meta, preview,
+                                   crf=30, preset="veryfast", kind="preview")
+            queued["note"] = ("no preview for this revision yet; storyboard queued "
+                              "behind it — poll job_get, then call render_storyboard again")
+            return queued
         sheet = SETTINGS.project_dir(project_id) / "renders" / f"storyboard_r{p.revision}.jpg"
         ffmpeg_backend.storyboard(SETTINGS, preview, sheet, n=min(max(n, 1), 12))
         return _ok({"sheet": str(sheet), "video": str(preview)}, p.revision,
@@ -401,26 +408,72 @@ def render_storyboard(project_id: str, n: int = 6) -> dict:
         return _fail(e)
 
 
+def _queue_render(project_id: str, p, assets: dict, meta: dict, out: Path,
+                  crf: int, preset: str, kind: str) -> dict:
+    """Shared submit path: preflight already passed by the caller."""
+    from vidcraft.storage import jobs as _jm
+
+    if out.exists():
+        # identical output already on disk: completed instantly, no re-encode.
+        rec = submit(SETTINGS, project_id, f"render.{kind}", p.revision,
+                     f"{kind}|{project_id}|r{p.revision}|{preset}|{crf}|cached",
+                     0.1, lambda ctx: {"preview" if kind == "preview" else "export":
+                                       str(out), "revision": p.revision, "cached": True})
+        rec = dict(rec)
+        rec["note"] = "output already existed for this revision; no re-encode"
+        rec["next_actions"] = ["render_storyboard", "render_export"]
+        return _ok(rec, p.revision)
+
+    total_sec = max(0.1, p.duration_frames() / (p.timebase.fps_num / max(p.timebase.fps_den, 1)))
+    n_seg = sum(1 for t in p.tracks for c in t.clips
+                if c.enabled and t.type in ("video", "audio"))
+    key = f"{kind}|{project_id}|r{p.revision}|{preset}|{crf}"
+
+    def _work(ctx):
+        mgr = _jm._MANAGER
+        out_path = ffmpeg_backend.render_project(
+            SETTINGS, p, assets, out, crf=crf, preset=preset, asset_meta=meta,
+            progress=ctx.progress,
+            cancel=lambda: ctx.cancelled,
+            on_proc=lambda proc: mgr.register_proc(ctx.job_id, proc))
+        return {"preview" if kind == "preview" else "export": str(out_path),
+                "revision": p.revision}
+
+    rec = submit(SETTINGS, project_id, f"render.{kind}", p.revision, key,
+                 estimate_render(total_sec, n_seg, preset), _work)
+    rec = dict(rec)
+    rec["poll_hint"] = (f"poll job_get no faster than every "
+                        f"{rec.get('poll_interval_ms', 2000)}ms")
+    rec["next_actions"] = ["job_get (poll)", "render_storyboard"]
+    return _ok(rec, p.revision)
+
+
 @mcp.tool()
 def render_preview(project_id: str) -> dict:
+    """Queue a low-res preview on the background worker and return immediately
+    with a time estimate. Identical requests coalesce into the running job —
+    calling this twice does NOT render twice."""
     try:
         p = load_project(SETTINGS, project_id)
         assets = asset_paths(SETTINGS, project_id)
         meta = get_assets_manifest(SETTINGS, project_id)
+        pre = qa.preflight(p, {k: str(v) for k, v in assets.items()}, meta, SETTINGS)
+        if not pre["ok"]:
+            return {"ok": False, "error": {"code": "PREFLIGHT", "message": "; ".join(pre["blocks"])}}
         out = SETTINGS.project_dir(project_id) / "renders" / f"preview_r{p.revision}.mp4"
-        ffmpeg_backend.render_project(SETTINGS, p, assets, out,
-                                      crf=30, preset="veryfast", asset_meta=meta)
-        warns = qa.preflight(p, {k: str(v) for k, v in assets.items()}, meta, SETTINGS)["warns"]
-        job = submit_completed(SETTINGS, project_id, "render.preview",
-                               {"preview": str(out)}, p.revision)
-        return _ok({"preview": str(out), "job_id": job["job_id"]}, p.revision,
-                   warnings=warns, next_actions=["render_storyboard", "render_export"])
+        rec = _queue_render(project_id, p, assets, meta, out,
+                            crf=30, preset="veryfast", kind="preview")
+        if rec.get("ok"):
+            rec.setdefault("data", {}).setdefault("warnings", pre["warns"])
+        return rec
     except Exception as e:  # noqa: BLE001
         return _fail(e)
 
 
 @mcp.tool()
 def render_export(project_id: str) -> dict:
+    """Queue the final export on the background worker. Same contract as
+    render_preview: immediate return, estimate, poll job_get."""
     try:
         p = load_project(SETTINGS, project_id)
         assets = asset_paths(SETTINGS, project_id)
@@ -429,12 +482,11 @@ def render_export(project_id: str) -> dict:
         if not pre["ok"]:
             return {"ok": False, "error": {"code": "PREFLIGHT", "message": "; ".join(pre["blocks"])}}
         out = SETTINGS.project_dir(project_id) / "exports" / f"export_r{p.revision}.mp4"
-        ffmpeg_backend.render_project(SETTINGS, p, assets, out,
-                                      crf=18, preset="medium", asset_meta=meta)
-        job = submit_completed(SETTINGS, project_id, "render.export",
-                               {"export": str(out), "revision": p.revision}, p.revision)
-        return _ok({"export": str(out), "revision": p.revision, "job_id": job["job_id"]},
-                   p.revision, warnings=pre["warns"])
+        rec = _queue_render(project_id, p, assets, meta, out,
+                            crf=18, preset="medium", kind="export")
+        if rec.get("ok"):
+            rec.setdefault("data", {}).setdefault("warnings", pre["warns"])
+        return rec
     except Exception as e:  # noqa: BLE001
         return _fail(e)
 
