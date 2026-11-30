@@ -551,10 +551,13 @@ def apply_ops(project: Project, ops: list) -> tuple[Project, dict]:
                                 location={"clip_id": c.id}, recoverable=True,
                                 suggestions=[{"hint": "set_speed to a constant, then animate"}])
                 prop = op.property if hasattr(op, "property") else op["property"]
-                if prop not in ("scale", "x", "y", "opacity"):
+                if prop not in ("scale", "x", "y", "opacity", "gain"):
                     raise E.err("SCHEMA", f"Unknown motion property '{prop}'",
                                 location={"clip_id": c.id},
-                                suggestions=[{"property": ["scale", "x", "y", "opacity"]}])
+                                suggestions=[{"property": ["scale", "x", "y", "opacity", "gain"]}])
+                if prop == "gain" and _t.type != "audio":
+                    raise E.err("SCHEMA", "motion gain envelopes need an audio clip",
+                                location={"clip_id": c.id, "track_id": _t.id})
                 mode = op.mode if hasattr(op, "mode") else op.get("mode", "append")
                 if mode not in ("append", "replace"):
                     raise E.err("SCHEMA", "motion mode must be append|replace",
@@ -866,6 +869,7 @@ _TRANSFORM_BLENDS = ("normal", "screen", "multiply", "add", "darken", "lighten")
 
 _MOTION_RANGES = {
     "scale": (0.1, 4.0), "x": (-8192.0, 8192.0), "y": (-8192.0, 8192.0),
+    "gain": (-60.0, 24.0),
 }
 
 

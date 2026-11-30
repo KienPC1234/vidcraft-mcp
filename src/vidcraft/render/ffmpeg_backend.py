@@ -966,6 +966,24 @@ def _apply_audio_space(au: Any, space: dict | None) -> Any:
     return au
 
 
+def _apply_gain_envelope(au: Any, motion: dict, start_frame: int,
+                         dur_frames: int, fps: float) -> Any:
+    """Per-clip volume envelope from motion.gain keyframes (dB, on top of the
+    static gain_db already applied). Absolute-timeline expression evaluated
+    per frame; empty envelope = bypass."""
+    from vidcraft.render import motion as _motion
+
+    keys = (motion or {}).get("gain", []) if isinstance(motion, dict) else []
+    if len(keys) < 1:
+        return au
+    absolute = [{"t": round(start_frame / fps + k["frame"] / fps, 4),
+                 "value": float(k["value"]),
+                 "interp": k.get("interp", "linear")} for k in keys]
+    absolute.sort(key=lambda k: k["t"])
+    db_expr = _motion.build_expr(absolute, var="t")
+    return au.filter("volume", f"pow(10,({db_expr})/20)", eval="frame")
+
+
 def _bus_mix(streams: list):
     if not streams:
         return None
@@ -1018,6 +1036,8 @@ def _mix_audio_bed(s: Settings, plan, assets: dict[str, Path],
         au = _apply_clip_eq(au, a.params.get("eq", {}) or {})
         au = _apply_audio_space(au, a.params.get("audio_space", {}) or {})
         au = au.filter("volume", db_to_gain(a.params.get("gain_db", 0.0)))
+        au = _apply_gain_envelope(au, a.params.get("motion", {}) or {},
+                                 a.start_frame, a.duration_frames, fps)
         fi = int(a.params.get("fade_in_frames", 0) or 0) / fps
         fo = int(a.params.get("fade_out_frames", 0) or 0) / fps
         if fi > 0:

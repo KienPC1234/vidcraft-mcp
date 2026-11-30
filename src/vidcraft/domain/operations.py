@@ -240,10 +240,11 @@ class Keyframe(BaseModel):
 
 class MotionAdd(BaseModel):
     """Keyframe animation. scale/x/y interpolate; opacity is fade-based so
-    values are restricted to 0/1 endpoints (full ramps only)."""
+    values are restricted to 0/1 endpoints (full ramps only); gain is a
+    per-clip volume envelope in dB on top of gain_db (audio clips only)."""
     op: Literal["motion_add"] = "motion_add"
     clip_id: str
-    property: Literal["scale", "x", "y", "opacity"]
+    property: Literal["scale", "x", "y", "opacity", "gain"]
     keyframes: list[Keyframe]
     mode: str = "append"  # append | replace
 
