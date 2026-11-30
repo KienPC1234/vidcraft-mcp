@@ -186,6 +186,7 @@ def preflight(project: Project, assets: dict, asset_meta: dict | None = None,
         blocks.append("EMPTY_TIMELINE: duration is 0")
     _check_multicam(project, blocks, warns)
     _check_sequences(project, seq, blocks, warns)
+    _check_hdr_delivery(project, meta, blocks, warns)
     duck = project.audio_duck or {}
     if duck:
         voice = [c for t in project.tracks if t.id == duck.get("voice_track")
@@ -298,6 +299,52 @@ def _check_sequences(project: Project, seq: dict | None,
                     warns.append(f"RAMP_NESTED_REMAPPED: {c.id} mounts {sid} range "
                                  f"with a speed ramp on {x.id}; keyframes remap to "
                                  "parent frames (one rounding per boundary)")
+
+
+def _check_hdr_delivery(project: Project, meta: dict,
+                        blocks: list[str], warns: list[str]) -> None:
+    """HDR passthrough uniformity (N4). v1 is uniform-only: every enabled video
+    clip carries hdr=passthrough with identical HDR tags; no overlays, no
+    burned text (libass burn on 10-bit is unverified here). Mixed timelines
+    stay SDR with tonemap — never half-tagged."""
+    vids = [(t, c) for t in project.tracks if t.type == "video"
+            for c in t.clips if c.enabled and not (getattr(c, "sequence_id", "") or "")]
+    flagged = [(t, c) for t, c in vids
+               if (c.transform or {}).get("hdr") == "passthrough"]
+    if not flagged:
+        return
+    if any(getattr(c, "sequence_id", "") or "" for t in project.tracks for c in t.clips):
+        blocks.append("HDR_MOUNT_UNSUPPORTED: mounts inside HDR passthrough projects "
+                      "defer to v1-next; deliver the nested project separately")
+    for t, c in flagged:
+        info = meta.get(c.asset_id, {}) or {}
+        if (c.transform or {}).get("tonemap"):
+            blocks.append(f"HDR_TONEMAP_CONFLICT: {c.id} has both hdr and tonemap")
+        if not _is_hdr_source(info):
+            blocks.append(f"HDR_PASSTHROUGH_ON_SDR: {c.id} is not HDR-tagged "
+                          f"({info.get('color_transfer', '?')}); flag HDR sources only")
+    if len(flagged) != len(vids):
+        blocks.append(f"HDR_PASSTHROUGH_MIXED: {len(flagged)}/{len(vids)} video clips "
+                      "flagged — flag all of them or none (no half-tagged output)")
+        return
+    tags = {((meta.get(c.asset_id, {}) or {}).get("color_transfer"),
+             (meta.get(c.asset_id, {}) or {}).get("color_primaries")) for _, c in flagged}
+    if len(tags) > 1:
+        blocks.append(f"HDR_PASSTHROUGH_TAGS_SPLIT: sources disagree {sorted(map(str, tags))}")
+        return
+    if any(t.type == "overlay" and any(c.enabled for c in t.clips)
+           for t in project.tracks):
+        blocks.append("HDR_OVERLAY_UNSUPPORTED: overlays need an SDR composite first "
+                      "in v1 (10-bit overlay compositing is unverified)")
+    if any(t.type == "text" and any(c.enabled and (c.text or "").strip() for c in t.clips)
+           for t in project.tracks):
+        blocks.append("HDR_TEXT_UNSUPPORTED: burn captions in SDR in v1 (libass on "
+                      "10-bit is unverified); deliver HDR clean")
+    if not blocks:
+        tr = meta.get(flagged[0][1].asset_id, {}) or {}
+        warns.append(f"HDR_PASSTHROUGH_DELIVERY: 10-bit {tr.get('color_transfer', '?')}/"
+                     f"{tr.get('color_primaries', '?')} passthrough (no tonemap, no "
+                     "grading, no HDR-to-HDR conversion)")
 
 
 def _is_hdr_source(info: dict) -> bool:

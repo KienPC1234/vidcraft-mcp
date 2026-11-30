@@ -1035,7 +1035,7 @@ def _validate_keyframes(raw: list, prop: str, clip_id: str) -> list[dict]:
 
 def _validate_transform(t: dict, clip_id: str) -> None:
     allowed = {"mode", "x", "y", "scale", "scale_x", "scale_y", "rotation_deg",
-               "flip", "deinterlace", "blend", "tonemap"}
+               "flip", "deinterlace", "blend", "tonemap", "hdr"}
     for k in t:
         if k not in allowed:
             raise E.err("SCHEMA", f"Unknown transform key '{k}'",
@@ -1065,7 +1065,17 @@ def _validate_transform(t: dict, clip_id: str) -> None:
                         "hable|mobius|reinhard|clip|linear|gamma",
                         location={"clip_id": clip_id},
                         suggestions=[{"hint": "HDR ingest is tonemapped to SDR delivery; "
-                                              "no HDR output is claimed"}])
+                                              "use transform.hdr=passthrough for HDR output"}])
+    if "hdr" in t:
+        if t["hdr"] not in ("passthrough", False, None, ""):
+            raise E.err("SCHEMA", "transform.hdr must be passthrough (or omitted)",
+                        location={"clip_id": clip_id})
+        if not t["hdr"]:
+            t.pop("hdr", None)  # explicit off clears the flag
+        elif t.get("tonemap"):
+            raise E.err("SCHEMA", "transform.hdr=passthrough conflicts with tonemap "
+                                  "(pick HDR delivery or SDR tonemap, not both)",
+                        location={"clip_id": clip_id})
     for k, (lo, hi) in _TRANSFORM_RANGES.items():
         if k in t:
             try:

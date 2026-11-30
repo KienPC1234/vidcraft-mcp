@@ -138,7 +138,7 @@ def _picture(v: Any, W: int, H: int, plan_fps: str, effects: list[dict],
                transform: dict | None, stack: list[dict],
                src_w: int, src_h: int, motion: dict | None = None,
                masks: list | None = None, seg_fps: float = 30.0,
-               tonemap_linearize: bool = False) -> Any:
+               tonemap_linearize: bool = False, ten_bit: bool = False) -> Any:
     """Per-segment picture chain. Only registry-tested effect ids land here.
 
     Order (v3.4 §4.2): source-space stack crop/rotate/flip -> cover|fit base ->
@@ -197,7 +197,8 @@ def _picture(v: Any, W: int, H: int, plan_fps: str, effects: list[dict],
     v = _apply_effects_tone(v, effects)
     v = _apply_video_opacity(v, mo, seg_fps)
     v = _apply_tracked_masks(v, masks, W, H, seg_fps)
-    return v.filter("setsar", 1).filter("fps", fps=plan_fps).filter("format", "yuv420p")
+    pix = "yuv420p10le" if ten_bit else "yuv420p"
+    return v.filter("setsar", 1).filter("fps", fps=plan_fps).filter("format", pix)
 
 
 def _apply_video_opacity(v: Any, motion: dict, fps: float) -> Any:
@@ -653,6 +654,14 @@ def render_project(s: Settings, project: Project, assets: dict[str, Path], out: 
         raise RuntimeError(
             f"frei0r effects {need_frei0r} need an ffmpeg with --enable-frei0r "
             "(this binary lacks the wrapper; unmount the effect or rebuild ffmpeg)")
+    hdr = _hdr_delivery(plan, meta)  # None (SDR) or tag dict (uniform 10-bit)
+    ten_bit = hdr is not None
+    if ten_bit:
+        if any(n.kind == "overlay" for n in plan.nodes):
+            raise RuntimeError("HDR passthrough with overlays is v1-unsupported")
+        if any(n.kind == "text_ass" for n in plan.nodes):
+            raise RuntimeError("HDR passthrough with burned text is v1-unsupported")
+    pix_fmt = "yuv420p10le" if ten_bit else "yuv420p"
     fps = plan.fps_num / max(plan.fps_den, 1)
     W, H = plan.width, plan.height
     plan_fps = f"{plan.fps_num}/{plan.fps_den}"
@@ -674,12 +683,12 @@ def render_project(s: Settings, project: Project, assets: dict[str, Path], out: 
         _report("segments", i, total_units)
         if n.kind == "gap":
             gap_dur = n.duration_frames / fps
-            gap = cache / f"gap_{n.duration_frames}_{W}x{H}.mp4"
+            gap = cache / f"gap_{n.duration_frames}_{W}x{H}{'_10' if ten_bit else ''}.mp4"
             if not gap.exists():
                 color = ffmpeg.input(
                     f"color=c=black:s={W}x{H}:r={plan_fps}:d={gap_dur:.3f}", f="lavfi")
                 _run_graph(ffmpeg.output(color, str(gap),
-                                         vcodec="libx264", pix_fmt="yuv420p"), s,
+                                         vcodec="libx264", pix_fmt=pix_fmt), s,
                            on_proc=on_proc, is_cancelled=cancel)
             seg_files.append(gap)
             seg_durs.append(gap_dur)
@@ -750,13 +759,13 @@ def render_project(s: Settings, project: Project, assets: dict[str, Path], out: 
                     v = _apply_tonemap(v, str(base_tf["tonemap"]), tl)
                 v = _apply_video_opacity(v, motion, fps)
                 v = _apply_tracked_masks(v, masks, W, H, fps)
-                v = v.filter("setsar", 1).filter("format", "yuv420p")
+                v = v.filter("setsar", 1).filter("format", pix_fmt)
             elif _is_image(src):
                 inp = ffmpeg.input(str(src), loop=1).video
                 v = _picture(inp, W, H, plan_fps, effects,
                              base_tf, stack, src_w, src_h,
                              motion=motion, masks=masks, seg_fps=fps,
-                             tonemap_linearize=tl)
+                             tonemap_linearize=tl, ten_bit=ten_bit)
             else:
                 if curve:
                     # Variable ramp: decode each interval at its mean rate with a
@@ -777,7 +786,7 @@ def render_project(s: Settings, project: Project, assets: dict[str, Path], out: 
                         pv = _picture(pinp, W, H, plan_fps, effects,
                                       base_tf, stack, src_w, src_h,
                                       motion=None, masks=None, seg_fps=fps,
-                                      tonemap_linearize=tl)
+                                      tonemap_linearize=tl, ten_bit=ten_bit)
                         if pc["rate"] != 1.0:
                             pv = pv.filter("setpts", f"PTS/{pc['rate']}")
                         parts.append(pv)
@@ -800,7 +809,7 @@ def render_project(s: Settings, project: Project, assets: dict[str, Path], out: 
                     v = _picture(inp, W, H, plan_fps, effects,
                                  base_tf, stack, src_w, src_h,
                                  motion=motion, masks=masks, seg_fps=fps,
-                                 tonemap_linearize=tl)
+                                 tonemap_linearize=tl, ten_bit=ten_bit)
                     if rate != 1.0:
                         v = v.filter("setpts", f"PTS/{rate}")
                     if "time.reverse" in eids:
@@ -808,7 +817,7 @@ def render_project(s: Settings, project: Project, assets: dict[str, Path], out: 
             # cwd=tmp: relative filter inputs (LUT files) stay valid on Windows,
             # whose drive-letter colon breaks absolute filter paths
             _run_graph(ffmpeg.output(v, str(seg), t=f"{dur:.3f}",
-                                     vcodec="libx264", pix_fmt="yuv420p"), s, cwd=tmp,
+                                     vcodec="libx264", pix_fmt=pix_fmt), s, cwd=tmp,
                        on_proc=on_proc, is_cancelled=cancel)
         seg_files.append(seg)
         seg_durs.append(dur)
@@ -818,7 +827,7 @@ def render_project(s: Settings, project: Project, assets: dict[str, Path], out: 
     _report("transitions", len(segments), total_units)
     seg_files, seg_durs, xfade_applied = _apply_transitions(
         s, cache, plan_fps, seg_files, seg_durs, seg_kinds,
-        project.transitions, fps,
+        project.transitions, fps, pix_fmt=pix_fmt,
         on_proc=on_proc, is_cancelled=cancel)
 
     list_file = tmp / "concat.txt"
@@ -922,18 +931,56 @@ def render_project(s: Settings, project: Project, assets: dict[str, Path], out: 
                            tmp=tmp, cache=cache,
                            on_proc=on_proc, is_cancelled=cancel)
     graph_kwargs: dict[str, Any] = {"cwd": tmp, "on_proc": on_proc, "is_cancelled": cancel}
+    out_opts: dict[str, Any] = {"vcodec": "libx264", "crf": crf, "preset": preset,
+                                "pix_fmt": pix_fmt, "movflags": "+faststart"}
+    if hdr is not None:
+        # Stock ffmpeg drops -color_trc/-color_primaries on some builds
+        # (verified here), so belt-and-braces: standard tags plus x264 VUI.
+        out_opts.update({"color_primaries": hdr["primaries"],
+                         "color_trc": hdr["transfer"],
+                         "colorspace": hdr["space"],
+                         "x264opts": f"transfer={hdr['transfer']}:"
+                                        f"colorprim={hdr['primaries']}:"
+                                        f"colormatrix={hdr['space']}"})
     if mixed is not None:
         _run_graph(ffmpeg.output(v, mixed, str(out), t=f"{out_dur:.3f}",
-                                 vcodec="libx264", crf=crf, preset=preset,
                                  acodec="aac", **{"b:a": "192k", "ar": "48000"},
-                                 movflags="+faststart"), s, **graph_kwargs)
+                                 **out_opts), s, **graph_kwargs)
         _report("done", len(segments) + 2, len(segments) + 2)
         return out
     _run_graph(ffmpeg.output(v, str(out), t=f"{out_dur:.3f}",
-                             vcodec="libx264", crf=crf, preset=preset,
-                             movflags="+faststart"), s, **graph_kwargs)
+                             **out_opts), s, **graph_kwargs)
     _report("done", len(segments) + 2, len(segments) + 2)
     return out
+
+
+def _hdr_delivery(plan, meta: dict | None) -> dict | None:
+    """Uniform HDR passthrough? Returns color tags or None (SDR).
+
+    Raises loudly on inconsistency (QA preflight blocks first; this is the
+    backstop, never a silent SDR crush)."""
+    meta = meta or {}
+    flagged = [n for n in plan.nodes if n.kind == "video"
+               and (n.params.get("transform", {}) or {}).get("hdr") == "passthrough"]
+    if not flagged:
+        return None
+    total = [n for n in plan.nodes if n.kind == "video"]
+    if len(flagged) != len(total):
+        raise RuntimeError("HDR passthrough needs every video clip flagged (mixed HDR/SDR)")
+    tags = set()
+    for n in flagged:
+        info = meta.get(n.params.get("asset_id", ""), {}) or {}
+        tr = str(info.get("color_transfer", "unknown")).lower()
+        pr = str(info.get("color_primaries", "unknown")).lower()
+        if tr not in ("smpte2084", "arib-std-b67", "smpte2084+") or pr != "bt2020":
+            raise RuntimeError(f"HDR passthrough needs HDR-tagged sources ({tr}/{pr})")
+        tags.add((tr, pr))
+    if len(tags) > 1:
+        raise RuntimeError(f"HDR passthrough needs uniform source tags ({sorted(tags)})")
+    tr, pr = next(iter(tags))
+    if tr == "smpte2084+":
+        tr = "smpte2084"
+    return {"transfer": tr, "primaries": pr, "space": "bt2020nc"}
 
 
 def _apply_channel_layout(au: Any, layout: str) -> Any:
@@ -1187,7 +1234,7 @@ def _atempo_chain(v: Any, rate: float) -> Any:
 
 def _apply_transitions(s: Settings, cache: Path, plan_fps: str,
                        files: list[Path], durs: list[float], kinds: list[str],
-                       transitions: list, fps: float,
+                       transitions: list, fps: float, pix_fmt: str = "yuv420p",
                        on_proc=None, is_cancelled=None):
     """Fold adjacent xfade/dip transitions into the segment list.
 
@@ -1220,7 +1267,7 @@ def _apply_transitions(s: Settings, cache: Path, plan_fps: str,
         da, db = A["dur"], B["dur"]
         if da <= d or db <= d:
             continue  # insufficient handles -> hard cut, qa warns
-        key = _seg_hash(f"xfade|{A['file']}|{B['file']}|{d:.3f}|{tr.id}",
+        key = _seg_hash(f"xfade|{A['file']}|{B['file']}|{d:.3f}|{tr.id}|{pix_fmt}",
                         0, tr.duration_frames, 0, 0, 0, 1)
         X = cache / f"x_{key}.mp4"
         if not X.exists():
@@ -1240,7 +1287,7 @@ def _apply_transitions(s: Settings, cache: Path, plan_fps: str,
                               duration=f"{d:.3f}", offset=f"{da - d:.3f}")
             v = ffmpeg.concat(ahead, x, brest)
             _run_graph(ffmpeg.output(v, str(X), vcodec="libx264",
-                                     pix_fmt="yuv420p"), s,
+                                     pix_fmt=pix_fmt), s,
                        on_proc=on_proc, is_cancelled=is_cancelled)
         items[li:ri + 1] = [{"kind": f"xfade:{tr.left_clip_id}>{tr.right_clip_id}",
                              "file": X, "dur": da + db - d}]
