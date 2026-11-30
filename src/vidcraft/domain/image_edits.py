@@ -21,6 +21,8 @@ IMAGE_OPS: dict[str, dict] = {
     "rotate": {"params": {"degrees": (-45.0, 45.0)}},
     "flip": {"params": {}},
     "crop_rect": {"params": {}},
+    "curves": {"params": {}},
+    "masked_tone": {"params": {}},
 }
 
 
@@ -70,6 +72,16 @@ def validate_image_ops(operations: list[dict]) -> list[dict]:
                           "crop_rect needs rect_norm=[x,y,w,h] in 0..1 inside the frame",
                           location={"index": i, "op": name})
             params["rect_norm"] = [float(x) for x in r]
+        if name == "curves":
+            ch = (item.get("params", {}) or {}).get("channel", "rgb")
+            if ch not in ("rgb", "r", "g", "b"):
+                raise err("SCHEMA", "curves channel must be rgb|r|g|b",
+                          location={"index": i, "op": name})
+            pts = (item.get("params", {}) or {}).get("points")
+            params["channel"] = ch
+            params["points"] = _validate_curve_points(pts, i)
+        if name == "masked_tone":
+            params.update(_validate_mask((item.get("params", {}) or {}), i))
         clean.append({"op": name, "params": params})
     return normalize_stack(clean)
 
@@ -77,3 +89,67 @@ def validate_image_ops(operations: list[dict]) -> list[dict]:
 def normalize_stack(stack: list[dict]) -> list[dict]:
     """Pipeline order: geometry first (stable), tone after (§5.3)."""
     return sorted(stack, key=lambda o: 0 if o["op"] in GEOMETRY_OPS else 1)
+
+
+def _validate_curve_points(pts, index: int) -> list[list[float]]:
+    if not isinstance(pts, (list, tuple)) or not 2 <= len(pts) <= 16:
+        raise err("SCHEMA", "curves needs 2..16 [x, y] points in 0..1",
+                  location={"index": index, "op": "curves"})
+    clean = []
+    for p in pts:
+        if (not isinstance(p, (list, tuple)) or len(p) != 2
+                or not all(isinstance(v, (int, float)) and 0.0 <= v <= 1.0 for v in p)):
+            raise err("SCHEMA", "curve points must be [x, y] in 0..1",
+                      location={"index": index, "op": "curves"})
+        clean.append([float(p[0]), float(p[1])])
+    xs = [p[0] for p in clean]
+    if any(b <= a for a, b in zip(xs, xs[1:])):
+        raise err("SCHEMA", "curve x must be strictly increasing",
+                  location={"index": index, "op": "curves"})
+    return clean
+
+
+def _validate_mask(p: dict, index: int) -> dict:
+    shape = p.get("shape", "ellipse")
+    if shape not in ("ellipse", "rect", "linear"):
+        raise err("SCHEMA", "mask shape must be ellipse|rect|linear "
+                            "(polygon is Pillow-only; use image export, not timeline)",
+                  location={"index": index, "op": "masked_tone"})
+    effect = p.get("effect", "darken")
+    if effect not in ("brighten", "darken", "blur"):
+        raise err("SCHEMA", "mask effect must be brighten|darken|blur",
+                  location={"index": index, "op": "masked_tone"})
+    try:
+        feather = float(p.get("feather_px", 20))
+        value = float(p.get("value", 0.5 if effect != "blur" else 5.0))
+    except (TypeError, ValueError):
+        raise err("SCHEMA", "mask feather_px/value must be numbers",
+                  location={"index": index, "op": "masked_tone"})
+    if not 0 <= feather <= 200:
+        raise err("SCHEMA", "mask feather_px out of range [0, 200]",
+                  location={"index": index, "op": "masked_tone"})
+    if effect == "blur":
+        if not 0 <= value <= 50:
+            raise err("SCHEMA", "mask blur value out of range [0, 50] px",
+                      location={"index": index, "op": "masked_tone"})
+    elif not -2.0 <= value <= 2.0:
+        raise err("SCHEMA", "mask tone value out of range [-2, 2] EV",
+                  location={"index": index, "op": "masked_tone"})
+    out: dict = {"shape": shape, "feather_px": feather, "effect": effect,
+                 "value": value, "invert": bool(p.get("invert", False))}
+    if shape in ("ellipse", "rect"):
+        r = p.get("rect_norm")
+        if (not isinstance(r, (list, tuple)) or len(r) != 4
+                or not all(isinstance(x, (int, float)) and 0.0 <= x <= 1.0 for x in r)
+                or r[2] <= 0 or r[3] <= 0 or r[0] + r[2] > 1.0 or r[1] + r[3] > 1.0):
+            raise err("SCHEMA", "mask needs rect_norm=[x,y,w,h] in 0..1",
+                      location={"index": index, "op": "masked_tone"})
+        out["rect_norm"] = [float(x) for x in r]
+    else:  # linear gradient ramp across the frame
+        try:
+            angle = float(p.get("angle_deg", 0.0))
+        except (TypeError, ValueError):
+            raise err("SCHEMA", "mask angle_deg must be a number",
+                      location={"index": index, "op": "masked_tone"})
+        out["angle_deg"] = angle % 360.0
+    return out

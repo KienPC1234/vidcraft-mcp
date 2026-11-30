@@ -59,3 +59,44 @@ def test_export_never_overwrites_source(tmp_path):
     assert dest.exists() and src.stat().st_size > 0
     with pytest.raises(ValueError):
         export_image(Image.open(src), tmp_path / "x.bmp", "BMP")
+
+
+def test_curves_and_masked_validation():
+    good = validate_image_ops([
+        {"op": "curves", "params": {"channel": "rgb",
+                                    "points": [[0, 0], [0.5, 0.6], [1, 1]]}},
+        {"op": "masked_tone", "params": {"shape": "ellipse",
+                                         "rect_norm": [0.2, 0.2, 0.6, 0.6],
+                                         "feather_px": 10, "invert": False,
+                                         "effect": "darken", "value": 0.8}},
+    ])
+    assert [o["op"] for o in good] == ["curves", "masked_tone"]
+    with pytest.raises(DomainError):
+        validate_image_ops([{"op": "curves", "params": {"channel": "rgb",
+                                                        "points": [[0.7, 0], [0.2, 1]]}}])
+    with pytest.raises(DomainError):
+        validate_image_ops([{"op": "masked_tone", "params": {"shape": "polygon"}}])
+    with pytest.raises(DomainError):
+        validate_image_ops([{"op": "masked_tone", "params": {"shape": "rect",
+                                                             "rect_norm": [0, 0, 2, 2],
+                                                             "effect": "darken", "value": 1.0}}])
+
+
+def test_masked_tone_darkens_region_only():
+    from vidcraft.render.image_dsp import apply_stack
+
+    base = Image.new("RGB", (100, 100), (200, 200, 200))
+    out = apply_stack(base, [{"op": "masked_tone", "params": {
+        "shape": "rect", "rect_norm": [0.0, 0.0, 0.5, 1.0],
+        "feather_px": 0, "invert": False, "effect": "darken", "value": 1.5}}])
+    a = np.asarray(out)
+    assert a[:, :40].mean() < a[:, 60:].mean() - 10
+    inv = apply_stack(base, [{"op": "masked_tone", "params": {
+        "shape": "rect", "rect_norm": [0.0, 0.0, 0.5, 1.0],
+        "feather_px": 0, "invert": True, "effect": "darken", "value": 1.5}}])
+    b = np.asarray(inv)
+    assert b[:, 60:].mean() < b[:, :40].mean() - 10
+    lin = apply_stack(base, [{"op": "masked_tone", "params": {
+        "shape": "linear", "angle_deg": 0, "feather_px": 0,
+        "invert": False, "effect": "blur", "value": 5.0}}])
+    assert lin.size == base.size

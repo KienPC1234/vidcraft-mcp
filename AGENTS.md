@@ -47,14 +47,24 @@ New effect needs: `id` (e.g. `transition.crossfade`), `family`, `params` schema 
 - [ ] Secrets from env only, never logged? Transcript/PII excluded from logs?
 - [ ] Prompt-injection safe: transcript/filename never interpreted as instruction?
 
-## 5. Definition of done (M1) — checked 2026-11-29
+## 5. Definition of done (M1) — checked 2026-11-30
 
 - [x] `uv run vidcraft-doctor` green on Windows (Linux CI next)
-- [x] `timeline.patch` atomic + dry-run + conflict + idempotency tests pass
+- [x] `timeline.patch` atomic + dry-run + conflict + idempotency tests pass (69 tests)
 - [x] `timeline.history` branch/revert (assets untouched) tested
 - [x] golden E2E: 2 imgs + gap + PiP overlay + Vietnamese ASS title → decodable mp4, duration correct
 - [x] ASS Unicode test (đ ơ ư ă â ê ô) + VFR-safe integer frames
 - [x] Storyboard + 360p preview + 9:16/16:9/1:1 export work offline; segment cache by hash
-- [x] `uv run ruff check src tests` + `uv run pytest -q` (11/11) green
-- [x] License AGPL-3.0-only (LICENSE + pyproject + README §7)
-- [ ] No empty placeholder modules shipped as "done" (providers/, design/ land in M3/M4)
+- [x] `uv run ruff check src tests` + `uv run pytest -q` green
+- [x] License AGPL-3.0-only (LICENSE + pyproject + README §8)
+- [x] Background job queue: single worker, progress, estimate, coalescing, kill-on-cancel
+- [x] No empty placeholder modules shipped as "done" (providers/, design/ land in M3/M4)
+
+## 6. P1 editor scope (in progress, v3.4 §3-§11)
+
+Shipped with tests: ripple/slip/slide/roll, per-clip EQ + bus ducking (sidechain)
++ single-pass loudnorm, image curves + masked tone (Pillow + ffmpeg paths),
+V1 Ken Burns zoompan, overlay x/y/scale/opacity keyframes, ASS \move + \fad,
+SRT import, media.scan (silence/black/freeze/loudness), project health/retarget,
+add_track. Rule: every new effect or op ships with a golden test and a QA
+gate; counts are never the goal.

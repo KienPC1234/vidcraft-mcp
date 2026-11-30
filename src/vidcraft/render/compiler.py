@@ -18,7 +18,6 @@ def compile_project(p: Project) -> RenderPlan:
     overlays: list[IRNode] = []
     audio: list[IRNode] = []
     has_text = False
-
     vtrack = next((t for t in p.tracks if t.type == "video"), None)
     vclips = sorted([c for c in (vtrack.clips if vtrack else []) if c.enabled],
                     key=lambda c: c.start_frame)
@@ -38,7 +37,9 @@ def compile_project(p: Project) -> RenderPlan:
             for c in sorted([c for c in t.clips if c.enabled], key=lambda c: c.start_frame):
                 overlays.append(IRNode(
                     id=c.id, kind="overlay",
-                    params={"asset_id": c.asset_id},
+                    params={"asset_id": c.asset_id,
+                            "motion": dict(c.motion or {}),
+                            "transform": dict(c.transform or {})},
                     start_frame=c.start_frame, duration_frames=c.duration_frames,
                 ))
         elif t.type == "audio":
@@ -46,7 +47,8 @@ def compile_project(p: Project) -> RenderPlan:
                 audio.append(IRNode(
                     id=c.id, kind="audio",
                     params={"asset_id": c.asset_id, "gain_db": c.gain_db,
-                            "speed": c.speed,
+                            "speed": c.speed, "track_id": t.id,
+                            "eq": dict(c.eq or {}),
                             "fade_in_frames": c.fade_in_frames,
                             "fade_out_frames": c.fade_out_frames},
                     start_frame=c.start_frame, duration_frames=c.duration_frames,
@@ -72,6 +74,7 @@ def _video_node(p: Project, c: Clip) -> IRNode:
             "speed": c.speed,
             "effects": [e.model_dump() for e in c.effects],
             "transform": dict(c.transform or {}),
+            "motion": dict(c.motion or {}),
         },
         start_frame=c.start_frame, duration_frames=c.duration_frames,
     )

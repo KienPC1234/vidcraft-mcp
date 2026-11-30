@@ -1,8 +1,10 @@
-"""ASS subtitle generation from T1 text clips. Unicode Vietnamese safe (master §13, §33.5).
+"""ASS subtitle generation from T1 text clips. Unicode Vietnamese safe.
 
-M1: static titles + lower thirds only. Karaoke/motion typography deferred to M4.
-Uses libass via ffmpeg `ass=` filter; DejaVu Sans bundled with most ffmpeg builds
-renders đ/ơ/ư/ă/â/ê correctly. No drawtext (fontconfig fragile on Windows).
+Static titles + lower thirds, plus motion from validated keyframes:
+\\move for x/y (absolute ASS pixels) and \\fad from 0/1 opacity endpoints.
+Uses libass via ffmpeg `ass=` filter; DejaVu Sans renders đ/ơ/ư/ă/â/ê.
+No drawtext (fontconfig fragile on Windows). Full kinetic typography
+(particles, per-word curves) stays out of scope.
 """
 from __future__ import annotations
 
@@ -20,6 +22,33 @@ def _ass_time(sec: float) -> str:
     return f"{h}:{m:02d}:{s:05.2f}"
 
 
+def _motion_tags(motion: dict, dur_frames: int, fps: float) -> str:
+    """ASS override tags from validated keyframes. \move between first/last
+    x/y; \fad from 0/1 opacity endpoints. Positions are absolute ASS pixels."""
+    tags = ""
+    mo = motion or {}
+    xs = mo.get("x", [])
+    ys = mo.get("y", [])
+    if len(xs) >= 2 and len(ys) >= 2:
+        x0, x1 = int(xs[0]["value"]), int(xs[-1]["value"])
+        y0, y1 = int(ys[0]["value"]), int(ys[-1]["value"])
+        t0 = int(xs[0]["frame"] / fps * 1000)
+        t1 = int(xs[-1]["frame"] / fps * 1000)
+        if (x0, y0) != (x1, y1) and t1 > t0:
+            tags += f"\\move({x0},{y0},{x1},{y1},{t0},{t1})"
+    ops = mo.get("opacity", [])
+    if len(ops) >= 2:
+        first_up = next((k for k in ops if k["value"] >= 1.0), None)
+        lasts = [k for k in reversed(ops) if k["value"] >= 1.0]
+        last_down = lasts[0] if lasts else None
+        fade_in = int((first_up["frame"] if first_up else 0) / fps * 1000)
+        fade_out = int((dur_frames - last_down["frame"]) / fps * 1000) if (
+            last_down and last_down["frame"] < dur_frames) else 0
+        if fade_in > 0 or fade_out > 0:
+            tags += f"\\fad({fade_in},{fade_out})"
+    return ("{" + tags + "}") if tags else ""
+
+
 def write_ass(project: Project, out: Path) -> Path | None:
     fps = project.timebase.fps_num / max(project.timebase.fps_den, 1)
     events: list[str] = []
@@ -34,8 +63,9 @@ def write_ass(project: Project, out: Path) -> Path | None:
             # escape ASS special chars; keep Unicode intact (NFC preserved by Python str)
             txt = c.text.replace("{", "\\{").replace("}", "\\}").replace("\n", "\\N")
             style = "LowerThird" if "lower" in (c.style_id or "").lower() else "Punchy"
+            prefix = _motion_tags(c.motion or {}, c.duration_frames, fps)
             events.append(
-                f"Dialogue: 0,{_ass_time(start)},{_ass_time(end)},{style},,{0},{0},{0},,{txt}"
+                f"Dialogue: 0,{_ass_time(start)},{_ass_time(end)},{style},,{0},{0},{0},,{prefix}{txt}"
             )
     if not events:
         return None

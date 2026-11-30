@@ -32,6 +32,16 @@ def preflight(project: Project, assets: dict, asset_meta: dict | None = None,
                 blocks.append(f"EMPTY_CLIP: {c.id}")
             if t.type == "video" and c.asset_id and c.asset_id not in assets:
                 blocks.append(f"MISSING_ASSET: {c.id} -> {c.asset_id}")
+            motion = c.motion or {}
+            if t.type == "video" and isinstance(motion.get("scale"), list) and len(motion["scale"]) >= 2:
+                _ext = str(assets.get(c.asset_id, "")).lower().rsplit(".", 1)[-1] if c.asset_id else ""
+                if _ext not in ("png", "jpg", "jpeg", "webp", "bmp", "gif"):
+                    warns.append(f"MOTION_VIDEO_2D_ONLY: {c.id} zoom applies to stills; "
+                                 "video clips ignore motion.scale (P2 speed-ramp scope)")
+            if isinstance(motion, dict) and "scale" in motion and \
+                    isinstance(c.transform or {}, dict) and c.transform.get("scale", 1.0) != 1.0:
+                warns.append(f"MOTION_OVERRIDES_TRANSFORM: {c.id} motion.scale wins over "
+                             "transform.scale for this render")
             for e in c.effects:
                 if e.id.startswith("shader.") or e.id.startswith("gpu."):
                     warns.append(f"GPU_EFFECT_NO_FALLBACK_YET: {c.id} {e.id}")
@@ -82,6 +92,16 @@ def preflight(project: Project, assets: dict, asset_meta: dict | None = None,
     # empty timeline guard
     if project.duration_frames() <= 0:
         blocks.append("EMPTY_TIMELINE: duration is 0")
+    duck = project.audio_duck or {}
+    if duck:
+        voice = [c for t in project.tracks if t.id == duck.get("voice_track")
+                 for c in t.clips if c.enabled]
+        if not voice:
+            warns.append(f"DUCK_NO_VOICE: voice track {duck.get('voice_track')} has no "
+                         "enabled clips; music plays unducked")
+    if project.audio_loudness:
+        warns.append("LOUDNESS_SINGLE_PASS: master loudnorm applied in one pass; "
+                     "verify with media.scan loudness and human listening")
     return {"ok": not blocks, "blocks": blocks, "warns": warns}
 
 

@@ -505,11 +505,11 @@ def media_scan(inp: MediaScanIn) -> dict:
     try:
         from vidcraft.render import scan as _scan
 
-        allowed = {"silence", "black", "freeze"}
+        allowed = {"silence", "black", "freeze", "loudness"}
         kinds = [k for k in inp.kinds if k in allowed]
         if not kinds:
             return {"ok": False, "error": {"code": "SCHEMA",
-                    "message": "kinds must be a non-empty subset of silence|black|freeze"}}
+                    "message": "kinds must be a non-empty subset of silence|black|freeze|loudness"}}
         paths = asset_paths(SETTINGS, inp.project_id)
         src = paths.get(inp.asset_id)
         if src is None or not Path(src).exists():

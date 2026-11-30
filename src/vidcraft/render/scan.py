@@ -69,6 +69,30 @@ def scan_freeze(s: Settings, path: Path, min_sec: float = 1.0) -> list[dict]:
             for a, b, c in _FREEZE.findall(log)]
 
 
+def scan_loudness(s: Settings, path: Path) -> dict:
+    """Measured integrated loudness + true peak (single analysis pass).
+    Numbers for QA and mix decisions, not a mastering certificate."""
+    import json as _json
+
+    log = _filter_log(s, path, "loudnorm=print_format=json", stream="a")
+    m = re.search(r"\{[^{}]*\"input_i\"[^{}]*\}", log, re.DOTALL)
+    if not m:
+        return {"integrated_lufs": None, "true_peak_dbtp": None, "lra": None,
+                "note": "loudnorm produced no summary"}
+    try:
+        data = _json.loads(m.group(0))
+    except Exception:  # noqa: BLE001
+        return {"integrated_lufs": None, "true_peak_dbtp": None, "lra": None,
+                "note": "loudnorm summary unparseable"}
+    try:
+        return {"integrated_lufs": round(float(data["input_i"]), 1),
+                "true_peak_dbtp": round(float(data["input_tp"]), 1),
+                "lra": round(float(data["input_lra"]), 1)}
+    except (KeyError, TypeError, ValueError):
+        return {"integrated_lufs": None, "true_peak_dbtp": None, "lra": None,
+                "note": "loudnorm summary incomplete"}
+
+
 def scan_media(s: Settings, path: Path, kinds: list[str],
                silence_db: float = -35.0) -> dict[str, Any]:
     out: dict[str, Any] = {"asset": str(path), "findings": {}}
@@ -78,4 +102,6 @@ def scan_media(s: Settings, path: Path, kinds: list[str],
         out["findings"]["black"] = scan_black(s, path)
     if "freeze" in kinds:
         out["findings"]["freeze"] = scan_freeze(s, path)
+    if "loudness" in kinds:
+        out["findings"]["loudness"] = scan_loudness(s, path)
     return out

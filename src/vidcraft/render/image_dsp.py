@@ -43,6 +43,10 @@ def apply_stack(img: Image.Image, stack: list[dict]) -> Image.Image:
             img = img.convert("L").convert("RGB")
         elif name == "warm":
             img = _warm(img, p["value"])
+        elif name == "curves":
+            img = _apply_curves(img, p["channel"], p["points"])
+        elif name == "masked_tone":
+            img = _apply_masked_tone(img, p)
     return img
 
 
@@ -52,6 +56,71 @@ def _warm(img: Image.Image, w: float) -> Image.Image:
     a[:, :, 0] = np.clip(a[:, :, 0] * (1.0 + 0.10 * w), 0, 255)
     a[:, :, 2] = np.clip(a[:, :, 2] * (1.0 - 0.10 * w), 0, 255)
     return Image.fromarray(a.astype(np.uint8), "RGB")
+
+
+def _apply_curves(img: Image.Image, channel: str, points: list) -> Image.Image:
+    """Per-channel tone curve via interpolated LUT. Monotonic x enforced."""
+    xs = np.array([p[0] for p in points]) * 255.0
+    ys = np.array([p[1] for p in points]) * 255.0
+    lut = np.interp(np.arange(256), xs, ys).astype(np.uint8)
+    a = np.asarray(img.convert("RGB"))
+    chans = {"r": 0, "g": 1, "b": 2}
+    if channel == "rgb":
+        for ch in range(3):
+            a[:, :, ch] = lut[a[:, :, ch]]
+    else:
+        ch = chans[channel]
+        a[:, :, ch] = lut[a[:, :, ch]]
+    return Image.fromarray(a, "RGB")
+
+
+def _mask_layer(img: Image.Image, p: dict) -> Image.Image:
+    """Feathered selection mask (L mode). White = effect applies."""
+    from PIL import ImageDraw, ImageFilter
+
+    W, H = img.size
+    mask = Image.new("L", (W, H), 0)
+    d = ImageDraw.Draw(mask)
+    shape = p["shape"]
+    if shape == "linear":
+        import math
+
+        ang = math.radians(p.get("angle_deg", 0.0))
+        ys, xs = np.mgrid[0:H, 0:W].astype(np.float32)
+        proj = xs * math.cos(ang) + ys * math.sin(ang)
+        lo, hi = float(proj.min()), float(proj.max())
+        ramp = ((proj - lo) / (hi - lo or 1.0) * 255.0).astype(np.uint8)
+        mask = Image.fromarray(ramp, "L")
+    else:
+        x, y, w, h = p["rect_norm"]
+        box = [int(x * W), int(y * H), int((x + w) * W), int((y + h) * H)]
+        if shape == "ellipse":
+            d.ellipse(box, fill=255)
+        else:
+            d.rectangle(box, fill=255)
+    feather = int(p.get("feather_px", 20))
+    if feather > 0:
+        mask = mask.filter(ImageFilter.GaussianBlur(min(feather, 100)))
+    if p.get("invert"):
+        mask = Image.eval(mask, lambda v: 255 - v)
+    return mask
+
+
+def _apply_masked_tone(img: Image.Image, p: dict) -> Image.Image:
+    """Local adjustment: full-frame effect composited through a feathered mask.
+    The base feedback loop is base -> masked -> next op, matching the
+    ffmpeg path semantics (same stack, same order)."""
+    from PIL import ImageFilter
+
+    base = img.convert("RGB")
+    effect, value = p["effect"], float(p["value"])
+    if effect == "blur":
+        adjusted = base.filter(ImageFilter.GaussianBlur(min(max(value, 0.0), 50.0)))
+    else:
+        ev = value if effect == "brighten" else -value
+        adjusted = ImageEnhance.Brightness(base).enhance(max(0.05, 2.0 ** max(-2.0, min(2.0, ev))))
+    mask = _mask_layer(base, p)
+    return Image.composite(adjusted, base, mask)
 
 
 def match_reference(src: Image.Image, ref: Image.Image) -> Image.Image:
