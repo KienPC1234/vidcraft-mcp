@@ -34,6 +34,12 @@ def ffmpeg_caps(s: Settings) -> dict[str, Any]:
         return good and what in out
 
     # NOTE: never parse the truncated full -filters/-encoders dump; probe each item.
+    # NOTE: `-h filter=X` exits 0 even for unknown filters ("Unknown filter
+    # 'x'."), so presence requires the AVOptions block, never a name match.
+    def _has_filter(args: list[str]) -> bool:
+        good, out = _run([s.ffmpeg_bin, "-hide_banner", *args])
+        return good and "AVOptions" in out
+
     enc = {
         "libx264": _has("libx264", ["-hide_banner", "-h", "encoder=libx264"]),
         "aac": _has("AAC", ["-hide_banner", "-h", "encoder=aac"]),
@@ -43,8 +49,12 @@ def ffmpeg_caps(s: Settings) -> dict[str, Any]:
     return {
         "available": ok,
         "version": first_line,
-        "libass": _has("ASS", ["-hide_banner", "-h", "filter=ass"]),
-        "xfade": _has("xfade", ["-hide_banner", "-h", "filter=xfade"]),
+        "libass": _has_filter(["-hide_banner", "-h", "filter=ass"]),
+        "xfade": _has_filter(["-hide_banner", "-h", "filter=xfade"]),
+        "tonemap": _has_filter(["-hide_banner", "-h", "filter=tonemap"]),
+        "zscale": _has_filter(["-hide_banner", "-h", "filter=zscale"]),
+        "frei0r": _has_filter(["-hide_banner", "-h", "filter=frei0r"]),
+        "ocio": _has_filter(["-hide_banner", "-h", "filter=ocio"]),
         "encoders": enc,
     }
 

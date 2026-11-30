@@ -77,12 +77,23 @@ def is_path_allowed(s: "Settings", p: Path) -> bool:
     return any(rp == r or r in rp.parents for r in s.allowed_roots)
 
 
+def _caption_fonts() -> tuple:
+    """ASS font stack, first match wins in fontconfig. Override with
+    VIDCRAFT_FONTS="Font A,Font B". Default order: metric-compatible
+    DejaVu first, Windows-native Arial second, Linux-common third."""
+    raw = os.environ.get("VIDCRAFT_FONTS", "")
+    if raw.strip():
+        return tuple(p.strip() for p in raw.split(",") if p.strip())
+    return ("DejaVu Sans", "Arial", "Liberation Sans")
+
+
 @dataclass(frozen=True)
 class Settings:
     data_dir: Path = field(default_factory=_data_dir)
     ffmpeg_bin: str = _which("ffmpeg", os.environ.get("VIDCRAFT_FFMPEG", ""))
     ffprobe_bin: str = _which("ffprobe", os.environ.get("VIDCRAFT_FFPROBE", ""))
     whisper_model: str = os.environ.get("WHISPER_MODEL", "tiny")
+    caption_fonts: tuple = field(default_factory=_caption_fonts)
     # caps (master §17.2) — fail fast before decode
     max_file_mb: int = int(os.environ.get("VIDCRAFT_MAX_FILE_MB", "500"))
     max_duration_sec: float = float(os.environ.get("VIDCRAFT_MAX_DURATION_SEC", "7200"))

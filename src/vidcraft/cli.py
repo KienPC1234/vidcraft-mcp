@@ -229,6 +229,30 @@ def track_cmd(project_id: str, asset_id: str, mode: str, start_sec: float,
                           indent=2, ensure_ascii=False, default=str))
 
 
+@main.command("transcribe")
+@click.argument("project_id")
+@click.argument("asset_id")
+@click.option("--model", default="", help="Whisper model name or local path")
+@click.option("--lang", default="", help="Language hint, empty = auto-detect")
+@click.option("--max-sec", default=600.0, type=float)
+def transcribe_cmd(project_id: str, asset_id: str, model: str, lang: str,
+                   max_sec: float) -> None:
+    """Local STT (optional stt extra, never downloads weights) + attach."""
+    import json
+
+    from vidcraft.media import stt as _stt
+    from vidcraft.media import transcripts as _tr
+
+    rep = _stt.transcribe(SETTINGS, project_id, asset_id,
+                          model or None, lang or None, max_sec)
+    attached = _tr.attach_transcript(SETTINGS, project_id, asset_id,
+                                     lang=lang or "en", cues=rep["cues"])
+    click.echo(json.dumps({"asset_id": asset_id, "cues": len(rep["cues"]),
+                           "chars": attached["chars"], "model": rep["model"],
+                           "note": rep["note"]},
+                          indent=2, ensure_ascii=False))
+
+
 @main.command("settings")
 @click.option("--tab", default="providers",
               type=click.Choice(["providers", "ai", "render", "storage", "diagnostics"]))

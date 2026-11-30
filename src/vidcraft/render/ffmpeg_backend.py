@@ -119,10 +119,26 @@ def _seg_hash(asset_key: str, src_in: int, dur: int, W: int, H: int,
     return h.hexdigest()[:16]
 
 
+def _apply_tonemap(v: Any, algo: str, linearize: bool) -> Any:
+    """HDR ingest -> SDR delivery (no HDR output claimed).
+
+    The zscale conversions need KNOWN source tags — zscale has no conversion
+    path from "unknown". Tagged sources get the full linearize -> curve ->
+    bt709 chain; untagged sources get tonemap alone (no fake calibration).
+    """
+    if linearize:
+        v = v.filter("zscale", transfer="linear")
+        v = v.filter("tonemap", str(algo), desat=0)
+        return v.filter("zscale", primaries="bt709", transfer="bt709",
+                        matrix="bt709", range="tv")
+    return v.filter("tonemap", str(algo), desat=0)
+
+
 def _picture(v: Any, W: int, H: int, plan_fps: str, effects: list[dict],
                transform: dict | None, stack: list[dict],
                src_w: int, src_h: int, motion: dict | None = None,
-               masks: list | None = None, seg_fps: float = 30.0) -> Any:
+               masks: list | None = None, seg_fps: float = 30.0,
+               tonemap_linearize: bool = False) -> Any:
     """Per-segment picture chain. Only registry-tested effect ids land here.
 
     Order (v3.4 §4.2): source-space stack crop/rotate/flip -> cover|fit base ->
@@ -137,6 +153,8 @@ def _picture(v: Any, W: int, H: int, plan_fps: str, effects: list[dict],
     v = _apply_stack_geometry(v, stack, src_w, src_h)
     if t.get("deinterlace") is True:
         v = v.filter("yadif", mode="send_frame")
+    if t.get("tonemap"):
+        v = _apply_tonemap(v, str(t["tonemap"]), tonemap_linearize)
     if t.get("mode", "fill") == "fit":
         v = v.filter("scale", W, H, force_original_aspect_ratio="decrease")
         v = v.filter("pad", W, H, "(ow-iw)/2", "(oh-ih)/2", color="black")
@@ -523,6 +541,16 @@ def _apply_clip_effect(v: Any, e: dict) -> Any:
     if eid == "look.lut":
         # path arrives tmp-relative (see _localize_lut_paths); validated there
         return v.filter("lut3d", str(p.get("path", "")))
+    if eid.startswith("frei0r."):
+        # gated upstream: require_tested blocks experimental at patch time,
+        # and render_project refuses the whole plan when the binary lacks the
+        # wrapper (portable projects from capable machines fail loudly here,
+        # never render silently unfiltered).
+        from vidcraft.render import frei0r as _fr
+
+        entry_key = eid.split(".", 1)[1]
+        args = _fr.build_args(entry_key, p)
+        return v.filter("frei0r", **args)
     return v
 
 
@@ -560,6 +588,15 @@ def render_project(s: Settings, project: Project, assets: dict[str, Path], out: 
 
     meta = asset_meta or {}
     plan = compiler.compile_project(project, sequences)
+    from vidcraft.render import frei0r as _frei0r
+
+    need_frei0r = sorted({e.get("id", "") for n in plan.nodes
+                          for e in (n.params.get("effects", []) or [])
+                          if str(e.get("id", "")).startswith("frei0r.")})
+    if need_frei0r and not _frei0r.is_available(s):
+        raise RuntimeError(
+            f"frei0r effects {need_frei0r} need an ffmpeg with --enable-frei0r "
+            "(this binary lacks the wrapper; unmount the effect or rebuild ffmpeg)")
     fps = plan.fps_num / max(plan.fps_den, 1)
     W, H = plan.width, plan.height
     plan_fps = f"{plan.fps_num}/{plan.fps_den}"
@@ -613,6 +650,9 @@ def render_project(s: Settings, project: Project, assets: dict[str, Path], out: 
         node_masks = n.params.get("masks", []) or []
         if node_masks:  # conditional: maskless clips keep their old cache keys
             key_extra["masks"] = node_masks
+        if base_tf.get("tonemap"):
+            key_extra["tonemap_linearize"] = bool(
+                str(info.get("color_transfer", "unknown")).lower() not in ("unknown", ""))
         key = _seg_hash(
             f"{src}|{st.st_mtime_ns}|{st.st_size}",
             n.params["src_in"], n.duration_frames, W, H,
@@ -627,6 +667,7 @@ def render_project(s: Settings, project: Project, assets: dict[str, Path], out: 
             effects = _localize_lut_paths(s, n.params["effects"], tmp)
             motion = n.params.get("motion", {}) or {}
             masks = n.params.get("masks", []) or []
+            tl = bool(key_extra.get("tonemap_linearize", False))
             scale_keys = motion.get("scale", []) if isinstance(motion, dict) else []
             if _is_image(src) and len(scale_keys) >= 1:
                 # Ken Burns: zoom from first to last scale keyframe
@@ -640,6 +681,8 @@ def render_project(s: Settings, project: Project, assets: dict[str, Path], out: 
                              d=n.duration_frames, s=f"{W}x{H}", fps=plan_fps)
                 v = _apply_stack_tone(v, stack, W, H)
                 v = _apply_effects_tone(v, effects)
+                if base_tf.get("tonemap"):
+                    v = _apply_tonemap(v, str(base_tf["tonemap"]), tl)
                 v = _apply_video_opacity(v, motion, fps)
                 v = _apply_tracked_masks(v, masks, W, H, fps)
                 v = v.filter("setsar", 1).filter("format", "yuv420p")
@@ -647,7 +690,8 @@ def render_project(s: Settings, project: Project, assets: dict[str, Path], out: 
                 inp = ffmpeg.input(str(src), loop=1).video
                 v = _picture(inp, W, H, plan_fps, effects,
                              base_tf, stack, src_w, src_h,
-                             motion=motion, masks=masks, seg_fps=fps)
+                             motion=motion, masks=masks, seg_fps=fps,
+                             tonemap_linearize=tl)
             else:
                 opts: dict[str, Any] = {}
                 if n.params["src_in"] > 0:
@@ -662,7 +706,8 @@ def render_project(s: Settings, project: Project, assets: dict[str, Path], out: 
                            .filter("setpts", "N/FRAME_RATE/TB"))
                 v = _picture(inp, W, H, plan_fps, effects,
                              base_tf, stack, src_w, src_h,
-                             motion=motion, masks=masks, seg_fps=fps)
+                             motion=motion, masks=masks, seg_fps=fps,
+                             tonemap_linearize=tl)
                 if rate != 1.0:
                     v = v.filter("setpts", f"PTS/{rate}")
                 if "time.reverse" in eids:
@@ -688,11 +733,11 @@ def render_project(s: Settings, project: Project, assets: dict[str, Path], out: 
                          encoding="utf-8")
     v = ffmpeg.input(str(list_file), f="concat", safe=0).video
 
-    # T1 text burn via libass (Unicode Vietnamese). No-op when no text clips.
+    # T1 text burn via libass (Unicode, any script). No-op when no text clips.
     # Bare filename with cwd=tmp: absolute Windows paths break the ass
     # filter's filename:original_size split (drive-letter colon), even escaped.
     ass_path = tmp / "subs.ass"
-    if write_ass(project, ass_path) is not None:
+    if write_ass(project, ass_path, fonts=s.caption_fonts) is not None:
         v = v.filter("ass", "subs.ass")
 
     # Overlays: image PiP composited in track order, each with its own

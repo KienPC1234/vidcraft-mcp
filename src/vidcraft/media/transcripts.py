@@ -22,12 +22,13 @@ def transcript_path(s: Settings, project_id: str, asset_id: str) -> Path:
 
 def attach_transcript(s: Settings, project_id: str, asset_id: str,
                       text: str = "", path: str = "",
-                      lang: str = "en") -> dict:
-    """Store a user-supplied transcript for an asset.
+                      lang: str = "en", cues: list[dict] | None = None) -> dict:
+    """Store a transcript for an asset (user-supplied or machine-generated).
 
-    Either inline `text` (plain, no timings) or `path` to a .srt/.txt file
-    under approved roots. Validates size, never downloads, never invents
-    timings for plain text.
+    Either inline `text` (plain, no timings), `path` to a .srt/.txt file
+    under approved roots, or explicit `cues` [{start_ms, end_ms, text}]
+    (e.g. from the optional STT extra). Validates size, never downloads,
+    never invents timings for plain text.
     """
     from vidcraft.app.assets import get_assets_manifest
 
@@ -37,10 +38,13 @@ def attach_transcript(s: Settings, project_id: str, asset_id: str,
 
         raise _err("NOT_FOUND", f"Asset {asset_id} not ingested",
                    location={"asset_id": asset_id})
-    cues: list[dict] = []
+    cues = _validate_cues(cues) if cues is not None else []
     body = ""
     source = "inline"
-    if path:
+    if cues:
+        source = "cues"
+        body = text.strip() if text.strip() else "\n".join(c["text"] for c in cues)
+    elif path:
         rp = Path(path).expanduser()
         if rp.suffix.lower() not in (".srt", ".txt", ".vtt"):
             from vidcraft.domain.errors import err as _err
@@ -93,6 +97,47 @@ def attach_transcript(s: Settings, project_id: str, asset_id: str,
     save_assets_manifest(s, project_id, manifest)
     return {"asset_id": asset_id, "chars": len(body), "cues": len(cues),
             "source": source}
+
+
+def _validate_cues(raw: list) -> list[dict]:
+    """Timed cues from files or the STT extra: ordered, non-overlapping."""
+    if not isinstance(raw, list) or not raw:
+        from vidcraft.domain.errors import err as _err
+
+        raise _err("SCHEMA", "cues must be a non-empty list",
+                   location={})
+    if len(raw) > MAX_CUES:
+        from vidcraft.domain.errors import err as _err
+
+        raise _err("SCHEMA", f"Too many cues ({len(raw)} > {MAX_CUES})",
+                   location={})
+    clean = []
+    for i, c in enumerate(raw):
+        if not isinstance(c, dict):
+            from vidcraft.domain.errors import err as _err
+
+            raise _err("SCHEMA", f"cues[{i}] must be an object", location={})
+        try:
+            st, en = float(c["start_ms"]), float(c["end_ms"])
+        except (KeyError, TypeError, ValueError):
+            from vidcraft.domain.errors import err as _err
+
+            raise _err("SCHEMA", f"cues[{i}] needs numeric start_ms/end_ms",
+                       location={})
+        txt = str(c.get("text", "")).strip()
+        if not txt or en <= st or st < 0:
+            from vidcraft.domain.errors import err as _err
+
+            raise _err("SCHEMA", f"cues[{i}] has empty text or bad range",
+                       location={})
+        clean.append({"start_ms": st, "end_ms": en, "text": txt})
+    clean.sort(key=lambda c: c["start_ms"])
+    for a, b in zip(clean, clean[1:]):
+        if b["start_ms"] < a["end_ms"]:
+            from vidcraft.domain.errors import err as _err
+
+            raise _err("SCHEMA", "cues must not overlap", location={})
+    return clean
 
 
 def _load_transcript(s: Settings, project_id: str, asset_id: str) -> dict | None:

@@ -297,3 +297,42 @@ implementations:
 cost: {cpu: medium, preview: medium}
 fallback: [look.saturation]
 qa: {check: [edge_quality]}
+---
+id: frei0r.brightness
+version: 1.0.0
+label: Brightness (frei0r)
+family: filter
+params:
+  Brightness: {type: float, min: 0.0, max: 1.0, default: 0.5}
+requires: {media: [video, image], source_handles: false}
+implementations:
+  - {backend: ffmpeg_frei0r_brightness, status: experimental, priority: 10}
+cost: {cpu: low, preview: low}
+fallback: [look.brightness_contrast]
+qa: {check: [golden_on_linked_build], note: "flips to tested only after a golden render with --enable-frei0r ffmpeg"}
+---
+id: frei0r.contrast
+version: 1.0.0
+label: Contrast (frei0r)
+family: filter
+params:
+  Contrast: {type: float, min: 0.0, max: 2.0, default: 1.0}
+requires: {media: [video, image], source_handles: false}
+implementations:
+  - {backend: ffmpeg_frei0r_contrast0r, status: experimental, priority: 10}
+cost: {cpu: low, preview: low}
+fallback: [look.brightness_contrast]
+qa: {check: [golden_on_linked_build], note: "flips to tested only after a golden render with --enable-frei0r ffmpeg"}
+---
+id: frei0r.saturation
+version: 1.0.0
+label: Saturation (frei0r)
+family: filter
+params:
+  Saturation: {type: float, min: 0.0, max: 2.0, default: 1.0}
+requires: {media: [video, image], source_handles: false}
+implementations:
+  - {backend: ffmpeg_frei0r_saturat0r, status: experimental, priority: 10}
+cost: {cpu: low, preview: low}
+fallback: [look.saturation]
+qa: {check: [golden_on_linked_build], note: "flips to tested only after a golden render with --enable-frei0r ffmpeg"}

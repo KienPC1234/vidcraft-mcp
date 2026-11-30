@@ -102,6 +102,17 @@ def preflight(project: Project, assets: dict, asset_meta: dict | None = None,
             if c.asset_id and t.type in ("video", "audio"):
                 _check_source_range(c, t.id, meta.get(c.asset_id, {}), fps, blocks, warns)
             info = meta.get(c.asset_id, {}) if c.asset_id else {}
+            # HDR tags ride the manifest from probe (never guessed). Pipeline
+            # delivers SDR; tonemap when the agent asks, warn when it doesn't.
+            if t.type == "video" and _is_hdr_source(info):
+                if (c.transform or {}).get("tonemap"):
+                    warns.append(f"HDR_TONEMAPPED_SDR: {c.id} HDR source tonemapped "
+                                 "to bt709 SDR delivery (no HDR output claimed)")
+                else:
+                    warns.append(f"HDR_TAG_PRESENT: {c.id} source is tagged "
+                                 f"{info.get('color_transfer', '?')}/"
+                                 f"{info.get('color_primaries', '?')}; without "
+                                 "transform.tonemap the export clips to SDR harshly")
             if t.type == "video" and info.get("interlaced") is True:
                 flag = (c.transform or {}).get("deinterlace", None)
                 if flag is False:
@@ -130,8 +141,8 @@ def preflight(project: Project, assets: dict, asset_meta: dict | None = None,
     audio_clips = [c for t in project.tracks if t.type == "audio"
                    for c in t.clips if c.enabled]
     if len(audio_clips) > 1:
-        warns.append(f"AUDIO_MIX_MULTI: {len(audio_clips)} audio clips mix on one bus; "
-                     "per-bus routing is P1")
+        warns.append(f"AUDIO_MIX_MULTI: {len(audio_clips)} audio clips mix on one bus "
+                     "(per-clip gain/EQ/fades + ducking + loudnorm apply; no per-bus EQ)")
     for tr in project.transitions:
         if tr.duration_frames < 0:
             blocks.append(f"BAD_TRANSITION: {tr.left_clip_id}->{tr.right_clip_id}")
@@ -173,9 +184,13 @@ def preflight(project: Project, assets: dict, asset_meta: dict | None = None,
             warns.append(f"DUCK_NO_VOICE: voice track {duck.get('voice_track')} has no "
                          "enabled clips; music plays unducked")
     if project.audio_loudness:
-        warns.append("LOUDNESS_SINGLE_PASS: master loudnorm applied in one pass; "
-                     "verify with media.scan loudness and human listening")
-    warns.extend(_check_fonts(project))
+        if (project.audio_loudness or {}).get("mode") == "two_pass":
+            warns.append("LOUDNESS_TWO_PASS: master bed measured first, linear gain "
+                         "applied; verify by ear/meter on the export")
+        else:
+            warns.append("LOUDNESS_SINGLE_PASS: master loudnorm applied in one pass; "
+                         "verify with media.scan loudness and human listening")
+    warns.extend(_check_fonts(project, settings))
     return {"ok": not blocks, "blocks": blocks, "warns": warns}
 
 
@@ -268,27 +283,40 @@ def _check_sequences(project: Project, seq: dict | None,
                          "only the parent audio_duck/loudness applies")
 
 
-def _check_fonts(project: Project) -> list[str]:
+def _is_hdr_source(info: dict) -> bool:
+    """PQ/HLG transfer or bt2020 primaries, from probe tags only."""
+    tr = str((info or {}).get("color_transfer", "unknown")).lower()
+    pr = str((info or {}).get("color_primaries", "unknown")).lower()
+    return tr in ("smpte2084", "arib-std-b67", "smpte2084+") or pr == "bt2020"
+
+
+def _check_fonts(project: Project, settings: object | None = None) -> list[str]:
     """Caption fonts must resolve via fontconfig; libass falls back silently,
-    which changes the look without warning. So we warn first."""
+    which changes the look without warning. So we warn first.
+
+    The stack lives in one place (settings.caption_fonts, VIDCRAFT_FONTS
+    override); any resolvable entry silences the check."""
     import shutil
     import subprocess
 
     if not any(t.type == "text" and any(c.enabled and c.text.strip() for c in t.clips)
                for t in project.tracks):
         return []
+    stack = list(getattr(settings, "caption_fonts", None) or ("DejaVu Sans",))
     if shutil.which("fc-list") is None:
-        return ["FONT_UNVERIFIED: no fc-list; cannot confirm caption fonts resolve"]
+        return [f"FONT_UNVERIFIED: no fc-list; cannot confirm {stack[0]} (or fallbacks) resolve"]
     try:
         r = subprocess.run(["fc-list", ":family", "family"], capture_output=True,
                            timeout=15, shell=False)
     except Exception:  # noqa: BLE001
         return ["FONT_UNVERIFIED: fc-list failed; cannot confirm caption fonts resolve"]
     fams = r.stdout.decode("utf-8", errors="replace").lower() if isinstance(r.stdout, bytes) else (r.stdout or "").lower()
+    missing = [name for name in stack if name.lower() not in fams]
+    if len(missing) == len(stack):
+        return [f"FONT_MISSING: none of {stack} found; libass will substitute silently"]
     out = []
-    for name in ("DejaVu Sans",):
-        if name.lower() not in fams:
-            out.append(f"FONT_MISSING: {name} not found; libass will substitute silently")
+    for name in missing:
+        out.append(f"FONT_FALLBACK: {name} not found; using next stack entry")
     return out
 
 

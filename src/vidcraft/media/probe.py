@@ -40,5 +40,9 @@ def probe(s: Settings, path: Path, timeout: int = 30) -> dict:
         "acodec": audio.get("codec_name", ""),
         "field_order": field_order,
         "interlaced": interlaced,
+        # color pipeline tags (HDR detection + tonemap decisions, never guessed)
+        "color_transfer": str(video.get("color_transfer", "unknown") or "unknown").lower(),
+        "color_primaries": str(video.get("color_primaries", "unknown") or "unknown").lower(),
+        "color_space": str(video.get("color_space", "unknown") or "unknown").lower(),
         "streams": len(streams),
     }

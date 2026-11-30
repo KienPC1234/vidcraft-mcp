@@ -296,8 +296,12 @@ def apply_ops(project: Project, ops: list) -> tuple[Project, dict]:
             if not isinstance(t, dict):
                 raise E.err("SCHEMA", "transform must be an object",
                             location={"clip_id": c.id})
-            _validate_transform(dict(t), c.id)
-            c.transform = {**c.transform, **dict(t)}
+            t = dict(t)  # copy: validation normalizes (tonemap, numeric coercion)
+            _validate_transform(t, c.id)
+            merged = {**c.transform, **t}
+            if "tonemap" in t and not t["tonemap"]:
+                merged.pop("tonemap", None)  # explicit off clears a previous flag
+            c.transform = merged
             touched.append(c.id)
 
         elif kind == "set_lock":
@@ -919,7 +923,7 @@ def _validate_keyframes(raw: list, prop: str, clip_id: str) -> list[dict]:
 
 def _validate_transform(t: dict, clip_id: str) -> None:
     allowed = {"mode", "x", "y", "scale", "scale_x", "scale_y", "rotation_deg",
-               "flip", "deinterlace", "blend"}
+               "flip", "deinterlace", "blend", "tonemap"}
     for k in t:
         if k not in allowed:
             raise E.err("SCHEMA", f"Unknown transform key '{k}'",
@@ -938,6 +942,18 @@ def _validate_transform(t: dict, clip_id: str) -> None:
     if "deinterlace" in t and not isinstance(t["deinterlace"], bool):
         raise E.err("SCHEMA", "transform.deinterlace must be true/false",
                     location={"clip_id": clip_id})
+    if "tonemap" in t:
+        tm = t["tonemap"]
+        if tm is True:
+            t["tonemap"] = "hable"
+        elif tm is False:
+            t["tonemap"] = False  # explicit off, consistent with deinterlace
+        elif tm not in ("hable", "mobius", "reinhard", "clip", "linear", "gamma"):
+            raise E.err("SCHEMA", "transform.tonemap must be true/false or "
+                        "hable|mobius|reinhard|clip|linear|gamma",
+                        location={"clip_id": clip_id},
+                        suggestions=[{"hint": "HDR ingest is tonemapped to SDR delivery; "
+                                              "no HDR output is claimed"}])
     for k, (lo, hi) in _TRANSFORM_RANGES.items():
         if k in t:
             try:

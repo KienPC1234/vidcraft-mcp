@@ -141,8 +141,9 @@ cycle/depth-gated, shipped, tested), manual multicam via `multicam_group` /
 `multicam_cut` on one video track (shipped, tested), tracked masks via
 `mask_track_add` / `mask_track_clear` with classical `footage_track` assist
 (camera/box, shipped, tested), video motion pan (x/y crop offsets, fill
-mode) and opacity fades (shipped, tested), aspect retarget with layout pass
-(retarget exists for canvas; overlay re-layout is P1).
+mode) and opacity fades (shipped, tested), HDR-to-SDR tonemap delivery via
+`transform.tonemap` (shipped, tested; no HDR output claimed), aspect retarget
+with layout pass (retarget exists for canvas; overlay re-layout is P1).
 
 P2 later: variable speed curves, freeze beyond hold, tracked masks, optical
 flow, chroma key, frei0r adapter only if the linked build is proven.
@@ -164,16 +165,21 @@ are P1 after the POC in §12.
 
 Color: per-clip brightness/contrast/saturation, monochrome, user-supplied
 LUT_3D `.cube` under approved roots (path validated, never bundled),
-vignette-class looks via presets. No HDR, no OCIO/ACES (P3 after scopes).
+vignette-class looks via presets, HDR-to-SDR tonemap delivery via
+`transform.tonemap` (tonemap+zscale chain, tagged sources linearize;
+no HDR output claimed; OCIO stays out until a linked build is proven).
 Match-reference is a non-ML Reinhard mean/std transfer in LAB with an explicit
-no-skin-tone-guarantee; manual lock regions are P1.
+no-skin-tone-guarantee; manual lock regions are P1. frei0r ships as a
+capability-gated adapter (allow-listed single-double plugins, experimental
+until a golden render on a linked build).
 
 Compositing: z-ordered overlay track, image PiP (first overlay in M1; full
 multi-overlay compositing is P2), blend via ffmpeg `overlay`, alpha PNG/WebP,
 adjustment semantics deferred to effect scopes. SVG import stays out until
 the sanitizer (no scripts, no remotes, no entities) lands with tests.
 
-Text: libass burn-in with Vietnamese diacritics, font fallback, safe-area and
+Text: libass burn-in, any Unicode script, font stack from settings
+(`VIDCRAFT_FONTS` override) with fontconfig fallback QA, safe-area and
 overflow QA, SRT import with skip reporting, sidecar-friendly cue model.
 Kinetic typography beyond pop/fade/slide is P2; ASS is never claimed to be a
 motion-graphics engine.
@@ -215,13 +221,24 @@ auto-correction only runs under explicit user recipes.
 
 Project: `project_create`, `project_list`, `project_open`,
 `project_maintain` (relink, package, cleanup, health, retarget,
-export_images). Asset: `asset_ingest` (copy/link), `asset_inspect`,
-`media_scan` (silence/black/freeze). Timeline: `timeline_get`,
-`timeline_patch` (atomic, validated, dry-run, SRT/import and image-stack
-handling), `timeline_history`. Effects: `effect_catalog` (tested only),
-`effect_inspect`. Render: `render_storyboard`, `render_preview`,
-`render_export`, `job_get`, `job_cancel`. Settings: `settings_open`,
-`settings_status`, `settings_provider_test`, `settings_capabilities`.
+export_images, collage, transcript_attach). Asset: `asset_ingest`
+(copy/link), `asset_inspect`, `media_scan` (silence/black/freeze/loudness).
+Timeline: `timeline_get` (summary carries clip ids + spans, truncated past
+200), `timeline_patch` (atomic, validated, dry-run, ≤200 ops, SRT/import,
+image-stack, ripple/slip/slide/roll, jcut, mounts, multicam, mask tracks,
+motion, tonemap), `timeline_history`. Effects: `effect_catalog` (tested
+only), `effect_inspect`. Render: `render_storyboard`, `render_preview`,
+`render_export`, `job_get`, `job_cancel`. Footage: `footage_analyze`,
+`footage_storyboard`, `footage_inspect`, `footage_select`, `footage_search`
+(keyword/semantic), `footage_track`, `transcript_transcribe` (optional extras
+gated, never default). Settings: `settings_open`, `settings_status`,
+`settings_provider_test`, `settings_capabilities` (ffmpeg filters/encoders
+incl. tonemap/zscale/frei0r/ocio).
+
+Tools stay stable across P-releases; new capability arrives as typed
+operations, effect ids, or maintain actions, not as new top-level tools
+unless a new trust boundary is involved (transcribe/track/search-semantic
+each cross one: optional heavy deps).
 
 Tools stay stable across P-releases; new capability arrives as typed
 operations, effect ids, or maintain actions, not as new top-level tools
@@ -229,11 +246,13 @@ unless a new trust boundary is involved.
 
 ## 10. Capability matrix (measured, Windows 11, FFmpeg 7.1 Gyan)
 
-xfade filter present; libass present; encoders libx264/aac/nvenc/qsv
-present (probed, not assumed); 1080x1920 one-second encode ~0.3 s on the
-reference machine (a data point, not an SLA). Unsupported or untested paths
-return explicit `unavailable/experimental/requires_gpu` states; the catalog
-never advertises what the backend cannot render.
+xfade filter present; libass present; tonemap + zscale present (HDR-to-SDR
+delivery tested); frei0r and ocio absent (adapter gated, unavailable with
+reason); encoders libx264/aac/nvenc/qsv present (probed, not assumed);
+1080x1920 one-second encode ~0.3 s on the reference machine (a data point,
+not an SLA). Unsupported or untested paths return explicit
+`unavailable/experimental/requires_gpu` states; the catalog never advertises
+what the backend cannot render.
 
 ## 11. Tests and demos (mapping)
 
@@ -282,16 +301,22 @@ matrix, never claims.
 M0 foundation, workspace, Settings, keyring: done.
 M1 timeline NLE plus reliable render: done (exit: goldens green, no source
 mutations, offline usable).
-M2 photo editing plus core color plus audio mix plus SRT plus scan: in
-progress (this document tracks it).
-M3 providers, license-aware stock, semantic search without models (tags,
-transcripts supplied by the user), interchange export.
+M2 photo editing plus core color plus audio mix plus SRT plus scan: done
+(P1 editor depth shipped with goldens: ripple/slip/slide/roll, J/L, mounts,
+multicam, tracked masks, motion pan/fades, HDR-to-SDR tonemap).
+M3 providers, license-aware stock, interchange export: planned (semantic
+keyword search shipped; embedding search is an optional extra, providers
+are not started).
 M4 motion keyframes, compositing depth, effect registry growth with goldens,
-asset packs with pinned versions.
+asset packs with pinned versions: keyframes/compositing done; frei0r adapter
+gated on a linked build; packs not started.
 M5 pro operations (ripple/slip/roll), manual reframe, robustness, recovery,
-documented codecs, benchmark suite.
-M6 beta polish. M7 optional ML: local STT and assistants as extras that can
-be fully disabled; the editor never depends on them.
+documented codecs, benchmark suite: ops done; reframe assist (camera/box
+tracking) done; codecs documented in the capability matrix; benchmark suite
+open.
+M6 beta polish: open. M7 optional ML: local STT + semantic search ship as
+gated extras that stay fully disabled by default; the editor never depends
+on them (no downloads, no weights in repo).
 
 Rule: no new feature area opens before its P0 goldens pass, no effect count
 targets, no ML in default install, no Render IR semantic changes without a

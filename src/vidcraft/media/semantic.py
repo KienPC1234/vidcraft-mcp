@@ -1,0 +1,203 @@
+"""Optional semantic footage search (P3 extra, never a default dependency)."""
+from __future__ import annotations
+
+import os
+from pathlib import Path
+
+import numpy as np
+
+from vidcraft.settings import Settings
+
+INDEX_PER_CALL_CAP = 2
+INDEX_FRAMES = 8
+
+
+def _load_model(s: Settings, model: str | None):
+    try:
+        import open_clip  # noqa: F401
+        import torch  # noqa: F401
+    except ImportError as e:
+        from vidcraft.domain.errors import err as _err
+
+        raise _err("NEEDS_EXTRA", "Semantic search needs the optional vision extra "
+                                  "(uv sync --extra vision); keyword search always works",
+                   location={}, recoverable=True,
+                   suggestions=[{"hint": "uv sync --extra vision, then retry"}]) from e
+    import open_clip
+    import torch
+
+    want = model or os.environ.get("VID_CRAFT_CLIP", "")
+    pt = Path(str(want)).expanduser() if want else None
+    if pt is None or not pt.exists():
+        from vidcraft.domain.errors import err as _err
+
+        raise _err("NEEDS_MODEL", "CLIP needs a local .pt checkpoint; VIDCraft never "
+                                  "downloads weights implicitly",
+                   location={"model": str(want or "")}, recoverable=True,
+                   suggestions=[{"hint": "set VID_CRAFT_CLIP=/path/to/open_clip_model.pt "
+                                         "(e.g. a ViT-B-32 checkpoint you already hold)"}])
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    clip, _, preprocess = open_clip.create_model_and_transformers(
+        "ViT-B-32", pretrained=str(pt), device=device)
+    clip.eval()
+    tokenizer = open_clip.get_tokenizer("ViT-B-32")
+    return clip, preprocess, tokenizer, device, str(pt)
+
+
+def embedding_path(s: Settings, project_id: str, asset_id: str) -> Path:
+    return s.project_dir(project_id) / "meta" / "embeddings" / f"{asset_id}.npz"
+
+
+def cosine(a: np.ndarray, b: np.ndarray) -> float:
+    """Pure cosine similarity; unit-tested without torch."""
+    a = np.asarray(a, dtype=np.float64).ravel()
+    b = np.asarray(b, dtype=np.float64).ravel()
+    denom = float(np.linalg.norm(a) * np.linalg.norm(b))
+    if denom <= 0:
+        return 0.0
+    return float(np.dot(a, b) / denom)
+
+
+def embed_asset(s: Settings, project_id: str, asset_id: str,
+                model: str | None = None, n: int = INDEX_FRAMES) -> dict:
+    """Embed an asset (mean-pooled frames). Cached by content sha256."""
+    from PIL import Image
+
+    from vidcraft.app.assets import _resolve_asset, get_assets_manifest
+    from vidcraft.media import probe as _probe
+    from vidcraft.render import frames as _frames
+
+    manifest = get_assets_manifest(s, project_id)
+    info = manifest.get(asset_id)
+    if info is None:
+        from vidcraft.domain.errors import err as _err
+
+        raise _err("NOT_FOUND", f"Asset {asset_id} not ingested",
+                   location={"asset_id": asset_id})
+    src = _resolve_asset(s, project_id, info)
+    if not src.exists():
+        from vidcraft.domain.errors import err as _err
+
+        raise _err("ASSET_OFFLINE", f"Footage for {asset_id} is offline",
+                   location={"asset_id": asset_id})
+    digest = info.get("sha256", "")
+    out = embedding_path(s, project_id, asset_id)
+    if out.exists() and digest:
+        try:
+            with np.load(out, allow_pickle=False) as z:
+                if str(z.get("sha256", "")) == digest and "vec" in z:
+                    return {"asset_id": asset_id, "cached": True,
+                            "model": str(z.get("model", ""))}
+        except Exception:  # noqa: BLE001 — corrupt cache re-embeds
+            pass
+    kind = info.get("kind", "image")
+    if kind == "image":
+        times: list[float] = []
+        imgs = [str(src)]
+    else:
+        try:
+            duration = float(_probe.probe(s, src).get("duration", 0) or 0)
+        except Exception:  # noqa: BLE001
+            duration = 0.0
+        if duration <= 0:
+            from vidcraft.domain.errors import err as _err
+
+            raise _err("MEDIA", f"Asset {asset_id} has no decodable duration",
+                       location={"asset_id": asset_id})
+        n = max(1, min(int(n), 16))
+        times = [duration * (i + 0.5) / n for i in range(n)]
+        grabbed = _frames.grab_frames(src, times)
+        if not grabbed:
+            from vidcraft.domain.errors import err as _err
+
+            raise _err("MEDIA", f"No decodable frames in {asset_id}",
+                       location={"asset_id": asset_id})
+        import tempfile as _tf
+
+        tmp = Path(_tf.mkdtemp(prefix="vidcraft_clip_"))
+        imgs = []
+        for i, g in enumerate(grabbed):
+            f = tmp / f"f{i:02d}.png"
+            Image.fromarray(g[:, :, ::-1]).save(f)
+            imgs.append(str(f))
+    clip, preprocess, _tok, device, ref = _load_model(s, model)
+    import torch
+
+    vecs = []
+    with torch.no_grad():
+        for img in imgs:
+            with Image.open(img) as im:
+                t = preprocess(im.convert("RGB")).unsqueeze(0).to(device)
+            v = clip.encode_image(t).float().cpu().numpy().ravel()
+            nrm = float(np.linalg.norm(v))
+            if nrm > 0:
+                vecs.append(v / nrm)
+    if not vecs:
+        from vidcraft.domain.errors import err as _err
+
+        raise _err("MEDIA", f"Nothing embedded for {asset_id}",
+                   location={"asset_id": asset_id})
+    mean = np.mean(np.stack(vecs), axis=0)
+    mean = mean / max(float(np.linalg.norm(mean)), 1e-12)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    np.savez_compressed(out, vec=mean.astype(np.float32),
+                        sha256=np.array(digest), model=np.array(ref))
+    return {"asset_id": asset_id, "cached": False, "model": ref,
+            "frames": len(vecs)}
+
+
+def search(s: Settings, project_id: str, query: str,
+           model: str | None = None, limit: int = 10) -> dict:
+    """Rank indexed assets by text-query cosine. Embeds at most
+    INDEX_PER_CALL_CAP unindexed assets; the rest are reported, not blocked on."""
+    from vidcraft.app.assets import get_assets_manifest
+
+    if not query or not query.strip():
+        from vidcraft.domain.errors import err as _err
+
+        raise _err("SCHEMA", "Semantic search needs a non-empty query",
+                   location={"query": query})
+    _clip, _pre, tokenizer, device, ref = _load_model(s, model)
+    import torch
+
+    with torch.no_grad():
+        q = _clip.encode_text(tokenizer([query]).to(device)).float().cpu().numpy().ravel()
+    q = q / max(float(np.linalg.norm(q)), 1e-12)
+    manifest = get_assets_manifest(s, project_id)
+    hits, indexed_now, not_indexed = [], [], []
+    for aid, info in manifest.items():
+        if info.get("kind") not in ("image", "video"):
+            continue
+        out = embedding_path(s, project_id, aid)
+        vec = None
+        if out.exists():
+            try:
+                with np.load(out, allow_pickle=False) as z:
+                    if str(z.get("sha256", "")) == (info.get("sha256", "") or "x"):
+                        vec = np.asarray(z["vec"], dtype=np.float64).ravel()
+            except Exception:  # noqa: BLE001
+                vec = None
+        if vec is None:
+            if len(indexed_now) < INDEX_PER_CALL_CAP:
+                try:
+                    embed_asset(s, project_id, aid, model)
+                    indexed_now.append(aid)
+                except Exception as e:  # noqa: BLE001
+                    not_indexed.append({"asset_id": aid,
+                                        "reason": str(e)[:160]})
+                    continue
+                with np.load(out, allow_pickle=False) as z:
+                    vec = np.asarray(z["vec"], dtype=np.float64).ravel()
+            else:
+                not_indexed.append({"asset_id": aid,
+                                    "reason": "cap reached; run footage_search again"})
+                continue
+        hits.append({"asset_id": aid, "kind": info.get("kind", ""),
+                     "score": round(cosine(q, vec), 4)})
+    hits.sort(key=lambda h: -h["score"])
+    return {"query": query, "mode": "semantic", "model": ref,
+            "hits": hits[:max(1, min(limit, 50))],
+            "indexed_this_call": indexed_now, "not_indexed": not_indexed,
+            "requires_review": True,
+            "note": "embedding similarity only (no understanding); the reviewing "
+                    "agent decides meaning after looking at the storyboard"}

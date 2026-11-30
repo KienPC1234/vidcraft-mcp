@@ -1,8 +1,8 @@
-"""ASS subtitle generation from T1 text clips. Unicode Vietnamese safe.
+"""ASS subtitle generation from T1 text clips. Unicode safe, any script.
 
 Static titles + lower thirds, plus motion from validated keyframes:
 \\move for x/y (absolute ASS pixels) and \\fad from 0/1 opacity endpoints.
-Uses libass via ffmpeg `ass=` filter; DejaVu Sans renders đ/ơ/ư/ă/â/ê.
+Uses libass via ffmpeg `ass=` filter with a configurable font stack.
 No drawtext (fontconfig fragile on Windows). Full kinetic typography
 (particles, per-word curves) stays out of scope.
 """
@@ -64,7 +64,7 @@ def _karaoke_text(words: list, fallback: str) -> str:
     return "".join(parts) if parts else fallback
 
 
-def write_ass(project: Project, out: Path) -> Path | None:
+def write_ass(project: Project, out: Path, fonts: list[str] | tuple[str, ...] | None = None) -> Path | None:
     fps = project.timebase.fps_num / max(project.timebase.fps_den, 1)
     events: list[str] = []
     for t in project.tracks:
@@ -85,6 +85,10 @@ def write_ass(project: Project, out: Path) -> Path | None:
             )
     if not events:
         return None
+    # First stack entry is the primary face; the rest are fontconfig fallbacks
+    # resolved at render time by libass (no hard dependency on one foundry).
+    stack = [f.strip() for f in (fonts or ("DejaVu Sans",)) if f and f.strip()]
+    primary = stack[0] if stack else "DejaVu Sans"
     header = """[Script Info]
 ScriptType: v4.00+
 WrapStyle: 0
@@ -95,12 +99,13 @@ PlayResY: {H}
 
 [V4+ Styles]
 Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
-Style: Punchy,DejaVu Sans,72,&H00FFFFFF,&H000000FF,&H80000000,&H80000000,1,0,0,0,100,100,0.5,0,1,4,1,5,60,60,90,1
-Style: LowerThird,DejaVu Sans,52,&H00FFFFFF,&H000000FF,&H80000000,&HA0000000,-1,0,0,0,100,100,0.3,0,1,3,1,1,80,80,70,1
+Style: Punchy,{FONT},72,&H00FFFFFF,&H000000FF,&H80000000,&H80000000,1,0,0,0,100,100,0.5,0,1,4,1,5,60,60,90,1
+Style: LowerThird,{FONT},52,&H00FFFFFF,&H000000FF,&H80000000,&HA0000000,-1,0,0,0,100,100,0.3,0,1,3,1,1,80,80,70,1
 
 [Events]
 Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
-""".format(W=project.canvas.width, H=project.canvas.height)
+""".format(W=project.canvas.width, H=project.canvas.height,
+             FONT=primary)
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(header + "\n".join(events) + "\n", encoding="utf-8")
     return out
