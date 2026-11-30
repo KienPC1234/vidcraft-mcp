@@ -57,6 +57,7 @@ def compile_project(p: Project, sequences: dict[str, Project] | None = None) -> 
     seqs = sequences or {}
     nodes: list[IRNode] = []
     overlays: list[IRNode] = []
+    grades: list[IRNode] = []
     audio: list[IRNode] = []
     has_text = False
     vtrack = next((t for t in p.tracks if t.type == "video"), None)
@@ -108,6 +109,14 @@ def compile_project(p: Project, sequences: dict[str, Project] | None = None) -> 
                                 "fade_in_frames": 0, "fade_out_frames": 0},
                         start_frame=c.start_frame, duration_frames=c.duration_frames,
                     ))
+        elif t.type == "adjustment":
+            for c in sorted([c for c in t.clips if c.enabled], key=lambda c: c.start_frame):
+                grades.append(IRNode(
+                    id=c.id, kind="adjustment",
+                    params={"effects": [e.model_dump() for e in c.effects],
+                            "transform": dict(c.transform or {})},
+                    start_frame=c.start_frame, duration_frames=c.duration_frames,
+                ))
         elif t.type == "audio":
             for c in sorted([c for c in t.clips if c.enabled], key=lambda c: c.start_frame):
                 audio.append(IRNode(
@@ -130,7 +139,7 @@ def compile_project(p: Project, sequences: dict[str, Project] | None = None) -> 
     return RenderPlan(
         revision=p.revision, width=p.canvas.width, height=p.canvas.height,
         fps_num=p.timebase.fps_num, fps_den=p.timebase.fps_den,
-        nodes=nodes + overlays + ([IRNode(id="captions", kind="text_ass")] if has_text else []),
+        nodes=nodes + overlays + grades + ([IRNode(id="captions", kind="text_ass")] if has_text else []),
         audio_nodes=audio,
     )
 
@@ -230,6 +239,7 @@ def _inline_sequence(parent: Project, mount: Clip,
                             start_frame=cursor, duration_frames=end - cursor))
 
     overlays.extend(_inline_tracks(nested, "overlay", mount, pf, nf, zero, lo, hi, sid))
+    overlays.extend(_inline_tracks(nested, "adjustment", mount, pf, nf, zero, lo, hi, sid))
     audios.extend(_inline_tracks(nested, "audio", mount, pf, nf, zero, lo, hi, sid))
     # Nested overlay video may carry sound: same bed-node rule as direct
     # overlays (backend keeps it only with manifest proof of audio).
@@ -281,8 +291,7 @@ def _inline_tracks(nested: Project, kind: str, mount: Clip,
             if pe <= ps:
                 continue
             if kind == "audio":
-                out.append(IRNode(
-                    id=f"{mount.id}~{c.id}", kind="audio",
+                out.append(IRNode(                    id=f"{mount.id}~{c.id}", kind="audio",
                     params={"asset_id": c.asset_id, "gain_db": c.gain_db,
                             "speed": c.speed, "track_id": f"{t.id}~{sid}",
                             "src_in": c.src_in + (a - c.start_frame),
@@ -299,9 +308,8 @@ def _inline_tracks(nested: Project, kind: str, mount: Clip,
                     start_frame=ps, duration_frames=pe - ps,
                 ))
             else:
-                out.append(IRNode(
-                    id=f"{mount.id}~{c.id}", kind="overlay",
-                    params={"asset_id": c.asset_id,
+                kind_out = "overlay" if kind == "overlay" else kind
+                params_out: dict = {"asset_id": c.asset_id,
                             "src_in": c.src_in + (a - c.start_frame), "speed": c.speed,
                             "speed_curve": _remap_curve(
                                 getattr(c, "speed_curve", []) or [],
@@ -309,7 +317,14 @@ def _inline_tracks(nested: Project, kind: str, mount: Clip,
                                 c.start_frame, a, b, ps, pe, pf, nf, zero),
                             "speed_interp": getattr(c, "speed_interp", "linear") or "linear",
                             "motion": dict(c.motion or {}),
-                            "transform": dict(c.transform or {})},
+                            "transform": dict(c.transform or {})}
+                if kind == "adjustment":
+                    kind_out = "adjustment"
+                    params_out = {"effects": [e.model_dump() for e in c.effects],
+                                  "transform": dict(c.transform or {})}
+                out.append(IRNode(
+                    id=f"{mount.id}~{c.id}", kind=kind_out,
+                    params=params_out,
                     start_frame=ps, duration_frames=pe - ps,
                 ))
     return out
@@ -341,3 +356,7 @@ def video_segments(plan: RenderPlan) -> list[IRNode]:
 
 def overlay_nodes(plan: RenderPlan) -> list[IRNode]:
     return [n for n in plan.nodes if n.kind == "overlay"]
+
+
+def adjustment_nodes(plan: RenderPlan) -> list[IRNode]:
+    return [n for n in plan.nodes if n.kind == "adjustment"]

@@ -928,6 +928,19 @@ def render_project(s: Settings, project: Project, assets: dict[str, Path], out: 
             v = ffmpeg.filter([v, full], "blend", all_mode=blend,
                               all_opacity=1, enable=en)
 
+    # Adjustment layers: full-frame grades over a timeline range. Effects
+    # only (look.* etc.); per-clip transforms on a grade are ignored with a
+    # QA warn. Applied in track order after overlays, before the tail pad.
+    for gr in compiler.adjustment_nodes(plan):
+        gstart = gr.start_frame / fps
+        gend = (gr.start_frame + gr.duration_frames) / fps
+        gsplit = v.filter_multi_output("split")
+        gmain, gsrc = gsplit.stream(0), gsplit.stream(1)
+        gpatch = _apply_effects_tone(gsrc, gr.params.get("effects", []) or [])
+        v = ffmpeg.overlay(gmain, gpatch,
+                           x=0, y=0,
+                           enable=f"between(t,{gstart:.3f},{gend:.3f})")
+
     total = project.duration_frames() / fps
     out_dur = max(0.1, total - xfade_applied)  # overlap transitions shrink output
     v = v.filter("tpad", stop=-1, stop_mode="clone", stop_duration=f"{out_dur:.3f}")

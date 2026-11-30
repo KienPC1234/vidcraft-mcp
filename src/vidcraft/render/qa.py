@@ -58,6 +58,9 @@ def preflight(project: Project, assets: dict, asset_meta: dict | None = None,
             if t.type == "video" and c.asset_id and c.asset_id not in assets:
                 blocks.append(f"MISSING_ASSET: {c.id} -> {c.asset_id}")
             motion = c.motion or {}
+            if t.type == "adjustment" and (c.transform or {}):
+                warns.append(f"ADJUST_TRANSFORM_IGNORED: {c.id} grades apply effects "
+                             "only; transforms on adjustment layers do nothing")
             if t.type == "video" and isinstance(motion.get("scale"), list) and len(motion["scale"]) >= 2:
                 _ext = str(assets.get(c.asset_id, "")).lower().rsplit(".", 1)[-1] if c.asset_id else ""
                 if _ext not in ("png", "jpg", "jpeg", "webp", "bmp", "gif"):

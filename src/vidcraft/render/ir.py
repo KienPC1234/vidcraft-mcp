@@ -6,7 +6,8 @@ from typing import Literal
 
 from pydantic import BaseModel
 
-NodeKind = Literal["image", "video", "audio", "gap", "concat", "overlay", "text_ass", "mix"]
+NodeKind = Literal["image", "video", "audio", "gap", "concat", "overlay", "text_ass", "mix",
+                    "adjustment"]
 
 
 class IRNode(BaseModel):
