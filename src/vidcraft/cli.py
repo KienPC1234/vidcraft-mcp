@@ -176,6 +176,37 @@ def qa_cmd(project_id: str, artifact: str) -> None:
     click.echo(json.dumps(report, indent=2, ensure_ascii=False, default=str))
 
 
+@main.command("transcript-attach")
+@click.argument("project_id")
+@click.argument("asset_id")
+@click.option("--path", "fpath", default="", help=".srt/.txt file under approved roots")
+@click.option("--text", default="", help="Inline transcript text")
+@click.option("--lang", default="en")
+def transcript_attach_cmd(project_id: str, asset_id: str, fpath: str, text: str, lang: str) -> None:
+    """Attach a user-supplied transcript (never ML-guessed)."""
+    import json
+
+    from vidcraft.media import transcripts as _tr
+
+    click.echo(json.dumps(_tr.attach_transcript(SETTINGS, project_id, asset_id,
+                                                text=text, path=fpath, lang=lang),
+                          indent=2, ensure_ascii=False))
+
+
+@main.command("search")
+@click.argument("project_id")
+@click.argument("query")
+@click.option("--limit", default=10, type=int)
+def search_cmd(project_id: str, query: str, limit: int) -> None:
+    """Keyword search transcripts/filenames/markers/captions (no models)."""
+    import json
+
+    from vidcraft.media import transcripts as _tr
+
+    click.echo(json.dumps(_tr.search(SETTINGS, project_id, query, limit),
+                          indent=2, ensure_ascii=False, default=str))
+
+
 @main.command("settings")
 @click.option("--tab", default="providers",
               type=click.Choice(["providers", "ai", "render", "storage", "diagnostics"]))

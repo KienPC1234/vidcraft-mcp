@@ -87,9 +87,9 @@ Copy mode keeps a project self contained for easy transfer. Link mode references
 
 ## MCP tools
 
-Project management: `project_create`, `project_list`, `project_open`, `project_maintain` (relink, package, cleanup, health, retarget, export_images), `asset_ingest`, `asset_inspect`.
+Project management: `project_create`, `project_list`, `project_open`, `project_maintain` (relink, package, cleanup, health, retarget, export_images, transcript_attach), `asset_ingest`, `asset_inspect`.
 
-Timeline: `timeline_get`, `timeline_patch` (atomic, validated, dry-run capable, SRT import, image-stack handling, ripple/slip/slide/roll, motion keyframes, karaoke words), `timeline_history` (list, branch, revert).
+Timeline: `timeline_get`, `timeline_patch` (atomic, validated, dry-run capable, SRT import, image-stack handling, ripple/slip/slide/roll, `jcut` for J/L cuts, edge/marker snapping, motion keyframes, karaoke words), `timeline_history` (list, branch, revert).
 
 Effects: `effect_catalog` (only lists effects the backend really renders), `effect_inspect`.
 
@@ -99,7 +99,9 @@ Media analysis: `media_scan` (silence, black, freeze, loudness suggestions; sugg
 
 QA: `qa_inspect` (static preflight plus optional post-export verification of black frames, frozen ranges, and audio clipping).
 
-Visual footage: `footage_analyze` (shots, sharpness, exposure, motion, duplicates — cached technical report), `footage_storyboard` (adaptive contact sheet the agent looks at), `footage_inspect` (dense frame strip over a range), `footage_select` (rule-based candidate cuts, always requires_review). Classical CV only; the agent's own vision does the understanding.
+Visual footage: `footage_analyze` (shots, sharpness, exposure, motion, duplicates — cached technical report), `footage_storyboard` (adaptive contact sheet the agent looks at), `footage_inspect` (dense frame strip over a range), `footage_select` (rule-based candidate cuts, always requires_review), `footage_search` (keyword search over user transcripts, filenames, markers, captions — no models, transcripts are DATA). Classical CV only; the agent's own vision does the understanding.
+
+Languages: no hardcoded locale. Error `message` is English-canonical with optional `locale` map; transcripts/captions carry BCP-47 `lang` tags; search and renderers are script-agnostic (any Unicode script passes through).
 
 Settings: `settings_open` (launches the GUI), `settings_status`, `settings_provider_test`, `settings_capabilities`. These return configured flags and status codes only.
 

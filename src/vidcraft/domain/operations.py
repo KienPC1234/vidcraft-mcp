@@ -15,6 +15,7 @@ class InsertClip(BaseModel):
     src_in: int = 0
     text: str = ""
     style_id: str = ""
+    snap_frames: int = 0  # >0: snap at_frame to nearest edge/marker within tolerance
 
 
 class RemoveClip(BaseModel):
@@ -38,10 +39,11 @@ class TrimClip(BaseModel):
 
 
 class MoveClip(BaseModel):
-    op: Literal["move"] = "move_clip"
+    op: Literal["move_clip"] = "move_clip"
     clip_id: str
     to_track_id: str | None = None
     to_frame: int | None = None
+    snap_frames: int = 0  # >0: snap to_frame to nearest edge/marker within tolerance
 
 
 class SetGain(BaseModel):
@@ -90,6 +92,7 @@ class DuplicateClip(BaseModel):
     op: Literal["duplicate_clip"] = "duplicate_clip"
     clip_id: str
     at_frame: int | None = None  # None = append after original, ripple-checked
+    snap_frames: int = 0
 
 
 class AddMarker(BaseModel):
@@ -253,10 +256,22 @@ class SetChannels(BaseModel):
     layout: str = "stereo"  # stereo | mono | swap | invert_left | invert_right
 
 
+class JCut(BaseModel):
+    """Atomic J/L cut: split a video clip at one frame and an audio clip at
+    a (possibly different) frame in the same patch. Different edit points =
+    J-cut (audio leads) or L-cut (audio lags). Uses existing split semantics;
+    no backend change, dry-run shows all four resulting clips."""
+    op: Literal["jcut"] = "jcut"
+    video_clip_id: str
+    audio_clip_id: str
+    at_video_frame: int  # project frame inside the video clip
+    at_audio_frame: int  # project frame inside the audio clip
+
+
 Op = Annotated[
     InsertClip | RemoveClip | SplitAt | TrimClip | MoveClip | SetGain | SetEffect | RemoveEffect | SetTransition | AddText
     | ReplaceClip | DuplicateClip | AddMarker | SetSpeed | SetFade | SetTransform | SetLock | ImageAdjust | ImportSrt
-    | RippleDelete | Slip | Slide | Roll | SetEq | SetDucking | SetLoudness | MotionAdd | MotionClear | AddTrack | SetChannels | CaptionWords,
+    | RippleDelete | Slip | Slide | Roll | SetEq | SetDucking | SetLoudness | MotionAdd | MotionClear | AddTrack | SetChannels | CaptionWords | JCut,
     Field(discriminator="op"),
 ]
 

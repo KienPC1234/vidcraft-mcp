@@ -71,6 +71,20 @@ def preflight(project: Project, assets: dict, asset_meta: dict | None = None,
             # source-range check (speed-aware): trim/speed/replace need real handles
             if c.asset_id and t.type in ("video", "audio"):
                 _check_source_range(c, t.id, meta.get(c.asset_id, {}), fps, blocks, warns)
+            info = meta.get(c.asset_id, {}) if c.asset_id else {}
+            if t.type == "video" and info.get("interlaced") is True:
+                flag = (c.transform or {}).get("deinterlace", None)
+                if flag is False:
+                    warns.append(f"INTERLACED_KEPT: {c.id} source is interlaced "
+                                 f"({info.get('field_order', '?')}) but deinterlace is off; "
+                                 "expect comb artifacts")
+                elif flag is True:
+                    warns.append(f"INTERLACED_YADIF: {c.id} source is interlaced "
+                                 f"({info.get('field_order', '?')}); yadif applied")
+                else:
+                    warns.append(f"INTERLACED_AUTO_YADIF: {c.id} source is interlaced "
+                                 f"({info.get('field_order', '?')}); yadif auto-applied "
+                                 "(set transform.deinterlace=false to keep original)")
             for _op in (meta.get(c.asset_id, {}) or {}).get("edit_stack", []) or []:
                 if isinstance(_op, dict) and _op.get("op") == "masked_tone" and \
                         (_op.get("params", {}) or {}).get("shape") == "polygon":

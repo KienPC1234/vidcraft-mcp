@@ -133,9 +133,12 @@ cues server-side), set/validate transitions, branch/revert/history, dry-run
 with diff, conflict and idempotency handling.
 
 P1 next: ripple insert/delete with locked-track and sync protection, slip,
-slide, roll, J/L audio overlap editing, nested sequences (reference, no copy),
-manual multicam anchors, snapping, aspect retarget with layout pass (retarget
-exists for canvas; overlay re-layout is P1).
+slide, roll (all shipped, tested), J/L audio overlap editing via atomic
+`jcut` (video/audio split at different frames, shipped, tested), edge/marker
+snapping via `snap_frames` on insert/move/duplicate (shipped, tested),
+nested sequences (reference, no copy), manual multicam anchors, aspect
+retarget with layout pass (retarget exists for canvas; overlay re-layout
+is P1).
 
 P2 later: variable speed curves, freeze beyond hold, tracked masks, optical
 flow, chroma key, frei0r adapter only if the linked build is proven.

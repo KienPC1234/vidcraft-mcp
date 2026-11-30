@@ -16,6 +16,8 @@ Read `VIDCraft-MCP_MASTER_PLAN_v3.3_Effect_Packs.md` §12–§18, §28 before ch
 10. **Long work never blocks an MCP call.** Renders run on the single background worker with segment progress, time estimates, and request coalescing; tools return immediately with a job handle and a poll interval. No polling faster than `poll_interval_ms`. Cancel kills the worker process; partial outputs are never presented as done.
 11. **Vision reports measurements, never taste.** Blur/exposure/motion/duplicates are signals with thresholds documented in code, not verdicts. The engine never auto-deletes footage and never invents semantic labels; `confidence` and descriptions belong to the reviewing agent. New detectors ship with a golden fixture, not a claim.
 
+12. **Multilingual by design, no hardcoded locale.** English `message` is the canonical string; localized variants travel in `locale` ({bcp47: text}, `message_vi` kept only as a legacy alias). No code assumes Vietnamese — or any language — as the default: every transcript/caption/marker carries a BCP-47 `lang` tag (default `en` means "tag unset", never "content is English"), search is script-agnostic substring matching, and renderers (libass/Pillow) must pass through any Unicode script. Tests cover at least English plus one non-Latin script; preset suffixes like `punchy_vi` are legacy names, not language locks.
+
 ## 1. Code quality bar
 
 - `uv sync` + `uv run pytest -q` + `uv run ruff check src tests` must pass before PR.

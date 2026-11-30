@@ -20,6 +20,23 @@ from vidcraft.storage.jobs import Cancelled
 _IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".bmp"}
 
 
+def should_deinterlace(transform: dict | None, info: dict | None) -> bool:
+    """Auto-deinterlace rule (Batch A, no schema break).
+
+    - transform.deinterlace is True  -> always yadif.
+    - transform.deinterlace is False -> never yadif (manual opt-out).
+    - missing/None                   -> yadif iff the ingested probe says
+      the source is interlaced (field_order tt/bb/tb/bt).
+    """
+    t = transform or {}
+    flag = t.get("deinterlace", None)
+    if flag is True:
+        return True
+    if flag is False:
+        return False
+    return bool((info or {}).get("interlaced"))
+
+
 def _is_image(p: Path) -> bool:
     return p.suffix.lower() in _IMAGE_EXTS
 
@@ -492,12 +509,16 @@ def render_project(s: Settings, project: Project, assets: dict[str, Path], out: 
         dur = n.duration_frames / fps
         read_len = dur * rate
         st = Path(src).stat()
+        base_tf = dict(n.params.get("transform", {}) or {})
+        auto_di = should_deinterlace(base_tf, info)
+        if auto_di:
+            base_tf = {**base_tf, "deinterlace": True}
         key = _seg_hash(
             f"{src}|{st.st_mtime_ns}|{st.st_size}",
             n.params["src_in"], n.duration_frames, W, H,
             plan.fps_num, plan.fps_den,
             _canonical({"effects": n.params["effects"],
-                        "transform": n.params.get("transform", {}),
+                        "transform": base_tf,
                         "motion": n.params.get("motion", {}),
                         "speed": rate,
                         "stack": info.get("edit_stack", [])}),
@@ -526,7 +547,7 @@ def render_project(s: Settings, project: Project, assets: dict[str, Path], out: 
             elif _is_image(src):
                 inp = ffmpeg.input(str(src), loop=1).video
                 v = _picture(inp, W, H, plan_fps, effects,
-                             n.params.get("transform", {}), stack, src_w, src_h)
+                             base_tf, stack, src_w, src_h)
             else:
                 opts: dict[str, Any] = {}
                 if n.params["src_in"] > 0:
@@ -540,7 +561,7 @@ def render_project(s: Settings, project: Project, assets: dict[str, Path], out: 
                            .filter("loop", loop=-1, size=max(1, n.duration_frames))
                            .filter("setpts", "N/FRAME_RATE/TB"))
                 v = _picture(inp, W, H, plan_fps, effects,
-                             n.params.get("transform", {}), stack, src_w, src_h)
+                             base_tf, stack, src_w, src_h)
                 if rate != 1.0:
                     v = v.filter("setpts", f"PTS/{rate}")
                 if "time.reverse" in eids:

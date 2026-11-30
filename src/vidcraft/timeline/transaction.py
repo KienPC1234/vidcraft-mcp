@@ -34,6 +34,7 @@ def apply_ops(project: Project, ops: list) -> tuple[Project, dict]:
     """Apply ops on a clone. Returns (new_project, impact). Raises DomainError."""
     nxt: Project = project.model_copy(deep=True)
     touched: list[str] = []
+    snapped: list[dict] = []
     asset_edits: list[dict] = []  # image_adjust stacks, persisted to manifest on commit
 
     for op in ops:
@@ -55,6 +56,14 @@ def apply_ops(project: Project, ops: list) -> tuple[Project, dict]:
                 )
             if at is None:
                 at = max([c.start_frame + c.duration_frames for c in track.clips], default=0)
+            else:
+                tol = _snap_tol(op)
+                if tol > 0:
+                    fixed, to = _snap_frame(nxt, track.id, int(at), tol)
+                    if fixed != int(at):
+                        snapped.append({"op": "insert_clip", "requested": int(at),
+                                        "applied": fixed, "snapped_to": to})
+                    at = fixed
             clip = Clip(
                 id=_new_id("clip"),
                 asset_id=asset_id,
@@ -129,6 +138,15 @@ def apply_ops(project: Project, ops: list) -> tuple[Project, dict]:
                 dest.clips.append(c)
             if to_frame is not None:
                 c.start_frame = int(to_frame)
+                tol = _snap_tol(op)
+                if tol > 0:
+                    fixed, to = _snap_frame(nxt, c.track_id, c.start_frame, tol,
+                                            exclude_clip_id=c.id)
+                    if fixed != c.start_frame:
+                        snapped.append({"op": "move_clip", "clip_id": c.id,
+                                        "requested": c.start_frame, "applied": fixed,
+                                        "snapped_to": to})
+                    c.start_frame = fixed
             touched.append(c.id)
 
         elif kind == "set_gain":
@@ -210,6 +228,14 @@ def apply_ops(project: Project, ops: list) -> tuple[Project, dict]:
             at = op.at_frame if hasattr(op, "at_frame") else op.get("at_frame")
             if at is None:
                 at = c.start_frame + c.duration_frames
+            else:
+                tol = _snap_tol(op)
+                if tol > 0:
+                    fixed, to = _snap_frame(nxt, c.track_id, int(at), tol)
+                    if fixed != int(at):
+                        snapped.append({"op": "duplicate_clip", "requested": int(at),
+                                        "applied": fixed, "snapped_to": to})
+                    at = fixed
             dup = c.model_copy(deep=True)
             dup.id = _new_id("clip")
             dup.start_frame = int(at)
@@ -523,6 +549,43 @@ def apply_ops(project: Project, ops: list) -> tuple[Project, dict]:
             c.audio_layout = layout
             touched.append(c.id)
 
+        elif kind == "jcut":
+            vid = op.video_clip_id if hasattr(op, "video_clip_id") else op["video_clip_id"]
+            aid_ = op.audio_clip_id if hasattr(op, "audio_clip_id") else op["audio_clip_id"]
+            fv = int(op.at_video_frame if hasattr(op, "at_video_frame") else op["at_video_frame"])
+            fa = int(op.at_audio_frame if hasattr(op, "at_audio_frame") else op["at_audio_frame"])
+            vt, vc = _must_find_unlocked(nxt, vid, "jcut")
+            at_, ac = _must_find_unlocked(nxt, aid_, "jcut")
+            if vt.type != "video":
+                raise E.err("SCHEMA", "jcut video_clip_id must be on a video track",
+                            location={"clip_id": vid, "track_id": vt.id})
+            if at_.type != "audio":
+                raise E.err("SCHEMA", "jcut audio_clip_id must be on an audio track",
+                            location={"clip_id": aid_, "track_id": at_.id})
+            for _c, _f, _name in ((vc, fv, "at_video_frame"), (ac, fa, "at_audio_frame")):
+                if not (_c.start_frame < _f < _c.start_frame + _c.duration_frames):
+                    raise E.err("SCHEMA", f"jcut {_name} outside clip",
+                                location={"clip_id": _c.id},
+                                details={_name: _f, "span": [_c.start_frame,
+                                                             _c.start_frame + _c.duration_frames]})
+            for _c, _f in ((vc, fv), (ac, fa)):
+                off = _f - _c.start_frame
+                right = _c.model_copy(deep=True)
+                right.id = _new_id("clip")
+                right.start_frame = _f
+                right.duration_frames = _c.duration_frames - off
+                right.src_in = _c.src_in + off
+                _c.duration_frames = off
+                _c.src_out = _c.src_in + off
+                if _c.id == vc.id:
+                    vt.clips.append(right)
+                else:
+                    at_.clips.append(right)
+                touched += [_c.id, right.id]
+            offset = fa - fv
+            kind_label = "cut_aligned" if offset == 0 else ("j_cut" if offset > 0 else "l_cut")
+            touched.append(f"jcut:{kind_label}:{offset:+d}f")
+
         else:
             raise E.err("UNSUPPORTED", f"Unknown op {kind}", location={})
 
@@ -537,6 +600,7 @@ def apply_ops(project: Project, ops: list) -> tuple[Project, dict]:
         "duration_frames": nxt.duration_frames(),
         "tracks": len(nxt.tracks),
         "asset_edits": asset_edits,
+        "snapped": snapped,
     }
     return nxt, impact
 
@@ -663,6 +727,50 @@ def _validate_words(raw: list, clip_id: str) -> list[dict]:
 
 def _cid(op, key: str = "clip_id") -> str:
     return op.__getattribute__(key) if hasattr(op, key) else op[key]
+
+
+def _snap_tol(op) -> int:
+    """Snap tolerance in frames (0 = off, clamped to 0..120)."""
+    try:
+        v = op.snap_frames if hasattr(op, "snap_frames") else (op.get("snap_frames", 0) or 0)
+    except Exception:  # noqa: BLE001
+        return 0
+    try:
+        return max(0, min(120, int(v)))
+    except (TypeError, ValueError):
+        return 0
+
+
+def _snap_frame(nxt: Project, track_id: str, frame: int, tol: int,
+                exclude_clip_id: str = "") -> tuple[int, str]:
+    """Snap `frame` to the nearest edge/marker within `tol` frames.
+
+    Candidates: 0, clip start/end edges on the same track (excluding the
+    moving clip itself), and project markers. Returns (frame, description).
+    Pure helper — never mutates.
+    """
+    cands: list[tuple[int, str]] = [(0, "timeline_start")]
+    try:
+        track = nxt.track(track_id)
+    except KeyError:
+        track = None
+    if track is not None:
+        for c in track.clips:
+            if c.id == exclude_clip_id:
+                continue
+            cands.append((c.start_frame, f"clip_start:{c.id}"))
+            cands.append((c.start_frame + c.duration_frames, f"clip_end:{c.id}"))
+    for m in nxt.markers or []:
+        try:
+            cands.append((int(m.get("frame", 0)), f"marker:{m.get('label', '')}"))
+        except (TypeError, ValueError):
+            continue
+    best, best_desc, best_d = frame, "", tol + 1
+    for cf, desc in cands:
+        d = abs(cf - frame)
+        if d <= tol and (d < best_d or (d == best_d and cf < best)):
+            best, best_desc, best_d = cf, desc, d
+    return best, best_desc
 
 
 def _must_find(project: Project, clip_id: str):

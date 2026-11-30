@@ -31,18 +31,23 @@ def err(
     details: dict[str, Any] | None = None,
     recoverable: bool = True,
     suggestions: list[dict[str, Any]] | None = None,
+    locale: dict[str, str] | None = None,
 ) -> DomainError:
-    return DomainError(
-        {
-            "code": code,
-            "message": message,
-            "message_vi": message_vi or message,
-            "location": location or {},
-            "details": details or {},
-            "recoverable": recoverable,
-            "suggestions": suggestions or [],
-        }
-    )
+    """English `message` is canonical. `message_vi` is a legacy alias kept for
+    backward compatibility; new localizations go in `locale` ({bcp47: text}).
+    No locale is ever assumed — callers pick what to display."""
+    payload: ErrorDetail = {
+        "code": code,
+        "message": message,
+        "message_vi": message_vi or message,
+        "location": location or {},
+        "details": details or {},
+        "recoverable": recoverable,
+        "suggestions": suggestions or [],
+    }
+    if locale:
+        payload["locale"] = dict(locale)  # type: ignore[typeddict-unknown-key]
+    return DomainError(payload)
 
 
 Severity = Literal["block", "fail", "warn"]

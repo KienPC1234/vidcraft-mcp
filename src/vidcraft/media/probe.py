@@ -27,6 +27,8 @@ def probe(s: Settings, path: Path, timeout: int = 30) -> dict:
     streams = data.get("streams", [])
     video = next((x for x in streams if x.get("codec_type") == "video"), {})
     audio = next((x for x in streams if x.get("codec_type") == "audio"), {})
+    field_order = str(video.get("field_order", "progressive") or "progressive").lower()
+    interlaced = field_order in ("tt", "bb", "tb", "bt", "interlaced")
     return {
         "duration": float(fmt.get("duration") or video.get("duration") or 0),
         "width": int(video.get("width") or 0),
@@ -36,5 +38,7 @@ def probe(s: Settings, path: Path, timeout: int = 30) -> dict:
         "has_audio": bool(audio),
         "vcodec": video.get("codec_name", ""),
         "acodec": audio.get("codec_name", ""),
+        "field_order": field_order,
+        "interlaced": interlaced,
         "streams": len(streams),
     }
