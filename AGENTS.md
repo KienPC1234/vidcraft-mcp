@@ -69,7 +69,11 @@ Ripple/slip/slide/roll, per-clip EQ + denoise + compressor + channel layout,
 voice-over-music sidechain ducking, single/two-pass loudnorm, freeze/reverse,
 chroma key, wipe/slide transitions, overlay blend modes and static transforms,
 Ken Burns zoompan, overlay x/y/scale/opacity keyframes, video motion pan
-and fades, HDR-to-SDR tonemap delivery, ASS title move/fade and karaoke
+and fades, HDR-to-SDR tonemap delivery plus uniform 10-bit HDR passthrough
+(`transform.hdr`, PQ/HLG tags preserved), variable speed ramps
+(`set_speed_curve`, V1/overlay/nested, motion/masks compose), volume
+envelopes (`motion_add` gain) and echo/reverb/room SFX (`set_audio_space`),
+ASS title move/fade/scale and karaoke
 in per-project or system fonts (`font_attach` + `set_caption_font`), portable
 per-project LUT assets (`asset:<id>`), image curves/masked-tone/sharpen/
 denoise/vignette/grain/straighten/polygon (Pillow; ffmpeg where filters
@@ -79,9 +83,10 @@ QA, project health/retarget, collage grids, atomic J/L cuts, nested
 sequences, manual multicam. Rule: every new effect or op ships with a
 golden test and a QA gate; counts are never the goal.
 
-P2 (remaining): variable speed ramps (constant-rate only today), HDR output
-and OCIO (SDR tonemap delivery only; frei0r adapter present but gated on an
-unproven build — executable plugins stay system-level, never per-project),
+P2 (remaining): OCIO (frei0r/ocio filters absent from stock ffmpeg — adapters
+stay gated `experimental`, never fake success; executable plugins stay
+system-level, never per-project), variable-ramp edge cases (freeze/reverse
+combos, HDR+mount mixes stay blocked with reasoned errors),
 ML extras (Whisper/CLIP optional, off by default, local weights only, never
 downloaded implicitly — explicit opt-in is `vidcraft models fetch`;
 CPU-first everywhere — STT int8 / CLIP torch-CPU / MPS need no
