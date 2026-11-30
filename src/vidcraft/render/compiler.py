@@ -58,6 +58,7 @@ def compile_project(p: Project, sequences: dict[str, Project] | None = None) -> 
                 overlays.append(IRNode(
                     id=c.id, kind="overlay",
                     params={"asset_id": c.asset_id,
+                            "src_in": c.src_in, "speed": c.speed,
                             "motion": dict(c.motion or {}),
                             "transform": dict(c.transform or {})},
                     start_frame=c.start_frame, duration_frames=c.duration_frames,
@@ -208,6 +209,7 @@ def _inline_tracks(nested: Project, kind: str, mount: Clip,
                 out.append(IRNode(
                     id=f"{mount.id}~{c.id}", kind="overlay",
                     params={"asset_id": c.asset_id,
+                            "src_in": c.src_in, "speed": c.speed,
                             "motion": dict(c.motion or {}),
                             "transform": dict(c.transform or {})},
                     start_frame=ps, duration_frames=pe - ps,

@@ -802,14 +802,16 @@ def render_project(s: Settings, project: Project, assets: dict[str, Path], out: 
         else:
             v = v.filter("ass", "subs.ass")
 
-    # Overlays: image PiP composited in track order, each with its own
-    # timing window. Static transform (x/y/scale/flip) applies first;
+    # Overlays: image PiP or video PiP, composited in track order, each with
+    # its own timing window. Static transform (x/y/scale/flip) applies first;
     # motion.{x,y,scale} keyframes animate on top; motion.opacity fades.
     # blend switches the compositor to screen/multiply/add/darken/lighten.
-    # Video overlays deferred to P2.
+    # Overlay video renders picture only; its audio is ignored with a QA warn
+    # (put the same asset on an audio track to mix its sound — same rule as
+    # V1 AUDIO_OF_VIDEO_IGNORED).
     for ov in compiler.overlay_nodes(plan):
         osrc = assets.get(ov.params["asset_id"])
-        if osrc is None or not Path(osrc).exists() or not _is_image(osrc):
+        if osrc is None or not Path(osrc).exists():
             continue
         start = ov.start_frame / fps
         end = (ov.start_frame + ov.duration_frames) / fps
@@ -818,7 +820,20 @@ def render_project(s: Settings, project: Project, assets: dict[str, Path], out: 
         blend = str(tf.get("blend", "normal") or "normal")
         if blend not in ("normal", "screen", "multiply", "add", "darken", "lighten"):
             blend = "normal"
-        pip = ffmpeg.input(str(osrc)).video
+        if _is_image(osrc):
+            pip = ffmpeg.input(str(osrc)).video
+        else:
+            dur = ov.duration_frames / fps
+            rate = float(ov.params.get("speed", 1.0) or 1.0)
+            read_len = dur * rate
+            opts: dict[str, Any] = {}
+            if int(ov.params.get("src_in", 0) or 0) > 0:
+                opts["ss"] = f"{int(ov.params['src_in']) / fps:.3f}"
+            opts["t"] = f"{read_len:.3f}"
+            pip = ffmpeg.input(str(osrc), **opts).video
+            if rate != 1.0:
+                pip = pip.filter("setpts", f"PTS/{rate}")
+            pip = pip.filter("fps", fps=plan_fps).filter("format", "yuv420p")
         pw = _overlay_width(om, start, end, fps, float(tf.get("scale", 1.0) or 1.0))
         pip = pip.filter("scale", pw, -1)
         if str(tf.get("flip", "none")) in ("h", "hv"):

@@ -312,12 +312,12 @@ def _check_asset_kind(track, clip, info: dict, blocks: list[str], warns: list[st
                          "track to mix its sound")
     elif track.type == "overlay":
         if kind == "video":
-            warns.append(f"OVERLAY_VIDEO_SKIPPED: {cid} is video on an overlay track; "
-                         "only the first frame would matter and video overlays are "
-                         "P2 — extract a still or wait")
+            if info.get("has_audio"):
+                warns.append(f"OVERLAY_VIDEO_AUDIO_IGNORED: {cid} renders picture only; "
+                             "put the same asset on an audio track to mix its sound")
         elif kind != "image":
             blocks.append(f"ASSET_KIND_MISMATCH: {cid} on overlay track {tid} "
-                          f"references {kind} {clip.asset_id} (need image)")
+                          f"references {kind} {clip.asset_id} (need image|video)")
     elif track.type == "audio" and kind not in ("audio", "video"):
         blocks.append(f"ASSET_KIND_MISMATCH: {cid} on audio track {tid} "
                       f"references {kind} {clip.asset_id} (need audio|video)")
