@@ -61,3 +61,55 @@ def fade_hint(keys: list[dict]) -> tuple[float | None, float | None]:
         if a == 1.0 and b == 0.0:
             t_out = keys[i - 1]["t"]
     return t_in, t_out
+
+
+def ramp_rate_at(keys: list[dict], frame: float, interp: str) -> float:
+    """Playback rate at a clip-local frame. Piecewise-linear by default;
+    hold steps on the left value. Edges hold (no extrapolation)."""
+    ks = sorted(keys, key=lambda k: k["frame"])
+    if frame <= ks[0]["frame"]:
+        return float(ks[0]["rate"])
+    if frame >= ks[-1]["frame"]:
+        return float(ks[-1]["rate"])
+    for a, b in zip(ks, ks[1:]):
+        if a["frame"] <= frame <= b["frame"]:
+            if interp == "hold" or b["frame"] == a["frame"]:
+                return float(a["rate"])
+            u = (frame - a["frame"]) / (b["frame"] - a["frame"])
+            return float(a["rate"]) + (float(b["rate"]) - float(a["rate"])) * u
+    return float(ks[-1]["rate"])
+
+
+def ramp_pieces(curve: list[dict], interp: str, dur_frames: int,
+                fps: float) -> list[dict]:
+    """Split a clip into constant-rate pieces for rendering.
+
+    Bounds at 0, each interior keyframe frame, and dur. Piece rate is the
+    interval mean (trapezoid for linear, left value for hold) — a documented
+    approximation of the true continuous ramp (QA warns RAMP_APPROX).
+    Returns [{out_sec, read_sec, rate}]; input offsets accumulate in order.
+    """
+    bounds = [0.0]
+    for k in sorted(curve, key=lambda k: k["frame"]):
+        f = max(0.0, min(float(dur_frames), float(k["frame"])))
+        if f > bounds[-1]:
+            bounds.append(f)
+    if bounds[-1] < float(dur_frames):
+        bounds.append(float(dur_frames))
+    pieces = []
+    for b0, b1 in zip(bounds, bounds[1:]):
+        if b1 - b0 <= 1e-9:
+            continue
+        r0 = ramp_rate_at(curve, b0, interp)
+        r1 = ramp_rate_at(curve, b1, interp)
+        mean = r0 if interp == "hold" else (r0 + r1) / 2.0
+        out_sec = (b1 - b0) / fps
+        pieces.append({"out_sec": out_sec, "read_sec": out_sec * mean,
+                       "rate": mean})
+    return pieces
+
+
+def ramp_total_read_frames(curve: list[dict], interp: str, dur_frames: int,
+                           fps: float) -> float:
+    """Source frames consumed by a ramp (for handle checks)."""
+    return sum(p["read_sec"] for p in ramp_pieces(curve, interp, dur_frames, fps)) * fps

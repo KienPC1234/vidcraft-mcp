@@ -69,6 +69,9 @@ def compile_project(p: Project, sequences: dict[str, Project] | None = None) -> 
                     id=c.id, kind="audio",
                     params={"asset_id": c.asset_id, "gain_db": c.gain_db,
                             "speed": c.speed, "track_id": t.id,
+                            "src_in": c.src_in,
+                            "speed_curve": [dict(k) for k in (c.speed_curve or [])],
+                            "speed_interp": getattr(c, "speed_interp", "linear") or "linear",
                             "eq": dict(c.eq or {}), "layout": c.audio_layout,
                             "audio_space": dict(c.audio_space or {}),
                             "fade_in_frames": c.fade_in_frames,
@@ -150,6 +153,9 @@ def _inline_sequence(parent: Project, mount: Clip,
             video.append(IRNode(id=f"gap_{mount.id}_{cursor}_{ps}", kind="gap",
                                 params={"fill": "black"},
                                 start_frame=cursor, duration_frames=ps - cursor))
+        if getattr(nc, "speed_curve", []) or []:
+            raise RuntimeError(f"speed ramp inside mounts is P-next ({nc.id}); "
+                               "bake the ramp in the nested project first")
         video.append(IRNode(
             id=f"{mount.id}~{nc.id}",
             kind="video",
@@ -195,10 +201,13 @@ def _inline_tracks(nested: Project, kind: str, mount: Clip,
             if pe <= ps:
                 continue
             if kind == "audio":
+                if getattr(c, "speed_curve", []) or []:
+                    raise RuntimeError(f"speed ramp inside mounts is P-next ({c.id})")
                 out.append(IRNode(
                     id=f"{mount.id}~{c.id}", kind="audio",
                     params={"asset_id": c.asset_id, "gain_db": c.gain_db,
                             "speed": c.speed, "track_id": f"{t.id}~{sid}",
+                            "src_in": c.src_in,
                             "eq": dict(c.eq or {}), "layout": c.audio_layout,
                             "audio_space": dict(c.audio_space or {}),
                             "fade_in_frames": int(round(c.fade_in_frames * scale)),
@@ -225,6 +234,8 @@ def _video_node(p: Project, c: Clip) -> IRNode:
             "src_in": c.src_in,
             "duration_frames": c.duration_frames,
             "speed": c.speed,
+            "speed_curve": [dict(k) for k in (c.speed_curve or [])],
+            "speed_interp": getattr(c, "speed_interp", "linear") or "linear",
             "effects": [e.model_dump() for e in c.effects],
             "transform": dict(c.transform or {}),
             "motion": dict(c.motion or {}),

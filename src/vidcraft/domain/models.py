@@ -53,6 +53,8 @@ class Clip(BaseModel):
     start_frame: int = 0
     duration_frames: int = 0
     speed: float = 1.0  # 0.25..4 constant rate; images always safe, video needs handles
+    speed_curve: list = Field(default_factory=list)  # [{frame, rate}] variable ramp; wins over speed
+    speed_interp: str = "linear"  # linear | hold (step) for the ramp
     gain_db: float = 0.0
     fade_in_frames: int = 0  # audio bed fades, frames
     fade_out_frames: int = 0

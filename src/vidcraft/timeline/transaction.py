@@ -179,6 +179,9 @@ def apply_ops(project: Project, ops: list) -> tuple[Project, dict]:
             elif kind == "set_effect":
                 _t, c = _must_find_unlocked(nxt, _cid(op), kind)
                 eid = op.effect_id if hasattr(op, "effect_id") else op["effect_id"]
+                if eid in ("time.freeze", "time.reverse") and (getattr(c, "speed_curve", []) or []):
+                    raise E.err("SCHEMA", f"{eid} cannot combine with speed_curve",
+                                location={"clip_id": c.id}, recoverable=True)
                 params = op.params if hasattr(op, "params") else op.get("params", {})
                 c.effects = [e for e in c.effects if e.id != eid]
                 from vidcraft.domain.models import EffectInstance
@@ -280,6 +283,35 @@ def apply_ops(project: Project, ops: list) -> tuple[Project, dict]:
                     raise E.err("SCHEMA", f"rate {r} out of range [0.25, 4]",
                                 location={"clip_id": c.id})
                 c.speed = r
+                c.speed_curve = []  # constant wins; the ramp is cleared
+                touched.append(c.id)
+
+            elif kind == "set_speed_curve":
+                track, c = _must_find_unlocked(nxt, _cid(op), "set_speed_curve")
+                if track.type == "overlay":
+                    raise E.err("UNSUPPORTED", "speed ramps on overlays defer to P-next; "
+                                              "ramp the source project instead",
+                                location={"clip_id": c.id}, recoverable=True)
+                if getattr(c, "sequence_id", "") or "":
+                    raise E.err("UNSUPPORTED", "speed ramps inside mounts defer to P-next",
+                                location={"clip_id": c.id}, recoverable=True)
+                if (c.motion or {}) or (c.masks or []):
+                    raise E.err("SCHEMA", "speed_curve cannot combine with motion/masks "
+                                          "on one clip in v1 (bake one first)",
+                                location={"clip_id": c.id}, recoverable=True,
+                                suggestions=[{"hint": "motion_clear the clip, then ramp"}])
+                eids = {e.id for e in (c.effects or [])}
+                if eids & {"time.freeze", "time.reverse"}:
+                    raise E.err("SCHEMA", "speed_curve cannot combine with freeze/reverse",
+                                location={"clip_id": c.id}, recoverable=True)
+                interp = op.interp if hasattr(op, "interp") else op.get("interp", "linear")
+                if interp not in ("linear", "hold"):
+                    raise E.err("SCHEMA", "speed_curve interp must be linear|hold",
+                                location={"clip_id": c.id})
+                raw = list(op.keyframes if hasattr(op, "keyframes") else op.get("keyframes", []))
+                keys = _validate_speed_curve(raw, c.id, c.duration_frames)
+                c.speed_curve = keys
+                c.speed_interp = interp
                 touched.append(c.id)
 
             elif kind == "set_fade":
@@ -513,6 +545,11 @@ def apply_ops(project: Project, ops: list) -> tuple[Project, dict]:
 
             elif kind == "motion_add":
                 _t, c = _must_find_unlocked(nxt, _cid(op), "motion_add")
+                if getattr(c, "speed_curve", []) or []:
+                    raise E.err("SCHEMA", "motion cannot combine with speed_curve "
+                                          "on one clip in v1 (bake one first)",
+                                location={"clip_id": c.id}, recoverable=True,
+                                suggestions=[{"hint": "set_speed to a constant, then animate"}])
                 prop = op.property if hasattr(op, "property") else op["property"]
                 if prop not in ("scale", "x", "y", "opacity"):
                     raise E.err("SCHEMA", f"Unknown motion property '{prop}'",
@@ -707,6 +744,10 @@ def apply_ops(project: Project, ops: list) -> tuple[Project, dict]:
 
             elif kind == "mask_track_add":
                 track, c = _must_find_unlocked(nxt, _cid(op), "mask_track_add")
+                if getattr(c, "speed_curve", []) or []:
+                    raise E.err("SCHEMA", "mask_track cannot combine with speed_curve "
+                                          "on one clip in v1 (bake one first)",
+                                location={"clip_id": c.id}, recoverable=True)
                 if track.type not in ("video", "overlay"):
                     raise E.err("SCHEMA", "mask_track_add needs a video or overlay clip",
                                 location={"clip_id": c.id, "track_id": track.id})
@@ -912,6 +953,39 @@ def _validate_mask_track(raw: list, shape: str, params: dict, clip_id: str) -> l
     if len(set(frames)) != len(frames):
         raise _E.err("SCHEMA", "mask keyframe frames must be unique",
                      location={"clip_id": clip_id})
+    return clean
+
+
+def _validate_speed_curve(raw: list, clip_id: str, dur_frames: int) -> list[dict]:
+    """Ramp keyframes: >=2 sorted unique clip-local frames in [0, dur],
+    rates in [0.25, 4]. Returns sorted [{frame, rate}]."""
+    if not isinstance(raw, list) or len(raw) < 2:
+        raise E.err("SCHEMA", "speed_curve needs at least 2 keyframes",
+                    location={"clip_id": clip_id},
+                    suggestions=[{"hint": "first + last rate is enough for a straight ramp"}])
+    clean = []
+    for i, k in enumerate(raw):
+        if not isinstance(k, dict):
+            raise E.err("SCHEMA", f"speed keyframe {i} must be an object",
+                        location={"clip_id": clip_id})
+        try:
+            fr = int(k["frame"])
+            rate = float(k["rate"])
+        except (KeyError, TypeError, ValueError):
+            raise E.err("SCHEMA", f"speed keyframe {i} needs numeric frame/rate",
+                        location={"clip_id": clip_id})
+        if fr < 0 or fr > dur_frames:
+            raise E.err("SCHEMA", f"speed keyframe {i} frame {fr} outside [0, {dur_frames}]",
+                        location={"clip_id": clip_id})
+        if not 0.25 <= rate <= 4.0:
+            raise E.err("SCHEMA", f"speed keyframe {i} rate {rate} out of range [0.25, 4]",
+                        location={"clip_id": clip_id})
+        clean.append({"frame": fr, "rate": rate})
+    clean.sort(key=lambda k: k["frame"])
+    frames = [k["frame"] for k in clean]
+    if len(set(frames)) != len(frames):
+        raise E.err("SCHEMA", "speed keyframe frames must be unique",
+                    location={"clip_id": clip_id})
     return clean
 
 

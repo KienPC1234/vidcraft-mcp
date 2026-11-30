@@ -692,7 +692,14 @@ def render_project(s: Settings, project: Project, assets: dict[str, Path], out: 
         info = meta.get(aid, {})
         rate = float(n.params.get("speed", 1.0) or 1.0)
         dur = n.duration_frames / fps
+        curve = n.params.get("speed_curve", []) or []
+        interp = n.params.get("speed_interp", "linear") or "linear"
         read_len = dur * rate
+        from vidcraft.render import motion as _motion_mod
+
+        if curve and not _is_image(src):
+            read_len = sum(p["read_sec"] for p in
+                           _motion_mod.ramp_pieces(curve, interp, n.duration_frames, fps))
         st = Path(src).stat()
         base_tf = dict(n.params.get("transform", {}) or {})
         auto_di = should_deinterlace(base_tf, info)
@@ -702,6 +709,8 @@ def render_project(s: Settings, project: Project, assets: dict[str, Path], out: 
                            "transform": base_tf,
                            "motion": n.params.get("motion", {}),
                            "speed": rate,
+                           "speed_curve": n.params.get("speed_curve", []) or [],
+                           "speed_interp": n.params.get("speed_interp", "linear") or "linear",
                            "stack": info.get("edit_stack", [])}
         node_masks = n.params.get("masks", []) or []
         if node_masks:  # conditional: maskless clips keep their old cache keys
@@ -749,25 +758,50 @@ def render_project(s: Settings, project: Project, assets: dict[str, Path], out: 
                              motion=motion, masks=masks, seg_fps=fps,
                              tonemap_linearize=tl)
             else:
-                opts: dict[str, Any] = {}
-                if n.params["src_in"] > 0:
-                    opts["ss"] = f"{n.params['src_in'] / fps:.3f}"
-                opts["t"] = f"{read_len:.3f}"
-                inp = ffmpeg.input(str(src), **opts).video
-                eids = {e.get("id") for e in n.params["effects"]}
-                if "time.freeze" in eids:
-                    # hold the first decoded frame for the whole segment
-                    inp = (inp.filter("select", "eq(n,0)")
-                           .filter("loop", loop=-1, size=max(1, n.duration_frames))
-                           .filter("setpts", "N/FRAME_RATE/TB"))
-                v = _picture(inp, W, H, plan_fps, effects,
-                             base_tf, stack, src_w, src_h,
-                             motion=motion, masks=masks, seg_fps=fps,
-                             tonemap_linearize=tl)
-                if rate != 1.0:
-                    v = v.filter("setpts", f"PTS/{rate}")
-                if "time.reverse" in eids:
-                    v = v.filter("reverse").filter("setpts", "PTS-STARTPTS")
+                if curve:
+                    # Variable ramp: decode each interval at its mean rate,
+                    # picture each piece identically, concat. Motion/masks/
+                    # freeze/reverse combos are rejected at patch time, so the
+                    # piece chain stays uniform here.
+                    from vidcraft.render import motion as _ramp
+
+                    pieces = _ramp.ramp_pieces(curve, interp, n.duration_frames, fps)
+                    parts, in_off = [], 0.0
+                    for pc in pieces:
+                        ss = n.params["src_in"] / fps + in_off
+                        po: dict[str, Any] = {"t": f"{pc['read_sec']:.3f}"}
+                        if ss > 0:
+                            po["ss"] = f"{ss:.3f}"
+                        pinp = ffmpeg.input(str(src), **po).video
+                        pv = _picture(pinp, W, H, plan_fps, effects,
+                                      base_tf, stack, src_w, src_h,
+                                      motion=motion, masks=masks, seg_fps=fps,
+                                      tonemap_linearize=tl)
+                        if pc["rate"] != 1.0:
+                            pv = pv.filter("setpts", f"PTS/{pc['rate']}")
+                        parts.append(pv)
+                        in_off += pc["read_sec"]
+                    v = ffmpeg.concat(*parts) if len(parts) > 1 else parts[0]
+                else:
+                    opts: dict[str, Any] = {}
+                    if n.params["src_in"] > 0:
+                        opts["ss"] = f"{n.params['src_in'] / fps:.3f}"
+                    opts["t"] = f"{read_len:.3f}"
+                    inp = ffmpeg.input(str(src), **opts).video
+                    eids = {e.get("id") for e in n.params["effects"]}
+                    if "time.freeze" in eids:
+                        # hold the first decoded frame for the whole segment
+                        inp = (inp.filter("select", "eq(n,0)")
+                               .filter("loop", loop=-1, size=max(1, n.duration_frames))
+                               .filter("setpts", "N/FRAME_RATE/TB"))
+                    v = _picture(inp, W, H, plan_fps, effects,
+                                 base_tf, stack, src_w, src_h,
+                                 motion=motion, masks=masks, seg_fps=fps,
+                                 tonemap_linearize=tl)
+                    if rate != 1.0:
+                        v = v.filter("setpts", f"PTS/{rate}")
+                    if "time.reverse" in eids:
+                        v = v.filter("reverse").filter("setpts", "PTS-STARTPTS")
             # cwd=tmp: relative filter inputs (LUT files) stay valid on Windows,
             # whose drive-letter colon breaks absolute filter paths
             _run_graph(ffmpeg.output(v, str(seg), t=f"{dur:.3f}",
@@ -956,9 +990,30 @@ def _mix_audio_bed(s: Settings, plan, assets: dict[str, Path],
         asrc = assets.get(a.params["asset_id"])
         if asrc is None or not Path(asrc).exists():
             return None
-        rate = float(a.params.get("speed", 1.0) or 1.0)
-        au = ffmpeg.input(str(asrc)).audio
-        au = _atempo_chain(au, rate)
+        curve = a.params.get("speed_curve", []) or []
+        interp = a.params.get("speed_interp", "linear") or "linear"
+        if curve:
+            # Ramp: windowed decode per interval (src_in honored here, unlike
+            # the constant path which keeps its legacy full-decode behavior),
+            # atempo per piece, concat, then the shared static chain.
+            from vidcraft.render import motion as _ramp
+
+            pieces = _ramp.ramp_pieces(curve, interp, a.duration_frames, fps)
+            parts, in_off = [], 0.0
+            src_base = float(a.params.get("src_in", 0) or 0) / fps
+            for pc in pieces:
+                po: dict[str, Any] = {"t": f"{pc['read_sec']:.3f}"}
+                if src_base + in_off > 0:
+                    po["ss"] = f"{src_base + in_off:.3f}"
+                part = ffmpeg.input(str(asrc), **po).audio
+                part = _atempo_chain(part, pc["rate"])
+                parts.append(part)
+                in_off += pc["read_sec"]
+            au = ffmpeg.concat(*parts, v=0, a=1) if len(parts) > 1 else parts[0]
+        else:
+            rate = float(a.params.get("speed", 1.0) or 1.0)
+            au = ffmpeg.input(str(asrc)).audio
+            au = _atempo_chain(au, rate)
         au = _apply_channel_layout(au, a.params.get("layout", "stereo") or "stereo")
         au = _apply_clip_eq(au, a.params.get("eq", {}) or {})
         au = _apply_audio_space(au, a.params.get("audio_space", {}) or {})

@@ -110,6 +110,18 @@ class SetSpeed(BaseModel):
     rate: float  # 0.25..4; images always safe, video needs source handles
 
 
+class SetSpeedCurve(BaseModel):
+    """Variable speed ramp. Keyframes are clip-local frames (0..duration);
+    rate interpolates linearly (mean per interval) or holds steps. The output
+    timeline is unchanged — the ramp only changes how much source is consumed.
+    Combinations with motion/masks/freeze/reverse on the same clip are rejected
+    (bake one first); overlays and mounts defer (UNSUPPORTED)."""
+    op: Literal["set_speed_curve"] = "set_speed_curve"
+    clip_id: str
+    keyframes: list[dict]  # >=2: [{frame, rate}]
+    interp: str = "linear"  # linear | hold
+
+
 class SetFade(BaseModel):
     op: Literal["set_fade"] = "set_fade"
     clip_id: str
@@ -355,7 +367,7 @@ class SetCaptionFont(BaseModel):
 Op = Annotated[
     InsertClip | RemoveClip | SplitAt | TrimClip | MoveClip | SetGain | SetEffect | RemoveEffect | SetTransition | AddText
     | ReplaceClip | DuplicateClip | AddMarker | SetSpeed | SetFade | SetTransform | SetLock | ImageAdjust | ImportSrt
-    | RippleDelete | Slip | Slide | Roll | SetEq | SetDucking | SetLoudness | MotionAdd | MotionClear | AddTrack | SetChannels | CaptionWords | JCut | MountSequence | MulticamGroup | MulticamCut | MaskTrackAdd | MaskTrackClear | SetCaptionFont | SetAudioSpace,
+    | RippleDelete | Slip | Slide | Roll | SetEq | SetDucking | SetLoudness | MotionAdd | MotionClear | AddTrack | SetChannels | CaptionWords | JCut | MountSequence | MulticamGroup | MulticamCut | MaskTrackAdd | MaskTrackClear | SetCaptionFont | SetAudioSpace | SetSpeedCurve,
     Field(discriminator="op"),
 ]
 

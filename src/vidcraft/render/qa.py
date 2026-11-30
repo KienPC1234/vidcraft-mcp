@@ -105,6 +105,12 @@ def preflight(project: Project, assets: dict, asset_meta: dict | None = None,
             # source-range check (speed-aware): trim/speed/replace need real handles
             if c.asset_id and t.type in ("video", "audio"):
                 _check_source_range(c, t.id, meta.get(c.asset_id, {}), fps, blocks, warns)
+            if getattr(c, "speed_curve", []) or []:
+                warns.append(f"RAMP_APPROX: {c.id} ramp renders per-interval mean rates "
+                             "(trapezoid for linear, steps for hold) — not sample-exact")
+                if (meta.get(c.asset_id, {}) or {}).get("kind") == "image":
+                    warns.append(f"RAMP_IMAGE_IGNORED: {c.id} is a still; the ramp "
+                                 "is a no-op (stills have no time to remap)")
             info = meta.get(c.asset_id, {}) if c.asset_id else {}
             # HDR tags ride the manifest from probe (never guessed). Pipeline
             # delivers SDR; tonemap when the agent asks, warn when it doesn't.
@@ -285,6 +291,12 @@ def _check_sequences(project: Project, seq: dict | None,
         if (getattr(nested, "audio_duck", {}) or {}) or (getattr(nested, "audio_loudness", {}) or {}):
             warns.append("SEQUENCES_AUDIO_POLICY_PARENT_WINS: nested mix policy ignored; "
                          "only the parent audio_duck/loudness applies")
+        for t in nested.tracks:
+            for x in t.clips:
+                if (getattr(x, "speed_curve", []) or []) and x.enabled \
+                        and x.start_frame < hi and x.start_frame + x.duration_frames > lo:
+                    blocks.append(f"RAMP_NESTED_UNSUPPORTED: {c.id} mounts {sid} range "
+                                  f"with a speed ramp on {x.id}; bake the ramp first")
 
 
 def _is_hdr_source(info: dict) -> bool:
@@ -442,11 +454,21 @@ def _check_source_range(clip, track_id: str, info: dict, fps: float,
     dur_sec = info.get("duration")
     if not dur_sec or dur_sec <= 0:
         return
-    rate = float(getattr(clip, "speed", 1.0) or 1.0)
-    need_src = clip.src_in + clip.duration_frames * rate  # source frames
+    curve = getattr(clip, "speed_curve", []) or []
+    if curve:
+        from vidcraft.render import motion as _ramp
+
+        need_src = (clip.src_in + _ramp.ramp_total_read_frames(
+            curve, getattr(clip, "speed_interp", "linear") or "linear",
+            clip.duration_frames, fps))
+        rate_label = "ramp"
+    else:
+        rate = float(getattr(clip, "speed", 1.0) or 1.0)
+        need_src = clip.src_in + clip.duration_frames * rate  # source frames
+        rate_label = f"{rate}x"
     have_src = float(dur_sec) * fps
     if need_src - have_src > 1.0:
         blocks.append(f"SOURCE_HANDLE_SHORT: {clip.id} needs {need_src:.0f}f "
-                      f"at {rate}x but asset has {have_src:.0f}f")
+                      f"at {rate_label} but asset has {have_src:.0f}f")
     if getattr(clip, "src_in", 0) < 0:
         blocks.append(f"SOURCE_NEGATIVE_IN: {clip.id}")
