@@ -80,6 +80,32 @@ def test_ramp_audio_renders(tmp_path):
     assert abs(_dur(s, out) - 2.0) < 0.4
 
 
+def test_ramp_with_motion_renders(tmp_path):
+    # N1: motion composes with ramps (motion is output-space, stays exact).
+    s = Settings(data_dir=tmp_path / "ws")
+    p, vid = _setup(s, tmp_path)
+    nxt, _ = apply_ops(p, [
+        {"op": "insert_clip", "track_id": "V1", "asset_id": vid, "duration_frames": 60},
+    ])
+    cid = nxt.track("V1").clips[0].id
+    nxt2, _ = apply_ops(nxt, [
+        {"op": "motion_add", "clip_id": cid, "property": "x", "keyframes": [
+            {"frame": 0, "value": 0.0}, {"frame": 60, "value": 40.0}]},
+        {"op": "set_speed_curve", "clip_id": cid, "keyframes": [
+            {"frame": 0, "rate": 0.5}, {"frame": 60, "rate": 2.0}]},
+    ])
+    nxt2.revision = p.revision + 1
+    save_revision(s, nxt2)
+    meta = get_assets_manifest(s, p.project_id)
+    pre = QA.preflight(nxt2, {k: str(v) for k, v in asset_paths(s, p.project_id).items()},
+                       meta, s)
+    assert pre["ok"], pre["blocks"]
+    out = s.project_dir(p.project_id) / "renders" / "rampmotion.mp4"
+    ffmpeg_backend.render_project(s, nxt2, asset_paths(s, p.project_id), out,
+                                  crf=30, preset="veryfast")
+    assert abs(_dur(s, out) - 2.0) < 0.4
+
+
 def test_ramp_gates():
     from vidcraft.domain.models import Clip, Project, Track
 
@@ -101,10 +127,17 @@ def test_ramp_gates():
     with pytest.raises(Exception):
         apply_ops(p, [{"op": "set_speed_curve", "clip_id": "c1", "keyframes": [
             {"frame": 0, "rate": 1.0}, {"frame": 60, "rate": 9.0}]}])
-    # motion + ramp rejected both ways
+    # motion + ramp compose (output-space keyframes): allowed since N1
     q, _ = apply_ops(p, [{"op": "motion_add", "clip_id": "c1", "property": "x",
                            "keyframes": [{"frame": 0, "value": 0.0},
                                          {"frame": 60, "value": 10.0}]}])
+    q2, _ = apply_ops(q, [{"op": "set_speed_curve", "clip_id": "c1", "keyframes": [
+        {"frame": 0, "rate": 1.0}, {"frame": 60, "rate": 2.0}]}])
+    assert q2.track("V1").clips[0].speed_curve[1]["rate"] == 2.0
+    assert q2.track("V1").clips[0].motion["x"][1]["value"] == 10.0
+    # freeze/reverse + ramp still conflict (source-time ops)
     with pytest.raises(Exception):
-        apply_ops(q, [{"op": "set_speed_curve", "clip_id": "c1", "keyframes": [
-            {"frame": 0, "rate": 1.0}, {"frame": 60, "rate": 2.0}]}])
+        apply_ops(p, [{"op": "set_speed_curve", "clip_id": "c1", "keyframes": [
+            {"frame": 0, "rate": 1.0}, {"frame": 60, "rate": 2.0}]},
+            {"op": "set_effect", "clip_id": "c1", "effect_id": "time.freeze",
+             "params": {"hold_frames": 30}}])

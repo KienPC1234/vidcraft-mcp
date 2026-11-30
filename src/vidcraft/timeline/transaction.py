@@ -295,11 +295,6 @@ def apply_ops(project: Project, ops: list) -> tuple[Project, dict]:
                 if getattr(c, "sequence_id", "") or "":
                     raise E.err("UNSUPPORTED", "speed ramps inside mounts defer to P-next",
                                 location={"clip_id": c.id}, recoverable=True)
-                if (c.motion or {}) or (c.masks or []):
-                    raise E.err("SCHEMA", "speed_curve cannot combine with motion/masks "
-                                          "on one clip in v1 (bake one first)",
-                                location={"clip_id": c.id}, recoverable=True,
-                                suggestions=[{"hint": "motion_clear the clip, then ramp"}])
                 eids = {e.id for e in (c.effects or [])}
                 if eids & {"time.freeze", "time.reverse"}:
                     raise E.err("SCHEMA", "speed_curve cannot combine with freeze/reverse",
@@ -545,11 +540,6 @@ def apply_ops(project: Project, ops: list) -> tuple[Project, dict]:
 
             elif kind == "motion_add":
                 _t, c = _must_find_unlocked(nxt, _cid(op), "motion_add")
-                if getattr(c, "speed_curve", []) or []:
-                    raise E.err("SCHEMA", "motion cannot combine with speed_curve "
-                                          "on one clip in v1 (bake one first)",
-                                location={"clip_id": c.id}, recoverable=True,
-                                suggestions=[{"hint": "set_speed to a constant, then animate"}])
                 prop = op.property if hasattr(op, "property") else op["property"]
                 if prop not in ("scale", "x", "y", "opacity", "gain"):
                     raise E.err("SCHEMA", f"Unknown motion property '{prop}'",
@@ -756,10 +746,6 @@ def apply_ops(project: Project, ops: list) -> tuple[Project, dict]:
 
             elif kind == "mask_track_add":
                 track, c = _must_find_unlocked(nxt, _cid(op), "mask_track_add")
-                if getattr(c, "speed_curve", []) or []:
-                    raise E.err("SCHEMA", "mask_track cannot combine with speed_curve "
-                                          "on one clip in v1 (bake one first)",
-                                location={"clip_id": c.id}, recoverable=True)
                 if track.type not in ("video", "overlay"):
                     raise E.err("SCHEMA", "mask_track_add needs a video or overlay clip",
                                 location={"clip_id": c.id, "track_id": track.id})

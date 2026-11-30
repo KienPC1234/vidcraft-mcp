@@ -759,10 +759,11 @@ def render_project(s: Settings, project: Project, assets: dict[str, Path], out: 
                              tonemap_linearize=tl)
             else:
                 if curve:
-                    # Variable ramp: decode each interval at its mean rate,
-                    # picture each piece identically, concat. Motion/masks/
-                    # freeze/reverse combos are rejected at patch time, so the
-                    # piece chain stays uniform here.
+                    # Variable ramp: decode each interval at its mean rate with a
+                    # bare picture chain, concat, then apply output-space motion
+                    # (pan/fades) and tracked masks ONCE on the full segment —
+                    # keyframes live on the output timeline, so no per-piece
+                    # remapping is needed and the motion stays exact.
                     from vidcraft.render import motion as _ramp
 
                     pieces = _ramp.ramp_pieces(curve, interp, n.duration_frames, fps)
@@ -775,13 +776,15 @@ def render_project(s: Settings, project: Project, assets: dict[str, Path], out: 
                         pinp = ffmpeg.input(str(src), **po).video
                         pv = _picture(pinp, W, H, plan_fps, effects,
                                       base_tf, stack, src_w, src_h,
-                                      motion=motion, masks=masks, seg_fps=fps,
+                                      motion=None, masks=None, seg_fps=fps,
                                       tonemap_linearize=tl)
                         if pc["rate"] != 1.0:
                             pv = pv.filter("setpts", f"PTS/{pc['rate']}")
                         parts.append(pv)
                         in_off += pc["read_sec"]
                     v = ffmpeg.concat(*parts) if len(parts) > 1 else parts[0]
+                    v = _apply_video_opacity(v, motion, fps)
+                    v = _apply_tracked_masks(v, masks, W, H, fps)
                 else:
                     opts: dict[str, Any] = {}
                     if n.params["src_in"] > 0:
