@@ -303,10 +303,36 @@ class MulticamCut(BaseModel):
     angle_clip_id: str  # chosen angle (left-half id or original id)
 
 
+class MaskTrackAdd(BaseModel):
+    """Keyframed local adjustment that follows a subject (Batch C, no models).
+
+    Keyframes carry their own geometry; the backend interpolates position
+    (linear/hold/smooth) across the clip. Size renders from the FIRST keyframe
+    (QA warns when later keyframes resize beyond epsilon). Polygon keyframes
+    store fine but skip in video (QA warns, Pillow path is photo-only).
+    Geometry may hang off-frame (tracking exit); static masked_tone's
+    inside-frame rule does not apply here."""
+    op: Literal["mask_track_add"] = "mask_track_add"
+    clip_id: str  # video or overlay clip
+    shape: str = "rect"  # rect | ellipse | polygon
+    keyframes: list[dict]  # >=2: [{frame, x,y,w,h | points, interp}]
+    feather_px: float = 20.0
+    invert: bool = False
+    effect: str = "darken"  # brighten | darken | blur
+    value: float = 0.5
+
+
+class MaskTrackClear(BaseModel):
+    """Remove one tracked mask (mask_id) or all masks on a clip."""
+    op: Literal["mask_track_clear"] = "mask_track_clear"
+    clip_id: str
+    mask_id: str = ""  # empty = all
+
+
 Op = Annotated[
     InsertClip | RemoveClip | SplitAt | TrimClip | MoveClip | SetGain | SetEffect | RemoveEffect | SetTransition | AddText
     | ReplaceClip | DuplicateClip | AddMarker | SetSpeed | SetFade | SetTransform | SetLock | ImageAdjust | ImportSrt
-    | RippleDelete | Slip | Slide | Roll | SetEq | SetDucking | SetLoudness | MotionAdd | MotionClear | AddTrack | SetChannels | CaptionWords | JCut | MountSequence | MulticamGroup | MulticamCut,
+    | RippleDelete | Slip | Slide | Roll | SetEq | SetDucking | SetLoudness | MotionAdd | MotionClear | AddTrack | SetChannels | CaptionWords | JCut | MountSequence | MulticamGroup | MulticamCut | MaskTrackAdd | MaskTrackClear,
     Field(discriminator="op"),
 ]
 

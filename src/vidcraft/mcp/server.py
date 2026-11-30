@@ -693,6 +693,34 @@ def footage_select(inp: FootageSelectIn) -> dict:
         return _fail(e)
 
 
+class FootageTrackIn(BaseModel):
+    project_id: str
+    asset_id: str
+    mode: str = Field(default="camera", description="camera (global motion) or box (template track)")
+    start_sec: float = 0.0
+    end_sec: float = 0.0  # 0 = to end
+    n: int = Field(default=24, ge=2, le=48)
+    smooth_win: int = Field(default=5, ge=1, le=15)
+    box: list[float] = Field(default=[], description="box mode: [x,y,w,h] normalized")
+    clip_id: str = Field(default="", description="optional: return clip-local frames for motion_add")
+
+
+@mcp.tool()
+def footage_track(inp: FootageTrackIn) -> dict:
+    """Classical motion tracking (Farneback flow / NCC template, no models).
+    Returns keyframes + quality scores with requires_review=true; the agent
+    applies them via motion_add (camera) or mask_track_add (box). Nothing is
+    edited automatically."""
+    try:
+        from vidcraft.media import motion_track as _mt
+
+        return _ok(_mt.track(SETTINGS, inp.project_id, inp.asset_id, inp.mode,
+                             inp.start_sec, inp.end_sec, inp.n, inp.smooth_win,
+                             inp.box or None, inp.clip_id))
+    except Exception as e:  # noqa: BLE001
+        return _fail(e)
+
+
 class QAInspectIn(BaseModel):
     project_id: str
     artifact: str = ""  # optional rendered file to post-verify (exports/...)

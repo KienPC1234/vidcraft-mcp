@@ -159,6 +159,7 @@ def _inline_sequence(parent: Project, mount: Clip,
                 "effects": [e.model_dump() for e in nc.effects],
                 "transform": dict(nc.transform or {}),
                 "motion": dict(nc.motion or {}),
+                "masks": [dict(m) for m in (nc.masks or [])],
             },
             start_frame=ps, duration_frames=pe - ps,
         ))
@@ -223,6 +224,7 @@ def _video_node(p: Project, c: Clip) -> IRNode:
             "effects": [e.model_dump() for e in c.effects],
             "transform": dict(c.transform or {}),
             "motion": dict(c.motion or {}),
+            "masks": [dict(m) for m in (c.masks or [])],
         },
         start_frame=c.start_frame, duration_frames=c.duration_frames,
     )

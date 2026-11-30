@@ -680,6 +680,34 @@ def apply_ops(project: Project, ops: list) -> tuple[Project, dict]:
             nxt.multicam_groups.append({"id": ngid, "clip_ids": right_ids})
             touched += [f"multicam_cut:{gid}->{ngid}"]
 
+        elif kind == "mask_track_add":
+            track, c = _must_find_unlocked(nxt, _cid(op), "mask_track_add")
+            if track.type not in ("video", "overlay"):
+                raise E.err("SCHEMA", "mask_track_add needs a video or overlay clip",
+                            location={"clip_id": c.id, "track_id": track.id})
+            shape = op.shape if hasattr(op, "shape") else op.get("shape", "rect")
+            raw = list(op.keyframes if hasattr(op, "keyframes") else op.get("keyframes", []))
+            params = {
+                "feather_px": op.feather_px if hasattr(op, "feather_px") else op.get("feather_px", 20.0),
+                "invert": op.invert if hasattr(op, "invert") else op.get("invert", False),
+                "effect": op.effect if hasattr(op, "effect") else op.get("effect", "darken"),
+                "value": op.value if hasattr(op, "value") else op.get("value", 0.5),
+            }
+            keys = _validate_mask_track(raw, shape, params, c.id)
+            entry = {"id": _new_id("mask"), "shape": shape, "keyframes": keys,
+                     **params}
+            c.masks = list(c.masks or []) + [entry]
+            touched.append(f"{c.id}:{entry['id']}")
+
+        elif kind == "mask_track_clear":
+            _t, c = _must_find_unlocked(nxt, _cid(op), "mask_track_clear")
+            mid = op.mask_id if hasattr(op, "mask_id") else op.get("mask_id", "")
+            if mid:
+                c.masks = [m for m in (c.masks or []) if m.get("id") != mid]
+            else:
+                c.masks = []
+            touched.append(c.id)
+
         elif kind == "jcut":
             vid = op.video_clip_id if hasattr(op, "video_clip_id") else op["video_clip_id"]
             aid_ = op.audio_clip_id if hasattr(op, "audio_clip_id") else op["audio_clip_id"]
@@ -755,6 +783,93 @@ _TRANSFORM_BLENDS = ("normal", "screen", "multiply", "add", "darken", "lighten")
 _MOTION_RANGES = {
     "scale": (0.1, 4.0), "x": (-8192.0, 8192.0), "y": (-8192.0, 8192.0),
 }
+
+
+def _validate_mask_track(raw: list, shape: str, params: dict, clip_id: str) -> list[dict]:
+    """Tracked-mask keyframes: >=2 sorted unique frames, per-shape geometry.
+
+    Unlike static masked_tone (which must sit fully inside the frame),
+    tracked boxes may hang off-frame — subjects legitimately exit the shot.
+    Size renders from the first keyframe; later resizes warn in QA.
+    """
+    from vidcraft.domain import errors as _E
+
+    if shape not in ("rect", "ellipse", "polygon"):
+        raise _E.err("SCHEMA", f"mask shape '{shape}' must be rect|ellipse|polygon",
+                     location={"clip_id": clip_id})
+    try:
+        feather = float(params.get("feather_px", 20.0))
+        value = float(params.get("value", 0.5))
+    except (TypeError, ValueError):
+        raise _E.err("SCHEMA", "mask feather_px/value must be numbers",
+                     location={"clip_id": clip_id})
+    if not 0 <= feather <= 200:
+        raise _E.err("SCHEMA", "mask feather_px out of range [0, 200]",
+                     location={"clip_id": clip_id})
+    effect = str(params.get("effect", "darken"))
+    if effect not in ("brighten", "darken", "blur"):
+        raise _E.err("SCHEMA", "mask effect must be brighten|darken|blur",
+                     location={"clip_id": clip_id})
+    if effect == "blur":
+        if not 0 <= value <= 50:
+            raise _E.err("SCHEMA", "mask blur value out of range [0, 50] px",
+                         location={"clip_id": clip_id})
+    elif not -2.0 <= value <= 2.0:
+        raise _E.err("SCHEMA", "mask tone value out of range [-2, 2] EV",
+                     location={"clip_id": clip_id})
+    params["feather_px"] = feather
+    params["value"] = value
+    params["effect"] = effect
+    params["invert"] = bool(params.get("invert", False))
+    if not isinstance(raw, list) or len(raw) < 2:
+        raise _E.err("SCHEMA", "mask_track needs at least 2 keyframes",
+                     location={"clip_id": clip_id},
+                     suggestions=[{"hint": "first + last position is enough for a straight move"}])
+    clean = []
+    for i, k in enumerate(raw):
+        if not isinstance(k, dict):
+            raise _E.err("SCHEMA", f"mask keyframe {i} must be an object",
+                         location={"clip_id": clip_id})
+        try:
+            fr = int(k["frame"])
+        except (KeyError, TypeError, ValueError):
+            raise _E.err("SCHEMA", f"mask keyframe {i} needs a numeric frame",
+                         location={"clip_id": clip_id})
+        if fr < 0:
+            raise _E.err("SCHEMA", f"mask keyframe frame {fr} must be >= 0",
+                         location={"clip_id": clip_id})
+        interp = k.get("interp", "linear")
+        if interp not in ("linear", "hold", "smooth"):
+            raise _E.err("SCHEMA", f"mask interp '{interp}' must be linear|hold|smooth",
+                         location={"clip_id": clip_id})
+        if shape == "polygon":
+            pts = k.get("points")
+            if (not isinstance(pts, (list, tuple)) or not 3 <= len(pts) <= 64
+                    or any(not isinstance(q, (list, tuple)) or len(q) != 2
+                           or not all(isinstance(v, (int, float)) and 0.0 <= v <= 1.0 for v in q)
+                           for q in pts)):
+                raise _E.err("SCHEMA", f"mask keyframe {i} needs 3..64 [x,y] points in 0..1",
+                             location={"clip_id": clip_id})
+            clean.append({"frame": fr, "points": [[float(v) for v in q] for q in pts],
+                          "interp": interp})
+        else:
+            try:
+                x, y, w, h = (float(k["x"]), float(k["y"]),
+                              float(k["w"]), float(k["h"]))
+            except (KeyError, TypeError, ValueError):
+                raise _E.err("SCHEMA", f"mask keyframe {i} needs numeric x,y,w,h",
+                             location={"clip_id": clip_id})
+            if not (0.0 <= x <= 1.0 and 0.0 <= y <= 1.0 and 0.0 < w <= 1.0 and 0.0 < h <= 1.0):
+                raise _E.err("SCHEMA", f"mask keyframe {i}: x,y in 0..1, w,h in (0, 1]",
+                             location={"clip_id": clip_id})
+            clean.append({"frame": fr, "x": x, "y": y, "w": w, "h": h,
+                          "interp": interp})
+    clean.sort(key=lambda k: k["frame"])
+    frames = [k["frame"] for k in clean]
+    if len(set(frames)) != len(frames):
+        raise _E.err("SCHEMA", "mask keyframe frames must be unique",
+                     location={"clip_id": clip_id})
+    return clean
 
 
 def _validate_keyframes(raw: list, prop: str, clip_id: str) -> list[dict]:

@@ -121,14 +121,19 @@ def _seg_hash(asset_key: str, src_in: int, dur: int, W: int, H: int,
 
 def _picture(v: Any, W: int, H: int, plan_fps: str, effects: list[dict],
                transform: dict | None, stack: list[dict],
-               src_w: int, src_h: int) -> Any:
+               src_w: int, src_h: int, motion: dict | None = None,
+               masks: list | None = None, seg_fps: float = 30.0) -> Any:
     """Per-segment picture chain. Only registry-tested effect ids land here.
 
     Order (v3.4 §4.2): source-space stack crop/rotate/flip -> cover|fit base ->
-    user transform (zoom/pan/rotate/flip) -> tone (stack, then clip effects) ->
+    user transform (zoom/pan/rotate/flip) -> video motion pan/fades (Batch C,
+    fill mode only) -> tone (stack, then clip effects) -> tracked masks ->
     normalize. Unknown ids are rejected loudly at patch time, never silently.
     """
+    from vidcraft.render import motion as _motion
+
     t = transform or {}
+    mo = motion or {}
     v = _apply_stack_geometry(v, stack, src_w, src_h)
     if t.get("deinterlace") is True:
         v = v.filter("yadif", mode="send_frame")
@@ -137,9 +142,24 @@ def _picture(v: Any, W: int, H: int, plan_fps: str, effects: list[dict],
         v = v.filter("pad", W, H, "(ow-iw)/2", "(oh-ih)/2", color="black")
     else:
         v = v.filter("scale", W, H, force_original_aspect_ratio="increase")
-        # pan offsets in pixels; default centers the crop window
-        v = v.filter("crop", W, H,
-                     t.get("x", "(in_w-out_w)/2"), t.get("y", "(in_h-out_h)/2"))
+        # pan offsets in pixels; default centers the crop window.
+        # motion.x/y keyframes (clip-local frames) animate the crop window
+        # as offsets from this base (default 0 = follow the static framing).
+        base_x = t.get("x", "(in_w-out_w)/2")
+        base_y = t.get("y", "(in_h-out_h)/2")
+        x_keys = (mo.get("x", []) or []) if isinstance(mo, dict) else []
+        y_keys = (mo.get("y", []) or []) if isinstance(mo, dict) else []
+        if len(x_keys) >= 2:
+            curve = _motion.build_expr(
+                [{"t": round(k["frame"] / seg_fps, 4), "value": float(k["value"]),
+                  "interp": k.get("interp", "linear")} for k in x_keys], var="t")
+            base_x = f"({base_x})+({curve})"
+        if len(y_keys) >= 2:
+            curve = _motion.build_expr(
+                [{"t": round(k["frame"] / seg_fps, 4), "value": float(k["value"]),
+                  "interp": k.get("interp", "linear")} for k in y_keys], var="t")
+            base_y = f"({base_y})+({curve})"
+        v = v.filter("crop", W, H, base_x, base_y)
     sx = float(t.get("scale_x", t.get("scale", 1.0)))
     sy = float(t.get("scale_y", t.get("scale", 1.0)))
     if sx != 1.0 or sy != 1.0:
@@ -157,7 +177,78 @@ def _picture(v: Any, W: int, H: int, plan_fps: str, effects: list[dict],
         v = v.filter("vflip")
     v = _apply_stack_tone(v, stack, W, H)
     v = _apply_effects_tone(v, effects)
+    v = _apply_video_opacity(v, mo, seg_fps)
+    v = _apply_tracked_masks(v, masks, W, H, seg_fps)
     return v.filter("setsar", 1).filter("fps", fps=plan_fps).filter("format", "yuv420p")
+
+
+def _apply_video_opacity(v: Any, motion: dict, fps: float) -> Any:
+    """Fade-based video opacity (0/1 endpoints only, validated at patch).
+
+    Segment-local time: each rendered segment starts at t=0, and motion
+    keyframes are clip-local frames, so no timeline offset is needed here
+    (unlike overlay opacity, which rides the absolute timeline).
+    """
+    keys = (motion or {}).get("opacity", []) if isinstance(motion, dict) else []
+    if len(keys) < 2:
+        return v
+    ordered = sorted(keys, key=lambda k: k["frame"])
+    for a, b in zip(ordered, ordered[1:]):
+        if a["value"] == 0.0 and b["value"] == 1.0:
+            d = max(0.04, (b["frame"] - a["frame"]) / fps)
+            v = v.filter("fade", t="in", st=round(a["frame"] / fps, 4), d=round(d, 4))
+        elif a["value"] == 1.0 and b["value"] == 0.0:
+            d = max(0.04, (b["frame"] - a["frame"]) / fps)
+            v = v.filter("fade", t="out", st=round(a["frame"] / fps, 4), d=round(d, 4))
+    return v
+
+
+def _apply_tracked_masks(v: Any, masks: list | None, W: int, H: int, fps: float) -> Any:
+    """Keyframed local adjustments (Batch C). Position interpolates across
+    the segment (segment-local seconds); size renders from the FIRST keyframe
+    (QA warns when later keyframes resize). Polygon has no video path —
+    skipped here, warned in QA (same rule as static masked_tone)."""
+    from vidcraft.render import motion as _motion
+
+    for m in masks or []:
+        if not isinstance(m, dict) or m.get("shape") == "polygon":
+            continue
+        keys = m.get("keyframes", []) or []
+        if len(keys) < 2:
+            continue
+        k0 = keys[0]
+        ow = max(1, int(round(float(k0["w"]) * W)))
+        oh = max(1, int(round(float(k0["h"]) * H)))
+        feather = max(float(m.get("feather_px", 20.0) or 0.0), 1.0)
+        invert = bool(m.get("invert", False))
+        effect, value = m.get("effect", "darken"), float(m.get("value", 0.5))
+
+        def _expr(comp: str, scale: int) -> str:
+            ks = [{"t": round(k["frame"] / fps, 4),
+                   "value": round(float(k[comp]) * scale, 2),
+                   "interp": k.get("interp", "linear")} for k in keys]
+            ks.sort(key=lambda k: k["t"])
+            return _motion.build_expr(ks, var="t")
+
+        # split first: the same frame feeds both the untouched base and the patch
+        split = v.filter_multi_output("split")
+        main, src = split.stream(0), split.stream(1)
+        ox, oy = _expr("x", W), _expr("y", H)
+        patch = src.filter("crop", ow, oh, ox, oy)
+        if effect == "brighten":
+            patch = patch.filter("eq", brightness=max(-1.0, min(1.0, value / 3.0)))
+        elif effect == "darken":
+            patch = patch.filter("eq", brightness=max(-1.0, min(1.0, -value / 3.0)))
+        else:  # blur
+            patch = patch.filter("boxblur", luma_radius=min(max(value, 0), 50), luma_power=1)
+        edge = f"min(X,min(Y,min({ow - 1}-X,{oh - 1}-Y)))"
+        alpha = f"255*clip({edge}/{feather:.2f},0,1)"
+        if invert:
+            alpha = f"255-({alpha})"
+        patch = patch.filter("format", "rgba").filter(
+            "geq", r="r(X,Y)", g="g(X,Y)", b="b(X,Y)", a=alpha)
+        v = ffmpeg.overlay(main, patch, x=ox, y=oy)
+    return v
 
 
 def _apply_effects_tone(v: Any, effects: list[dict]) -> Any:
@@ -514,15 +605,19 @@ def render_project(s: Settings, project: Project, assets: dict[str, Path], out: 
         auto_di = should_deinterlace(base_tf, info)
         if auto_di:
             base_tf = {**base_tf, "deinterlace": True}
+        key_extra: dict = {"effects": n.params["effects"],
+                           "transform": base_tf,
+                           "motion": n.params.get("motion", {}),
+                           "speed": rate,
+                           "stack": info.get("edit_stack", [])}
+        node_masks = n.params.get("masks", []) or []
+        if node_masks:  # conditional: maskless clips keep their old cache keys
+            key_extra["masks"] = node_masks
         key = _seg_hash(
             f"{src}|{st.st_mtime_ns}|{st.st_size}",
             n.params["src_in"], n.duration_frames, W, H,
             plan.fps_num, plan.fps_den,
-            _canonical({"effects": n.params["effects"],
-                        "transform": base_tf,
-                        "motion": n.params.get("motion", {}),
-                        "speed": rate,
-                        "stack": info.get("edit_stack", [])}),
+            _canonical(key_extra),
         )
         seg = cache / f"seg_{key}.mp4"
         if not seg.exists():
@@ -531,6 +626,7 @@ def render_project(s: Settings, project: Project, assets: dict[str, Path], out: 
             src_h = int(info.get("height", 0) or 0)
             effects = _localize_lut_paths(s, n.params["effects"], tmp)
             motion = n.params.get("motion", {}) or {}
+            masks = n.params.get("masks", []) or []
             scale_keys = motion.get("scale", []) if isinstance(motion, dict) else []
             if _is_image(src) and len(scale_keys) >= 1:
                 # Ken Burns: zoom from first to last scale keyframe
@@ -544,11 +640,14 @@ def render_project(s: Settings, project: Project, assets: dict[str, Path], out: 
                              d=n.duration_frames, s=f"{W}x{H}", fps=plan_fps)
                 v = _apply_stack_tone(v, stack, W, H)
                 v = _apply_effects_tone(v, effects)
+                v = _apply_video_opacity(v, motion, fps)
+                v = _apply_tracked_masks(v, masks, W, H, fps)
                 v = v.filter("setsar", 1).filter("format", "yuv420p")
             elif _is_image(src):
                 inp = ffmpeg.input(str(src), loop=1).video
                 v = _picture(inp, W, H, plan_fps, effects,
-                             base_tf, stack, src_w, src_h)
+                             base_tf, stack, src_w, src_h,
+                             motion=motion, masks=masks, seg_fps=fps)
             else:
                 opts: dict[str, Any] = {}
                 if n.params["src_in"] > 0:
@@ -562,7 +661,8 @@ def render_project(s: Settings, project: Project, assets: dict[str, Path], out: 
                            .filter("loop", loop=-1, size=max(1, n.duration_frames))
                            .filter("setpts", "N/FRAME_RATE/TB"))
                 v = _picture(inp, W, H, plan_fps, effects,
-                             base_tf, stack, src_w, src_h)
+                             base_tf, stack, src_w, src_h,
+                             motion=motion, masks=masks, seg_fps=fps)
                 if rate != 1.0:
                     v = v.filter("setpts", f"PTS/{rate}")
                 if "time.reverse" in eids:

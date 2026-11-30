@@ -138,8 +138,11 @@ slide, roll (all shipped, tested), J/L audio overlap editing via atomic
 snapping via `snap_frames` on insert/move/duplicate (shipped, tested),
 nested sequences by reference via `mount_sequence` (compile-time inline,
 cycle/depth-gated, shipped, tested), manual multicam via `multicam_group` /
-`multicam_cut` on one video track (shipped, tested), aspect retarget with
-layout pass (retarget exists for canvas; overlay re-layout is P1).
+`multicam_cut` on one video track (shipped, tested), tracked masks via
+`mask_track_add` / `mask_track_clear` with classical `footage_track` assist
+(camera/box, shipped, tested), video motion pan (x/y crop offsets, fill
+mode) and opacity fades (shipped, tested), aspect retarget with layout pass
+(retarget exists for canvas; overlay re-layout is P1).
 
 P2 later: variable speed curves, freeze beyond hold, tracked masks, optical
 flow, chroma key, frei0r adapter only if the linked build is proven.
@@ -175,10 +178,11 @@ overflow QA, SRT import with skip reporting, sidecar-friendly cue model.
 Kinetic typography beyond pop/fade/slide is P2; ASS is never claimed to be a
 motion-graphics engine.
 
-Motion: keyframe model (`motion.animate` shape) is specified but the
-keyframe executor is P2. Today: static transforms plus speed. Preset list
-(fade, pop, slide, ken-burns via crop, word highlight with known timings,
-shake with seed) ships when each has a golden test, not before.
+Motion: keyframed motion renders today — overlay x/y/scale/opacity (absolute
+timeline), video x/y pan as crop-window offsets (fill mode; fit mode warns
+and ignores) plus opacity fades from black, Ken Burns zoompan for stills.
+Video scale keyframes stay ignored with a QA warning (P2 speed-ramp scope);
+nested video inherits per-clip motion through the inline compiler.
 
 Transitions today: cut plus real crossfade and dip-to-black with overlap
 semantics (output shrinks by the overlap, handles validated, gaps break

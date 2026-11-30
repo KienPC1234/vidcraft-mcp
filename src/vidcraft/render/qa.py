@@ -63,6 +63,30 @@ def preflight(project: Project, assets: dict, asset_meta: dict | None = None,
                 if _ext not in ("png", "jpg", "jpeg", "webp", "bmp", "gif"):
                     warns.append(f"MOTION_VIDEO_2D_ONLY: {c.id} zoom applies to stills; "
                                  "video clips ignore motion.scale (P2 speed-ramp scope)")
+            if (t.type == "video" and isinstance(motion, dict)
+                    and (len(motion.get("x", []) or []) >= 2 or len(motion.get("y", []) or []) >= 2)
+                    and isinstance(c.transform or {}, dict)
+                    and (c.transform or {}).get("mode", "fill") == "fit"):
+                warns.append(f"MOTION_FIT_PAN_IGNORED: {c.id} motion.x/y pans the crop window, "
+                             "but fit mode has no crop — switch to fill or drop the keys")
+            for m in (getattr(c, "masks", None) or []):
+                if not isinstance(m, dict):
+                    continue
+                if m.get("shape") == "polygon":
+                    warns.append(f"MASK_TRACK_POLYGON_VIDEO_SKIPPED: {c.id} polygon masks "
+                                 "have no video path; the patch is skipped in the render")
+                    break
+            for m in (getattr(c, "masks", None) or []):
+                if not isinstance(m, dict) or m.get("shape") == "polygon":
+                    continue
+                ks = m.get("keyframes", []) or []
+                if len(ks) >= 2 and ("w" in ks[0]):
+                    w0, h0 = float(ks[0]["w"]), float(ks[0]["h"])
+                    if any(abs(float(k.get("w", w0)) - w0) > 0.02
+                           or abs(float(k.get("h", h0)) - h0) > 0.02 for k in ks[1:]):
+                        warns.append(f"MASK_TRACK_SIZE_ANIMATED_STATIC: {c.id} mask size renders "
+                                     "from the first keyframe; later resizes are ignored")
+                        break
             if isinstance(motion, dict) and "scale" in motion and \
                     isinstance(c.transform or {}, dict) and c.transform.get("scale", 1.0) != 1.0:
                 warns.append(f"MOTION_OVERRIDES_TRANSFORM: {c.id} motion.scale wins over "

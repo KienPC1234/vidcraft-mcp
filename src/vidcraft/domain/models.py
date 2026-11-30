@@ -59,6 +59,7 @@ class Clip(BaseModel):
     audio_layout: str = "stereo"  # stereo | mono | swap | invert_left | invert_right
     eq: dict = Field(default_factory=dict)  # {low,mid,high} dB + {hp,lp} Hz
     motion: dict = Field(default_factory=dict)  # {prop: [{frame,value,interp}]}
+    masks: list = Field(default_factory=list)  # tracked masks [{id,shape,keyframes,...}]
     transform: dict = Field(default_factory=dict)  # fit/fill, x/y, scale, rotation, flip
     effects: list[EffectInstance] = Field(default_factory=list)
     text: str = ""  # only for text track

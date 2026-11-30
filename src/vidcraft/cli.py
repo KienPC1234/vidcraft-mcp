@@ -207,6 +207,28 @@ def search_cmd(project_id: str, query: str, limit: int) -> None:
                           indent=2, ensure_ascii=False, default=str))
 
 
+@main.command("track")
+@click.argument("project_id")
+@click.argument("asset_id")
+@click.option("--mode", default="camera", type=click.Choice(["camera", "box"]))
+@click.option("--start", "start_sec", default=0.0, type=float)
+@click.option("--end", "end_sec", default=0.0, type=float)
+@click.option("--n", default=24, type=int)
+@click.option("--box", default="", help="box mode: x,y,w,h normalized (e.g. 0.2,0.3,0.2,0.2)")
+@click.option("--clip", "clip_id", default="")
+def track_cmd(project_id: str, asset_id: str, mode: str, start_sec: float,
+              end_sec: float, n: int, box: str, clip_id: str) -> None:
+    """Classical motion tracking (no models). Prints keyframes + quality."""
+    import json
+
+    from vidcraft.media import motion_track as _mt
+
+    parsed = [float(v) for v in box.split(",")] if box else None
+    click.echo(json.dumps(_mt.track(SETTINGS, project_id, asset_id, mode,
+                                    start_sec, end_sec, n, 5, parsed, clip_id),
+                          indent=2, ensure_ascii=False, default=str))
+
+
 @main.command("settings")
 @click.option("--tab", default="providers",
               type=click.Choice(["providers", "ai", "render", "storage", "diagnostics"]))

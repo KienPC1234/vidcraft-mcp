@@ -75,6 +75,8 @@ SRT import, media.scan (silence/black/freeze/loudness), post-export QA,
 project health/retarget, collage grids. Rule: every new effect or op ships
 with a golden test and a QA gate; counts are never the goal.
 
-P2 (not started): tracked masks, optical-flow reframes, HDR/OCIO, frei0r,
-ML extras (Whisper/CLIP optional, off by default). Nested sequences and
-manual multicam ship in Batch B (tested); speed ramps stay constant-rate.
+P2 (remaining): variable speed ramps (constant-rate only today), optical-flow
+reframes beyond globally-smoothed motion paths, HDR/OCIO, frei0r, ML extras
+(Whisper/CLIP optional, off by default). Nested sequences, manual multicam,
+and manual tracked masks ship tested; classical camera/box tracking assists
+the agent but never auto-edits.
