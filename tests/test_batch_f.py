@@ -145,3 +145,33 @@ def test_stt_stub_model_cached_and_empty_ok(monkeypatch, tmp_path):
         assert "no speech" in got["data"]["note"].lower() or got["data"]["chars"] > 0
     finally:
         _mc.clear()
+
+
+def test_audio_space_op_and_bypass():
+    from vidcraft.domain.models import Clip, Project, Track
+    from vidcraft.timeline.transaction import apply_ops
+
+    p = Project(project_id="p1", tracks=[
+        Track(id="A1", type="audio", clips=[
+            Clip(id="c1", asset_id="a1", track_id="A1",
+                 start_frame=0, duration_frames=30, src_in=0, src_out=30)])])
+    nxt, _ = apply_ops(p, [{"op": "set_audio_space", "clip_id": "c1",
+                            "echo": 0.5, "reverb": 0.25, "delay_ms": 200}])
+    assert nxt.tracks[0].clips[0].audio_space["echo"] == 0.5
+    from vidcraft.render import compiler
+
+    plan = compiler.compile_project(nxt)
+    assert plan.audio_nodes[0].params["audio_space"]["delay_ms"] == 200.0
+    with pytest.raises(Exception):
+        apply_ops(nxt, [{"op": "set_audio_space", "clip_id": "c1",
+                         "echo": 9.0}])
+
+
+def test_fetch_status_offline_and_schema():
+    from vidcraft.domain.errors import DomainError
+    from vidcraft.media import fetch as _f
+
+    st = _f.status()
+    assert "stt_cached" in st and "clip_cached" in st
+    with pytest.raises(DomainError):
+        _f.fetch_stt("xxl")

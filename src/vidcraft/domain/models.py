@@ -58,6 +58,7 @@ class Clip(BaseModel):
     fade_out_frames: int = 0
     audio_layout: str = "stereo"  # stereo | mono | swap | invert_left | invert_right
     eq: dict = Field(default_factory=dict)  # {low,mid,high} dB + {hp,lp} Hz
+    audio_space: dict = Field(default_factory=dict)  # {echo, reverb, delay_ms}: SFX send amounts, all 0 = bypass
     motion: dict = Field(default_factory=dict)  # {prop: [{frame,value,interp}]}
     masks: list = Field(default_factory=list)  # tracked masks [{id,shape,keyframes,...}]
     transform: dict = Field(default_factory=dict)  # fit/fill, x/y, scale, rotation, flip

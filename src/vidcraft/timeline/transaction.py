@@ -572,6 +572,23 @@ def apply_ops(project: Project, ops: list) -> tuple[Project, dict]:
                 c.audio_layout = layout
                 touched.append(c.id)
 
+            elif kind == "set_audio_space":
+                _t, c = _must_find_unlocked(nxt, _cid(op), "set_audio_space")
+                echo = float(op.echo if hasattr(op, "echo") else op.get("echo", 0.0))
+                rev = float(op.reverb if hasattr(op, "reverb") else op.get("reverb", 0.0))
+                dly = float(op.delay_ms if hasattr(op, "delay_ms") else op.get("delay_ms", 180.0))
+                if not 0.0 <= echo <= 1.0:
+                    raise E.err("SCHEMA", f"echo {echo} out of range [0, 1]",
+                                location={"clip_id": c.id})
+                if not 0.0 <= rev <= 1.0:
+                    raise E.err("SCHEMA", f"reverb {rev} out of range [0, 1]",
+                                location={"clip_id": c.id})
+                if not 20.0 <= dly <= 500.0:
+                    raise E.err("SCHEMA", f"delay_ms {dly} out of range [20, 500]",
+                                location={"clip_id": c.id})
+                c.audio_space = {"echo": echo, "reverb": rev, "delay_ms": dly}
+                touched.append(c.id)
+
             elif kind == "mount_sequence":
                 tid = op.track_id if hasattr(op, "track_id") else op["track_id"]
                 track = _ensure_unlocked(nxt, tid, "mount_sequence")

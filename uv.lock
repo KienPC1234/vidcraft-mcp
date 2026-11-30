@@ -3446,9 +3446,11 @@ settings = [
 ]
 stt = [
     { name = "faster-whisper" },
+    { name = "huggingface-hub" },
 ]
 vision = [
     { name = "open-clip-torch" },
+    { name = "torch" },
 ]
 
 [package.metadata]
@@ -3457,10 +3459,11 @@ requires-dist = [
     { name = "faster-whisper", marker = "extra == 'stt'", specifier = ">=1.0" },
     { name = "fastmcp", specifier = ">=2.5" },
     { name = "ffmpeg-python", specifier = ">=0.2.0" },
+    { name = "huggingface-hub", marker = "extra == 'stt'", specifier = ">=0.20" },
     { name = "hypothesis", marker = "extra == 'dev'", specifier = ">=6.0" },
     { name = "keyring", marker = "extra == 'settings'", specifier = ">=25" },
     { name = "mypy", marker = "extra == 'dev'", specifier = ">=1.10" },
-    { name = "numpy", specifier = ">=1.26" },
+    { name = "numpy", specifier = ">=2.0" },
     { name = "open-clip-torch", marker = "extra == 'vision'", specifier = ">=2.0" },
     { name = "opencv-python-headless", specifier = ">=4.8.0" },
     { name = "opentimelineio", marker = "extra == 'interop'", specifier = ">=0.16" },
@@ -3473,6 +3476,7 @@ requires-dist = [
     { name = "ruff", marker = "extra == 'dev'", specifier = ">=0.5" },
     { name = "soundfile", specifier = ">=0.12" },
     { name = "tomli-w", specifier = ">=1.0" },
+    { name = "torch", marker = "extra == 'vision'", specifier = ">=2.2" },
 ]
 provides-extras = ["settings", "image-large", "stt", "vision", "interop", "dev"]
 

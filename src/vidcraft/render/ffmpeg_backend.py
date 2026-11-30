@@ -901,6 +901,22 @@ def _apply_clip_eq(au: Any, eq: dict) -> Any:
     return au
 
 
+def _apply_audio_space(au: Any, space: dict | None) -> Any:
+    """SFX sends: echo (aecho single tap) + reverb-ish (aecho long tail).
+    All zeros = bypass. Amounts are wet mixes, validated at patch time."""
+    sp = space or {}
+    echo = float(sp.get("echo", 0.0) or 0.0)
+    rev = float(sp.get("reverb", 0.0) or 0.0)
+    if echo <= 0 and rev <= 0:
+        return au
+    if echo > 0:
+        dly = max(20.0, min(500.0, float(sp.get("delay_ms", 180.0) or 180.0)))
+        au = au.filter("aecho", 0.8, 0.7, dly, echo * 0.5)
+    if rev > 0:
+        au = au.filter("aecho", 0.8, 0.6, 60, rev * 0.3, 300, rev * 0.2)
+    return au
+
+
 def _bus_mix(streams: list):
     if not streams:
         return None
@@ -930,6 +946,7 @@ def _mix_audio_bed(s: Settings, plan, assets: dict[str, Path],
         au = _atempo_chain(au, rate)
         au = _apply_channel_layout(au, a.params.get("layout", "stereo") or "stereo")
         au = _apply_clip_eq(au, a.params.get("eq", {}) or {})
+        au = _apply_audio_space(au, a.params.get("audio_space", {}) or {})
         au = au.filter("volume", db_to_gain(a.params.get("gain_db", 0.0)))
         fi = int(a.params.get("fade_in_frames", 0) or 0) / fps
         fo = int(a.params.get("fade_out_frames", 0) or 0) / fps

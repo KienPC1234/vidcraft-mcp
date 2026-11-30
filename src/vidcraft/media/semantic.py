@@ -35,8 +35,9 @@ def _load_model(s: Settings, model: str | None, device: str | None = None):
         raise _err("NEEDS_MODEL", "CLIP needs a local .pt checkpoint; VIDCraft never "
                                   "downloads weights implicitly",
                    location={"model": str(want or "")}, recoverable=True,
-                   suggestions=[{"hint": "set VID_CRAFT_CLIP=/path/to/open_clip_model.pt "
-                                         "(e.g. a ViT-B-32 checkpoint you already hold)"}])
+                   suggestions=[{"hint": "explicit opt-in fetch: "
+                                         "vidcraft models fetch --clip "
+                                         "(or set VID_CRAFT_CLIP=/path/to/open_clip_model.pt)"}])
     device = dev
     clip, _, preprocess = open_clip.create_model_and_transformers(
         "ViT-B-32", pretrained=str(pt), device=device)

@@ -258,6 +258,17 @@ class SetChannels(BaseModel):
     layout: str = "stereo"  # stereo | mono | swap | invert_left | invert_right
 
 
+class SetAudioSpace(BaseModel):
+    """Simple SFX sends per audio clip: echo (0..1 mix) and reverb (0..1 wet),
+    plus echo delay 20..500 ms. All zeros = bypass (default). Classical ffmpeg
+    aecho/areverb-style DSP, no models, no generated library."""
+    op: Literal["set_audio_space"] = "set_audio_space"
+    clip_id: str
+    echo: float = 0.0  # 0..1 feedback-ish mix amount
+    reverb: float = 0.0  # 0..1 wet amount
+    delay_ms: float = 180.0  # echo tap spacing 20..500
+
+
 class JCut(BaseModel):
     """Atomic J/L cut: split a video clip at one frame and an audio clip at
     a (possibly different) frame in the same patch. Different edit points =
@@ -344,7 +355,7 @@ class SetCaptionFont(BaseModel):
 Op = Annotated[
     InsertClip | RemoveClip | SplitAt | TrimClip | MoveClip | SetGain | SetEffect | RemoveEffect | SetTransition | AddText
     | ReplaceClip | DuplicateClip | AddMarker | SetSpeed | SetFade | SetTransform | SetLock | ImageAdjust | ImportSrt
-    | RippleDelete | Slip | Slide | Roll | SetEq | SetDucking | SetLoudness | MotionAdd | MotionClear | AddTrack | SetChannels | CaptionWords | JCut | MountSequence | MulticamGroup | MulticamCut | MaskTrackAdd | MaskTrackClear | SetCaptionFont,
+    | RippleDelete | Slip | Slide | Roll | SetEq | SetDucking | SetLoudness | MotionAdd | MotionClear | AddTrack | SetChannels | CaptionWords | JCut | MountSequence | MulticamGroup | MulticamCut | MaskTrackAdd | MaskTrackClear | SetCaptionFont | SetAudioSpace,
     Field(discriminator="op"),
 ]
 

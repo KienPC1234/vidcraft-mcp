@@ -95,9 +95,9 @@ def _load_model(s: Settings, model: str | None, device: str | None = None):
                 raise _err("NEEDS_MODEL", f"Whisper model '{want}' is not on disk; "
                                           "VIDCraft never downloads weights implicitly",
                            location={"model": want}, recoverable=True,
-                           suggestions=[{"hint": "set WHISPER_MODEL to a local faster-whisper "
-                                                 "directory, or pre-fetch the checkpoint once "
-                                                 "with your own tooling"}])
+                           suggestions=[{"hint": "explicit opt-in fetch: "
+                                                 "vidcraft models fetch --stt tiny "
+                                                 "(or set WHISPER_MODEL to a local directory)"}])
             return _init_with_fallback(WhisperModel, want, dev)
         finally:
             if _prev is None:

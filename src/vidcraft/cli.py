@@ -320,6 +320,40 @@ def diagnostics_cmd() -> None:
     click.echo(json.dumps(diag.collect(SETTINGS, bench=True), indent=2))
 
 
+@main.group("models")
+def models_grp() -> None:
+    """Explicit model fetch (opt-in only; the editor never downloads by itself)."""
+
+
+@models_grp.command("status")
+def models_status_cmd() -> None:
+    """Show which optional engines/models are on disk (no network)."""
+    import json
+
+    from vidcraft.media import fetch as _fetch
+
+    click.echo(json.dumps(_fetch.status(), indent=2))
+
+
+@models_grp.command("fetch")
+@click.option("--stt", "stt_model", default="", help="faster-whisper model: tiny|base|small|medium|large-v3")
+@click.option("--clip", "clip_flag", is_flag=True, help="fetch default CLIP ViT-B-32 checkpoint")
+def models_fetch_cmd(stt_model: str, clip_flag: bool) -> None:
+    """Download weights with explicit consent (logs license terms)."""
+    import json
+
+    from vidcraft.media import fetch as _fetch
+
+    if not stt_model and not clip_flag:
+        raise SystemExit("nothing to fetch: use --stt tiny|--clip (or both)")
+    out: dict = {}
+    if stt_model:
+        out["stt"] = _fetch.fetch_stt(stt_model)
+    if clip_flag:
+        out["clip"] = _fetch.fetch_clip()
+    click.echo(json.dumps(out, indent=2))
+
+
 @main.command("demo")
 @click.option("--out", default="", help="Output mp4 path (default: ./projects/demo.mp4)")
 def demo(out: str) -> None:
