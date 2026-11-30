@@ -789,6 +789,7 @@ class FootageSearchIn(BaseModel):
     query: str = Field(description="Keywords (names, transcript words, marker labels)")
     limit: int = Field(default=10, ge=1, le=50)
     mode: str = Field(default="keyword", description="keyword (always) or semantic (vision extra)")
+    device: str = Field(default="auto", description="semantic mode: auto|cpu|cuda (cpu never needs NVIDIA)")
 
 
 @mcp.tool()
@@ -801,7 +802,7 @@ def footage_search(inp: FootageSearchIn) -> dict:
             from vidcraft.media import semantic as _sem
 
             return _ok(_sem.search(SETTINGS, inp.project_id, inp.query,
-                                   limit=inp.limit))
+                                   limit=inp.limit, device=inp.device or None))
         if inp.mode != "keyword":
             return {"ok": False, "error": {"code": "SCHEMA",
                      "message": "mode must be keyword|semantic"}}
@@ -818,25 +819,34 @@ class TranscriptTranscribeIn(BaseModel):
     model: str = Field(default="", description="Whisper model name or local path (default WHISPER_MODEL)")
     language: str = Field(default="", description="BCP-47 hint, empty = auto-detect")
     max_sec: float = Field(default=600.0, ge=1, le=3600)
+    engine: str = Field(default="auto", description="auto|faster-whisper|whisper.cpp (Vulkan-capable builds exist)")
+    device: str = Field(default="auto", description="auto|cpu|cuda (cpu never needs NVIDIA)")
+    binary: str = Field(default="", description="whisper.cpp binary override (else WHISPER_CPP_BIN/PATH)")
 
 
 @mcp.tool()
 def transcript_transcribe(inp: TranscriptTranscribeIn) -> dict:
-    """Transcribe an asset locally (optional stt extra, never downloads
-    weights) and attach the cues as its transcript. Machine output, unverified
-    until reviewed — same sidecar the agent reads via footage_search."""
+    """Transcribe an asset locally (optional engines, never downloads
+    weights) and attach the cues as its transcript. faster-whisper runs
+    CPU int8 everywhere (CUDA float16 when seen); whisper.cpp runs whatever
+    the user-provided binary supports (CPU/CUDA/Vulkan builds exist).
+    Machine output, unverified until reviewed — same sidecar the agent
+    reads via footage_search."""
     try:
         from vidcraft.media import stt as _stt
         from vidcraft.media import transcripts as _tr
 
         rep = _stt.transcribe(SETTINGS, inp.project_id, inp.asset_id,
                               inp.model or None, inp.language or None,
-                              inp.max_sec)
+                              inp.max_sec, inp.device or None,
+                              inp.engine or None, inp.binary or None)
         attached = _tr.attach_transcript(SETTINGS, inp.project_id, inp.asset_id,
                                           lang=inp.language or "en",
                                           cues=rep["cues"])
         return _ok({"asset_id": inp.asset_id, "cues": len(rep["cues"]),
                     "chars": attached["chars"], "model": rep["model"],
+                    "engine": rep["engine"],
+                    "backend": rep.get("backend", "?"),
                     "note": rep["note"]})
     except Exception as e:  # noqa: BLE001
         return _fail(e)

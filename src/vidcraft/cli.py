@@ -235,20 +235,26 @@ def track_cmd(project_id: str, asset_id: str, mode: str, start_sec: float,
 @click.option("--model", default="", help="Whisper model name or local path")
 @click.option("--lang", default="", help="Language hint, empty = auto-detect")
 @click.option("--max-sec", default=600.0, type=float)
+@click.option("--engine", default="auto", type=click.Choice(["auto", "faster-whisper", "whisper.cpp"]))
+@click.option("--device", default="auto", type=click.Choice(["auto", "cpu", "cuda"]))
+@click.option("--binary", default="", help="whisper.cpp binary override")
 def transcribe_cmd(project_id: str, asset_id: str, model: str, lang: str,
-                   max_sec: float) -> None:
-    """Local STT (optional stt extra, never downloads weights) + attach."""
+                   max_sec: float, engine: str, device: str, binary: str) -> None:
+    """Local STT (optional engines, never downloads weights) + attach."""
     import json
 
     from vidcraft.media import stt as _stt
     from vidcraft.media import transcripts as _tr
 
     rep = _stt.transcribe(SETTINGS, project_id, asset_id,
-                          model or None, lang or None, max_sec)
+                          model or None, lang or None, max_sec,
+                          device or None, engine or None, binary or None)
     attached = _tr.attach_transcript(SETTINGS, project_id, asset_id,
                                      lang=lang or "en", cues=rep["cues"])
     click.echo(json.dumps({"asset_id": asset_id, "cues": len(rep["cues"]),
                            "chars": attached["chars"], "model": rep["model"],
+                           "engine": rep["engine"],
+                           "backend": rep.get("backend", "?"),
                            "note": rep["note"]},
                           indent=2, ensure_ascii=False))
 

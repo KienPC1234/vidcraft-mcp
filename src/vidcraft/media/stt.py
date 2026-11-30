@@ -15,19 +15,35 @@ from vidcraft.settings import Settings
 MAX_SEC_DEFAULT = 600.0
 
 
-def _pick_device() -> tuple[str, str]:
-    """Prefer CUDA float16 when ctranslate2 sees a GPU, else CPU int8."""
+def _pick_device(prefer: str | None = None) -> tuple[str, str]:
+    """Compute device, CPU-first by design.
+
+    None/"auto" = CUDA float16 when ctranslate2 sees a GPU, else CPU int8.
+    "cpu" pins CPU (no NVIDIA needed, ever). "cuda" pins GPU and fails
+    loudly at load time if none exists — never a silent fallback.
+    """
+    want = (prefer or "auto").strip().lower()
+    if want not in ("auto", "cpu", "cuda"):
+        from vidcraft.domain.errors import err as _err
+
+        raise _err("SCHEMA", "device must be auto|cpu|cuda",
+                   location={"device": prefer})
+    if want == "cpu":
+        return "cpu", "int8"
     try:
         import ctranslate2
 
-        if int(ctranslate2.get_cuda_device_count() or 0) > 0:
-            return "cuda", "float16"
+        has_cuda = int(ctranslate2.get_cuda_device_count() or 0) > 0
     except Exception:  # noqa: BLE001
-        pass
+        has_cuda = False
+    if want == "cuda" or has_cuda:
+        return "cuda", "float16"
     return "cpu", "int8"
 
 
-def _load_model(s: Settings, model: str | None):
+def _load_model(s: Settings, model: str | None, device: str | None = None):
+    # cheap local validation first: bad device fails before any heavy import.
+    dev, compute = _pick_device(device)
     try:
         import faster_whisper  # noqa: F401
     except ImportError as e:
@@ -40,13 +56,12 @@ def _load_model(s: Settings, model: str | None):
     from faster_whisper import WhisperModel
 
     want = model or s.whisper_model or "tiny"
-    device, compute = _pick_device()
     # local path wins; otherwise only an already-cached checkpoint is used.
     # faster-whisper would download from the Hub on first use — we refuse to
     # trigger that implicitly (license-by-design + offline-first).
     if Path(str(want)).expanduser().exists():
-        return WhisperModel(str(Path(str(want)).expanduser()), device=device,
-                            compute_type=compute), f"path:{want}@{device}"
+        return WhisperModel(str(Path(str(want)).expanduser()), device=dev,
+                            compute_type=compute), f"path:{want}@{dev}"
     try:
         from huggingface_hub import scan_cache_dir  # type: ignore
     except ImportError:
@@ -74,13 +89,57 @@ def _load_model(s: Settings, model: str | None):
                    suggestions=[{"hint": "set WHISPER_MODEL to a local faster-whisper "
                                          "directory, or pre-fetch the checkpoint once "
                                          "with your own tooling"}])
-    return WhisperModel(want, device=device, compute_type=compute), f"cached:{want}@{device}"
+    return WhisperModel(want, device=dev, compute_type=compute), f"cached:{want}@{dev}"
+
+
+def _pick_engine(explicit: str | None) -> str:
+    """auto prefers the best-tested local engine; explicit names validated.
+
+    faster-whisper (ctranslate2: CPU int8 everywhere, CUDA float16 when seen)
+    is the default. whisper.cpp runs whatever the user-built binary supports
+    (CPU/CUDA/Metal/OpenCL/Vulkan variants exist) — same no-download rules.
+    """
+    want = (explicit or "auto").strip().lower()
+    if want not in ("auto", "faster-whisper", "whisper.cpp", "whispercpp", "cpp"):
+        from vidcraft.domain.errors import err as _err
+
+        raise _err("SCHEMA", "engine must be auto|faster-whisper|whisper.cpp",
+                   location={"engine": explicit})
+    if want in ("whisper.cpp", "whispercpp", "cpp"):
+        return "whisper.cpp"
+    if want == "faster-whisper":
+        return "faster-whisper"
+    try:
+        import faster_whisper  # noqa: F401
+        return "faster-whisper"
+    except ImportError:
+        pass
+    from vidcraft.media import stt_cpp as _cpp
+
+    try:
+        _cpp.resolve_binary(None)
+        return "whisper.cpp"
+    except Exception:  # noqa: BLE001 — DomainError means "no binary"
+        from vidcraft.domain.errors import err as _err
+
+        raise _err("NEEDS_EXTRA", "No local STT engine: install the stt extra "
+                                  "(uv sync --extra stt) for faster-whisper, or point "
+                                  "WHISPER_CPP_BIN at a whisper.cpp build",
+                   location={}, recoverable=True) from None
 
 
 def transcribe(s: Settings, project_id: str, asset_id: str,
                model: str | None = None, language: str | None = None,
-               max_sec: float = MAX_SEC_DEFAULT) -> dict:
-    """Transcribe an ingested audio/video asset to timed cues (local only)."""
+               max_sec: float = MAX_SEC_DEFAULT,
+               device: str | None = None, engine: str | None = None,
+               binary: str | None = None) -> dict:
+    """Transcribe an ingested audio/video asset to timed cues (local only).
+
+    device: auto (CUDA when present, else CPU) | cpu (never needs NVIDIA) |
+    cuda (fails loudly without a GPU). Tiny models run realtime-ish on CPU.
+    engine: auto | faster-whisper | whisper.cpp (Vulkan-capable builds exist;
+    point WHISPER_CPP_BIN at one). No engine ever downloads weights.
+    """
     import subprocess
     import tempfile
 
@@ -118,7 +177,7 @@ def transcribe(s: Settings, project_id: str, asset_id: str,
 
         raise _err("SCHEMA", f"Asset {asset_id} has no audio track to transcribe",
                    location={"asset_id": asset_id})
-    model_obj, model_ref = _load_model(s, model)
+    eng = _pick_engine(engine)
     with tempfile.TemporaryDirectory(prefix="vidcraft_stt_") as td:
         wav = str(Path(td) / "in.wav")
         cmd = [s.ffmpeg_bin, "-hide_banner", "-y", "-i", str(src),
@@ -129,13 +188,24 @@ def transcribe(s: Settings, project_id: str, asset_id: str,
             raise RuntimeError("ffmpeg not found") from e
         if r.returncode != 0:
             raise RuntimeError(f"audio extract failed: {(r.stderr or '')[-500:]}")
-        segments, _ = model_obj.transcribe(wav, language=language or None,
-                                           beam_size=5, vad_filter=True)
-        cues = [{"start_ms": int(round(sg.start * 1000.0)),
-                 "end_ms": int(round(sg.end * 1000.0)),
-                 "text": (sg.text or "").strip()}
-                for sg in segments]
-    cues = [c for c in cues if c["text"] and c["end_ms"] > c["start_ms"]]
-    return {"asset_id": asset_id, "cues": cues, "model": model_ref,
-            "language": language or "auto",
-            "note": "machine transcript, unverified — review before captioning"}
+        if eng == "whisper.cpp":
+            from vidcraft.media import stt_cpp as _cpp
+
+            rep = _cpp.transcribe_wav(s, wav, model or s.whisper_model or "tiny",
+                                      language, binary, duration)
+        else:
+            model_obj, model_ref = _load_model(s, model, device)
+            segments, _ = model_obj.transcribe(wav, language=language or None,
+                                               beam_size=5, vad_filter=True)
+            cues = [{"start_ms": int(round(sg.start * 1000.0)),
+                     "end_ms": int(round(sg.end * 1000.0)),
+                     "text": (sg.text or "").strip()}
+                    for sg in segments]
+            cues = [c for c in cues if c["text"] and c["end_ms"] > c["start_ms"]]
+            rep = {"cues": cues, "model": model_ref,
+                   "backend": _pick_device(device)[0]}
+        rep["asset_id"] = asset_id
+        rep["engine"] = eng
+        rep["language"] = language or "auto"
+        rep.setdefault("note", "machine transcript, unverified — review before captioning")
+        return rep

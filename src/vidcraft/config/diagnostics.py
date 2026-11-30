@@ -146,15 +146,23 @@ def ai_backends() -> dict[str, Any]:
             cuda = "yes" if int(ctranslate2.get_cuda_device_count() or 0) > 0 else "no"
     except Exception:  # noqa: BLE001
         cuda = "unknown"
+    try:
+        from vidcraft.media import stt_cpp as _cpp
+
+        whisper_cpp = _cpp.find_binary() is not None
+    except Exception:  # noqa: BLE001
+        whisper_cpp = False
     return {
         "faster_whisper": present("faster_whisper"),
         "open_clip": present("open_clip"),
         "torch": present("torch"),
         "onnxruntime": present("onnxruntime"),
+        "whisper_cpp": whisper_cpp,
         "cuda": cuda,
-        "note": "STT/semantic extras are optional and CPU-first; CUDA float16 "
-                "is used only when detected. No Vulkan inference path exists "
-                "for these stacks (ORT EPs are CUDA/DirectML/CPU).",
+        "note": "CPU-first: STT runs int8 on any CPU, CLIP runs on torch CPU; "
+                "CUDA float16 is used only when detected. No Vulkan inference "
+                "path exists for these stacks (ORT EPs are CUDA/DirectML/CPU); "
+                "whisper.cpp release builds cover Vulkan-capable GPUs.",
     }
 
 

@@ -12,7 +12,7 @@ INDEX_PER_CALL_CAP = 2
 INDEX_FRAMES = 8
 
 
-def _load_model(s: Settings, model: str | None):
+def _load_model(s: Settings, model: str | None, device: str | None = None):
     try:
         import open_clip  # noqa: F401
         import torch  # noqa: F401
@@ -27,6 +27,7 @@ def _load_model(s: Settings, model: str | None):
     import torch
 
     want = model or os.environ.get("VID_CRAFT_CLIP", "")
+    dev = _pick_device(device, torch)  # validated before touching the disk
     pt = Path(str(want)).expanduser() if want else None
     if pt is None or not pt.exists():
         from vidcraft.domain.errors import err as _err
@@ -36,12 +37,36 @@ def _load_model(s: Settings, model: str | None):
                    location={"model": str(want or "")}, recoverable=True,
                    suggestions=[{"hint": "set VID_CRAFT_CLIP=/path/to/open_clip_model.pt "
                                          "(e.g. a ViT-B-32 checkpoint you already hold)"}])
-    device = "cuda" if torch.cuda.is_available() else "cpu"
+    device = dev
     clip, _, preprocess = open_clip.create_model_and_transformers(
         "ViT-B-32", pretrained=str(pt), device=device)
     clip.eval()
     tokenizer = open_clip.get_tokenizer("ViT-B-32")
     return clip, preprocess, tokenizer, device, str(pt)
+
+
+def _pick_device(prefer: str | None, torch) -> str:
+    """auto|cpu|cuda. cuda without a torch-visible GPU fails loudly."""
+    want = (prefer or "auto").strip().lower()
+    if want not in ("auto", "cpu", "cuda"):
+        from vidcraft.domain.errors import err as _err
+
+        raise _err("SCHEMA", "device must be auto|cpu|cuda",
+                   location={"device": prefer})
+    if want == "cpu":
+        return "cpu"
+    has_cuda = False
+    try:
+        has_cuda = bool(torch is not None and torch.cuda.is_available())
+    except Exception:  # noqa: BLE001
+        has_cuda = False
+    if want == "cuda" and not has_cuda:
+        from vidcraft.domain.errors import err as _err
+
+        raise _err("NO_CUDA", "device=cuda but torch sees no CUDA GPU; "
+                              "use device=cpu (works everywhere)",
+                   location={"device": prefer}, recoverable=True)
+    return "cuda" if has_cuda else "cpu"
 
 
 def embedding_path(s: Settings, project_id: str, asset_id: str) -> Path:
@@ -59,7 +84,8 @@ def cosine(a: np.ndarray, b: np.ndarray) -> float:
 
 
 def embed_asset(s: Settings, project_id: str, asset_id: str,
-                model: str | None = None, n: int = INDEX_FRAMES) -> dict:
+                model: str | None = None, n: int = INDEX_FRAMES,
+                device: str | None = None) -> dict:
     """Embed an asset (mean-pooled frames). Cached by content sha256."""
     from PIL import Image
 
@@ -120,7 +146,7 @@ def embed_asset(s: Settings, project_id: str, asset_id: str,
             f = tmp / f"f{i:02d}.png"
             Image.fromarray(g[:, :, ::-1]).save(f)
             imgs.append(str(f))
-    clip, preprocess, _tok, device, ref = _load_model(s, model)
+    clip, preprocess, _tok, device, ref = _load_model(s, model, device)
     import torch
 
     vecs = []
@@ -147,7 +173,8 @@ def embed_asset(s: Settings, project_id: str, asset_id: str,
 
 
 def search(s: Settings, project_id: str, query: str,
-           model: str | None = None, limit: int = 10) -> dict:
+           model: str | None = None, limit: int = 10,
+           device: str | None = None) -> dict:
     """Rank indexed assets by text-query cosine. Embeds at most
     INDEX_PER_CALL_CAP unindexed assets; the rest are reported, not blocked on."""
     from vidcraft.app.assets import get_assets_manifest
@@ -157,7 +184,7 @@ def search(s: Settings, project_id: str, query: str,
 
         raise _err("SCHEMA", "Semantic search needs a non-empty query",
                    location={"query": query})
-    _clip, _pre, tokenizer, device, ref = _load_model(s, model)
+    _clip, _pre, tokenizer, device, ref = _load_model(s, model, device)
     import torch
 
     with torch.no_grad():
@@ -180,7 +207,7 @@ def search(s: Settings, project_id: str, query: str,
         if vec is None:
             if len(indexed_now) < INDEX_PER_CALL_CAP:
                 try:
-                    embed_asset(s, project_id, aid, model)
+                    embed_asset(s, project_id, aid, model, device=device)
                     indexed_now.append(aid)
                 except Exception as e:  # noqa: BLE001
                     not_indexed.append({"asset_id": aid,

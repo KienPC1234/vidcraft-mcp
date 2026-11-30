@@ -319,7 +319,8 @@ tracking) done; codecs documented in the capability matrix; benchmark suite
 open.
 M6 beta polish: open. M7 optional ML: local STT + semantic search ship as
 gated extras that stay fully disabled by default; the editor never depends
-on them (no downloads, no weights in repo).
+on them (no downloads, no weights in repo; CPU-first — no NVIDIA needed;
+whisper.cpp user binaries cover Vulkan-capable GPUs).
 
 Rule: no new feature area opens before its P0 goldens pass, no effect count
 targets, no ML in default install, no Render IR semantic changes without a
