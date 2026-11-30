@@ -74,3 +74,74 @@ def test_semantic_device_validation():
     with pytest.raises(DomainError) as e2:
         SEM._pick_device("cuda", None)
     assert e2.value.payload["code"] == "NO_CUDA"
+
+
+def test_model_cache_load_once_and_evict():
+    from vidcraft.media import model_cache as _mc
+
+    _mc.clear()
+    calls = []
+    a = _mc.get_or_load(("k", "a"), lambda: calls.append("a") or object())
+    b = _mc.get_or_load(("k", "a"), lambda: calls.append("a2") or object())
+    assert a is b and calls == ["a"]
+    _mc.get_or_load(("k", "b"), lambda: object())
+    _mc.get_or_load(("k", "c"), lambda: object())  # evicts ("k", "a")
+    c = _mc.get_or_load(("k", "a"), lambda: calls.append("a3") or object())
+    assert c is not a and calls == ["a", "a3"]
+    _mc.clear()
+
+
+def test_stt_stub_model_cached_and_empty_ok(monkeypatch, tmp_path):
+    """Stub faster-whisper: model inits once across calls; empty transcript
+    attaches a placeholder instead of erroring."""
+    import sys
+    import types
+
+    import numpy as np
+    import soundfile as sf
+
+    from vidcraft.app.projects import create_project
+    from vidcraft.app.service import ingest_local
+    from vidcraft.media import model_cache as _mc
+
+    inits = []
+
+    class _FakeModel:
+        def __init__(self, *a, **k):
+            inits.append((a, k))
+
+        def transcribe(self, wav, **k):
+            return ([], None)  # silence: no segments
+
+    stub = types.ModuleType("faster_whisper")
+    stub.WhisperModel = _FakeModel
+    monkeypatch.setitem(sys.modules, "faster_whisper", stub)
+    # find_spec ignores spec-less stubs: force the presence check instead
+    monkeypatch.setattr(STT, "_has_faster_whisper", lambda: True)
+
+    from vidcraft.settings import Settings
+
+    s = Settings(data_dir=tmp_path / "ws")
+    p = create_project(s, "stub", "square_social")
+    src = tmp_path / "a.wav"
+    sf.write(str(src), (0.2 * np.ones(16000, dtype=np.float32)), 16000)
+    aid = ingest_local(s, p.project_id, src)["asset_id"]
+    model_dir = tmp_path / "tiny"
+    model_dir.mkdir()
+    _mc.clear()
+    try:
+        r1 = STT.transcribe(s, p.project_id, aid, model=str(model_dir))
+        r2 = STT.transcribe(s, p.project_id, aid, model=str(model_dir))
+        assert r1["cues"] == [] and r2["cues"] == []
+        assert len(inits) == 1  # second call reused the cached model
+        assert "cpu" in r1["model"] or "cuda" in r1["model"]
+        # server tool path: empty cues -> placeholder attach, still ok
+        import vidcraft.mcp.server as m
+
+        monkeypatch.setattr(m, "SETTINGS", s)
+        got = m.transcript_transcribe(m.TranscriptTranscribeIn(
+            project_id=p.project_id, asset_id=aid, model=str(model_dir)))
+        assert got["ok"] and got["data"]["cues"] == 0, got
+        assert "no speech" in got["data"]["note"].lower() or got["data"]["chars"] > 0
+    finally:
+        _mc.clear()

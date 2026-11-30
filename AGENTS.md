@@ -83,8 +83,8 @@ P2 (remaining): variable speed ramps (constant-rate only today), HDR output
 and OCIO (SDR tonemap delivery only; frei0r adapter present but gated on an
 unproven build — executable plugins stay system-level, never per-project),
 ML extras (Whisper/CLIP optional, off by default, local weights only, never
-downloaded; CPU-first everywhere — STT int8 / CLIP torch-CPU need no NVIDIA;
-CUDA float16 when detected; whisper.cpp user binaries cover Vulkan-capable
-GPUs; no Vulkan EP exists for the torch/ORT stacks). Nested sequences, manual multicam, manual
+downloaded; CPU-first everywhere — STT int8 / CLIP torch-CPU / MPS need no
+NVIDIA; CUDA float16 when detected; whisper.cpp user binaries cover
+Vulkan-capable GPUs; models cached in-process so repeat calls stay fast). Nested sequences, manual multicam, manual
 tracked masks, and classical camera/box tracking ship tested; tracking
 assists the agent but never auto-edits.

@@ -840,11 +840,20 @@ def transcript_transcribe(inp: TranscriptTranscribeIn) -> dict:
                               inp.model or None, inp.language or None,
                               inp.max_sec, inp.device or None,
                               inp.engine or None, inp.binary or None)
-        attached = _tr.attach_transcript(SETTINGS, inp.project_id, inp.asset_id,
-                                          lang=inp.language or "en",
-                                          cues=rep["cues"])
+        if rep["cues"]:
+            attached = _tr.attach_transcript(SETTINGS, inp.project_id, inp.asset_id,
+                                              lang=inp.language or "en",
+                                              cues=rep["cues"])
+            chars = attached["chars"]
+        else:
+            # silence (or nothing intelligible): record that fact instead of
+            # erroring — an empty transcript is a measurement, not a failure.
+            attached = _tr.attach_transcript(SETTINGS, inp.project_id, inp.asset_id,
+                                             lang=inp.language or "en",
+                                             text="(no speech detected)")
+            chars = attached["chars"]
         return _ok({"asset_id": inp.asset_id, "cues": len(rep["cues"]),
-                    "chars": attached["chars"], "model": rep["model"],
+                    "chars": chars, "model": rep["model"],
                     "engine": rep["engine"],
                     "backend": rep.get("backend", "?"),
                     "note": rep["note"]})

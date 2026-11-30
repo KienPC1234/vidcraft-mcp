@@ -45,6 +45,12 @@ def _load_model(s: Settings, model: str | None, device: str | None = None):
     return clip, preprocess, tokenizer, device, str(pt)
 
 
+def _model_key(s: Settings, model: str | None) -> str:
+    """Cache key for the CLIP checkpoint (path or configured name)."""
+    want = model or os.environ.get("VID_CRAFT_CLIP", "") or "default"
+    return str(Path(str(want)).expanduser()) if want else "default"
+
+
 def _pick_device(prefer: str | None, torch) -> str:
     """auto|cpu|cuda. cuda without a torch-visible GPU fails loudly."""
     want = (prefer or "auto").strip().lower()
@@ -60,13 +66,22 @@ def _pick_device(prefer: str | None, torch) -> str:
         has_cuda = bool(torch is not None and torch.cuda.is_available())
     except Exception:  # noqa: BLE001
         has_cuda = False
-    if want == "cuda" and not has_cuda:
+    if has_cuda:
+        return "cuda"
+    # Apple Silicon without CUDA: MPS when torch was built with it.
+    try:
+        _mps = getattr(getattr(torch, "backends", None), "mps", None)
+        if _mps is not None and _mps.is_available():
+            return "mps"
+    except Exception:  # noqa: BLE001
+        pass
+    if want == "cuda":
         from vidcraft.domain.errors import err as _err
 
         raise _err("NO_CUDA", "device=cuda but torch sees no CUDA GPU; "
                               "use device=cpu (works everywhere)",
                    location={"device": prefer}, recoverable=True)
-    return "cuda" if has_cuda else "cpu"
+    return "cpu"
 
 
 def embedding_path(s: Settings, project_id: str, asset_id: str) -> Path:
@@ -118,8 +133,8 @@ def embed_asset(s: Settings, project_id: str, asset_id: str,
             pass
     kind = info.get("kind", "image")
     if kind == "image":
-        times: list[float] = []
-        imgs = [str(src)]
+        with Image.open(src) as im:
+            frames_rgb = [im.convert("RGB")]
     else:
         try:
             duration = float(_probe.probe(s, src).get("duration", 0) or 0)
@@ -138,22 +153,28 @@ def embed_asset(s: Settings, project_id: str, asset_id: str,
 
             raise _err("MEDIA", f"No decodable frames in {asset_id}",
                        location={"asset_id": asset_id})
-        import tempfile as _tf
+        # BGR numpy -> PIL RGB in RAM; no temp PNG round-trip.
+        frames_rgb = [Image.fromarray(g[:, :, ::-1]) for g in grabbed]
+    from vidcraft.media import model_cache as _mc
 
-        tmp = Path(_tf.mkdtemp(prefix="vidcraft_clip_"))
-        imgs = []
-        for i, g in enumerate(grabbed):
-            f = tmp / f"f{i:02d}.png"
-            Image.fromarray(g[:, :, ::-1]).save(f)
-            imgs.append(str(f))
-    clip, preprocess, _tok, device, ref = _load_model(s, model, device)
+    def _evict(obj):
+        try:
+            import torch as _t
+
+            if _t.cuda.is_available():
+                _t.cuda.empty_cache()
+        except Exception:  # noqa: BLE001
+            pass
+
+    clip, preprocess, _tok, device, ref = _mc.get_or_load(
+        ("clip", str(_model_key(s, model)), device or "auto"),
+        lambda: _load_model(s, model, device), on_evict=_evict)
     import torch
 
     vecs = []
     with torch.no_grad():
-        for img in imgs:
-            with Image.open(img) as im:
-                t = preprocess(im.convert("RGB")).unsqueeze(0).to(device)
+        for im in frames_rgb:
+            t = preprocess(im).unsqueeze(0).to(device)
             v = clip.encode_image(t).float().cpu().numpy().ravel()
             nrm = float(np.linalg.norm(v))
             if nrm > 0:
@@ -184,7 +205,11 @@ def search(s: Settings, project_id: str, query: str,
 
         raise _err("SCHEMA", "Semantic search needs a non-empty query",
                    location={"query": query})
-    _clip, _pre, tokenizer, device, ref = _load_model(s, model, device)
+    from vidcraft.media import model_cache as _mc
+
+    _clip, _pre, tokenizer, device, ref = _mc.get_or_load(
+        ("clip", _model_key(s, model), device or "auto"),
+        lambda: _load_model(s, model, device))
     import torch
 
     with torch.no_grad():

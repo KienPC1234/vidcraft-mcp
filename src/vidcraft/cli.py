@@ -249,8 +249,13 @@ def transcribe_cmd(project_id: str, asset_id: str, model: str, lang: str,
     rep = _stt.transcribe(SETTINGS, project_id, asset_id,
                           model or None, lang or None, max_sec,
                           device or None, engine or None, binary or None)
-    attached = _tr.attach_transcript(SETTINGS, project_id, asset_id,
-                                     lang=lang or "en", cues=rep["cues"])
+    if rep["cues"]:
+        attached = _tr.attach_transcript(SETTINGS, project_id, asset_id,
+                                         lang=lang or "en", cues=rep["cues"])
+    else:
+        attached = _tr.attach_transcript(SETTINGS, project_id, asset_id,
+                                         lang=lang or "en",
+                                         text="(no speech detected)")
     click.echo(json.dumps({"asset_id": asset_id, "cues": len(rep["cues"]),
                            "chars": attached["chars"], "model": rep["model"],
                            "engine": rep["engine"],

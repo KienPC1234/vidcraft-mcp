@@ -43,7 +43,7 @@ def _pick_device(prefer: str | None = None) -> tuple[str, str]:
 
 def _load_model(s: Settings, model: str | None, device: str | None = None):
     # cheap local validation first: bad device fails before any heavy import.
-    dev, compute = _pick_device(device)
+    dev, _compute = _pick_device(device)
     try:
         import faster_whisper  # noqa: F401
     except ImportError as e:
@@ -55,41 +55,87 @@ def _load_model(s: Settings, model: str | None, device: str | None = None):
                    suggestions=[{"hint": "uv sync --extra stt, then retry"}]) from e
     from faster_whisper import WhisperModel
 
+    from vidcraft.media import model_cache as _mc
+
     want = model or s.whisper_model or "tiny"
-    # local path wins; otherwise only an already-cached checkpoint is used.
-    # faster-whisper would download from the Hub on first use — we refuse to
-    # trigger that implicitly (license-by-design + offline-first).
-    if Path(str(want)).expanduser().exists():
-        return WhisperModel(str(Path(str(want)).expanduser()), device=dev,
-                            compute_type=compute), f"path:{want}@{dev}"
-    try:
-        from huggingface_hub import scan_cache_dir  # type: ignore
-    except ImportError:
-        scan_cache_dir = None  # type: ignore
-    cached = False
-    if scan_cache_dir is not None:
-        try:
-            for repo in scan_cache_dir().repos:
-                if want.replace("/", "--") in str(repo.repo_id):
-                    cached = True
-                    break
-        except Exception:  # noqa: BLE001 — cache unreadable means not cached
-            cached = False
+    lp = Path(str(want)).expanduser()
+    if lp.exists():
+        key = ("fw", f"path:{lp}", dev)
     else:
-        from vidcraft.domain.errors import err as _err
+        key = ("fw", f"cached:{want}", dev)
 
-        raise _err("NEEDS_EXTRA", "Model check needs huggingface_hub (ships with the stt extra)",
-                   location={}, recoverable=True) from None
-    if not cached:
-        from vidcraft.domain.errors import err as _err
+    def _init():
+        # local path wins; otherwise only an already-cached checkpoint is used.
+        # faster-whisper would download from the Hub on first use — we refuse
+        # to trigger that implicitly (license-by-design + offline-first), so
+        # force the Hub client offline for the duration of the load.
+        import os as _os
 
-        raise _err("NEEDS_MODEL", f"Whisper model '{want}' is not on disk; "
-                                  "VIDCraft never downloads weights implicitly",
-                   location={"model": want}, recoverable=True,
-                   suggestions=[{"hint": "set WHISPER_MODEL to a local faster-whisper "
-                                         "directory, or pre-fetch the checkpoint once "
-                                         "with your own tooling"}])
-    return WhisperModel(want, device=dev, compute_type=compute), f"cached:{want}@{dev}"
+        _prev = _os.environ.get("HF_HUB_OFFLINE")
+        _os.environ["HF_HUB_OFFLINE"] = "1"
+        try:
+            if lp.exists():
+                return _init_with_fallback(WhisperModel, str(lp), dev)
+            try:
+                from huggingface_hub import scan_cache_dir  # type: ignore
+            except ImportError:
+                scan_cache_dir = None  # type: ignore
+            cached = False
+            if scan_cache_dir is not None:
+                try:
+                    for repo in scan_cache_dir().repos:
+                        if want.replace("/", "--") in str(repo.repo_id):
+                            cached = True
+                            break
+                except Exception:  # noqa: BLE001 — unreadable means not cached
+                    cached = False
+            if not cached:
+                from vidcraft.domain.errors import err as _err
+
+                raise _err("NEEDS_MODEL", f"Whisper model '{want}' is not on disk; "
+                                          "VIDCraft never downloads weights implicitly",
+                           location={"model": want}, recoverable=True,
+                           suggestions=[{"hint": "set WHISPER_MODEL to a local faster-whisper "
+                                                 "directory, or pre-fetch the checkpoint once "
+                                                 "with your own tooling"}])
+            return _init_with_fallback(WhisperModel, want, dev)
+        finally:
+            if _prev is None:
+                _os.environ.pop("HF_HUB_OFFLINE", None)
+            else:
+                _os.environ["HF_HUB_OFFLINE"] = _prev
+
+    model_obj, ref = _mc.get_or_load(key, _init)
+    return model_obj, ref
+
+
+def _init_with_fallback(WhisperModel, name: str, dev: str):
+    """Init with compute fallback: float16 first on CUDA (fast), float32 if
+    the GPU predates FP16 compute; int8 on CPU. Returns (model, ref)."""
+    computes = ["float16", "float32"] if dev == "cuda" else ["int8"]
+    last: Exception | None = None
+    for ct in computes:
+        try:
+            m = WhisperModel(name, device=dev, compute_type=ct)
+            tag = f"@{dev}/{ct}" if ct != computes[0] else f"@{dev}"
+            return m, f"{name}{tag}"
+        except Exception as e:  # noqa: BLE001 — try the next compute type
+            last = e
+    from vidcraft.domain.errors import err as _err
+
+    raise _err("MEDIA", f"Whisper init failed on {dev} ({last})",
+               location={"model": name}, recoverable=True,
+               suggestions=[{"hint": "use device=cpu for the universal int8 path"}]) from last
+
+
+def _has_faster_whisper() -> bool:
+    """Presence check without importing (import costs seconds)."""
+    import importlib.util as _ilu
+
+    try:
+        return _ilu.find_spec("faster_whisper") is not None
+    except Exception:  # noqa: BLE001
+        return False
 
 
 def _pick_engine(explicit: str | None) -> str:
@@ -109,11 +155,8 @@ def _pick_engine(explicit: str | None) -> str:
         return "whisper.cpp"
     if want == "faster-whisper":
         return "faster-whisper"
-    try:
-        import faster_whisper  # noqa: F401
+    if _has_faster_whisper():
         return "faster-whisper"
-    except ImportError:
-        pass
     from vidcraft.media import stt_cpp as _cpp
 
     try:
