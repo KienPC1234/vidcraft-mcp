@@ -22,13 +22,20 @@ def test_pick_engine_validation_and_auto():
         STT._pick_engine("neural-magic")
     assert STT._pick_engine("faster-whisper") == "faster-whisper"
     assert STT._pick_engine("whisper.cpp") == "whisper.cpp"
-    # this box has neither the extra nor a binary -> honest NEEDS_EXTRA
+    # What "auto" resolves to depends on what is actually installed, so assert
+    # the real priority instead of assuming a bare box: faster-whisper, then a
+    # whisper.cpp binary, then the honest NEEDS_EXTRA error.
+    if STT._has_faster_whisper():
+        assert STT._pick_engine("auto") == "faster-whisper"
+        return
     import shutil
 
-    if not any(shutil.which(n) for n in ("whisper-cli", "whisper-cpp", "whisper", "main")):
-        with pytest.raises(DomainError) as e:
-            STT._pick_engine("auto")
-        assert e.value.payload["code"] == "NEEDS_EXTRA"
+    if any(shutil.which(n) for n in ("whisper-cli", "whisper-cpp", "whisper", "main")):
+        assert STT._pick_engine("auto") == "whisper.cpp"
+        return
+    with pytest.raises(DomainError) as e:
+        STT._pick_engine("auto")
+    assert e.value.payload["code"] == "NEEDS_EXTRA"
 
 
 def test_cpp_resolve_and_argv(monkeypatch, tmp_path):
