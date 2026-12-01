@@ -171,6 +171,24 @@ class RippleDelete(BaseModel):
     clip_id: str
 
 
+class RemoveSilence(BaseModel):
+    """Cut dead-air spans out of one clip in a single atomic patch.
+
+    ranges are CLIP-LOCAL timeline frames, half-open [start_frame, end_frame):
+    the caller (whisper/silence scan) reports them relative to the clip head,
+    never project frames, so the op stays correct wherever the clip sits.
+    Spans are sorted, overlapping/touching spans merge, and partial overflow
+    clamps to [0, duration_frames). The remaining source windows are kept
+    verbatim (src_in/src_out advance with the cut), the gaps close (ripple)
+    and later clips on the same track shift left by the removed total. A
+    middle cut yields two clips; removing everything is refused (use
+    ripple_delete). Other tracks are never touched."""
+    op: Literal["remove_silence"] = "remove_silence"
+    clip_id: str
+    ranges: list[dict]  # [{start_frame, end_frame}] clip-local, [start, end)
+    label: str = ""  # optional marker for agent logs / impact notes
+
+
 class Slip(BaseModel):
     """Shift the source window, keep the timeline position and duration."""
     op: Literal["slip"] = "slip"
@@ -371,7 +389,7 @@ class SetCaptionFont(BaseModel):
 Op = Annotated[
     InsertClip | RemoveClip | SplitAt | TrimClip | MoveClip | SetGain | SetEffect | RemoveEffect | SetTransition | AddText
     | ReplaceClip | DuplicateClip | AddMarker | SetSpeed | SetFade | SetTransform | SetLock | ImageAdjust | ImportSrt
-    | RippleDelete | Slip | Slide | Roll | SetEq | SetDucking | SetLoudness | MotionAdd | MotionClear | AddTrack | SetChannels | CaptionWords | JCut | MountSequence | MulticamGroup | MulticamCut | MaskTrackAdd | MaskTrackClear | SetCaptionFont | SetAudioSpace | SetSpeedCurve,
+    | RippleDelete | RemoveSilence | Slip | Slide | Roll | SetEq | SetDucking | SetLoudness | MotionAdd | MotionClear | AddTrack | SetChannels | CaptionWords | JCut | MountSequence | MulticamGroup | MulticamCut | MaskTrackAdd | MaskTrackClear | SetCaptionFont | SetAudioSpace | SetSpeedCurve,
     Field(discriminator="op"),
 ]
 

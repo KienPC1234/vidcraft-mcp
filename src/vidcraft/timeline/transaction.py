@@ -43,6 +43,51 @@ def _check_no_overlap(track: Track, group_of: dict[str, str] | None = None) -> N
         # group/cut ops enforce this, manual enable flips are caught by QA.
 
 
+def _split_clip(track: Track, c: Clip, at: int) -> Clip:
+    """Split `c` at absolute frame `at`; return the new right-hand clip.
+
+    Shared by split_at and remove_silence so both keep identical source-window
+    semantics: the left keeps src_in, the right starts at src_in+offset.
+    Callers own bounds checks and touched-id bookkeeping.
+    """
+    offset = at - c.start_frame
+    right = c.model_copy(deep=True)
+    right.id = _new_id("clip")
+    right.start_frame = at
+    right.duration_frames = c.duration_frames - offset
+    right.src_in = c.src_in + offset
+    c.duration_frames = offset
+    c.src_out = c.src_in + offset
+    track.clips.append(right)
+    return right
+
+
+def _ripple_remove(nxt: Project, track: Track, c: Clip) -> int:
+    """Delete `c` and shift later clips on the SAME track left by its span.
+
+    Shared by ripple_delete and remove_silence. Source windows of the
+    neighbours are untouched (position shifts, not content). Returns the span.
+    """
+    span = c.duration_frames
+    track.clips = [x for x in track.clips if x.id != c.id]
+    nxt.transitions = [
+        t for t in nxt.transitions
+        if t.left_clip_id != c.id and t.right_clip_id != c.id
+    ]
+    for x in track.clips:
+        if x.start_frame >= c.start_frame + span:
+            x.start_frame -= span
+            x.src_in = max(0, x.src_in)  # position shifts; source untouched
+    return span
+
+
+def _clip_at(track: Track, frame: int) -> Clip | None:
+    for x in track.clips:
+        if x.start_frame <= frame < x.start_frame + x.duration_frames:
+            return x
+    return None
+
+
 def apply_ops(project: Project, ops: list) -> tuple[Project, dict]:
     """Apply ops on a clone. Returns (new_project, impact). Raises DomainError."""
     nxt: Project = project.model_copy(deep=True)
@@ -118,15 +163,7 @@ def apply_ops(project: Project, ops: list) -> tuple[Project, dict]:
                         location={"clip_id": c.id},
                         details={"at_frame": at, "span": [c.start_frame, c.start_frame + c.duration_frames]},
                     )
-                offset = at - c.start_frame
-                right = c.model_copy(deep=True)
-                right.id = _new_id("clip")
-                right.start_frame = at
-                right.duration_frames = c.duration_frames - offset
-                right.src_in = c.src_in + offset
-                c.duration_frames = offset
-                c.src_out = c.src_in + offset
-                _t.clips.append(right)
+                right = _split_clip(_t, c, at)
                 touched += [c.id, right.id]
 
             elif kind == "trim":
@@ -379,17 +416,33 @@ def apply_ops(project: Project, ops: list) -> tuple[Project, dict]:
 
             elif kind == "ripple_delete":
                 track, c = _must_find_unlocked(nxt, _cid(op), "ripple_delete")
-                span = c.duration_frames
-                track.clips = [x for x in track.clips if x.id != c.id]
-                nxt.transitions = [
-                    t for t in nxt.transitions
-                    if t.left_clip_id != c.id and t.right_clip_id != c.id
-                ]
-                for x in track.clips:
-                    if x.start_frame >= c.start_frame + span:
-                        x.start_frame -= span
-                        x.src_in = max(0, x.src_in)  # position shifts; source untouched
+                _ripple_remove(nxt, track, c)
                 touched.append(c.id)
+
+            elif kind == "remove_silence":
+                track, c = _must_find_unlocked(nxt, _cid(op), "remove_silence")
+                raw = op.ranges if hasattr(op, "ranges") else op.get("ranges", [])
+                spans = _validate_silence_ranges(raw, c.id, c.duration_frames)
+                origin, created, removed = c.start_frame, [], 0
+                # Expand to split_at + ripple_delete semantics, walking the
+                # spans from the END: cutting the tail first keeps every
+                # earlier clip-local span at its original absolute frame.
+                for a, b in reversed(spans):
+                    target = _clip_at(track, origin + a)
+                    if target is None:  # pragma: no cover - validated above
+                        raise E.err("SCHEMA", "silence range lost its clip",
+                                    location={"clip_id": c.id})
+                    if target.start_frame < origin + a:
+                        target = _split_clip(track, target, origin + a)
+                        created.append(target.id)
+                    if origin + b < target.start_frame + target.duration_frames:
+                        created.append(_split_clip(track, target, origin + b).id)
+                    removed += _ripple_remove(nxt, track, target)
+                lineage = {c.id, *created}
+                touched += [x.id for x in track.clips if x.id in lineage]
+                lab = op.label if hasattr(op, "label") else op.get("label", "")
+                touched.append(f"remove_silence:{lab}:{removed}f" if lab
+                               else f"remove_silence:{removed}f")
 
             elif kind == "slip":
                 _t, c = _must_find_unlocked(nxt, _cid(op), "slip")
@@ -986,6 +1039,53 @@ def _validate_speed_curve(raw: list, clip_id: str, dur_frames: int) -> list[dict
         raise E.err("SCHEMA", "speed keyframe frames must be unique",
                     location={"clip_id": clip_id})
     return clean
+
+
+def _validate_silence_ranges(raw: list, clip_id: str, dur_frames: int) -> list[tuple[int, int]]:
+    """Silence spans (clip-local frames, half-open) -> sorted, merged pairs.
+
+    Overlapping and touching spans merge; spans that partly hang off the clip
+    clamp to [0, dur_frames). A backwards span, a span fully outside the clip,
+    an empty list, or a set that would erase the whole clip is refused.
+    """
+    if not isinstance(raw, list) or not raw:
+        raise E.err("SCHEMA", "remove_silence needs a non-empty ranges list",
+                    location={"clip_id": clip_id},
+                    suggestions=[{"ranges": [{"start_frame": 0, "end_frame": 10}]}])
+    spans: list[list[int]] = []
+    for i, r in enumerate(raw):
+        if not isinstance(r, dict):
+            raise E.err("SCHEMA", f"silence range {i} must be an object",
+                        location={"clip_id": clip_id})
+        try:
+            s, e = int(r["start_frame"]), int(r["end_frame"])
+        except (KeyError, TypeError, ValueError):
+            raise E.err("SCHEMA", f"silence range {i} needs integer start_frame/end_frame",
+                        location={"clip_id": clip_id})
+        if e <= s:
+            raise E.err("SCHEMA", f"silence range {i} end_frame must be > start_frame",
+                        location={"clip_id": clip_id},
+                        details={"range": [s, e]})
+        s2, e2 = max(0, s), min(int(dur_frames), e)
+        if e2 <= s2:
+            raise E.err("SCHEMA",
+                        f"silence range {i} [{s},{e}) is outside clip [0,{dur_frames})",
+                        location={"clip_id": clip_id})
+        spans.append([s2, e2])
+    spans.sort()
+    merged = [spans[0]]
+    for s, e in spans[1:]:
+        if s <= merged[-1][1]:  # overlap or touch: one cut
+            merged[-1][1] = max(merged[-1][1], e)
+        else:
+            merged.append([s, e])
+    removed = sum(e - s for s, e in merged)
+    if removed >= dur_frames:
+        raise E.err("SCHEMA", "remove_silence would erase the whole clip",
+                    location={"clip_id": clip_id},
+                    details={"removed_frames": removed, "duration_frames": dur_frames},
+                    suggestions=[{"op": "ripple_delete", "clip_id": clip_id}])
+    return [(s, e) for s, e in merged]
 
 
 def _validate_keyframes(raw: list, prop: str, clip_id: str) -> list[dict]:
