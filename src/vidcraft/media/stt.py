@@ -15,6 +15,20 @@ from vidcraft.settings import Settings
 MAX_SEC_DEFAULT = 600.0
 
 
+def lang_tag(*candidates: str | None) -> str:
+    """BCP-47 tag for a transcript: explicit request wins, then the engine's
+    detected language, then the honest 'und'. 'auto'/empty never become 'en':
+    a tag says what the content is, not what we hoped it was (AGENTS §0.12).
+    """
+    for cand in candidates:
+        if not cand:
+            continue
+        val = str(cand).strip()
+        if val and val.lower() not in ("auto", "und"):
+            return val
+    return "und"
+
+
 def _pick_device(prefer: str | None = None) -> tuple[str, str]:
     """Compute device, CPU-first by design.
 
@@ -311,6 +325,7 @@ def transcribe(s: Settings, project_id: str, asset_id: str,
             raise RuntimeError("ffmpeg not found") from e
         if r.returncode != 0:
             raise RuntimeError(f"audio extract failed: {(r.stderr or '')[-500:]}")
+        detected = ""
         if eng == "whisper.cpp":
             from vidcraft.media import stt_cpp as _cpp
 
@@ -337,9 +352,10 @@ def transcribe(s: Settings, project_id: str, asset_id: str,
                 audio = audio.mean(axis=1, dtype="float32")
             if int(audio_sr) != 16000:
                 raise RuntimeError(f"STT audio extract gave {audio_sr} Hz, expected 16000")
-            segments, _ = model_obj.transcribe(audio, language=language or None,
-                                               beam_size=5, vad_filter=True,
-                                               word_timestamps=True)
+            segments, info = model_obj.transcribe(audio, language=language or None,
+                                                  beam_size=5, vad_filter=True,
+                                                  word_timestamps=True)
+            detected = str(getattr(info, "language", "") or "")
             cues = []
             for sg in segments:
                 text = (sg.text or "").strip()
@@ -368,7 +384,7 @@ def transcribe(s: Settings, project_id: str, asset_id: str,
                                "CPU int8 instead. ")
         rep["asset_id"] = asset_id
         rep["engine"] = eng
-        rep["language"] = language or "auto"
+        rep["language"] = lang_tag(language, detected)
         rep.setdefault("note", "")
         rep["note"] = (rep["note"] +
                        "machine transcript, unverified — review before captioning").strip()

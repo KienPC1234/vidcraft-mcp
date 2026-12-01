@@ -66,3 +66,11 @@ def test_semantic_cache_miss_is_none(monkeypatch):
     monkeypatch.delenv("VID_CRAFT_CLIP", raising=False)
     _fake_hub(monkeypatch, None)
     assert semantic._cached_clip_path() is None
+
+
+def test_lang_tag_never_fakes_english():
+    assert stt.lang_tag("en", "vi") == "en"       # explicit request wins
+    assert stt.lang_tag("", "vi") == "vi"         # auto-detected is stored
+    assert stt.lang_tag("auto", "vi") == "vi"
+    assert stt.lang_tag(None, None) == "und"      # unknown is not English
+    assert stt.lang_tag("auto", "") == "und"

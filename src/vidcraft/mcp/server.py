@@ -1046,16 +1046,18 @@ def transcript_transcribe(inp: TranscriptTranscribeIn) -> dict:
                               inp.model or None, inp.language or None,
                               inp.max_sec, inp.device or None,
                               inp.engine or None, inp.binary or None)
+        # Tag what the content actually is: explicit request, else the engine's
+        # detected language, else 'und' — never a fake 'en' (AGENTS §0.12).
+        tag = _stt.lang_tag(inp.language, rep.get("language"))
         if rep["cues"]:
             attached = _tr.attach_transcript(SETTINGS, inp.project_id, inp.asset_id,
-                                              lang=inp.language or "en",
-                                              cues=rep["cues"])
+                                              lang=tag, cues=rep["cues"])
             chars = attached["chars"]
         else:
             # silence (or nothing intelligible): record that fact instead of
             # erroring — an empty transcript is a measurement, not a failure.
             attached = _tr.attach_transcript(SETTINGS, inp.project_id, inp.asset_id,
-                                             lang=inp.language or "en",
+                                             lang=tag,
                                              text="(no speech detected)")
             chars = attached["chars"]
         return _ok({"asset_id": inp.asset_id, "cues": len(rep["cues"]),
