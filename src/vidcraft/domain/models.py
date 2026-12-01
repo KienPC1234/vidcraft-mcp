@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from typing import Literal
 
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 SCHEMA_VERSION = "3.1"
 
@@ -166,3 +166,111 @@ class Project(BaseModel):
                 if c.enabled:
                     end = max(end, c.start_frame + c.duration_frames)
         return end
+
+
+# ------------------------------------------------------------------ P1-05
+# Strictly-typed clip styling models (master plan v3.6 §20, §26).
+#
+# These are ADDITIVE only: existing ``Clip`` free-form fields (``transform``,
+# ``motion``, ``masks``, ``eq``, ``audio_space``, ``effects[].params``) keep
+# their names and defaults. New typed inputs validate with ``extra="forbid"``
+# so unknown keys are rejected at the boundary instead of being silently
+# ignored. Agents should prefer these models when constructing new ops; the
+# timeline transaction layer migrates them onto the legacy dict fields.
+
+
+class Transform2D(BaseModel):
+    """Typed 2D placement for a clip or overlay (pixels of the project canvas)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    x: float = 0.0
+    y: float = 0.0
+    scale: float = 1.0
+    scale_x: float = 1.0
+    scale_y: float = 1.0
+    rotation_deg: float = 0.0
+    flip_h: bool = False
+    flip_v: bool = False
+    opacity: float = Field(default=1.0, gt=0.0, le=1.0)
+    fit: str = Field(default="cover")  # cover | contain | fill | none
+
+
+class MotionKeyframe(BaseModel):
+    """One keyframe of a motion curve (integer frame, JSON-safe value)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    frame: int = Field(ge=0)
+    value: float | int | str | bool
+    interp: str = Field(default="linear")  # linear | hold | smooth
+
+
+class MotionCurve(BaseModel):
+    """Typed motion channel: ordered keyframes for one property."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    prop: str = Field(min_length=1)  # e.g. x | y | scale | opacity
+    keyframes: list[MotionKeyframe] = Field(min_length=1)
+    interp_default: str = Field(default="linear")  # linear | hold | smooth
+
+
+class MaskRegion(BaseModel):
+    """Typed tracked/static mask region (local clip coordinates)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    id: str = Field(min_length=1)
+    shape: str = Field(default="rect")  # rect | ellipse | polygon
+    # Rect/ellipse box: [x, y, w, h]; polygon: flat [x0, y0, x1, y1, ...].
+    coords: list[float] = Field(min_length=4)
+    feather_px: float = Field(default=0.0, ge=0.0)
+    invert: bool = False
+    enabled: bool = True
+
+
+class ColorGrade(BaseModel):
+    """Typed per-clip color correction (deltas applied by the compositor)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    brightness: float = 0.0
+    contrast: float = 1.0
+    saturation: float = 1.0
+    temperature: float = 0.0
+    tint: float = 0.0
+    exposure: float = 0.0
+
+
+class AudioChain(BaseModel):
+    """Typed per-clip audio chain (EQ + space + dynamics, all 0 = bypass)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    gain_db: float = 0.0
+    eq_low_db: float = 0.0
+    eq_mid_db: float = 0.0
+    eq_high_db: float = 0.0
+    hp_hz: float = 0.0
+    lp_hz: float = 0.0
+    echo: float = 0.0
+    reverb: float = 0.0
+    delay_ms: float = 0.0
+    layout: str = Field(default="stereo")
+
+
+class MediaBinding(BaseModel):
+    """Typed media binding: a manifest port bound to a project asset.
+
+    ``port`` names a ``media_bindings[].name`` entry of the VCM manifest;
+    ``asset_id`` names a project asset whose kind must match the port type
+    (``video_slot`` <- video, ``image_slot`` <- image). An empty ``asset_id``
+    unbinds the port.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    port: str = Field(min_length=1)
+    asset_id: str = Field(default="")
+    fit: str = Field(default="cover")  # cover | contain

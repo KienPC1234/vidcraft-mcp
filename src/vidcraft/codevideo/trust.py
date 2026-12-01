@@ -263,3 +263,42 @@ class TrustStore:
             pending.pop(canonical, None)
             self._save(records, pending)
         return removed
+
+    # ---------- render gate ----------
+
+    def require_trusted(
+        self, sha256: str, *, package_id: str = "", entry: str = ""
+    ) -> str:
+        """Return the canonical hash or raise a stable ``VCM_UNTRUSTED``.
+
+        The shared render-gate helper: untrusted, malformed and changed hashes
+        all surface as ``VCM_UNTRUSTED`` with a location naming the package,
+        never a traceback, a host path or key material. The optional
+        ``entry`` (e.g. ``"src/index.html"``) is echoed back for diagnostics;
+        absolute paths are never accepted here.
+        """
+        try:
+            canonical = normalize_hash(sha256)
+        except Exception:  # noqa: BLE001 - malformed hashes never grant trust
+            canonical = ""
+        if canonical and self.is_trusted(canonical):
+            return canonical
+        shown = canonical or "unparseable-hash"
+        location: dict[str, Any] = {
+            "package_id": package_id or "",
+            "sha256": shown,
+        }
+        if entry:
+            location["entry"] = entry
+        raise err(
+            "VCM_UNTRUSTED",
+            f"VCM package {package_id or 'unknown'!r} (sha256 {shown}) is not "
+            "trusted; only hashes approved in the local trust store may execute",
+            location=location,
+            details={"package_id": package_id or "", "sha256": shown,
+                     "entry": entry},
+            suggestions=[
+                {"action": "codevideo trust_request", "sha256": shown},
+                {"action": "run: vidcraft codevideo trust <hash>"},
+            ],
+        )

@@ -26,13 +26,17 @@ multiplication and rounded exactly once at the end. Matte alpha is 8-bit
 from __future__ import annotations
 
 import io
-from typing import Annotated, Literal
+from typing import Annotated, Any, Literal
 
 from PIL import Image, ImageDraw, ImageFilter
 from pydantic import BaseModel, Field, StringConstraints
 
+from vidcraft.domain.errors import err
+
 __all__ = [
     "VideoSlot",
+    "SlotBinding",
+    "bind_slots",
     "clamp_radius",
     "crop_rect",
     "matte_png_bytes",
@@ -166,6 +170,113 @@ def slot_ir(slot: VideoSlot) -> dict:
         "shadow_offset_y": int(slot.shadow_offset_y),
         "opacity": float(slot.opacity),
     }
+
+
+class SlotBinding(BaseModel):
+    """A typed media binding: one manifest slot port bound to a project asset.
+
+    ``name`` is the ``media_bindings[].name`` entry of the VCM manifest,
+    ``asset_id`` the bound project asset (``""`` unbinds the port, matching
+    ``set_vcm_binding`` semantics). ``fit`` is the host-side placement policy
+    resolved from the clip binding (``cover`` default).
+    """
+
+    model_config = {"extra": "forbid"}
+
+    name: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
+    asset_id: str = ""
+    fit: Literal["cover", "contain"] = "cover"
+
+
+#: Manifest slot type -> project asset kind the host must supply.
+_SLOT_ASSET_KIND: dict[str, str] = {
+    "video_slot": "video",
+    "image_slot": "image",
+}
+
+
+def bind_slots(
+    manifest_bindings: Any,
+    clip_bindings: dict[str, str],
+    asset_kinds: dict[str, str],
+    *,
+    clip_id: str = "",
+) -> list[SlotBinding]:
+    """Type-check clip bindings against the manifest's declared slot ports.
+
+    Returns the bound :class:`SlotBinding` list (sorted by port name, empty
+    values dropped). Raises ``PORT_MISMATCH`` for an unknown port, a port
+    bound to the wrong asset kind, or an invalid ``fit``; ``MISSING_BINDING``
+    for a required port with no asset. This is the H2 typed-binding gate:
+    the H1 overlay path still refuses *executing* any binding afterwards as
+    ``UNSUPPORTED`` — validation here only makes the refusal precise.
+    """
+    declared = {binding.name: binding for binding in (manifest_bindings or [])}
+    bound = dict(clip_bindings or {})
+    unknown = sorted(name for name in bound if name not in declared)
+    if unknown:
+        raise err(
+            "PORT_MISMATCH",
+            f"VCM clip {clip_id!r} binds unknown media port(s): "
+            f"{', '.join(unknown)}",
+            location={"clip_id": clip_id, "ports": unknown},
+            details={"clip_id": clip_id, "unknown": unknown,
+                     "declared": sorted(declared),
+                     "reason": "unknown_media_port"},
+            suggestions=[
+                {"action": "remove_vcm_binding", "clip_id": clip_id,
+                 "reason": "bind only ports declared in the manifest"},
+            ],
+        )
+    resolved: list[SlotBinding] = []
+    for name in sorted(declared):
+        asset_id = str(bound.get(name, "") or "")
+        required = bool(getattr(declared[name], "required", False))
+        if not asset_id:
+            if required:
+                raise err(
+                    "MISSING_BINDING",
+                    f"VCM clip {clip_id!r} is missing required media binding "
+                    f"{name!r}",
+                    location={"clip_id": clip_id, "port": name},
+                    details={"clip_id": clip_id, "port": name,
+                             "reason": "missing_required_binding"},
+                    suggestions=[
+                        {"action": "set_vcm_binding", "clip_id": clip_id,
+                         "port": name,
+                         "reason": "bind a project asset or drop the requirement"},
+                    ],
+                )
+            continue
+        slot_type = str(getattr(declared[name], "type", ""))
+        expected = _SLOT_ASSET_KIND.get(slot_type)
+        actual = str((asset_kinds or {}).get(asset_id, "") or "")
+        if expected is not None and actual and actual != expected:
+            raise err(
+                "PORT_MISMATCH",
+                f"VCM clip {clip_id!r} binds {asset_id!r} ({actual}) to "
+                f"{slot_type} port {name!r}, which needs a {expected} asset",
+                location={"clip_id": clip_id, "port": name, "asset_id": asset_id},
+                details={"clip_id": clip_id, "port": name, "asset_id": asset_id,
+                         "expected": expected, "actual": actual,
+                         "reason": "binding_kind_mismatch"},
+                suggestions=[
+                    {"action": "set_vcm_binding", "clip_id": clip_id,
+                     "port": name,
+                     "reason": f"bind a {expected} asset to {name!r}"},
+                ],
+            )
+        try:
+            resolved.append(SlotBinding(name=name, asset_id=asset_id))
+        except Exception as exc:  # noqa: BLE001 - pydantic input boundary
+            raise err(
+                "PORT_MISMATCH",
+                f"VCM clip {clip_id!r} has an invalid binding for port {name!r}",
+                location={"clip_id": clip_id, "port": name},
+                details={"clip_id": clip_id, "port": name,
+                         "reason": "invalid_binding"},
+            ) from exc
+    return resolved
 
 
 def _check_canvas(width: int, height: int) -> None:

@@ -732,3 +732,104 @@ def build_package(
         raise
 
     return output
+
+
+#: Build compilers the lockfile validator accepts (see ``codevideo/build.py``).
+_KNOWN_COMPILERS: tuple[dict[str, Any], ...] = (
+    {"name": "vidcraft-copy-build", "version": "1", "bundler": None},
+    {"name": "vidcraft-controlled-build", "version": "1", "bundler": "esbuild"},
+)
+
+_LOCK_REQUIRED_KEYS: tuple[str, ...] = (
+    "format_version",
+    "source_tree_hash",
+    "files",
+    "compiler",
+    "runtime",
+    "manifest_sha256",
+)
+
+_HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
+
+
+def _lock_policy(message: str, **details: Any) -> DomainError:
+    return err(
+        "POLICY",
+        message,
+        location={"source_file": "bundle.lock.json"},
+        details={"source_file": "bundle.lock.json", **details},
+        suggestions=[{"action": "rebuild_module"}],
+    )
+
+
+def _lock_has_absolute_path(value: Any) -> bool:
+    """True when any string value looks like an absolute host path."""
+    if isinstance(value, str):
+        stripped = value.strip()
+        if stripped.startswith("/") or _DRIVE_PREFIX.match(stripped):
+            return True
+        return False
+    if isinstance(value, dict):
+        return any(_lock_has_absolute_path(item) for item in value.values())
+    if isinstance(value, (list, tuple)):
+        return any(_lock_has_absolute_path(item) for item in value)
+    return False
+
+
+def validate_lock(lock: Any) -> dict[str, Any]:
+    """Validate a ``bundle.lock.json`` mapping without trusting it.
+
+    Checks the required keys, the ``1.1.0-draft`` format version, 64-hex
+    tree/manifest/file hashes, a known compiler record (copy or controlled
+    build), and that no value carries an absolute host path (lockfiles must
+    stay portable and secret-free). Returns the lock unchanged on success;
+    raises ``POLICY`` otherwise. Never echoes the offending value, only the
+    key/entry name.
+    """
+    if not isinstance(lock, dict):
+        raise _lock_policy("bundle lock must be a JSON object",
+                           reason="lock_not_an_object")
+    missing = [key for key in _LOCK_REQUIRED_KEYS if key not in lock]
+    if missing:
+        raise _lock_policy("bundle lock is missing required keys: "
+                           + ", ".join(missing),
+                           reason="lock_missing_keys", missing=missing)
+    if lock.get("format_version") != "1.1.0-draft":
+        raise _lock_policy("bundle lock format_version must be 1.1.0-draft",
+                           reason="lock_bad_format_version")
+    for key in ("source_tree_hash", "manifest_sha256"):
+        value = lock.get(key)
+        if not isinstance(value, str) or not _HEX64_RE.fullmatch(value):
+            raise _lock_policy(f"bundle lock {key} must be a 64-hex SHA-256",
+                               reason="lock_bad_hash", key=key)
+    files = lock.get("files")
+    if not isinstance(files, dict):
+        raise _lock_policy("bundle lock files must be a path-to-hash mapping",
+                           reason="lock_bad_files")
+    for rel, digest in files.items():
+        if not isinstance(rel, str) or not rel or rel.startswith("/"):
+            raise _lock_policy("bundle lock has a non-relative file entry",
+                               reason="lock_bad_file_entry", entry=str(rel)[:80])
+        if not isinstance(digest, str) or not _HEX64_RE.fullmatch(digest):
+            raise _lock_policy("bundle lock has a non-SHA-256 file hash",
+                               reason="lock_bad_file_hash", entry=str(rel)[:80])
+    compiler = lock.get("compiler")
+    if not isinstance(compiler, dict) or not any(
+        all(compiler.get(k) == known.get(k) for k in ("name", "version", "bundler"))
+        for known in _KNOWN_COMPILERS
+    ):
+        raise _lock_policy("bundle lock compiler is not a known VIDCraft build",
+                           reason="lock_unknown_compiler")
+    if _lock_has_absolute_path(lock):
+        raise _lock_policy("bundle lock must not contain absolute host paths",
+                           reason="lock_absolute_path")
+    if lock["compiler"].get("name") == "vidcraft-controlled-build":
+        toolchain = lock.get("toolchain")
+        compiled = lock.get("compiled")
+        if not isinstance(toolchain, dict) or not toolchain:
+            raise _lock_policy("controlled-build lock must pin toolchain versions",
+                               reason="lock_missing_toolchain")
+        if not isinstance(compiled, dict) or not compiled:
+            raise _lock_policy("controlled-build lock must list compiled outputs",
+                               reason="lock_missing_compiled")
+    return lock

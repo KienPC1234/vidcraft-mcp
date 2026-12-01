@@ -1,9 +1,24 @@
 """Honest `.vcm` build path for plain HTML/JS/CSS packages (plan v3.6 §2, §30, §43).
 
-This module deliberately compiles **nothing**.  A package that is already plain
+This module compiles **nothing** by itself.  A package that is already plain
 HTML/JS/CSS (no TypeScript/JSX, no Tailwind/Vite/PostCSS config, no
 ``package.json`` build script) is copied into a deterministic ``.vcm`` and gets
 a regenerated ``bundle.lock.json`` recording what went in:
+* ``source_tree_hash`` — :func:`source_tree_hash` over the packaged tree,
+* ``files`` — per-file SHA-256 keyed by relative POSIX path,
+* ``compiler`` — ``vidcraft-copy-build`` with ``bundler: None``: no bundler ran,
+* ``runtime`` — the validated manifest runtime block,
+* ``manifest_sha256`` — SHA-256 of the authored ``manifest.json`` bytes.
+
+A package with ``.ts``/``.tsx``/``.jsx`` sources takes the **controlled
+worker** path (:mod:`vidcraft.codevideo.worker`) when the pinned offline
+toolchain (Node LTS + esbuild, optional Tailwind CLI) is present: one
+fixed-argv ``esbuild`` invocation per entry (no ``npm run``, no lifecycle
+hooks, no shell, no network), outputs to ``dist/*.js`` (``dist/*.css`` for
+Tailwind), and a lockfile that pins the tool versions.  Anything else that
+needs a JS toolchain (bundler configs, ``package.json`` build scripts) still
+returns ``NEEDS_EXTRA``, as does a missing toolchain: nothing is written in
+that case, and this slice never installs or downloads anything.
 
 * ``source_tree_hash`` — :func:`source_tree_hash` over the packaged tree,
 * ``files`` — per-file SHA-256 keyed by relative POSIX path,
@@ -24,7 +39,11 @@ non-regular files, and skips cache directories (``.git``, ``node_modules``,
 ``__pycache__``, ``.pytest_cache``).  ``dist`` is *kept*: a prebuilt bundle is a
 legitimate package input, while caches are not.  Dotfiles are not excluded here
 — the package writer rejects them, so the build reports that honestly instead
-of silently dropping files.
+of silently dropping files.  For controlled worker builds the staged tree that
+is hashed and packaged contains the compiled ``dist/`` outputs instead of the
+``.ts``/``.tsx``/``.jsx`` sources (which the ``.vcm`` extension allow-list
+rejects); the lockfile records both the input hashes and the pinned tool
+versions.
 
 The returned build summary and the lock file contain relative names and hashes
 only: no absolute host path, no timestamp, no environment value, no secret.
@@ -63,6 +82,16 @@ DEFAULT_EXCLUDED_DIRS: tuple[str, ...] = (
 LOCK_NAME = "bundle.lock.json"
 _LOCK_FORMAT_VERSION = "1.1.0-draft"
 _COMPILER = {"name": "vidcraft-copy-build", "version": "1", "bundler": None}
+_CONTROLLED_COMPILER = {
+    "name": "vidcraft-controlled-build",
+    "version": "1",
+    "bundler": "esbuild",
+}
+
+#: Source extensions the controlled worker compiles (never packaged as-is:
+#: the ``.vcm`` extension allow-list rejects them, so they are replaced by
+#: the compiled ``dist/`` outputs in the staged tree).
+_WORKER_SOURCE_EXTENSIONS: tuple[str, ...] = (".ts", ".tsx", ".jsx")
 
 _CONFIG_PREFIXES: tuple[str, ...] = ("tailwind.config.", "vite.config.", "postcss.config.")
 _SCRIPT_EXTENSIONS: tuple[str, ...] = (".ts", ".tsx", ".jsx")
@@ -316,11 +345,16 @@ def _resolve_output(
 def _stage(
     source_dir: Path,
     staged: Path,
+    *,
+    skip_suffixes: tuple[str, ...] = (),
 ) -> dict[str, str]:
     """Copy regular files into ``staged``; return ``{rel: sha256}`` of the copy."""
+    skipped = frozenset(suffix.lower() for suffix in skip_suffixes)
     copied: dict[str, str] = {}
     for rel, path in _iter_source_files(source_dir, DEFAULT_EXCLUDED_DIRS):
         if rel == LOCK_NAME:
+            continue
+        if PurePosixPath(rel).suffix.lower() in skipped:
             continue
         target = staged.joinpath(*PurePosixPath(rel).parts)
         target.parent.mkdir(parents=True, exist_ok=True)
@@ -336,18 +370,71 @@ def _write_lock(
     files: dict[str, str],
     runtime: dict[str, Any],
     manifest_sha256: str,
+    compiler: dict[str, Any] | None = None,
+    toolchain: dict[str, str] | None = None,
+    compiled: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     lock: dict[str, Any] = {
         "format_version": _LOCK_FORMAT_VERSION,
         "source_tree_hash": tree_hash,
         "files": dict(sorted(files.items())),
-        "compiler": dict(_COMPILER),
+        "compiler": dict(compiler) if compiler is not None else dict(_COMPILER),
         "runtime": runtime,
         "manifest_sha256": manifest_sha256,
     }
+    if toolchain is not None:
+        lock["toolchain"] = dict(sorted(toolchain.items()))
+    if compiled is not None:
+        lock["compiled"] = dict(sorted(compiled.items()))
     text = json.dumps(lock, sort_keys=True, indent=2, ensure_ascii=False) + "\n"
     (staged / LOCK_NAME).write_text(text, encoding="utf-8")
     return lock
+
+
+def _controlled_eligible(reasons: list[str]) -> bool:
+    """True when every toolchain reason is a compilable script entry.
+
+    The controlled worker compiles ``.ts``/``.tsx``/``.jsx`` (and plain
+    ``.css`` via Tailwind) with fixed-argv tools. Bundler/CSS configs and
+    ``package.json`` build scripts imply arbitrary runners the worker will
+    never execute, so those stay ``NEEDS_EXTRA`` even with a toolchain.
+    """
+    if not reasons:
+        return False
+    for reason in reasons:
+        lowered = reason.lower()
+        if "package.json" in lowered or "config" in lowered:
+            return False
+    return True
+
+
+def _stage_controlled(source_dir: Path, staged: Path) -> dict[str, Any]:
+    """Stage a controlled worker build; return files plus ``__worker__`` record.
+
+    Plain files are copied (``.ts``/``.tsx``/``.jsx`` sources excluded: the
+    ``.vcm`` allow-list rejects them, so only the compiled ``dist/`` outputs
+    ship). Lifecycle scripts are refused before any child process starts.
+    """
+    from shutil import which as _which
+
+    from vidcraft.codevideo.worker import compiler as _compiler
+
+    _compiler.refuse_lifecycle_scripts(source_dir)
+    files = _stage(source_dir, staged, skip_suffixes=_WORKER_SOURCE_EXTENSIONS)
+    esbuild_bin = _which("esbuild")
+    tailwind_bin = _which("tailwindcss")
+    if not esbuild_bin:
+        raise _needs_extra(["esbuild"], probe_build())
+    worker = _compiler.compile_tree(
+        source_dir,
+        staged,
+        esbuild_bin=esbuild_bin,
+        tailwind_bin=tailwind_bin,
+    )
+    for rel in worker["compiled"]:
+        files[rel] = _sha256_file(staged.joinpath(*PurePosixPath(rel).parts))
+    files["__worker__"] = worker  # type: ignore[assignment]
+    return files
 
 
 def build_module(
@@ -358,12 +445,20 @@ def build_module(
     project_id: str = "",
     force: bool = False,
 ) -> dict:
-    """Copy a plain HTML/JS/CSS module into a deterministic ``.vcm``.
+    """Build a module into a deterministic ``.vcm``.
 
-    Raises ``NEEDS_EXTRA`` (writing nothing) when a JS toolchain is required,
-    ``POLICY`` for an unapproved output path or an existing output without
-    ``force``, ``NOT_FOUND`` when ``project_id`` names no existing project, and
-    ``VCM_SCHEMA_INVALID`` for a bad or missing manifest.
+    Plain HTML/JS/CSS packages take the copy path.  Packages with
+    ``.ts``/``.tsx``/``.jsx`` sources take the controlled worker path when the
+    pinned offline toolchain is present (fixed-argv esbuild/Tailwind, no
+    scripts, no shell, no network).  Anything else needing a JS toolchain
+    (bundler configs, ``package.json`` build scripts) raises ``NEEDS_EXTRA``
+    and writes nothing, as does a missing toolchain.
+
+    Raises ``NEEDS_EXTRA`` (writing nothing) when a JS toolchain is required
+    but unavailable, ``POLICY`` for an unapproved output path, lifecycle
+    scripts, or an existing output without ``force``, ``NOT_FOUND`` when
+    ``project_id`` names no existing project, and ``VCM_SCHEMA_INVALID`` for
+    a bad or missing manifest.
     """
     raw = _expand(source_dir)
     if not is_path_allowed(s, raw):
@@ -397,8 +492,18 @@ def build_module(
         ) from None
 
     reasons = requires_toolchain(source)
-    if reasons:
+    controlled = _controlled_eligible(reasons) if reasons else False
+    if reasons and not controlled:
         raise _needs_extra(reasons, probe_build())
+    if reasons and controlled:
+        # Pinned offline toolchain required; a missing one is NEEDS_EXTRA and
+        # writes nothing. The probe is read-only (``--version`` only).
+        from vidcraft.codevideo.worker import toolchain as _toolchain
+
+        try:
+            _toolchain.probe_toolchain()
+        except DomainError:
+            raise _needs_extra(reasons, probe_build()) from None
 
     output, path_kind = _resolve_output(
         s,
@@ -411,20 +516,41 @@ def build_module(
 
     with tempfile.TemporaryDirectory(prefix="vidcraft-vcm-build-") as temp_dir:
         staged = Path(temp_dir)
-        files = _stage(source, staged)
-        tree_hash, hashes = source_tree_hash(staged)
-        if hashes != files:  # defensive: staging must be what we hashed
-            raise _policy(
-                "staged source tree changed while building",
-                reason="staging_mismatch",
+        if controlled:
+            files = _stage_controlled(source, staged)
+            worker = files.pop("__worker__")
+            assert isinstance(worker, dict)
+            tree_hash, hashes = source_tree_hash(staged)
+            if hashes != files:  # defensive: staging must be what we hashed
+                raise _policy(
+                    "staged source tree changed while building",
+                    reason="staging_mismatch",
+                )
+            lock = _write_lock(
+                staged,
+                tree_hash=tree_hash,
+                files=files,
+                runtime=manifest.runtime.model_dump(mode="json"),
+                manifest_sha256=_sha256_bytes(manifest_bytes),
+                compiler=dict(_CONTROLLED_COMPILER),
+                toolchain=dict(worker["tools"]),
+                compiled=dict(worker["compiled"]),
             )
-        lock = _write_lock(
-            staged,
-            tree_hash=tree_hash,
-            files=files,
-            runtime=manifest.runtime.model_dump(mode="json"),
-            manifest_sha256=_sha256_bytes(manifest_bytes),
-        )
+        else:
+            files = _stage(source, staged)
+            tree_hash, hashes = source_tree_hash(staged)
+            if hashes != files:  # defensive: staging must be what we hashed
+                raise _policy(
+                    "staged source tree changed while building",
+                    reason="staging_mismatch",
+                )
+            lock = _write_lock(
+                staged,
+                tree_hash=tree_hash,
+                files=files,
+                runtime=manifest.runtime.model_dump(mode="json"),
+                manifest_sha256=_sha256_bytes(manifest_bytes),
+            )
         build_package(staged, output)
         info = inspect_package(output)
 

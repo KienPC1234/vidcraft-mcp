@@ -67,6 +67,7 @@ import shutil
 import tempfile
 from fractions import Fraction
 from pathlib import Path
+from typing import Any
 
 from vidcraft.codevideo.build import requires_toolchain
 from vidcraft.codevideo.package import build_package, extract_package, inspect_package
@@ -85,9 +86,64 @@ __all__ = ["prepare_codevideo_project"]
 #: alpha movies.  Part of every overlay cache key.
 RENDERER_VERSION = "vidcraft-codevideo-render/2"
 
+#: Typed entrypoint roles and the executor that can run them (plan v3.6 §2.3,
+#: §8). Only roles with a real executor are advertised: ``browser`` is the H1
+#: hybrid overlay path (Chromium frame seek + QTRLE alpha). ``effect`` and
+#: ``transition`` need a frame-input/GPU backend (P2 UC7) that does not exist
+#: yet, so they map to ``None`` and are rejected as ``UNSUPPORTED`` — never
+#: rendered wrong or advertised as available.
+ROLE_EXECUTORS: dict[str, str | None] = {
+    "scene": "browser",
+    "video_source": "browser",
+    "overlay": "browser",
+    "title": "browser",
+    "generator": "browser",
+    "composition": "browser",
+    "audio_visualizer": "browser",
+    "effect": None,
+    "transition": None,
+}
+
+#: Input port types satisfied by entrypoint ``props`` (plain JSON values).
+_DATA_PORT_TYPES = frozenset(
+    {"text", "scalar", "vector2", "color", "signal_track", "audio_samples"}
+)
+
+#: Input port types satisfied by media bindings (project assets), never props.
+_FRAME_PORT_TYPES = frozenset({"video_frame", "frame_sequence", "mask_frame"})
+
 _OVERLAY_FILE = "overlay.mov"
 _META_FILE = "meta.json"
 _FRAME_PATTERN = "frame_%06d.png"
+
+
+def supported_roles() -> list[str]:
+    """Roles with a real executor (advertised); the rest stay experimental."""
+    return sorted(role for role, executor in ROLE_EXECUTORS.items()
+                  if executor is not None)
+
+
+def role_capability(role: str | object) -> dict[str, object]:
+    """Describe what the renderer can honestly do with an entrypoint role.
+
+    Returns ``{"role", "advertised", "executor", "reason"}``. Unknown roles
+    are never advertised. ``executor`` is ``None`` for pixel-input roles
+    (``effect``/``transition``) until the UC7 frame-input backend lands.
+    """
+    name = str(getattr(role, "value", role))
+    executor = ROLE_EXECUTORS.get(name)
+    if executor is None:
+        if name in ROLE_EXECUTORS:
+            reason = (
+                f"role {name!r} needs a frame-input backend (upstream A/B "
+                "frames on the GPU), which is not implemented yet"
+            )
+        else:
+            reason = f"role {name!r} is not a known composition role"
+        return {"role": name, "advertised": False, "executor": None,
+                "reason": reason}
+    return {"role": name, "advertised": True, "executor": executor,
+            "reason": f"role {name!r} renders through the {executor} overlay path"}
 
 
 # --------------------------------------------------------------------- errors
@@ -204,6 +260,105 @@ def _frame_range_outside(clip_id: str, first: int, last: int,
             {"action": "codevideo describe", "module_id": module_id},
         ],
     )
+
+
+def check_required_props(
+    entrypoint: Any,
+    props: dict[str, Any],
+    *,
+    clip_id: str,
+) -> None:
+    """Type-check required data ports against entrypoint ``props``.
+
+    Required ``text``/``scalar``/``vector2``/``color``/``signal_track``/
+    ``audio_samples`` input ports must be present in ``props``; a missing one
+    is ``PORT_MISMATCH``. Frame ports (``video_frame``/``frame_sequence``/
+    ``mask_frame``) are satisfied by media bindings, never props, so they are
+    skipped here (the H1 path rejects them separately as ``UNSUPPORTED``).
+    """
+    given = dict(props or {})
+    missing = sorted(
+        port.name
+        for port in (entrypoint.input_ports or [])
+        if port.required
+        and str(getattr(port.type, "value", port.type)) in _DATA_PORT_TYPES
+        and port.name not in given
+    )
+    if missing:
+        raise err(
+            "PORT_MISMATCH",
+            f"VCM clip {clip_id!r} entrypoint {entrypoint.id!r} is missing "
+            f"required props: {', '.join(missing)}",
+            location={"clip_id": clip_id, "entrypoint": entrypoint.id,
+                      "ports": missing},
+            details={"clip_id": clip_id, "entrypoint": entrypoint.id,
+                     "missing": missing, "reason": "missing_required_props"},
+            suggestions=[
+                {"action": "set_vcm_props", "clip_id": clip_id,
+                 "reason": "provide the required props or pick another entrypoint"},
+            ],
+        )
+
+
+def validate_entrypoint_contract(
+    manifest: Any,
+    entrypoint: Any,
+    *,
+    clip_id: str,
+) -> None:
+    """Reject entrypoints the H1 overlay path cannot execute (typed).
+
+    Only roles with an executor (see :func:`role_capability`) pass; the
+    entrypoint must expose a ``video_frame`` output, take no required frame
+    inputs, and the canvas must be straight-alpha sRGB. Every rejection is
+    ``UNSUPPORTED`` with a reason naming the gap, so callers never have to
+    guess which contract failed.
+    """
+    capability = role_capability(getattr(entrypoint, "role", ""))
+    if not capability["advertised"]:
+        raise _unsupported_contract(
+            clip_id,
+            f"entrypoint role {capability['role']!r} needs an upstream frame "
+            "input, which H1 cannot provide",
+            {"entrypoint": entrypoint.id, "role": capability["role"]},
+        )
+    output_types = {
+        str(getattr(port.type, "value", port.type))
+        for port in entrypoint.output_ports
+    }
+    if "video_frame" not in output_types:
+        raise _unsupported_contract(
+            clip_id,
+            f"entrypoint {entrypoint.id!r} has no video_frame output "
+            f"(got {sorted(output_types) or 'none'})",
+            {"entrypoint": entrypoint.id, "output_types": sorted(output_types)},
+        )
+    frame_inputs = sorted(
+        port.name for port in entrypoint.input_ports
+        if port.required and str(getattr(port.type, "value", port.type))
+        in _FRAME_PORT_TYPES
+    )
+    if frame_inputs:
+        raise _unsupported_contract(
+            clip_id,
+            "required frame inputs are not available in the H1 overlay "
+            f"path ({', '.join(frame_inputs)})",
+            {"entrypoint": entrypoint.id, "ports": frame_inputs},
+        )
+    if manifest.canvas.alpha_mode == "premultiplied":
+        raise _unsupported_contract(
+            clip_id,
+            "premultiplied alpha output is not converted to the straight "
+            "alpha contract yet",
+            {"alpha_mode": manifest.canvas.alpha_mode},
+        )
+    if manifest.canvas.color_space != "srgb":
+        raise _unsupported_contract(
+            clip_id,
+            f"canvas color_space {manifest.canvas.color_space!r} is not "
+            "converted to sRGB before compositing",
+            {"color_space": manifest.canvas.color_space},
+        )
 
 
 def _unsupported_contract(clip_id: str, reason: str,
@@ -549,52 +704,10 @@ def prepare_codevideo_project(
                 raise _unsupported_bindings(
                     original.id, sorted(binding.name
                                         for binding in manifest.media_bindings))
-            role = str(getattr(entrypoint.role, "value", entrypoint.role))
-            if role in ("effect", "transition"):
-                raise _unsupported_contract(
-                    original.id,
-                    f"entrypoint role {role!r} needs an upstream frame input, "
-                    "which H1 cannot provide",
-                    {"entrypoint": entrypoint.id, "role": role},
-                )
-            output_types = {
-                str(getattr(port.type, "value", port.type))
-                for port in entrypoint.output_ports
-            }
-            if "video_frame" not in output_types:
-                raise _unsupported_contract(
-                    original.id,
-                    f"entrypoint {entrypoint.id!r} has no video_frame output "
-                    f"(got {sorted(output_types) or 'none'})",
-                    {"entrypoint": entrypoint.id,
-                     "output_types": sorted(output_types)},
-                )
-            frame_inputs = sorted(
-                port.name for port in entrypoint.input_ports
-                if port.required and str(getattr(port.type, "value", port.type))
-                in ("video_frame", "frame_sequence", "mask_frame")
-            )
-            if frame_inputs:
-                raise _unsupported_contract(
-                    original.id,
-                    "required frame inputs are not available in the H1 overlay "
-                    f"path ({', '.join(frame_inputs)})",
-                    {"entrypoint": entrypoint.id, "ports": frame_inputs},
-                )
-            if manifest.canvas.alpha_mode == "premultiplied":
-                raise _unsupported_contract(
-                    original.id,
-                    "premultiplied alpha output is not converted to the straight "
-                    "alpha contract yet",
-                    {"alpha_mode": manifest.canvas.alpha_mode},
-                )
-            if manifest.canvas.color_space != "srgb":
-                raise _unsupported_contract(
-                    original.id,
-                    f"canvas color_space {manifest.canvas.color_space!r} is not "
-                    "converted to sRGB before compositing",
-                    {"color_space": manifest.canvas.color_space},
-                )
+            validate_entrypoint_contract(
+                manifest, entrypoint, clip_id=original.id)
+            check_required_props(
+                entrypoint, dict(ref.props or {}), clip_id=original.id)
 
             entry = entrypoint.entry
             comp_fps = Fraction(manifest.canvas.fps.num, max(manifest.canvas.fps.den, 1))

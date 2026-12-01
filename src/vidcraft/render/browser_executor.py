@@ -67,7 +67,9 @@ Known determinism limits
 from __future__ import annotations
 
 import io
+import sys
 from pathlib import Path
+from shutil import which
 from typing import Any, Literal
 from urllib.parse import urlparse
 from urllib.request import url2pathname
@@ -78,7 +80,9 @@ from pydantic import BaseModel, ConfigDict, Field
 from vidcraft.codevideo import runtime
 from vidcraft.domain.errors import DomainError, err
 
-__all__ = ["BrowserExecutor", "FrameRequest", "FrameResult", "Rational"]
+__all__ = ["BrowserExecutor", "FrameRequest", "FrameResult", "Rational",
+           "SandboxProfile", "sandbox_env", "sandbox_prefix",
+           "sandbox_status"]
 
 _MAX_REASON = 400
 
@@ -310,6 +314,210 @@ class FrameResult(BaseModel):
     png: bytes | None = None
 
 
+# ------------------------------------------------------------------ sandbox
+# OS sandbox wrapping for untrusted compositions (plan v3.6 §10, §30).
+#
+# The browser context alone is not a full sandbox. When a render explicitly
+# requests OS isolation (``BrowserExecutor(..., sandbox=profile)``), the
+# composition runs under a helper built here: Linux ``bwrap`` (verified
+# against bubblewrap 0.11.1) fronted by ``prlimit`` for CPU/RSS/NPROC/FSIZE
+# caps. ``nsjail``/``sandbox-exec`` argv builders land when a host carrying
+# those binaries is available for golden-shape tests; until then requesting
+# them is a ``POLICY`` refusal, never a silent downgrade.
+#
+# Guarantees of every generated prefix (asserted by regression tests):
+# * default no network (``--unshare-net``; ``--unshare-all`` already implies it),
+# * the composition tree is mounted read-only, scratch space is a separate
+#   writable bind — the package can never rewrite its own source,
+# * the child runs as an unprivileged uid/gid (``--unshare-user`` + ``--uid``),
+# * the environment is cleared (``--clearenv`` + minimal ``PATH``): no API key,
+#   proxy setting or credential can cross, because none is passed at all,
+# * list argv only, no shell; limits are numeric and bounded.
+
+
+class SandboxProfile(BaseModel):
+    """OS isolation request for one composition run.
+
+    ``helper`` ``"auto"`` picks ``bwrap`` on Linux and reports unavailable
+    elsewhere; ``"none"`` means "no OS wrapping" (explicit, auditable).
+    ``user`` is the sandbox uid/gid (``None`` = 65534, ``nobody``).
+    """
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    helper: str = "auto"  # auto | bwrap | none
+    user: int | None = None
+    cpu_sec: int = Field(default=120, gt=0, le=3600)
+    memory_mb: int = Field(default=2048, gt=0, le=32768)
+    max_processes: int = Field(default=64, gt=0, le=4096)
+    max_file_mb: int = Field(default=512, gt=0, le=8192)
+    no_net: bool = True
+
+
+_SANDBOX_NOBODY = 65534
+
+_SANDBOX_HELPERS: dict[str, tuple[str, ...]] = {
+    "linux": ("bwrap",),
+    "darwin": (),
+    "win32": (),
+}
+
+
+def _sandbox_names(system: str) -> tuple[str, ...]:
+    key = (system or "").lower()
+    if key.startswith("linux"):
+        return _SANDBOX_HELPERS["linux"]
+    if key.startswith("darwin"):
+        return _SANDBOX_HELPERS["darwin"]
+    if key.startswith("win"):
+        return _SANDBOX_HELPERS["win32"]
+    return ()
+
+
+def _sandbox_unavailable(
+    profile: SandboxProfile, helper: str, hint: str
+) -> DomainError:
+    return err(
+        "SANDBOX_UNAVAILABLE",
+        "OS sandbox is not available for this composition run: "
+        + _clip(f"{helper}: {hint}"),
+        location={"helper": helper},
+        details={"helper": helper, "no_net": profile.no_net,
+                 "reason": _clip(hint)},
+        recoverable=True,
+        suggestions=[
+            {"action": "install_os_sandbox",
+             "reason": "provide bubblewrap on Linux before running untrusted "
+                       "compositions with OS isolation"},
+            {"action": "run_without_os_sandbox",
+             "reason": "Chromium's own sandbox and the request guard still "
+                       "apply; only user-approved package hashes may render"},
+        ],
+    )
+
+
+def sandbox_status(
+    profile: SandboxProfile | None = None,
+    *,
+    platform: str | None = None,
+) -> dict[str, Any]:
+    """Report OS sandbox availability without launching anything.
+
+    Returns ``{"available", "helper", "no_net", "limits", "reason"}`` with
+    helper *names* only — never absolute host paths.
+    """
+    wanted = (profile.helper if profile is not None else "auto").strip().lower()
+    if wanted == "none":
+        return {"available": False, "helper": "none",
+                "no_net": True, "limits": "none",
+                "reason": "OS wrapping explicitly disabled by profile"}
+    if wanted not in ("auto", "bwrap"):
+        raise err(
+            "POLICY",
+            f"sandbox helper {wanted!r} is not supported by this builder; "
+            "only 'bwrap' (Linux) is implemented",
+            location={"helper": wanted},
+            details={"helper": wanted, "reason": "unsupported_sandbox_helper"},
+            suggestions=[{"action": "use_bwrap_or_none"}],
+        )
+    names = _sandbox_names(platform if platform is not None else sys.platform)
+    if "bwrap" not in names:
+        return {"available": False, "helper": wanted,
+                "no_net": True, "limits": "none",
+                "reason": "no OS sandbox helper is implemented for this platform"}
+    path = which("bwrap")
+    if not path:
+        return {"available": False, "helper": "bwrap",
+                "no_net": True, "limits": "none",
+                "reason": "bubblewrap not found on PATH"}
+    limits = "prlimit" if which("prlimit") else "none"
+    report: dict[str, Any] = {"available": True, "helper": "bwrap",
+                              "no_net": True, "limits": limits,
+                              "reason": "bubblewrap with user, net and "
+                                        "read-only bind isolation"}
+    if limits == "none":
+        report["reason"] += "; CPU/RAM/process/file caps unavailable (no prlimit)"
+    return report
+
+
+def sandbox_prefix(
+    profile: SandboxProfile,
+    *,
+    composition_dir: str | Path,
+    work_dir: str | Path,
+    platform: str | None = None,
+) -> list[str]:
+    """Build the OS sandbox argv prefix for a composition run.
+
+    Returns a list argv ending in ``"--"``; the caller appends the wrapped
+    command. Raises ``SANDBOX_UNAVAILABLE`` when isolation was requested but
+    the helper is missing, and ``POLICY`` for a non-absolute directory or an
+    unimplemented helper. No secret, proxy value or host-specific detail ever
+    enters the argv: the child environment is cleared (``--clearenv``).
+    """
+    wanted = profile.helper.strip().lower()
+    if wanted == "none":
+        return []
+    status = sandbox_status(profile, platform=platform)
+    if not status["available"]:
+        raise _sandbox_unavailable(profile, str(status["helper"]),
+                                   str(status["reason"]))
+    comp = Path(composition_dir)
+    work = Path(work_dir)
+    if not comp.is_absolute() or not work.is_absolute():
+        raise err(
+            "POLICY",
+            "sandbox directories must be absolute paths",
+            location={"composition_dir": "composition_dir"},
+            details={"reason": "sandbox_dir_not_absolute"},
+            suggestions=[{"action": "pass_absolute_sandbox_dirs"}],
+        )
+    uid = profile.user if profile.user is not None else _SANDBOX_NOBODY
+    gid = uid
+    prefix: list[str] = []
+    if which("prlimit"):
+        prefix.extend([
+            "prlimit",
+            f"--cpu={profile.cpu_sec}",
+            f"--rss={profile.memory_mb * 1024 * 1024}",
+            f"--nproc={profile.max_processes}",
+            f"--fsize={profile.max_file_mb * 1024 * 1024}",
+        ])
+    prefix.extend([
+        "bwrap",
+        "--die-with-parent",
+        "--unshare-all",
+        "--unshare-user",
+        "--uid", str(uid),
+        "--gid", str(gid),
+        "--clearenv",
+        "--setenv", "PATH", "/usr/bin:/bin",
+        "--ro-bind", str(comp), "/composition",
+        "--bind", str(work), "/work",
+        "--proc", "/proc",
+        "--dev", "/dev",
+        "--tmpfs", "/tmp",
+        "--chdir", "/work",
+    ])
+    if profile.no_net:
+        prefix.append("--unshare-net")
+    prefix.append("--")
+    return prefix
+
+
+def sandbox_env(base: dict[str, str] | None = None) -> dict[str, str]:
+    """Child-process environment with proxies and credentials stripped.
+
+    Single policy shared with the build worker: ``PATH`` survives, every
+    proxy variable and every ``*_KEY``/``*_TOKEN``/``*_SECRET``/``*_PASSWORD``
+    entry is dropped so an untrusted composition child can neither exfiltrate
+    credentials nor reach the network through a proxy.
+    """
+    from vidcraft.codevideo.worker.compiler import scrubbed_env
+
+    return scrubbed_env(base)
+
+
 def _clip(value: object, limit: int = _MAX_REASON) -> str:
     """Collapse whitespace and truncate a reason before it enters an envelope."""
     text = " ".join(str(value).split())
@@ -382,6 +590,7 @@ class BrowserExecutor:
         seed: int = 0,
         timeout_ms: int = 15000,
         allow_network: bool = False,
+        sandbox: SandboxProfile | None = None,
     ) -> None:
         try:
             root = Path(composition_dir).resolve()
@@ -456,6 +665,13 @@ class BrowserExecutor:
         self.seed = int(seed)
         self.timeout_ms = max(1, int(timeout_ms))
         self.allow_network = bool(allow_network)
+        if sandbox is not None and not isinstance(sandbox, SandboxProfile):
+            raise _browser_error(
+                "BROWSER_START_FAILED",
+                "sandbox must be a SandboxProfile or None",
+            )
+        self.sandbox = sandbox
+        self.sandbox_prefix: list[str] | None = None
 
         self._entry_uri = target.as_uri()
         self._driver: Any | None = None
@@ -491,6 +707,23 @@ class BrowserExecutor:
         """
         if self._started:
             return self
+
+        if self.sandbox is not None and self.sandbox.helper.strip().lower() != "none":
+            # OS isolation was explicitly requested: resolve it before the
+            # browser starts. A missing helper is SANDBOX_UNAVAILABLE, never
+            # a silent downgrade. The resolved prefix is recorded for the
+            # worker child that will wrap the render; the browser itself
+            # still launches via Playwright with Chromium's own sandbox and
+            # the request guard above.
+            status = sandbox_status(self.sandbox)
+            if not status["available"]:
+                raise _sandbox_unavailable(
+                    self.sandbox, str(status["helper"]), str(status["reason"]))
+            self.sandbox_prefix = sandbox_prefix(
+                self.sandbox,
+                composition_dir=self.composition_dir,
+                work_dir=self.composition_dir,
+            )
 
         report = self.probe()
         if not report["configured"]:

@@ -1,0 +1,473 @@
+"""Controlled offline VCM build worker (master plan v3.6 §17A, §30, §43).
+
+The worker compiles ``.ts``/``.tsx``/``.jsx`` to ``dist/*.js`` with the
+pinned esbuild host binary and ``*.css`` with the pinned Tailwind CLI. It
+deliberately cannot do anything else:
+
+* **No arbitrary scripts.** ``package.json`` is parsed as JSON and never
+  executed; ``npm run``, lifecycle hooks (``preinstall``/``postinstall``),
+  plugin hooks and shell strings are refused. The only processes ever spawned
+  are ``esbuild`` and ``tailwindcss`` with fixed allow-listed argv
+  (``subprocess.run([...], shell=False)``), one input file per invocation.
+* **Offline.** The environment passed to the child has network-proxy
+  variables stripped and no credential is ever forwarded (see
+  :func:`scrubbed_env`); esbuild is always invoked with ``--log-level=error``
+  and no watch/serve flags exist in the argv builders.
+* **Deterministic.** Inputs are sorted by relative POSIX path, outputs are
+  written with sorted keys and ``\\n`` newlines, and the build record hashes
+  ``[[rel, sha256], ...]`` pairs in sorted order — the same source tree plus
+  the same pinned toolchain always yields the same bytes.
+* **Honest errors.** Every failure is a domain envelope (``NEEDS_EXTRA`` for
+  a missing/old toolchain, ``POLICY`` for a refused script or an output that
+  escapes the build root). Reasons are truncated to 400 chars, carry relative
+  entry names only, and never echo absolute host paths, environment values,
+  or tracebacks.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import subprocess
+from pathlib import Path, PurePosixPath
+from typing import Any, Callable
+
+from vidcraft.domain.errors import DomainError, err
+
+from .toolchain import ALLOWED_BINARIES, _check_esbuild_version, _check_node_version
+
+#: esbuild flags fixed by the worker. ``--bundle`` is intentionally absent:
+#: each entry is compiled file-to-file so the output stays auditable and no
+#: node_modules resolution graph can pull network code at build time.
+_ESBUILD_BASE_FLAGS: tuple[str, ...] = (
+    "--log-level=error",
+    "--charset=utf8",
+)
+
+#: Loaders per extension the worker accepts.
+_ESBUILD_LOADERS: dict[str, str] = {
+    ".ts": "ts",
+    ".tsx": "tsx",
+    ".jsx": "jsx",
+    ".js": "js",
+    ".mjs": "js",
+    ".cjs": "js",
+}
+
+_TAILWIND_BASE_FLAGS: tuple[str, ...] = ("--minify",)
+
+_MAX_REASON = 400
+
+#: Env vars stripped before spawning a build child: proxies (offline must
+#: mean offline) and anything that looks like a credential.
+_SCRUB_PREFIXES = (
+    "AWS_",
+    "GCP_",
+    "GOOGLE_",
+    "GH_",
+    "GITHUB_",
+    "NPM_",
+    "NODE_",
+    "VIDCRAFT_",
+    "PLAYWRIGHT_",
+)
+_SCRUB_NAMES = frozenset(
+    {
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "ALL_PROXY",
+        "http_proxy",
+        "https_proxy",
+        "all_proxy",
+        "NO_PROXY",
+        "no_proxy",
+        "NODE_AUTH_TOKEN",
+        "NPM_TOKEN",
+        "API_KEY",
+        "SECRET",
+        "TOKEN",
+        "PASSWORD",
+    }
+)
+
+_RUN_TIMEOUT_SEC = 300
+
+_CHUNK = 1024 * 1024
+
+
+# ------------------------------------------------------------------ errors
+
+
+def _clip(reason: object, limit: int = _MAX_REASON) -> str:
+    text = " ".join(str(reason).split())
+    return text if len(text) <= limit else text[: limit - 1] + "…"
+
+
+def _policy(message: str, *, entry: str | None = None, **details: Any) -> DomainError:
+    payload: dict[str, Any] = {"reason": "codevideo_build_rejected", **details}
+    location: dict[str, Any] = {}
+    if entry is not None:
+        payload["entry"] = entry
+        location["entry"] = entry
+    return err(
+        "POLICY",
+        _clip(message),
+        location=location,
+        details=payload,
+        suggestions=[{"action": "fix_source_tree"}],
+    )
+
+
+def _needs_extra(reason: str, *, missing: list[str]) -> DomainError:
+    return err(
+        "NEEDS_EXTRA",
+        _clip("code-video builds need a pinned offline JS toolchain: " + reason),
+        location={"stage": "build"},
+        details={"stage": "build", "missing": list(missing), "reason": _clip(reason)},
+        suggestions=[
+            {
+                "action": "install_node_and_esbuild",
+                "reason": "a pinned Node LTS + esbuild host binary is required; "
+                "VIDCraft never installs or downloads them",
+            },
+        ],
+    )
+
+
+# ------------------------------------------------------------------ env
+
+
+def scrubbed_env(base: dict[str, str] | None = None) -> dict[str, str]:
+    """Return a child env with proxies and credentials removed.
+
+    ``PATH`` (needed to resolve nothing — binaries are passed by absolute
+    path) is kept, but every proxy variable and every ``*_KEY``/``*_TOKEN``/
+    ``*_SECRET``/``*_PASSWORD`` entry is dropped so a compromised build child
+    cannot exfiltrate credentials or reach the network through a proxy.
+    """
+    source = dict(os.environ) if base is None else dict(base)
+    cleaned: dict[str, str] = {}
+    for key, value in source.items():
+        upper = key.upper()
+        if key in _SCRUB_NAMES or upper in _SCRUB_NAMES:
+            continue
+        if upper.endswith(("_KEY", "_TOKEN", "_SECRET", "_PASSWORD")):
+            continue
+        if any(upper.startswith(prefix) for prefix in _SCRUB_PREFIXES):
+            continue
+        cleaned[key] = value
+    return cleaned
+
+
+# ------------------------------------------------------------------ plan
+
+
+def plan_sources(source_dir: Path | str) -> dict[str, Any]:
+    """List compilable inputs under ``source_dir`` (sorted, relative POSIX).
+
+    Returns ``{"scripts": [...], "styles": [...]}`` where ``scripts`` are
+    ``.ts``/``.tsx``/``.jsx`` files and ``styles`` are ``.css`` files. Files
+    that must never reach a bundler (``node_modules/``, ``dist/`` output
+    targets, dotfiles) are excluded here; archive-level safety stays in
+    :mod:`vidcraft.codevideo.package`.
+    """
+    root = Path(source_dir)
+    scripts: list[str] = []
+    styles: list[str] = []
+    for current, dir_names, file_names in os.walk(root):
+        dir_names[:] = sorted(d for d in dir_names if d not in ("node_modules", "dist", ".git"))
+        for name in sorted(file_names):
+            if name.startswith("."):
+                continue
+            rel = (Path(current) / name).relative_to(root).as_posix()
+            suffix = PurePosixPath(rel).suffix.lower()
+            if suffix in (".ts", ".tsx", ".jsx"):
+                scripts.append(rel)
+            elif suffix == ".css":
+                # Tailwind inputs live next to sources; already-built output in
+                # dist/ is a copy-build concern, not a worker input.
+                if not rel.startswith("dist/"):
+                    styles.append(rel)
+    scripts.sort()
+    styles.sort()
+    return {"scripts": scripts, "styles": styles}
+
+
+def refuse_lifecycle_scripts(source_dir: Path | str) -> None:
+    """Reject ``package.json`` scripts the worker must never execute.
+
+    Any ``scripts`` entry whose name suggests lifecycle execution
+    (``preinstall``, ``install``, ``postinstall``, ``prepublish``, …) or
+    whose value shells out to ``npm``/``npx``/``node``/``curl`` is a
+    ``POLICY`` refusal: the worker compiles files, it never runs hooks.
+    """
+    manifest = Path(source_dir) / "package.json"
+    if not manifest.is_file():
+        return
+    try:
+        data = json.loads(manifest.read_text(encoding="utf-8"))
+    except (OSError, ValueError, UnicodeError):
+        return
+    scripts = data.get("scripts") if isinstance(data, dict) else None
+    if not isinstance(scripts, dict):
+        return
+    dangerous_names = {
+        "preinstall",
+        "install",
+        "postinstall",
+        "prepublish",
+        "prepublishOnly",
+        "prepack",
+        "postpack",
+        "prepare",
+    }
+    shell_out = ("npm ", "npm run", "npx ", "node ", "curl ", "wget ", "sh ", "bash ")
+    for name, value in scripts.items():
+        if name in dangerous_names:
+            raise _policy(
+                f"package.json scripts.{name} is a lifecycle hook; the offline "
+                "build worker never executes hooks",
+                entry="package.json",
+                script=name,
+            )
+        if isinstance(value, str) and value.strip().lower().startswith(shell_out):
+            raise _policy(
+                f"package.json scripts.{name} shells out to a package runner; "
+                "the offline build worker never executes scripts",
+                entry="package.json",
+                script=name,
+            )
+
+
+# ------------------------------------------------------------------ argv
+
+
+def esbuild_argv(esbuild_bin: str, src: Path, out: Path) -> list[str]:
+    """Fixed argv compiling one entry file-to-file (no shell, no bundle)."""
+    suffix = src.suffix.lower()
+    loader = _ESBUILD_LOADERS.get(suffix)
+    if loader is None:
+        raise _policy(
+            f"esbuild cannot compile {src.name}: unsupported extension",
+            entry=src.name,
+        )
+    return [
+        esbuild_bin,
+        str(src),
+        f"--loader:.{suffix.lstrip('.')}={loader}",
+        "--format=iife",
+        "--target=es2020",
+        f"--outfile={out}",
+        *_ESBUILD_BASE_FLAGS,
+    ]
+
+
+def tailwind_argv(tailwind_bin: str, src: Path, out: Path) -> list[str]:
+    """Fixed argv compiling one CSS input (no shell, no config exec)."""
+    return [
+        tailwind_bin,
+        "--input",
+        str(src),
+        "--output",
+        str(out),
+        *_TAILWIND_BASE_FLAGS,
+    ]
+
+
+def run_version(binary: str, path: str) -> str:
+    """Read ``<bin> --version`` without a shell (read-only, short timeout)."""
+    if binary not in (*ALLOWED_BINARIES, "node"):
+        raise _policy(
+            f"build worker refuses to execute {binary}: not on the allow-list",
+            reason="binary_not_allowlisted",
+        )
+    try:
+        proc = subprocess.run(
+            [path, "--version"],
+            capture_output=True,
+            text=True,
+            timeout=30,
+            shell=False,
+            env=scrubbed_env(),
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise _needs_extra(f"cannot probe {binary}: {exc.__class__.__name__}",
+                           missing=[binary]) from None
+    if proc.returncode != 0:
+        raise _needs_extra(
+            f"cannot probe {binary}: exited {proc.returncode}", missing=[binary]
+        )
+    return (proc.stdout or proc.stderr or "").strip()
+
+
+def _run_child(argv: list[str], *, cwd: Path) -> None:
+    """Run one allow-listed build child (no shell, scrubbed env, timeout)."""
+    if not argv or argv[0].split("/")[-1] not in ALLOWED_BINARIES:
+        raise _policy(
+            "build worker refuses to execute a binary outside the allow-list",
+            reason="binary_not_allowlisted",
+        )
+    try:
+        proc = subprocess.run(
+            argv,
+            capture_output=True,
+            text=True,
+            timeout=_RUN_TIMEOUT_SEC,
+            shell=False,
+            cwd=str(cwd),
+            env=scrubbed_env(),
+        )
+    except subprocess.TimeoutExpired:
+        raise _policy(
+            "build step timed out and was killed; no partial output is kept",
+            reason="build_timeout",
+        ) from None
+    except OSError as exc:
+        raise _needs_extra(
+            f"build binary could not start ({exc.__class__.__name__})",
+            missing=[],
+        ) from None
+    if proc.returncode != 0:
+        # Truncated stderr only: never absolute paths, never env dumps.
+        raise _policy(
+            "build step failed: " + (proc.stderr.strip().splitlines()[-1]
+                                     if proc.stderr.strip() else f"exit {proc.returncode}"),
+            reason="build_step_failed",
+            exit_code=proc.returncode,
+        )
+
+
+# ------------------------------------------------------------------ build
+
+
+def _sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        while True:
+            chunk = handle.read(_CHUNK)
+            if not chunk:
+                break
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def compile_tree(
+    source_dir: Path | str,
+    staged: Path | str,
+    *,
+    esbuild_bin: str,
+    tailwind_bin: str | None,
+    run: Callable[[list[str]], None] | None = None,
+) -> dict[str, Any]:
+    """Compile worker inputs from ``source_dir`` into ``staged``.
+
+    ``staged`` receives ``dist/<name>.js`` per script entry and
+    ``dist/<name>.css`` per style entry (Tailwind only when ``tailwind_bin``
+    is set and styles exist). Plain files are copied by the caller
+    (:mod:`vidcraft.codevideo.build`); this function only adds compiled
+    outputs. ``run`` injects the child runner for tests (defaults to the
+    sandboxed :func:`_run_child`).
+
+    Returns ``{"compiled": {rel: sha256}, "tools": {...}}`` for the lockfile.
+    """
+    from shutil import which as _which
+
+    root = Path(source_dir)
+    out = Path(staged)
+    refuse_lifecycle_scripts(root)
+    plan = plan_sources(root)
+    runner = run if run is not None else (lambda argv: _run_child(argv, cwd=root))
+
+    if plan["scripts"] and not esbuild_bin:
+        raise _needs_extra("TypeScript/JSX sources need the pinned esbuild binary",
+                           missing=["esbuild"])
+    if plan["scripts"]:
+        _check_esbuild_version(run_version("esbuild", esbuild_bin))
+    if plan["styles"] and tailwind_bin:
+        pass  # version recorded, not gated: CSS output is validated by tests
+    elif plan["styles"] and not tailwind_bin:
+        raise _needs_extra(
+            "CSS inputs need the pinned Tailwind CLI; refusing to ship "
+            "uncompiled styles",
+            missing=["tailwindcss"],
+        )
+
+    compiled: dict[str, str] = {}
+    (out / "dist").mkdir(parents=True, exist_ok=True)
+    for rel in plan["scripts"]:
+        src = root.joinpath(*PurePosixPath(rel).parts)
+        target = out / "dist" / (PurePosixPath(rel).stem + ".js")
+        _assert_inside(root, src, rel)
+        _assert_inside(out, target, "dist/" + target.name)
+        runner(esbuild_argv(esbuild_bin, src, target))
+        compiled["dist/" + target.name] = _sha256_file(target)
+    for rel in plan["styles"]:
+        if tailwind_bin is None:
+            continue
+        src = root.joinpath(*PurePosixPath(rel).parts)
+        target = out / "dist" / (PurePosixPath(rel).stem + ".css")
+        _assert_inside(root, src, rel)
+        _assert_inside(out, target, "dist/" + target.name)
+        runner(tailwind_argv(tailwind_bin, src, target))
+        compiled["dist/" + target.name] = _sha256_file(target)
+
+    tools: dict[str, str] = {"esbuild": esbuild_bin_version(esbuild_bin)}
+    if tailwind_bin:
+        try:
+            tools["tailwindcss"] = run_version("tailwindcss", tailwind_bin).strip()
+        except DomainError:
+            tools["tailwindcss"] = "unknown"
+    from .toolchain import NODE_MIN_MAJOR
+
+    node = _which("node")
+    if node:
+        try:
+            tools["node"] = _check_node_version(run_version("node", node))
+        except DomainError:
+            tools["node"] = "unknown"
+    void = NODE_MIN_MAJOR  # pin referenced for provenance readers
+    assert void >= 20
+    return {"compiled": compiled, "tools": tools}
+
+
+def esbuild_bin_version(esbuild_bin: str) -> str:
+    """Validated esbuild version string for the lockfile."""
+    return _check_esbuild_version(run_version("esbuild", esbuild_bin))
+
+
+def _assert_inside(root: Path, candidate: Path, entry: str) -> None:
+    try:
+        resolved = candidate.resolve()
+    except (OSError, ValueError):
+        raise _policy("build path cannot be resolved", entry=entry) from None
+    if resolved != root.resolve() and not resolved.is_relative_to(root.resolve()):
+        raise _policy(
+            "build input/output escapes the module directory; refusing to build",
+            entry=entry,
+        )
+
+
+def worker_record(
+    *,
+    compiled: dict[str, str],
+    tools: dict[str, str],
+    input_hashes: dict[str, str],
+) -> dict[str, Any]:
+    """Deterministic build provenance for ``bundle.lock.json``.
+
+    Contains sorted relative paths + hashes and pinned tool versions only:
+    no absolute host path, no timestamp, no env value, no secret.
+    """
+    pairs = sorted([[rel, input_hashes[rel]] for rel in sorted(input_hashes)])
+    tree = hashlib.sha256(
+        json.dumps(pairs, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()
+    return {
+        "name": "vidcraft-controlled-build",
+        "version": "1",
+        "bundler": "esbuild",
+        "inputs_hash": tree,
+        "compiled": dict(sorted(compiled.items())),
+        "tools": dict(sorted(tools.items())),
+    }
