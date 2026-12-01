@@ -1,3 +1,7 @@
+# Only semantics with a real render path live here. Retired phantom ids and
+# their replacement ops: transform.ken_burns -> motion_add scale keyframes,
+# transform.crop_pan -> motion_add x/y keyframes, time.constant_speed ->
+# set_speed, text.static_title / text.lower_third -> add_text.
 id: transition.cut
 version: 1.0.0
 label: Cut
@@ -138,33 +142,6 @@ cost: {cpu: low, preview: low}
 fallback: []
 qa: {check: [dimensions]}
 ---
-id: transform.crop_pan
-version: 1.0.0
-label: Crop pan
-family: transform
-params:
-  direction: {type: str, default: left_to_right}
-requires: {media: [image], source_handles: false}
-implementations:
-  - {backend: ffmpeg_crop_anim, status: experimental, priority: 5}
-cost: {cpu: medium, preview: medium}
-fallback: [transform.fill]
-qa: {check: [dimensions]}
----
-id: transform.ken_burns
-version: 1.0.0
-label: Ken Burns
-family: transform
-params:
-  zoom_from: {type: float, min: 1.0, max: 1.5, default: 1.0}
-  zoom_to: {type: float, min: 1.0, max: 1.5, default: 1.12}
-requires: {media: [image], source_handles: false}
-implementations:
-  - {backend: ffmpeg_zoompan, status: experimental, priority: 10}
-cost: {cpu: medium, preview: medium}
-fallback: [transform.fill]
-qa: {check: [dimensions]}
----
 id: look.brightness_contrast
 version: 1.0.0
 label: Brightness / Contrast
@@ -216,47 +193,6 @@ implementations:
 cost: {cpu: low, preview: low}
 fallback: []
 qa: {check: []}
----
-id: text.static_title
-version: 1.0.0
-label: Static title
-family: text
-params:
-  text: {type: str, default: ""}
-  style_id: {type: str, default: caption.punchy_vi}
-requires: {media: [video, image], source_handles: false}
-implementations:
-  - {backend: ass_static, status: experimental, priority: 5}
-cost: {cpu: low, preview: low}
-fallback: []
-qa: {check: [safe_area, glyph_coverage]}
----
-id: text.lower_third
-version: 1.0.0
-label: Lower third
-family: text
-params:
-  title: {type: str, default: ""}
-  subtitle: {type: str, default: ""}
-requires: {media: [video, image], source_handles: false}
-implementations:
-  - {backend: ass_static, status: experimental, priority: 5}
-cost: {cpu: low, preview: low}
-fallback: [text.static_title]
-qa: {check: [safe_area]}
----
-id: time.constant_speed
-version: 1.0.0
-label: Constant speed
-family: time
-params:
-  rate: {type: float, min: 0.25, max: 4.0, default: 1.0}
-requires: {media: [video], source_handles: false}
-implementations:
-  - {backend: ffmpeg_setpts_atempo, status: experimental, priority: 5}
-cost: {cpu: medium, preview: medium}
-fallback: []
-qa: {check: [duration, audio_sync]}
 ---
 id: time.freeze
 version: 1.1.0
