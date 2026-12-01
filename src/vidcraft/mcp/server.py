@@ -860,12 +860,34 @@ class QAInspectIn(BaseModel):
     project_id: str
     artifact: str = ""  # optional rendered file to post-verify (exports/...)
     profile: str = "final"
+    scopes: bool = Field(
+        default=False,
+        description="measure waveform/parade/vectorscope on up to 3 frames of artifact")
+
+
+def _artifact_scopes(art: Path, samples: int = 3) -> list[dict]:
+    """Measure scopes on evenly spaced frames (measurements, never verdicts)."""
+    from vidcraft.render import frames as _frames
+    from vidcraft.render import scopes as _scopes
+
+    dur = float(_frames.duration_sec(art) or 0.0)
+    times = [0.0] if dur <= 0 else [
+        round(dur * i / samples, 3) for i in range(samples)]
+    out: list[dict] = []
+    for t in times:
+        grabbed = _frames.grab_frames(art, [t])
+        if not grabbed:
+            continue
+        out.append({"t": t, **_scopes.scopes_bundle(grabbed[0])})
+    return out
 
 
 @mcp.tool()
 def qa_inspect(inp: QAInspectIn) -> dict:
     """Static preflight plus optional post-export verification of a rendered
-    file (black/frozen ranges, audio clipping). Warn-only after export."""
+    file (black/frozen ranges, audio clipping). scopes=true adds waveform,
+    parade, and vectorscope measurements on sampled frames. Warn-only after
+    export."""
     try:
         from vidcraft.render import qa as _qa
 
@@ -882,6 +904,8 @@ def qa_inspect(inp: QAInspectIn) -> dict:
                         "message": f"Artifact not found: {inp.artifact}"}}
             post = _qa.post_export(SETTINGS, art, inp.profile)
             out["post_export"] = post
+            if inp.scopes:
+                out["scopes"] = _artifact_scopes(art)
             return _ok(out, p.revision)
         return _ok(out, p.revision)
     except Exception as e:  # noqa: BLE001
