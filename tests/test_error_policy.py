@@ -13,7 +13,12 @@ def test_internal_hides_details_and_secrets(monkeypatch):
     def _boom(*a, **k):
         raise RuntimeError("kaboom api_key=SECRET123 sk-abcdef1234567890")
 
-    monkeypatch.setattr(server, "load_project", _boom)
+    # Patch the service boundary (not the facade): server.py is a thin
+    # facade delegating to mcp/tools/*, which import the service inside
+    # the function — so patching the service works pre- and post-split.
+    import vidcraft.app.service as _svc
+
+    monkeypatch.setattr(_svc, "open_project", _boom)
     out = server.project_open("valid_id_123")
     assert out["ok"] is False
     err = out["error"]

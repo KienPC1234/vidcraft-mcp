@@ -1,0 +1,241 @@
+"""MCP contracts: Pydantic input models (moved verbatim from server.py).
+
+English `message` is canonical; this module holds only shapes, no I/O.
+"""
+from __future__ import annotations
+
+from typing import Literal
+
+from pydantic import BaseModel, Field
+
+
+class ProjectCreateIn(BaseModel):
+    name: str = "Untitled"
+    profile: str = "short_vertical"
+    media_mode: str = "copy"  # copy = portable self-contained | link = keep footage in place
+
+
+
+class MaintainIn(BaseModel):
+    project_id: str
+    action: str = "relink"  # relink|package|cleanup|health|retarget|export_images|collage|transcript_attach|font_attach
+    dest: str = ""  # package destination zip / export_images out dir / retarget profile / transcript .srt/.txt path
+    search_roots: list[str] = []  # extra relink search folders
+    asset_ids: list[str] = []  # export_images selection (empty = all images)
+    format: str = "JPEG"  # export_images format
+    quality: int = 85  # export_images quality
+    cols: int = 2  # collage columns
+    gutter: int = 16  # collage gutter px
+    text: str = ""  # transcript_attach inline text (when dest is empty)
+    lang: str = "en"  # transcript language tag (BCP-47; never assumed, always stored)
+    family: str = ""  # font_attach: family name declared for font asset_ids
+
+
+
+class CodeVideoIn(BaseModel):
+    action: Literal[
+        "validate", "describe", "library", "build", "trust_request", "trust_status",
+        "preview",
+    ] = "validate"
+    project_id: str = ""
+    path: str = ""
+    out_path: str = ""
+    force: bool = False
+    hash: str = ""  # sha256 of a built .vcm (trust_request)
+    package_id: str = ""  # module/package identity (trust_request)
+    level: str = "third_party"  # reserved label; approval is CLI-only
+    frame: int = 0  # preview: non-negative integer local frame
+    entrypoint: str = ""  # preview: entrypoint id (default: scene, else first)
+
+
+
+class AssetIngestIn(BaseModel):
+    project_id: str
+    path: str = Field(description="Local file path inside approved folder")
+    mode: str = Field(default="project",
+                       description="copy (portable), link (reference), or project (use manifest default)")
+
+
+
+class PatchIn(BaseModel):
+    project_id: str
+    base_revision: int
+    ops: list[dict]
+    request_id: str = ""
+    dry_run: bool = False
+
+
+
+class HistoryIn(BaseModel):
+    project_id: str
+    action: str = "list"  # list | branch | revert
+    name: str = ""
+    revision: int = 0
+
+
+
+class ProviderTestIn(BaseModel):
+    provider: str = Field(description="pexels | pixabay | openai | groq")
+
+
+
+class RenderCompileIn(BaseModel):
+    project_id: str
+    profile: str = "preview"
+    dry_run: bool = True
+    range_start: int = 0
+    range_end: int | None = None
+
+
+
+class DeliveryIn(BaseModel):
+    """Shared delivery overrides for render_preview/render_export.
+
+    One definition of names, defaults, and validation so the two tools
+    cannot drift apart: both flat signatures mirror these fields (pinned by
+    tests/test_delivery_surface.py) and both construct through here.
+    """
+    codec: str = Field(default="h264", description="h264|hevc|av1|prores")
+    rate_control: str = Field(default="crf", description="crf|cbr|vbr (cbr/vbr need bitrate)")
+    bitrate: str = Field(default="", description="cbr/vbr target, e.g. '8M'")
+    crf: int | None = Field(default=None, description="None = kind default (18 export / 30 preview)")
+    preset: str = Field(default="", description="encoder preset; ProRes: proxy|lt|standard|hq|4444")
+    fps: str = Field(default="", description="'24' | '29.97' | rational '30000/1001'")
+    resolution: str = Field(default="", description="'1080p' | '4k' | '1920x1080', canvas aspect kept")
+    audio_bitrate: str = Field(default="192k", description="audio bitrate, e.g. '128k'")
+    channels: int = Field(default=0, description="0 = keep source, 1 = mono, 2 = stereo")
+    hwaccel: str = Field(default="off", description="auto|off (auto uses probed NVENC/QSV, falls back loudly)")
+    ten_bit: bool = Field(default=False, description="hevc/prores only")
+
+
+
+class MediaScanIn(BaseModel):
+    project_id: str = Field(description="Project containing the asset")
+    asset_id: str = Field(description="Ingested asset id to analyze")
+    kinds: list[str] = Field(default=["silence"],
+                             description="Subset of silence|black|freeze|loudness|beats (classical DSP, no ML)")
+
+
+
+class FootageAnalyzeIn(BaseModel):
+    project_id: str
+    asset_id: str
+    kinds: list[str] = Field(default=["shots", "quality", "motion", "duplicates"],
+                             description="Subset of shots|quality|motion|duplicates|frozen|black")
+    per_shot_samples: int = Field(default=5, ge=1, le=12)
+
+
+
+class FootageStoryboardIn(BaseModel):
+    project_id: str
+    asset_id: str
+    max_frames: int = Field(default=12, ge=1, le=24)
+    inline: bool = Field(default=False, description="Embed PNG base64 for VLM "
+                         "inspection. Costs tokens; prefer file first.")
+
+
+
+class FootageInspectIn(BaseModel):
+    project_id: str
+    asset_id: str
+    start_sec: float = Field(description="Range start in seconds")
+    end_sec: float = Field(description="Range end in seconds")
+    n: int = Field(default=12, ge=2, le=24)
+    inline: bool = False
+
+
+
+class FootageSelectIn(BaseModel):
+    project_id: str
+    asset_id: str
+    min_len_sec: float = 1.5
+    max_clips: int = Field(default=8, ge=1, le=20)
+    min_sharpness: float = 0.0
+
+
+
+class FootageTrackIn(BaseModel):
+    project_id: str
+    asset_id: str
+    mode: str = Field(default="camera", description="camera (global motion) or box (template track)")
+    start_sec: float = 0.0
+    end_sec: float = 0.0  # 0 = to end
+    n: int = Field(default=24, ge=2, le=48)
+    smooth_win: int = Field(default=5, ge=1, le=15)
+    box: list[float] = Field(default=[], description="box mode: [x,y,w,h] normalized")
+    clip_id: str = Field(default="", description="optional: return clip-local frames for motion_add")
+
+
+
+class FootageDetectIn(BaseModel):
+    project_id: str
+    asset_id: str
+    model: str = Field(default="", description="preset name or local .pt (default yolov8n, fetched explicitly)")
+    classes: str = Field(default="person", description="comma list, e.g. 'person,car'; empty = all COCO")
+    conf: float = Field(default=0.25, ge=0.01, le=1.0)
+    start_sec: float = 0.0
+    end_sec: float = 0.0  # 0 = to end
+    max_frames: int = Field(default=12, ge=1, le=48)
+    device: str = Field(default="auto", description="auto|cpu|cuda (cpu never needs NVIDIA)")
+
+
+
+class QAInspectIn(BaseModel):
+    project_id: str
+    artifact: str = ""  # optional rendered file to post-verify (exports/...)
+    profile: str = "final"
+    scopes: bool = Field(
+        default=False,
+        description="measure waveform/parade/vectorscope on up to 3 frames of artifact")
+
+
+
+class FootageSearchIn(BaseModel):
+    project_id: str
+    query: str = Field(description="Keywords (names, transcript words, marker labels)")
+    limit: int = Field(default=10, ge=1, le=50)
+    mode: str = Field(default="keyword", description="keyword (always) or semantic (vision extra)")
+    device: str = Field(default="auto", description="semantic mode: auto|cpu|cuda (cpu never needs NVIDIA)")
+    model: str = Field(default="", description="semantic mode: preset name, path, or HF cache name")
+    arch: str = Field(default="", description="semantic mode: CLIP architecture (default ViT-B-32)")
+
+
+
+class TranscriptTranscribeIn(BaseModel):
+    project_id: str
+    asset_id: str
+    model: str = Field(default="", description="Preset name, Whisper model name or local path (default WHISPER_MODEL)")
+    language: str = Field(default="", description="BCP-47 hint, empty = auto-detect")
+    max_sec: float = Field(default=600.0, ge=1, le=3600)
+    engine: str = Field(default="auto", description="auto|faster-whisper|whisper.cpp|<plugin> (Vulkan-capable builds exist)")
+    device: str = Field(default="auto", description="auto|cpu|cuda (cpu never needs NVIDIA)")
+    binary: str = Field(default="", description="whisper.cpp binary override (else WHISPER_CPP_BIN/PATH)")
+    compute_type: str = Field(default="", description="advanced: e.g. float16, int8, int8_float16 (backend default when empty)")
+    beam_size: int = Field(default=0, ge=0, le=10, description="advanced: beam 1-10 (0 = backend default 5)")
+    vad: bool = Field(default=True, description="advanced: VAD speech filter")
+    word_timestamps: bool = Field(default=True, description="advanced: per-word timings (faster-whisper only)")
+    temperature: float = Field(default=0.0, ge=0.0, le=1.0, description="advanced: sampling temperature")
+    task: str = Field(default="", description="advanced: transcribe (default) or translate to English (faster-whisper only)")
+    vad_threshold: float = Field(default=0.0, ge=0.0, le=1.0, description="advanced: VAD speech threshold (0 = backend default 0.5)")
+    min_silence_ms: int = Field(default=0, ge=0, le=10000, description="advanced: VAD min silence ms (0 = backend default 2000)")
+    speech_pad_ms: int = Field(default=0, ge=0, le=5000, description="advanced: VAD speech padding ms (0 = backend default 400)")
+    initial_prompt: str = Field(default="", description="advanced: whisper initial prompt")
+
+
+
+class AiModelIn(BaseModel):
+    action: str = Field(default="status",
+                        description="status|backends|inspect|register|remove")
+    name: str = Field(default="", description="preset name for inspect/register/remove")
+    kind: str = Field(default="", description="register: stt|embedding|detect")
+    backend: str = Field(default="auto", description="register: backend name")
+    path: str = Field(default="", description="register: local checkpoint dir/file")
+    repo: str = Field(default="", description="register: source repo id (record only)")
+    arch: str = Field(default="ViT-B-32", description="register: embedding arch")
+    pretrained: str = Field(default="", description="register: embedding cached tag (else local path)")
+    device: str = Field(default="auto", description="register: auto|cpu|cuda")
+    language: str = Field(default="", description="register: preferred BCP-47 hint")
+    license: str = Field(default="", description="register: model terms the user accepted")
+    options: dict = Field(default_factory=dict, description="register: backend extras")
+
+

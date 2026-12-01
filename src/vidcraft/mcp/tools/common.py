@@ -1,0 +1,310 @@
+"""Shared MCP helpers (pure delegation targets, no new global state beyond relocated cache)."""
+from __future__ import annotations
+
+import hashlib
+from pathlib import Path
+
+from vidcraft.domain.errors import DomainError
+
+
+def ok(data: dict, revision: int = 0, warnings: list | None = None,
+       next_actions: list | None = None) -> dict:
+    return {"ok": True, "data": data, "revision": revision,
+            "warnings": warnings or [], "next_actions": next_actions or []}
+
+
+def fail(e: Exception) -> dict:
+    import sys
+    import uuid
+
+    from vidcraft.domain.errors import scrub_secrets
+    if isinstance(e, DomainError):
+        return e.envelope()
+    # Unexpected failure: log server-side with correlation id, return a
+    # stable sanitized envelope. Never echo raw tracebacks or secrets.
+    cid = uuid.uuid4().hex[:12]
+    try:
+        print(f"vidcraft INTERNAL cid={cid}: {type(e).__name__}: {e!r}",
+              file=sys.stderr)
+    except Exception:  # noqa: BLE001 — logging must not break the envelope
+        pass
+    return {"ok": False, "error": {"code": "INTERNAL",
+            "message": scrub_secrets(f"Unexpected internal error (ref {cid})"),
+            "correlation_id": cid, "recoverable": False,
+            "suggestions": [{"action": "retry once; if it persists, report ref "
+                             + cid + " with server logs"}]}}
+
+
+# Which executor backend owns each lowered node kind. Read-only map.
+BACKEND_BY_KIND: dict[str, str] = {
+    "media_decode": "ffmpeg",
+    "image_decode": "ffmpeg",
+    "color_source": "ffmpeg",
+    "code_scene": "chromium",
+    "code_overlay": "chromium",
+    "concat": "ffmpeg",
+    "transform2d": "ffmpeg",
+    "color_correct": "ffmpeg",
+    "blend": "ffmpeg",
+    "composite": "ffmpeg",
+    "mask": "ffmpeg",
+    "transition": "ffmpeg",
+    "audio_decode": "ffmpeg",
+    "audio_mix": "ffmpeg",
+    "encode": "ffmpeg",
+    "mux": "ffmpeg",
+}
+
+# Relocated encoder-capability cache (was server._CAPS_CACHE; same semantics).
+CAPS_CACHE: dict[str, tuple[float, dict]] = {}
+
+
+def ffmpeg_caps_cached(settings) -> dict:
+    """Encoder capabilities, cached per ffmpeg path+mtime."""
+    from vidcraft.config import diagnostics
+
+    bin_path = settings.ffmpeg_bin
+    try:
+        stamp = Path(bin_path).stat().st_mtime
+    except OSError:
+        stamp = 0.0
+    hit = CAPS_CACHE.get(bin_path)
+    if hit and hit[0] == stamp:
+        return hit[1]
+    caps = diagnostics.ffmpeg_caps(settings)
+    CAPS_CACHE[bin_path] = (stamp, caps)
+    return caps
+
+
+def seq_context(settings, p) -> dict:
+    """Nested-sequence render context (projects + merged assets/meta)."""
+    from vidcraft.app import sequences as _seq
+
+    ctx = _seq.build_render_context(settings, p)
+    if not ctx["projects"]:
+        return {}
+    return ctx
+
+
+def delivery_request(inp):
+    from vidcraft.render import ffmpeg_backend as _fb
+
+    return _fb.DeliveryRequest(**inp.model_dump())
+
+
+def queue_render(settings, trust_store, project_id: str, p, assets: dict, meta: dict,
+                 out: Path, crf: int, preset: str, kind: str, delivery=None) -> dict:
+    """Shared submit path: preflight already passed by the caller."""
+    from vidcraft.render import ffmpeg_backend as _fb
+    from vidcraft.render import ffmpeg_backend
+    from vidcraft.storage import jobs as _jm
+    from vidcraft.storage.jobs import estimate_render, submit
+
+    seq = seq_context(settings, p)
+    seq_tag = ""
+    if seq:
+        merged_assets = dict(assets)
+        merged_assets.update(seq["assets"])
+        merged_meta = dict(meta)
+        merged_meta.update(seq["meta"])
+        assets, meta = merged_assets, merged_meta
+        seq_tag = "|seq:" + ",".join(sorted(f"{pid}@r{pr.revision}"
+                                            for pid, pr in seq["projects"].items()))
+
+    req = delivery or _fb.DeliveryRequest()
+    caps = None
+    if req.hwaccel == "auto" or req.codec.lower() != "h264" or req.ten_bit:
+        caps = ffmpeg_caps_cached(settings)
+    plan = _fb.resolve_delivery(
+        req, canvas=(int(p.canvas.width), int(p.canvas.height)),
+        timebase=(int(p.timebase.fps_num), int(p.timebase.fps_den)),
+        caps=caps, default_crf=crf, default_preset=preset)
+    explicit = not req.is_default()
+    if explicit:
+        out = out.with_name(f"{out.stem}_{plan['tag']}.{plan['container']}")
+
+    key = f"{kind}|{project_id}|r{p.revision}|{preset}|{crf}{seq_tag}"
+    import json as _json
+
+    vcm_tags = []
+    for _t in p.tracks:
+        for _c in _t.clips:
+            if _c.enabled and _c.vcm is not None:
+                props = _json.dumps(
+                    _c.vcm.props or {}, sort_keys=True, separators=(",", ":"),
+                    ensure_ascii=False, default=str)
+                props_hash = hashlib.sha256(props.encode("utf-8")).hexdigest()
+                vcm_tags.append(f"{_c.id}:{_c.vcm.module_hash}:{props_hash}")
+    if vcm_tags:
+        key = f"{key}|vcm:" + ",".join(sorted(vcm_tags))
+    if explicit:
+        key = f"{key}|{plan['signature']}"
+    delivery_meta = {
+        "codec": plan["codec"], "encoder": plan["encoder"],
+        "hardware": plan["hardware"], "pix_fmt": plan["pix_fmt"],
+        "width": plan["width"], "height": plan["height"],
+        "fps": f"{plan['fps_num']}/{plan['fps_den']}",
+        "container": plan["container"], "audio_bitrate": plan["audio_bitrate"],
+        "warnings": list(plan["warnings"]),
+    }
+
+    def _content_signature() -> dict:
+        try:
+            timeline_sha = hashlib.sha256(
+                p.model_dump_json().encode("utf-8")).hexdigest()
+        except Exception:  # noqa: BLE001
+            timeline_sha = f"rev:{p.revision}"
+        try:
+            import json as _jj
+
+            assets_sha = hashlib.sha256(_jj.dumps(
+                meta, sort_keys=True, separators=(",", ":"),
+                ensure_ascii=False, default=str).encode("utf-8")).hexdigest()
+        except Exception:  # noqa: BLE001
+            assets_sha = "unknown"
+        return {"key": key, "timeline_sha": timeline_sha,
+                "assets_sha": assets_sha,
+                "delivery_signature": plan.get("signature", "")}
+
+    def _sidecar_matches(sidecar: Path, sig: dict) -> bool:
+        import json as _jj
+
+        try:
+            if not sidecar.exists():
+                return False
+            recorded = _jj.loads(sidecar.read_text(encoding="utf-8"))
+        except Exception:  # noqa: BLE001
+            return False
+        return (recorded.get("key") == sig["key"]
+                and recorded.get("timeline_sha") == sig["timeline_sha"]
+                and recorded.get("assets_sha") == sig["assets_sha"]
+                and recorded.get("delivery_signature") == sig["delivery_signature"])
+
+    sig = _content_signature()
+    sidecar = out.with_name(out.name + ".sig.json")
+    if out.exists() and _sidecar_matches(sidecar, sig):
+        note = ("output already existed for this content signature; no re-encode"
+                if not seq else
+                "output already existed for these nested revisions; no re-encode")
+        rec = submit(settings, project_id, f"render.{kind}", p.revision,
+                     f"{key}|cached",
+                     0.1, lambda ctx: {"preview" if kind == "preview" else "export":
+                                       str(out), "revision": p.revision, "cached": True})
+        rec = dict(rec)
+        rec["delivery"] = delivery_meta
+        rec["note"] = note
+        rec["next_actions"] = ["render_storyboard", "render_export"]
+        return ok(rec, p.revision, warnings=plan["warnings"])
+
+    total_sec = max(0.1, p.duration_frames() / (p.timebase.fps_num / max(p.timebase.fps_den, 1)))
+    n_seg = sum(1 for t in p.tracks for c in t.clips
+                if c.enabled and t.type in ("video", "audio"))
+
+    def _work(ctx):
+        import json as _json
+
+        from vidcraft.render.codevideo_render import prepare_codevideo_project
+
+        mgr = _jm._MANAGER
+        ctx.progress("codevideo", 0, 1)
+        prepared, prepared_assets, prepared_meta, cv_report = prepare_codevideo_project(
+            settings, p, assets, meta, trust_store=trust_store)
+        ctx.progress("codevideo", 1, 1)
+        out_path = ffmpeg_backend.render_project(
+            settings, prepared, prepared_assets, out, crf=crf, preset=preset,
+            asset_meta=prepared_meta,
+            progress=ctx.progress,
+            cancel=lambda: ctx.cancelled,
+            on_proc=lambda proc: mgr.register_proc(ctx.job_id, proc),
+            sequences=seq["projects"] if seq else None,
+            delivery=plan if explicit else None)
+        try:
+            out.with_name(out.name + ".sig.json").write_text(
+                _json.dumps(sig, ensure_ascii=False), encoding="utf-8")
+            if seq:
+                out.with_suffix(".seqrev.json").write_text(
+                    _json.dumps({"key": key}, ensure_ascii=False), encoding="utf-8")
+        except Exception:  # noqa: BLE001
+            pass
+        return {"preview" if kind == "preview" else "export": str(out_path),
+                "revision": p.revision, "delivery": delivery_meta,
+                "codevideo": cv_report}
+
+    rec = submit(settings, project_id, f"render.{kind}", p.revision, key,
+                 estimate_render(total_sec * float(plan["estimate_factor"]),
+                                 n_seg, preset), _work)
+    rec = dict(rec)
+    rec["delivery"] = delivery_meta
+    rec["poll_hint"] = (f"poll job_get no faster than every "
+                        f"{rec.get('poll_interval_ms', 2000)}ms")
+    rec["next_actions"] = ["job_get (poll)", "render_storyboard"]
+    return ok(rec, p.revision, warnings=plan["warnings"])
+
+
+def queue_audio_export(settings, project_id: str, p, assets: dict, seq: dict,
+                       exports: Path, audio_bitrate: str, channels: int,
+                       srt_path) -> dict:
+    """Audio-only delivery on the same single worker, distinct dedupe key."""
+    from vidcraft.render import audio_export
+    from vidcraft.storage import jobs as _jm
+    from vidcraft.storage.jobs import estimate_render, submit
+    from vidcraft.domain.errors import err
+
+    audio_export.validate_options(audio_bitrate, channels)
+    sequences = seq["projects"] if seq else None
+    if not audio_export.usable_audio_nodes(p, assets, sequences):
+        raise err("MEDIA", "no usable audio in this project; audio-only export "
+                  "needs at least one enabled audio clip with a present source",
+                  location={"project_id": project_id},
+                  suggestions=[{"op": "insert_clip", "track_id": "A1"},
+                               {"audio_only": False}])
+
+    seq_tag = ""
+    if seq:
+        seq_tag = "|seq:" + ",".join(sorted(f"{pid}@r{pr.revision}"
+                                            for pid, pr in seq["projects"].items()))
+    key = (f"audio|{project_id}|r{p.revision}|{audio_bitrate}"
+           f"|ch{channels}{seq_tag}")
+    fps = p.timebase.fps_num / max(p.timebase.fps_den, 1)
+    total_sec = max(0.1, p.duration_frames() / fps)
+    out = exports / f"audio_r{p.revision}.m4a"
+
+    def _work(ctx):
+        mgr = _jm._MANAGER
+        path = audio_export.render_audio_only(
+            settings, p, assets, out, bitrate=audio_bitrate, channels=channels,
+            loudness=getattr(p, "audio_loudness", None) or None,
+            duck=getattr(p, "audio_duck", None) or None,
+            on_proc=lambda proc: mgr.register_proc(ctx.job_id, proc),
+            is_cancelled=lambda: ctx.cancelled, sequences=sequences)
+        artifacts = {"audio": str(path), "revision": p.revision}
+        if srt_path is not None:
+            artifacts["subtitles"] = str(srt_path)
+        return artifacts
+
+    rec = submit(settings, project_id, "render.audio", p.revision, key,
+                 estimate_render(total_sec * 0.25, 1, "veryfast"), _work)
+    rec = dict(rec)
+    if srt_path is not None:
+        rec["subtitles"] = str(srt_path)
+    rec["poll_hint"] = (f"poll job_get no faster than every "
+                        f"{rec.get('poll_interval_ms', 2000)}ms")
+    rec["next_actions"] = ["job_get (poll)", "render_export"]
+    return ok(rec, p.revision)
+
+
+def artifact_scopes(art: Path, samples: int = 3) -> list[dict]:
+    """Measure scopes on evenly spaced frames (measurements, never verdicts)."""
+    from vidcraft.render import frames as _frames
+    from vidcraft.render import scopes as _scopes
+
+    dur = float(_frames.duration_sec(art) or 0.0)
+    times = [0.0] if dur <= 0 else [
+        round(dur * i / samples, 3) for i in range(samples)]
+    out: list[dict] = []
+    for t in times:
+        grabbed = _frames.grab_frames(art, [t])
+        if not grabbed:
+            continue
+        out.append({"t": t, **_scopes.scopes_bundle(grabbed[0])})
+    return out

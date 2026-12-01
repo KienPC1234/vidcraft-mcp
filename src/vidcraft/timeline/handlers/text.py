@@ -1,0 +1,88 @@
+"""Text/caption/marker ops."""
+from __future__ import annotations
+
+from vidcraft.domain import errors as E
+from vidcraft.domain.models import Clip, Track
+
+from .context import OpCtx, cid, ensure_unlocked, must_find_unlocked, new_id, op_get
+from .validators import validate_words
+
+
+def handle_add_text(ctx: OpCtx, op) -> None:
+    nxt = ctx.nxt
+    track_id = op_get(op, "track_id", "T1")
+    try:
+        track = nxt.track(track_id)
+    except KeyError:
+        track = Track(id=track_id, type="text", clips=[])
+        nxt.tracks.append(track)
+    else:
+        ensure_unlocked(nxt, track.id, "add_text")
+    text = op_get(op, "text")
+    clip = Clip(
+        id=new_id("txt"),
+        asset_id="",
+        track_id=track.id,
+        start_frame=int(op_get(op, "start_frame", 0)),
+        duration_frames=int(op_get(op, "duration_frames", 60)),
+        text=text,
+        style_id=op_get(op, "style_id", ""),
+    )
+    track.clips.append(clip)
+    ctx.touched.append(clip.id)
+
+
+def handle_add_marker(ctx: OpCtx, op) -> None:
+    nxt = ctx.nxt
+    frame = int(op_get(op, "frame"))
+    if frame < 0:
+        raise E.err("SCHEMA", "marker frame must be >= 0",
+                    location={"frame": frame})
+    nxt.markers.append({
+        "frame": frame,
+        "label": op_get(op, "label", ""),
+        "color": op_get(op, "color", "blue"),
+    })
+    ctx.touched.append(f"marker@{frame}")
+
+
+def handle_caption_words(ctx: OpCtx, op) -> None:
+    nxt = ctx.nxt
+    _t, c = must_find_unlocked(nxt, cid(op), "caption_words")
+    if _t.type != "text":
+        raise E.err("SCHEMA", "caption_words needs a text-track clip",
+                    location={"clip_id": c.id})
+    raw = op_get(op, "words", [])
+    if not isinstance(raw, list) or not raw:
+        raise E.err("SCHEMA", "caption_words needs a non-empty words list",
+                    location={"clip_id": c.id})
+    mode = op_get(op, "mode", "replace")
+    if mode not in ("append", "replace"):
+        raise E.err("SCHEMA", "caption_words mode must be append|replace",
+                    location={"clip_id": c.id})
+    words = validate_words(raw, c.id)
+    c.words = words if mode == "replace" else sorted(
+        (c.words or []) + words, key=lambda w: w["start_ms"])
+    ctx.touched.append(c.id)
+
+
+def handle_set_caption_font(ctx: OpCtx, op) -> None:
+    nxt = ctx.nxt
+    _t, c = must_find_unlocked(nxt, cid(op), "set_caption_font")
+    if _t.type != "text":
+        raise E.err("SCHEMA", "set_caption_font needs a text-track clip",
+                    location={"clip_id": c.id, "track_id": _t.id})
+    fam = op_get(op, "family", "")
+    fam = str(fam or "").strip()
+    if len(fam) > 64 or any(ord(ch) < 32 for ch in fam):
+        raise E.err("SCHEMA", "font family must be 0..64 printable chars",
+                    location={"clip_id": c.id})
+    c.font_family = fam
+    ctx.touched.append(c.id)
+
+
+def handle_import_srt(ctx: OpCtx, op) -> None:  # noqa: ARG001
+    raise E.err("UNSUPPORTED",
+                "import_srt is expanded server-side (timeline_patch) into add_text ops",
+                location={}, recoverable=True,
+                suggestions=[{"hint": "call timeline_patch; the server expands SRT cues"}])
