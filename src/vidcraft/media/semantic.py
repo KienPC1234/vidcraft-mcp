@@ -12,6 +12,34 @@ INDEX_PER_CALL_CAP = 2
 INDEX_FRAMES = 8
 
 
+def _cached_clip_path() -> Path | None:
+    """Locate the checkpoint `vidcraft models fetch --clip` already wrote.
+
+    Read-only lookup in the Hugging Face cache: no network, no implicit
+    download. Without this, a successful explicit fetch still required the
+    user to set VID_CRAFT_CLIP by hand.
+    """
+    try:
+        from huggingface_hub import try_to_load_from_cache
+
+        from vidcraft.media.fetch import CLIP_FILE, CLIP_REPO
+
+        got = try_to_load_from_cache(CLIP_REPO, CLIP_FILE)
+        if isinstance(got, str) and Path(got).exists():
+            return Path(got)
+    except Exception:  # noqa: BLE001 — no hub extra/cache means "not fetched"
+        return None
+    return None
+
+
+def _resolve_clip_path(model: str | None) -> Path | None:
+    """Explicit model/env wins; otherwise the fetched cache; else None."""
+    want = (model or os.environ.get("VID_CRAFT_CLIP", "")).strip()
+    if want:
+        return Path(want).expanduser()
+    return _cached_clip_path()
+
+
 def _load_model(s: Settings, model: str | None, device: str | None = None):
     try:
         import open_clip  # noqa: F401
@@ -26,20 +54,20 @@ def _load_model(s: Settings, model: str | None, device: str | None = None):
     import open_clip
     import torch
 
-    want = model or os.environ.get("VID_CRAFT_CLIP", "")
     dev = _pick_device(device, torch)  # validated before touching the disk
-    pt = Path(str(want)).expanduser() if want else None
+    pt = _resolve_clip_path(model)
     if pt is None or not pt.exists():
         from vidcraft.domain.errors import err as _err
 
         raise _err("NEEDS_MODEL", "CLIP needs a local .pt checkpoint; VIDCraft never "
                                   "downloads weights implicitly",
-                   location={"model": str(want or "")}, recoverable=True,
+                   location={"model": str(model or "")}, recoverable=True,
                    suggestions=[{"hint": "explicit opt-in fetch: "
                                          "vidcraft models fetch --clip "
                                          "(or set VID_CRAFT_CLIP=/path/to/open_clip_model.pt)"}])
     device = dev
-    clip, _, preprocess = open_clip.create_model_and_transformers(
+    # open_clip spells it "transforms" (plural); "transformers" does not exist.
+    clip, _, preprocess = open_clip.create_model_and_transforms(
         "ViT-B-32", pretrained=str(pt), device=device)
     clip.eval()
     tokenizer = open_clip.get_tokenizer("ViT-B-32")
@@ -47,9 +75,9 @@ def _load_model(s: Settings, model: str | None, device: str | None = None):
 
 
 def _model_key(s: Settings, model: str | None) -> str:
-    """Cache key for the CLIP checkpoint (path or configured name)."""
-    want = model or os.environ.get("VID_CRAFT_CLIP", "") or "default"
-    return str(Path(str(want)).expanduser()) if want else "default"
+    """Cache key for the CLIP checkpoint (resolved path, else 'default')."""
+    pt = _resolve_clip_path(model)
+    return str(pt) if pt is not None else "default"
 
 
 def _pick_device(prefer: str | None, torch) -> str:
@@ -123,11 +151,15 @@ def embed_asset(s: Settings, project_id: str, asset_id: str,
         raise _err("ASSET_OFFLINE", f"Footage for {asset_id} is offline",
                    location={"asset_id": asset_id})
     digest = info.get("sha256", "")
+    model_key = _model_key(s, model)
     out = embedding_path(s, project_id, asset_id)
     if out.exists() and digest:
         try:
             with np.load(out, allow_pickle=False) as z:
-                if str(z.get("sha256", "")) == digest and "vec" in z:
+                # A different CLIP checkpoint means different space: never
+                # reuse vectors from another model just because the bytes match.
+                if (str(z.get("sha256", "")) == digest and "vec" in z
+                        and str(z.get("model", "")) == model_key):
                     return {"asset_id": asset_id, "cached": True,
                             "model": str(z.get("model", ""))}
         except Exception:  # noqa: BLE001 — corrupt cache re-embeds
@@ -189,7 +221,7 @@ def embed_asset(s: Settings, project_id: str, asset_id: str,
     mean = mean / max(float(np.linalg.norm(mean)), 1e-12)
     out.parent.mkdir(parents=True, exist_ok=True)
     np.savez_compressed(out, vec=mean.astype(np.float32),
-                        sha256=np.array(digest), model=np.array(ref))
+                        sha256=np.array(digest), model=np.array(model_key))
     return {"asset_id": asset_id, "cached": False, "model": ref,
             "frames": len(vecs)}
 
@@ -226,7 +258,8 @@ def search(s: Settings, project_id: str, query: str,
         if out.exists():
             try:
                 with np.load(out, allow_pickle=False) as z:
-                    if str(z.get("sha256", "")) == (info.get("sha256", "") or "x"):
+                    if (str(z.get("sha256", "")) == (info.get("sha256", "") or "x")
+                            and str(z.get("model", "")) == ref):
                         vec = np.asarray(z["vec"], dtype=np.float64).ravel()
             except Exception:  # noqa: BLE001
                 vec = None

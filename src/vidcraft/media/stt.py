@@ -58,6 +58,7 @@ def _load_model(s: Settings, model: str | None, device: str | None = None):
     from vidcraft.media import model_cache as _mc
 
     want = model or s.whisper_model or "tiny"
+    allow_cpu = (device or "auto").strip().lower() != "cuda"
     lp = Path(str(want)).expanduser()
     if lp.exists():
         key = ("fw", f"path:{lp}", dev)
@@ -75,7 +76,8 @@ def _load_model(s: Settings, model: str | None, device: str | None = None):
         _os.environ["HF_HUB_OFFLINE"] = "1"
         try:
             if lp.exists():
-                return _init_with_fallback(WhisperModel, str(lp), dev)
+                return _init_with_fallback(WhisperModel, str(lp), dev,
+                                           allow_cpu=allow_cpu)
             try:
                 from huggingface_hub import scan_cache_dir  # type: ignore
             except ImportError:
@@ -98,7 +100,8 @@ def _load_model(s: Settings, model: str | None, device: str | None = None):
                            suggestions=[{"hint": "explicit opt-in fetch: "
                                                  "vidcraft models fetch --stt tiny "
                                                  "(or set WHISPER_MODEL to a local directory)"}])
-            return _init_with_fallback(WhisperModel, want, dev)
+            return _init_with_fallback(WhisperModel, want, dev,
+                                       allow_cpu=allow_cpu)
         finally:
             if _prev is None:
                 _os.environ.pop("HF_HUB_OFFLINE", None)
@@ -109,18 +112,95 @@ def _load_model(s: Settings, model: str | None, device: str | None = None):
     return model_obj, ref
 
 
-def _init_with_fallback(WhisperModel, name: str, dev: str):
+_CUDA_PRELOADED = False
+
+
+def _preload_cuda_libs() -> list[str]:
+    """Best-effort preload of pip-provided CUDA libs for ctranslate2.
+
+    ctranslate2 4.9 links `libcublas.so.12`, while a modern host may only
+    ship CUDA 13 and torch's cu13 wheels (whose libs sit in site-packages,
+    not on the loader path). Loading the sonames by absolute path with
+    RTLD_GLOBAL lets ctranslate2's later dlopen resolve them without a
+    process-wide LD_LIBRARY_PATH. Order matters for cuDNN: sublibs first,
+    dispatcher last. Never raises — a miss simply means the smoke probe
+    below will fall back to CPU.
+    """
+    import ctypes
+    import glob
+    import sysconfig
+    from pathlib import Path
+
+    try:
+        roots = {sysconfig.get_paths().get("purelib", ""),
+                 sysconfig.get_paths().get("platlib", "")}
+    except Exception:  # noqa: BLE001
+        return []
+    patterns = (
+        "nvidia/cu13/lib/libcudart.so.13*",
+        "nvidia/cu13/lib/libcublasLt.so.13*",
+        "nvidia/cu13/lib/libcublas.so.13*",
+        "nvidia/cuda_runtime/lib/libcudart.so.12*",
+        "nvidia/cuda_nvrtc/lib/libnvrtc.so.12*",
+        "nvidia/cublas/lib/libcublasLt.so.12*",
+        "nvidia/cublas/lib/libcublas.so.12*",
+        "nvidia/cudnn/lib/libcudnn_*.so.9*",
+        "nvidia/cudnn/lib/libcudnn.so.9*",
+    )
+    loaded: list[str] = []
+    for root in sorted(r for r in roots if r):
+        for pat in patterns:
+            for p in sorted(glob.glob(str(Path(root) / pat))):
+                try:
+                    ctypes.CDLL(p, mode=ctypes.RTLD_GLOBAL)
+                    loaded.append(p)
+                except Exception:  # noqa: BLE001 — try the next candidate
+                    pass
+    return loaded
+
+
+def _ensure_cuda_libs() -> None:
+    global _CUDA_PRELOADED
+    if _CUDA_PRELOADED:
+        return
+    _CUDA_PRELOADED = True
+    _preload_cuda_libs()
+
+
+def _init_with_fallback(WhisperModel, name: str, dev: str,
+                        allow_cpu: bool = False):
     """Init with compute fallback: float16 first on CUDA (fast), float32 if
-    the GPU predates FP16 compute; int8 on CPU. Returns (model, ref)."""
+    the GPU predates FP16 compute; int8 on CPU. Returns (model, ref).
+
+    allow_cpu: device=auto may land on a GPU whose CUDA libs ctranslate2
+    cannot load (e.g. a cuBLAS 12 build on a CUDA-13-only host). Falling back
+    to the universal CPU int8 path keeps STT working; device=cuda stays loud.
+    """
+    if dev == "cuda":
+        _ensure_cuda_libs()
     computes = ["float16", "float32"] if dev == "cuda" else ["int8"]
     last: Exception | None = None
     for ct in computes:
         try:
             m = WhisperModel(name, device=dev, compute_type=ct)
+            if dev == "cuda":
+                # ctranslate2 loads cuBLAS/cuDNN lazily on the first encode;
+                # a missing lib would otherwise explode mid-transcription
+                # after the model already looked healthy. Force it now.
+                import numpy as _np
+
+                list(m.transcribe(_np.zeros(16000, dtype=_np.float32),
+                                  vad_filter=False, word_timestamps=False)[0])
             tag = f"@{dev}/{ct}" if ct != computes[0] else f"@{dev}"
             return m, f"{name}{tag}"
         except Exception as e:  # noqa: BLE001 — try the next compute type
             last = e
+    if dev == "cuda" and allow_cpu:
+        try:
+            m = WhisperModel(name, device="cpu", compute_type="int8")
+            return m, f"{name}@cpu"
+        except Exception:  # noqa: BLE001 — report the original CUDA failure
+            pass
     from vidcraft.domain.errors import err as _err
 
     raise _err("MEDIA", f"Whisper init failed on {dev} ({last})",
@@ -245,7 +325,19 @@ def transcribe(s: Settings, project_id: str, asset_id: str,
                            ).strip()
         else:
             model_obj, model_ref = _load_model(s, model, device)
-            segments, _ = model_obj.transcribe(wav, language=language or None,
+            # Feed a 16 kHz mono float32 array instead of the file path:
+            # faster-whisper's own decoder goes through PyAV
+            # (`metadata_errors=...`), which some PyAV releases reject. We
+            # already extracted exactly this layout with the pinned ffmpeg
+            # above, so decode with soundfile and skip that path entirely.
+            import soundfile as _sf
+
+            audio, audio_sr = _sf.read(wav, dtype="float32", always_2d=False)
+            if getattr(audio, "ndim", 1) > 1:
+                audio = audio.mean(axis=1, dtype="float32")
+            if int(audio_sr) != 16000:
+                raise RuntimeError(f"STT audio extract gave {audio_sr} Hz, expected 16000")
+            segments, _ = model_obj.transcribe(audio, language=language or None,
                                                beam_size=5, vad_filter=True,
                                                word_timestamps=True)
             cues = []
@@ -267,11 +359,17 @@ def transcribe(s: Settings, project_id: str, asset_id: str,
                 words.sort(key=lambda x: x["start_ms"])
                 cues.append({"start_ms": st, "end_ms": en, "text": text,
                              "words": words})
-            rep = {"cues": cues, "model": model_ref,
-                   "backend": _pick_device(device)[0],
+            backend = ("cpu" if model_ref.endswith("@cpu") else
+                       "cuda" if "@cuda" in model_ref else _pick_device(device)[0])
+            rep = {"cues": cues, "model": model_ref, "backend": backend,
                    "words": sum(len(c.get("words", [])) for c in cues)}
+            if backend == "cpu" and (device or "auto").strip().lower() != "cpu":
+                rep["note"] = ("CUDA init failed in this environment; STT ran on "
+                               "CPU int8 instead. ")
         rep["asset_id"] = asset_id
         rep["engine"] = eng
         rep["language"] = language or "auto"
-        rep.setdefault("note", "machine transcript, unverified — review before captioning")
+        rep.setdefault("note", "")
+        rep["note"] = (rep["note"] +
+                       "machine transcript, unverified — review before captioning").strip()
         return rep

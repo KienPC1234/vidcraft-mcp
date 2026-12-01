@@ -143,6 +143,55 @@ def quick_bench(s: Settings) -> dict[str, Any]:
     return {"ok": ok, "seconds": round(dt, 2), "detail": "" if ok else err[:200]}
 
 
+def _soname_present(name: str) -> bool:
+    """Cheap read-only check for a shared library by SONAME (no dlopen).
+
+    ctranslate2 is built against a specific CUDA major (libcublas.so.12 in
+    4.9), so a machine with only CUDA 13 sees the GPU but cannot run STT on
+    it. Checking the soname keeps `settings_capabilities` honest without
+    importing torch or initializing a model.
+    """
+    import ctypes.util
+    import glob
+    import os
+    import sysconfig
+
+    short = name[3:].split(".so", 1)[0] if name.startswith("lib") else name
+    try:
+        found = ctypes.util.find_library(short) or ""
+        if name in found:  # must be the SAME major, not just any libcublas
+            return True
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        roots = {sysconfig.get_paths().get("purelib", ""),
+                 sysconfig.get_paths().get("platlib", "")}
+        for root in roots:
+            if root and glob.glob(os.path.join(root, "nvidia", "*", "lib", name + "*")):
+                return True
+    except Exception:  # noqa: BLE001
+        pass
+    for d in ("/usr/lib", "/usr/lib/x86_64-linux-gnu", "/usr/local/lib",
+              "/usr/local/cuda/lib64",
+              "/usr/local/cuda/targets/x86_64-linux/lib"):
+        try:
+            if glob.glob(os.path.join(d, name + "*")):
+                return True
+        except Exception:  # noqa: BLE001
+            continue
+    return False
+
+
+def _torch_cuda() -> str:
+    """yes|no|unknown for torch's CUDA (CLIP path). Imports torch when present."""
+    try:
+        import torch
+
+        return "yes" if torch.cuda.is_available() else "no"
+    except Exception:  # noqa: BLE001 — absent/broken torch means unknown
+        return "unknown"
+
+
 def ai_backends() -> dict[str, Any]:
     """Optional-AI readiness without importing heavy deps.
 
@@ -174,17 +223,26 @@ def ai_backends() -> dict[str, Any]:
         whisper_cpp = _cpp.find_binary() is not None
     except Exception:  # noqa: BLE001
         whisper_cpp = False
+    has_torch = present("torch")
+    # ctranslate2 4.9 is built for CUDA 12 (libcublas.so.12); a CUDA-13 host
+    # sees the device but cannot encode. Report the usable path, not the wish.
+    stt_cuda = ("yes" if cuda == "yes" and _soname_present("libcublas.so.12")
+                else "no" if cuda in ("yes", "no") else "unknown")
     return {
         "faster_whisper": present("faster_whisper"),
         "open_clip": present("open_clip"),
-        "torch": present("torch"),
+        "torch": has_torch,
         "onnxruntime": present("onnxruntime"),
         "whisper_cpp": whisper_cpp,
         "cuda": cuda,
+        "stt_cuda": stt_cuda,
+        "clip_cuda": _torch_cuda() if has_torch else "unknown",
         "note": "CPU-first: STT runs int8 on any CPU, CLIP runs on torch CPU; "
-                "CUDA float16 is used only when detected. No Vulkan inference "
-                "path exists for these stacks (ORT EPs are CUDA/DirectML/CPU); "
-                "whisper.cpp release builds cover Vulkan-capable GPUs.",
+                "CUDA float16 is used only when detected. `cuda` is the raw "
+                "ctranslate2 device count; `stt_cuda` is whether its required "
+                "cuBLAS major is loadable; `clip_cuda` is torch's. No Vulkan "
+                "inference path exists for these stacks; whisper.cpp release "
+                "builds cover Vulkan/CUDA GPUs.",
     }
 
 
