@@ -25,6 +25,16 @@ def _run(cmd: list[str], timeout: int = 15) -> tuple[bool, str]:
         return False, str(e)[:300]
 
 
+def _usable(s: Settings, encoder: str) -> bool:
+    """Runtime probe: encode one 256x256 frame. Compile-time presence alone
+    lies on machines without the GPU/driver, and an honest capability report
+    must not send a render down a path that fails after the whole decode."""
+    ok, _ = _run([s.ffmpeg_bin, "-hide_banner", "-v", "error", "-f", "lavfi",
+                  "-i", "color=c=black:s=256x256:r=1:d=1", "-frames:v", "1",
+                  "-c:v", encoder, "-f", "null", "-"], timeout=20)
+    return ok
+
+
 def ffmpeg_caps(s: Settings) -> dict[str, Any]:
     ok, ver = _run([s.ffmpeg_bin, "-hide_banner", "-version"])
     first_line = (ver.splitlines() or ["unknown"])[0][:160]
@@ -42,9 +52,18 @@ def ffmpeg_caps(s: Settings) -> dict[str, Any]:
 
     enc = {
         "libx264": _has("libx264", ["-hide_banner", "-h", "encoder=libx264"]),
+        "libx265": _has("libx265", ["-hide_banner", "-h", "encoder=libx265"]),
         "aac": _has("AAC", ["-hide_banner", "-h", "encoder=aac"]),
-        "nvenc_h264": _has("h264_nvenc", ["-hide_banner", "-h", "encoder=h264_nvenc"]),
-        "qsv_h264": _has("h264_qsv", ["-hide_banner", "-h", "encoder=h264_qsv"]),
+        "prores": _has("prores_ks", ["-hide_banner", "-h", "encoder=prores_ks"]),
+        "svtav1": _has("libsvtav1", ["-hide_banner", "-h", "encoder=libsvtav1"]),
+        "libaom_av1": _has("libaom-av1", ["-hide_banner", "-h", "encoder=libaom-av1"]),
+        # Hardware slots report RUNTIME usability, not just compile-time
+        # presence: an encoder built into ffmpeg but missing a GPU/driver must
+        # never be advertised (the render would fail after the whole decode).
+        "nvenc_h264": _usable(s, "h264_nvenc"),
+        "nvenc_hevc": _usable(s, "hevc_nvenc"),
+        "qsv_h264": _usable(s, "h264_qsv"),
+        "qsv_hevc": _usable(s, "hevc_qsv"),
     }
     return {
         "available": ok,

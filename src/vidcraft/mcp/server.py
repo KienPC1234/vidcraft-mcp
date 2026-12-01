@@ -480,8 +480,33 @@ def _seq_context(p) -> dict:
     return ctx
 
 
+_CAPS_CACHE: dict[str, tuple[float, dict]] = {}
+
+
+def _ffmpeg_caps() -> dict:
+    """Encoder capabilities, cached per ffmpeg path+mtime.
+
+    ffmpeg_caps() spawns short probe processes (hardware slots run a real
+    1-frame encode), so a burst of export requests must not re-pay for them.
+    """
+    from vidcraft.config import diagnostics
+
+    bin_path = SETTINGS.ffmpeg_bin
+    try:
+        stamp = Path(bin_path).stat().st_mtime
+    except OSError:
+        stamp = 0.0
+    hit = _CAPS_CACHE.get(bin_path)
+    if hit and hit[0] == stamp:
+        return hit[1]
+    caps = diagnostics.ffmpeg_caps(SETTINGS)
+    _CAPS_CACHE[bin_path] = (stamp, caps)
+    return caps
+
+
 def _queue_render(project_id: str, p, assets: dict, meta: dict, out: Path,
-                  crf: int, preset: str, kind: str) -> dict:
+                  crf: int, preset: str, kind: str,
+                  delivery: ffmpeg_backend.DeliveryRequest | None = None) -> dict:
     """Shared submit path: preflight already passed by the caller."""
     from vidcraft.storage import jobs as _jm
 
@@ -495,7 +520,35 @@ def _queue_render(project_id: str, p, assets: dict, meta: dict, out: Path,
         assets, meta = merged_assets, merged_meta
         seq_tag = "|seq:" + ",".join(sorted(f"{pid}@r{pr.revision}"
                                             for pid, pr in seq["projects"].items()))
+
+    # Delivery profile (P0-2). Resolve up front so the job key, the estimate
+    # and the encoder path all agree; a different profile never coalesces.
+    from vidcraft.render import ffmpeg_backend as _fb
+
+    req = delivery or _fb.DeliveryRequest()
+    caps = None
+    if req.hwaccel == "auto" or req.codec.lower() != "h264" or req.ten_bit:
+        caps = _ffmpeg_caps()
+    plan = _fb.resolve_delivery(
+        req, canvas=(int(p.canvas.width), int(p.canvas.height)),
+        timebase=(int(p.timebase.fps_num), int(p.timebase.fps_den)),
+        caps=caps, default_crf=crf, default_preset=preset)
+    explicit = not req.is_default()
+    if explicit:
+        # distinct bytes for distinct requests + ProRes needs a .mov container
+        out = out.with_name(f"{out.stem}_{plan['tag']}.{plan['container']}")
+
     key = f"{kind}|{project_id}|r{p.revision}|{preset}|{crf}{seq_tag}"
+    if explicit:
+        key = f"{key}|{plan['signature']}"
+    delivery_meta = {
+        "codec": plan["codec"], "encoder": plan["encoder"],
+        "hardware": plan["hardware"], "pix_fmt": plan["pix_fmt"],
+        "width": plan["width"], "height": plan["height"],
+        "fps": f"{plan['fps_num']}/{plan['fps_den']}",
+        "container": plan["container"], "audio_bitrate": plan["audio_bitrate"],
+        "warnings": list(plan["warnings"]),
+    }
 
     if out.exists() and not seq:
         # identical output already on disk: completed instantly, no re-encode.
@@ -506,9 +559,10 @@ def _queue_render(project_id: str, p, assets: dict, meta: dict, out: Path,
                      0.1, lambda ctx: {"preview" if kind == "preview" else "export":
                                        str(out), "revision": p.revision, "cached": True})
         rec = dict(rec)
+        rec["delivery"] = delivery_meta
         rec["note"] = "output already existed for this revision; no re-encode"
         rec["next_actions"] = ["render_storyboard", "render_export"]
-        return _ok(rec, p.revision)
+        return _ok(rec, p.revision, warnings=plan["warnings"])
     if out.exists() and seq:
         import json as _json
 
@@ -523,9 +577,10 @@ def _queue_render(project_id: str, p, assets: dict, meta: dict, out: Path,
                          0.1, lambda ctx: {"preview" if kind == "preview" else "export":
                                            str(out), "revision": p.revision, "cached": True})
             rec = dict(rec)
+            rec["delivery"] = delivery_meta
             rec["note"] = "output already existed for these nested revisions; no re-encode"
             rec["next_actions"] = ["render_storyboard", "render_export"]
-            return _ok(rec, p.revision)
+            return _ok(rec, p.revision, warnings=plan["warnings"])
 
     total_sec = max(0.1, p.duration_frames() / (p.timebase.fps_num / max(p.timebase.fps_den, 1)))
     n_seg = sum(1 for t in p.tracks for c in t.clips
@@ -540,27 +595,52 @@ def _queue_render(project_id: str, p, assets: dict, meta: dict, out: Path,
             progress=ctx.progress,
             cancel=lambda: ctx.cancelled,
             on_proc=lambda proc: mgr.register_proc(ctx.job_id, proc),
-            sequences=seq["projects"] if seq else None)
+            sequences=seq["projects"] if seq else None,
+            delivery=plan if explicit else None)
         if seq:
             out.with_suffix(".seqrev.json").write_text(
                 _json.dumps({"key": key}, ensure_ascii=False), encoding="utf-8")
         return {"preview" if kind == "preview" else "export": str(out_path),
-                "revision": p.revision}
+                "revision": p.revision, "delivery": delivery_meta}
 
     rec = submit(SETTINGS, project_id, f"render.{kind}", p.revision, key,
-                 estimate_render(total_sec, n_seg, preset), _work)
+                 estimate_render(total_sec * float(plan["estimate_factor"]),
+                                 n_seg, preset), _work)
     rec = dict(rec)
+    rec["delivery"] = delivery_meta
     rec["poll_hint"] = (f"poll job_get no faster than every "
                         f"{rec.get('poll_interval_ms', 2000)}ms")
     rec["next_actions"] = ["job_get (poll)", "render_storyboard"]
-    return _ok(rec, p.revision)
+    return _ok(rec, p.revision, warnings=plan["warnings"])
+
+
+def _delivery_request(codec: str, rate_control: str, bitrate: str,
+                      crf: int | None, preset: str, fps: str, resolution: str,
+                      audio_bitrate: str, channels: int, hwaccel: str,
+                      ten_bit: bool) -> ffmpeg_backend.DeliveryRequest:
+    return ffmpeg_backend.DeliveryRequest(
+        codec=codec, rate_control=rate_control, bitrate=bitrate, crf=crf,
+        preset=preset, fps=fps, resolution=resolution,
+        audio_bitrate=audio_bitrate, channels=channels, hwaccel=hwaccel,
+        ten_bit=ten_bit)
 
 
 @mcp.tool()
-def render_preview(project_id: str) -> dict:
+def render_preview(project_id: str,
+                   codec: str = "h264", rate_control: str = "crf",
+                   bitrate: str = "", crf: int | None = None,
+                   preset: str = "", fps: str = "", resolution: str = "",
+                   audio_bitrate: str = "192k", channels: int = 0,
+                   hwaccel: str = "off", ten_bit: bool = False) -> dict:
     """Queue a low-res preview on the background worker and return immediately
     with a time estimate. Identical requests coalesce into the running job —
-    calling this twice does NOT render twice."""
+    calling this twice does NOT render twice.
+
+    Optional delivery overrides (same as render_export): codec
+    h264|hevc|av1|prores, rate_control crf|cbr|vbr + bitrate, crf, preset,
+    fps ("24" | "29.97" | "30000/1001"), resolution ("1080p" | "4k" |
+    "1920x1080", canvas aspect kept), audio_bitrate, channels 0|1|2,
+    hwaccel auto|off, ten_bit. Defaults keep libx264 crf 30 veryfast + aac 192k."""
     try:
         p = load_project(SETTINGS, project_id)
         assets = asset_paths(SETTINGS, project_id)
@@ -572,7 +652,11 @@ def render_preview(project_id: str) -> dict:
             return {"ok": False, "error": {"code": "PREFLIGHT", "message": "; ".join(pre["blocks"])}}
         out = SETTINGS.project_dir(project_id) / "renders" / f"preview_r{p.revision}.mp4"
         rec = _queue_render(project_id, p, assets, meta, out,
-                            crf=30, preset="veryfast", kind="preview")
+                            crf=30, preset="veryfast", kind="preview",
+                            delivery=_delivery_request(
+                                codec, rate_control, bitrate, crf, preset, fps,
+                                resolution, audio_bitrate, channels, hwaccel,
+                                ten_bit))
         if rec.get("ok"):
             rec.setdefault("data", {}).setdefault("warnings", pre["warns"])
         return rec
@@ -581,9 +665,24 @@ def render_preview(project_id: str) -> dict:
 
 
 @mcp.tool()
-def render_export(project_id: str) -> dict:
+def render_export(project_id: str,
+                  codec: str = "h264", rate_control: str = "crf",
+                  bitrate: str = "", crf: int | None = None,
+                  preset: str = "", fps: str = "", resolution: str = "",
+                  audio_bitrate: str = "192k", channels: int = 0,
+                  hwaccel: str = "off", ten_bit: bool = False) -> dict:
     """Queue the final export on the background worker. Same contract as
-    render_preview: immediate return, estimate, poll job_get."""
+    render_preview: immediate return, estimate, poll job_get.
+
+    Delivery profile (all optional, defaults = libx264 crf 18 medium + aac
+    192k): codec h264|hevc|av1|prores; rate_control crf|cbr|vbr (cbr/vbr need
+    bitrate, e.g. "8M"); crf 0-51 (0-63 av1); preset (x264/x265/SVT-AV1/QSV
+    names, or proxy|lt|standard|hq|4444 for ProRes); fps ("24", "29.97" or
+    rational "30000/1001"); resolution ("1080p", "4k", "1920x1080"; canvas
+    aspect kept); audio_bitrate; channels 0|1|2; hwaccel auto|off (auto uses
+    a probed h264_nvenc/hevc_nvenc/h264_qsv/hevc_qsv and says so in
+    delivery.warnings when it falls back to software); ten_bit (hevc/prores
+    only). Unknown codecs or missing encoders return UNSUPPORTED."""
     try:
         p = load_project(SETTINGS, project_id)
         assets = asset_paths(SETTINGS, project_id)
@@ -595,7 +694,11 @@ def render_export(project_id: str) -> dict:
             return {"ok": False, "error": {"code": "PREFLIGHT", "message": "; ".join(pre["blocks"])}}
         out = SETTINGS.project_dir(project_id) / "exports" / f"export_r{p.revision}.mp4"
         rec = _queue_render(project_id, p, assets, meta, out,
-                            crf=18, preset="medium", kind="export")
+                            crf=18, preset="medium", kind="export",
+                            delivery=_delivery_request(
+                                codec, rate_control, bitrate, crf, preset, fps,
+                                resolution, audio_bitrate, channels, hwaccel,
+                                ten_bit))
         if rec.get("ok"):
             rec.setdefault("data", {}).setdefault("warnings", pre["warns"])
         return rec

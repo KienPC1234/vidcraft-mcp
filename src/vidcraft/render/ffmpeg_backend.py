@@ -6,13 +6,17 @@ subprocess because ffmpeg-python cannot set timeouts or custom binaries.
 """
 from __future__ import annotations
 
+import hashlib
 import os
+import re
 import subprocess
 from pathlib import Path
 from typing import Any
 
 import ffmpeg
+from pydantic import BaseModel, ConfigDict
 
+from vidcraft.domain.errors import err
 from vidcraft.domain.models import Project
 from vidcraft.render.transitions import NATIVE_XFADE
 from vidcraft.settings import Settings
@@ -672,11 +676,392 @@ def _apply_clip_effect(v: Any, e: dict) -> Any:
     return v
 
 
+# --------------------------------------------------------------- delivery ---
+# P0-2 delivery profiles: codec, rate control, fps, resolution, audio and
+# hardware encode. resolve_delivery() is pure — it never spawns ffmpeg — and
+# returns a plain dict that render_project() consumes. Pass ffmpeg_caps()
+# output as `caps` to VERIFY encoders; caps=None maps only (unit tests) and
+# never claims availability. Rational frame rates only: fps is (num, den).
+
+# canonical delivery options (strings so the MCP layer can return an honest
+# UNSUPPORTED envelope instead of a Pydantic validation error)
+DELIVERY_CODECS = ("h264", "hevc", "av1", "prores")
+RATE_CONTROLS = ("crf", "cbr", "vbr")
+
+_SW_PRESETS = ("ultrafast", "superfast", "veryfast", "faster", "fast", "medium",
+               "slow", "slower", "veryslow", "placebo")
+_NVENC_PRESET = {"ultrafast": "p1", "superfast": "p2", "veryfast": "p3",
+                 "faster": "p3", "fast": "p4", "medium": "p5", "slow": "p6",
+                 "slower": "p7", "veryslow": "p7", "placebo": "p7"}
+_SVTAV1_PRESET = {"ultrafast": 13, "superfast": 12, "veryfast": 11, "faster": 10,
+                  "fast": 9, "medium": 8, "slow": 6, "slower": 4,
+                  "veryslow": 2, "placebo": 0}
+_AOM_PRESET = {"ultrafast": 8, "superfast": 8, "veryfast": 7, "faster": 6,
+               "fast": 5, "medium": 4, "slow": 3, "slower": 2,
+               "veryslow": 1, "placebo": 0}
+_PRORES_PROFILES = {"proxy": 0, "lt": 1, "standard": 2, "hq": 3, "4444": 4,
+                    "4444xq": 5}
+_NTSC_FPS = {"23.976": (24000, 1001), "29.97": (30000, 1001),
+             "47.952": (48000, 1001), "59.94": (60000, 1001),
+             "119.88": (120000, 1001)}
+_NAMED_SIZES = {"720p": 720, "1080p": 1080, "1440p": 1440, "2160p": 2160,
+                "4k": 2160, "uhd": 2160}  # short-edge pixels
+_MAX_PIXELS = 7680 * 4320  # matches Settings.max_pixels default
+
+# sw encoder -> ffmpeg_caps()["encoders"] key
+_SW_CAPS_KEY = {"libx264": "libx264", "libx265": "libx265",
+                "libsvtav1": "svtav1", "libaom-av1": "libaom_av1",
+                "prores_ks": "prores"}
+_CODECS: dict[str, dict[str, Any]] = {
+    "h264": {"sw": ("libx264",),
+             "hw": (("nvenc", "h264_nvenc", "nvenc_h264"),
+                    ("qsv", "h264_qsv", "qsv_h264")),
+             "pix": {8: "yuv420p"}, "container": "mp4", "tag": None,
+             "estimate": 1.0},
+    "hevc": {"sw": ("libx265",),
+             "hw": (("nvenc", "hevc_nvenc", "nvenc_hevc"),
+                    ("qsv", "hevc_qsv", "qsv_hevc")),
+             "pix": {8: "yuv420p", 10: "yuv420p10le"}, "container": "mp4",
+             "tag": "hvc1", "estimate": 1.6},
+    "av1": {"sw": ("libsvtav1", "libaom-av1"), "hw": (),
+            "pix": {8: "yuv420p"}, "container": "mp4",
+            "tag": None, "estimate": 3.0},
+    "prores": {"sw": ("prores_ks",), "hw": (),
+               "pix": {10: "yuv422p10le"}, "container": "mov", "tag": None,
+               "estimate": 0.9},
+}
+
+
+class DeliveryRequest(BaseModel):
+    """Optional export overrides. Every default preserves pre-P0-2 behavior."""
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    codec: str = "h264"                 # h264 | hevc | av1 | prores
+    rate_control: str = "crf"           # crf | cbr | vbr
+    bitrate: str = ""                   # cbr/vbr target, e.g. "8M" or "8000k"
+    crf: int | None = None              # None -> kind default (18 export / 30 preview)
+    preset: str = ""                    # encoder preset; prores: proxy|lt|standard|hq|4444
+    fps: str = ""                       # "24", "29.97" or rational "30000/1001"
+    resolution: str = ""                # "1080p", "4k" or "1920x1080"; keeps canvas aspect
+    audio_bitrate: str = "192k"
+    channels: int = 0                   # 0 = leave ffmpeg default (no -ac)
+    hwaccel: str = "off"                # auto (probe-gated) | off
+    ten_bit: bool = False
+
+    def is_default(self) -> bool:
+        return self == DeliveryRequest()
+
+
+def _encoders(caps: dict | None) -> dict:
+    if not caps:
+        return {}
+    return caps.get("encoders", caps) or {}
+
+
+def _parse_kbps(value: Any, field: str, lo: int = 8, hi: int = 1_000_000) -> int:
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        kbps = float(value)
+    else:
+        text = str(value or "").strip().lower()
+        m = re.fullmatch(r"(\d+(?:\.\d+)?)\s*([km]?)", text)
+        if not m:
+            raise err("SCHEMA", f"{field} '{value}' is not a bitrate (use e.g. '8M' or '8000k')",
+                      location={field: str(value)})
+        kbps = float(m.group(1)) * (1000 if m.group(2) == "m" else 1)
+    if not lo <= kbps <= hi:
+        raise err("SCHEMA", f"{field} {kbps:g}k out of range [{lo}, {hi}]",
+                  location={field: str(value)})
+    return int(round(kbps))
+
+
+def _parse_fps(text: str) -> tuple[int, int] | None:
+    """'24' | '30000/1001' | '29.97' -> (num, den). None keeps the timebase."""
+    t = str(text or "").strip().lower()
+    if not t:
+        return None
+    if t in _NTSC_FPS:
+        return _NTSC_FPS[t]
+    m = re.fullmatch(r"(\d+)\s*/\s*(\d+)", t)
+    if m:
+        n, d = int(m.group(1)), int(m.group(2))
+    elif re.fullmatch(r"\d+", t):
+        n, d = int(t), 1
+    else:
+        raise err("SCHEMA", f"fps '{text}' is not a rational frame rate",
+                  location={"fps": text},
+                  suggestions=[{"fps": x} for x in
+                               ("24", "25", "30", "50", "60", "23.976", "29.97",
+                                "30000/1001")])
+    if n <= 0 or d <= 0 or not 1 <= n / d <= 240:
+        raise err("SCHEMA", f"fps {n}/{d} out of range [1, 240]",
+                  location={"fps": text})
+    return n, d
+
+
+def _parse_resolution(text: str, canvas_w: int, canvas_h: int) -> tuple[int, int]:
+    """'1080p' | '4k' | '1920x1080' | '' (canvas) -> even (w, h) in pixels.
+
+    Named sizes are the SHORT side (1080p = 1080 on the short edge), so a
+    9:16 canvas yields 1080x1920 and 4k yields 2160x3840 — orientation is
+    never silently flipped into letterboxed landscape.
+    """
+    t = str(text or "").strip().lower()
+    if not t or t in ("source", "canvas"):
+        w, h = int(canvas_w), int(canvas_h)
+    else:
+        m = re.fullmatch(r"(\d{2,5})\s*[x*]\s*(\d{2,5})", t)
+        if m:
+            w, h = int(m.group(1)), int(m.group(2))
+        elif t in _NAMED_SIZES:
+            short = _NAMED_SIZES[t]
+            if int(canvas_w) <= int(canvas_h):
+                w = short
+                h = int(round(canvas_h * short / max(1, canvas_w)))
+            else:
+                h = short
+                w = int(round(canvas_w * short / max(1, canvas_h)))
+        else:
+            raise err("SCHEMA", f"resolution '{text}' is not WxH or a named size (1080p, 4k)",
+                      location={"resolution": text},
+                      suggestions=[{"resolution": x} for x in
+                                   ("1080p", "4k", "1920x1080", "1080x1920")])
+    w -= w % 2
+    h -= h % 2
+    if w < 16 or h < 16 or w * h > _MAX_PIXELS:
+        raise err("UNSUPPORTED", f"output {w}x{h} is outside [16px, 8K]",
+                  location={"resolution": text},
+                  details={"max_pixels": _MAX_PIXELS})
+    return w, h
+
+
+def _pick_encoder(codec: str, req: DeliveryRequest, caps: dict | None,
+                  warnings: list[str]) -> tuple[str, bool, str | None]:
+    info = _CODECS[codec]
+    encoders = _encoders(caps)
+    if req.hwaccel == "auto":
+        if caps is None:
+            raise err("UNSUPPORTED",
+                      "hwaccel=auto needs encoder capabilities (ffmpeg_caps probe); "
+                      "use hwaccel=off when none were collected",
+                      location={"hwaccel": "auto"})
+        for kind, name, key in info["hw"]:
+            if encoders.get(key):
+                return name, True, kind
+    if caps is not None:
+        for name in info["sw"]:
+            if encoders.get(_SW_CAPS_KEY[name]):
+                if req.hwaccel == "auto":
+                    warnings.append(
+                        f"{codec} hardware encoder unavailable on this ffmpeg; "
+                        f"using {name} (software)")
+                return name, False, None
+        raise err("UNSUPPORTED",
+                  f"this ffmpeg has no {codec} encoder ({' or '.join(info['sw'])})",
+                  location={"codec": codec},
+                  suggestions=[{"codec": c} for c in DELIVERY_CODECS if c != codec])
+    return info["sw"][0], False, None
+
+
+def resolve_delivery(request: DeliveryRequest | dict | None = None, *,
+                     canvas: tuple[int, int], timebase: tuple[int, int],
+                     caps: dict | None = None, default_crf: int = 18,
+                     default_preset: str = "medium") -> dict:
+    """Map a DeliveryRequest to a concrete ffmpeg output plan.
+
+    Pure: no subprocess, no file I/O. `caps` is the ffmpeg_caps() dict; when
+    given, a requested encoder that is absent raises UNSUPPORTED instead of
+    silently degrading (software fallback for hwaccel=auto is explicit in
+    `warnings`). Returns width/height/fps_num/fps_den as rationals plus the
+    exact output_options/audio_options to hand to ffmpeg.output().
+    """
+    req = request if isinstance(request, DeliveryRequest) else DeliveryRequest(**(request or {}))
+    codec = str(req.codec or "").strip().lower()
+    if codec not in _CODECS:
+        raise err("UNSUPPORTED", f"unknown delivery codec '{req.codec}'",
+                  location={"codec": req.codec},
+                  suggestions=[{"codec": c} for c in DELIVERY_CODECS])
+    rc = str(req.rate_control or "").strip().lower()
+    if rc not in RATE_CONTROLS:
+        raise err("SCHEMA", f"rate_control must be {'|'.join(RATE_CONTROLS)}, got '{req.rate_control}'",
+                  location={"rate_control": req.rate_control})
+    hw = str(req.hwaccel or "").strip().lower()
+    if hw not in ("auto", "off"):
+        raise err("SCHEMA", "hwaccel must be auto|off", location={"hwaccel": req.hwaccel})
+
+    warnings: list[str] = []
+    info = _CODECS[codec]
+
+    # ---- bitrate / crf validation ----
+    kbps = _parse_kbps(req.bitrate, "bitrate") if str(req.bitrate or "").strip() else None
+    if codec == "prores":
+        if rc != "crf" or kbps is not None:
+            raise err("UNSUPPORTED",
+                      "ProRes has no crf/cbr/vbr rate control; pick a ProRes profile "
+                      "with preset=proxy|lt|standard|hq|4444",
+                      location={"codec": "prores"},
+                      suggestions=[{"preset": p} for p in _PRORES_PROFILES])
+        if req.crf is not None:
+            raise err("UNSUPPORTED", "ProRes has no crf; use preset=proxy|lt|standard|hq|4444",
+                      location={"codec": "prores"},
+                      suggestions=[{"preset": p} for p in _PRORES_PROFILES])
+        crf_eff = None
+    else:
+        if rc == "crf" and kbps is not None:
+            raise err("SCHEMA", "bitrate only applies to rate_control=cbr|vbr",
+                      location={"bitrate": req.bitrate})
+        if rc in ("cbr", "vbr") and kbps is None:
+            raise err("SCHEMA", f"rate_control={rc} needs a bitrate (e.g. bitrate='8M')",
+                      location={"bitrate": req.bitrate})
+        crf_eff = int(req.crf) if req.crf is not None else int(default_crf)
+        crf_max = 63 if codec == "av1" else 51
+        if not 0 <= crf_eff <= crf_max:
+            raise err("SCHEMA", f"crf {crf_eff} out of range [0, {crf_max}] for {codec}",
+                      location={"crf": crf_eff})
+
+    # ---- pixel format (10-bit honesty) ----
+    if req.ten_bit:
+        if 10 not in info["pix"]:
+            raise err("UNSUPPORTED",
+                      f"{codec} cannot deliver 10-bit here; use hevc or prores",
+                      location={"codec": codec, "ten_bit": True},
+                      suggestions=[{"codec": c} for c in ("hevc", "prores")])
+        pix_fmt = info["pix"][10]
+        ten_bit = True
+    else:
+        pix_fmt = info["pix"].get(8) or info["pix"][10]
+        ten_bit = codec == "prores"  # ProRes is 10-bit by definition
+
+    # ---- encoder + preset ----
+    preset = str(req.preset or "").strip().lower()
+    if codec == "prores":
+        prof_name = preset or "hq"
+        if prof_name not in _PRORES_PROFILES:
+            raise err("SCHEMA", f"unknown ProRes profile '{prof_name}'",
+                      location={"preset": prof_name},
+                      suggestions=[{"preset": p} for p in _PRORES_PROFILES])
+    else:
+        preset = preset or default_preset
+        if preset not in _SW_PRESETS:
+            raise err("SCHEMA", f"unknown encoder preset '{preset}'",
+                      location={"preset": preset},
+                      suggestions=[{"preset": p} for p in _SW_PRESETS])
+
+    encoder, hardware, hw_kind = _pick_encoder(codec, req, caps, warnings)
+
+    # qsv accepts the libx264 preset names; nvenc and SVT-AV1 need integers
+    if encoder.endswith("_nvenc"):
+        preset_eff: Any = _NVENC_PRESET[preset]
+    elif encoder == "libsvtav1":
+        preset_eff = _SVTAV1_PRESET[preset]
+    elif encoder == "libaom-av1":
+        preset_eff = _AOM_PRESET[preset]
+    else:
+        preset_eff = preset
+
+    opts: dict[str, Any] = {"vcodec": encoder, "pix_fmt": pix_fmt}
+    if codec == "prores":
+        opts["profile:v"] = _PRORES_PROFILES[preset or "hq"]
+    elif rc == "crf":
+        if encoder.endswith("_nvenc"):
+            opts.update({"rc": "vbr", "cq": crf_eff, "preset": preset_eff})
+        elif encoder.endswith("_qsv"):
+            opts.update({"global_quality": crf_eff, "preset": preset})
+        elif encoder == "libsvtav1":
+            opts.update({"crf": crf_eff, "preset": preset_eff})
+        elif encoder == "libaom-av1":
+            opts.update({"crf": crf_eff, "b:v": 0, "cpu-used": preset_eff})
+        else:  # libx264 / libx265
+            opts.update({"crf": crf_eff, "preset": preset})
+    else:
+        rate = f"{kbps}k"
+        opts["b:v"] = rate
+        if encoder.endswith("_nvenc"):
+            opts.update({"rc": rc, "preset": preset_eff})
+        elif encoder.endswith("_qsv"):
+            opts.update({"preset": preset})
+        elif encoder == "libsvtav1":
+            opts.update({"preset": preset_eff})
+        elif encoder == "libaom-av1":
+            opts.update({"cpu-used": preset_eff})
+        else:
+            opts.update({"preset": preset})
+        if rc == "cbr":
+            opts.update({"minrate": rate, "maxrate": rate,
+                         "bufsize": f"{kbps * 2}k"})
+
+    container = str(info["container"])
+    if container == "mp4":
+        opts["movflags"] = "+faststart"
+    if info["tag"]:
+        opts["tag:v"] = info["tag"]  # hevc in mp4: hvc1 (Apple/QuickTime)
+
+    # ---- fps / resolution (rationals) ----
+    fps = _parse_fps(req.fps)
+    fps_num, fps_den = fps if fps else (int(timebase[0]), int(timebase[1]))
+    out_w, out_h = _parse_resolution(req.resolution, int(canvas[0]), int(canvas[1]))
+
+    # ---- audio ----
+    channels = int(req.channels or 0)
+    if channels not in (0, 1, 2):
+        raise err("SCHEMA", "channels must be 0 (unset), 1 or 2",
+                  location={"channels": channels})
+    audio_kbps = _parse_kbps(req.audio_bitrate or "192k", "audio_bitrate",
+                             lo=8, hi=1024)
+    audio_opts: dict[str, Any] = {"acodec": "aac", "b:a": f"{audio_kbps}k",
+                                  "ar": "48000"}
+    if channels:
+        audio_opts["ac"] = channels
+
+    # ---- metadata: never claim hardware that was not selected ----
+    signature = "|".join([
+        codec, encoder, f"rc={rc}", f"crf={crf_eff}", f"b={kbps}", f"preset={preset}",
+        f"{out_w}x{out_h}", f"{fps_num}/{fps_den}", pix_fmt,
+        f"aac={audio_kbps}k/ac={channels}", f"hw={hw}",
+    ])
+    base_fps = int(timebase[0]) / max(int(timebase[1]), 1)
+    pixel_factor = (out_w * out_h) / max(1, int(canvas[0]) * int(canvas[1]))
+    fps_factor = (fps_num / fps_den) / max(base_fps, 1e-9)
+    estimate = (float(info["estimate"]) * (0.4 if hardware else 1.0)
+                * min(4.0, max(0.25, pixel_factor))
+                * min(2.0, max(0.5, fps_factor)))
+    tag = (f"{codec}_{out_w}x{out_h}_{fps_num}-{fps_den}_"
+           f"{hashlib.sha1(signature.encode('utf-8')).hexdigest()[:8]}")
+
+    return {
+        "codec": codec,
+        "encoder": encoder,
+        "hardware": hardware,
+        "hw_kind": hw_kind,
+        "hwaccel": hw,
+        "rate_control": rc,
+        "crf": crf_eff,
+        "bitrate_kbps": kbps,
+        "preset": preset if codec == "prores" else preset_eff,
+        "pix_fmt": pix_fmt,
+        "ten_bit": ten_bit,
+        "container": container,
+        "width": out_w,
+        "height": out_h,
+        "fps_num": fps_num,
+        "fps_den": fps_den,
+        "audio_codec": "aac",
+        "audio_bitrate": f"{audio_kbps}k",
+        "channels": channels or None,
+        "output_options": opts,
+        "audio_options": audio_opts,
+        "warnings": warnings,
+        "signature": signature,
+        "tag": tag,
+        "estimate_factor": round(estimate, 3),
+    }
+
+
 def render_project(s: Settings, project: Project, assets: dict[str, Path], out: Path,
                    crf: int = 18, preset: str = "medium",
                    asset_meta: dict | None = None,
                    progress=None, cancel=None, on_proc=None,
-                   sequences: dict[str, Project] | None = None) -> Path:
+                   sequences: dict[str, Project] | None = None,
+                   delivery: dict | None = None) -> Path:
     """M1 renderer. Renders EXACTLY what compiler.compile_project emits.
 
     Two stages: (1) per-segment cached mp4s (speed/transform/stack aware),
@@ -684,6 +1069,13 @@ def render_project(s: Settings, project: Project, assets: dict[str, Path], out: 
     mixed audio bed with fades/limiter) so the picture is encoded once.
     Transitions without sufficient handles render as cuts (qa warns); xfade
     details and limits are documented in the v3.4 plan.
+
+    `delivery` is a resolve_delivery() plan (P0-2): it changes the final
+    encode (codec/pix_fmt/audio) and resamples resolution/fps in the assembly
+    step. Segments stay on the project canvas + timebase, so the segment cache
+    is shared across delivery profiles and timeline timing stays rational.
+    None = legacy path: libx264 + crf/preset + aac 192k, byte-for-byte as
+    before P0-2.
 
     progress(stage, done, total) reports segment-level progress for job
     polling. cancel() is polled between stages and inside ffmpeg runs;
@@ -735,6 +1127,25 @@ def render_project(s: Settings, project: Project, assets: dict[str, Path], out: 
     fps = plan.fps_num / max(plan.fps_den, 1)
     W, H = plan.width, plan.height
     plan_fps = f"{plan.fps_num}/{plan.fps_den}"
+
+    # Delivery overrides (P0-2). Segments stay on the project canvas/timebase
+    # (cache-safe); the assembly resamples once, right before the encode.
+    if delivery:
+        out_w = int(delivery.get("width") or W)
+        out_h = int(delivery.get("height") or H)
+        out_fps_num = int(delivery.get("fps_num") or plan.fps_num)
+        out_fps_den = int(delivery.get("fps_den") or plan.fps_den)
+        out_pix_fmt = str(delivery.get("pix_fmt") or pix_fmt)
+        out_opts = dict(delivery.get("output_options") or {})
+        audio_opts = dict(delivery.get("audio_options")
+                          or {"acodec": "aac", "b:a": "192k", "ar": "48000"})
+    else:
+        out_w, out_h = W, H
+        out_fps_num, out_fps_den = plan.fps_num, plan.fps_den
+        out_pix_fmt = pix_fmt
+        out_opts = {"vcodec": "libx264", "crf": crf, "preset": preset,
+                    "pix_fmt": pix_fmt, "movflags": "+faststart"}
+        audio_opts = {"acodec": "aac", "b:a": "192k", "ar": "48000"}
     segments = compiler.video_segments(plan)
     if not segments or all(n.kind == "gap" for n in segments):
         raise RuntimeError("No video clips to render")
@@ -1021,6 +1432,11 @@ def render_project(s: Settings, project: Project, assets: dict[str, Path], out: 
     total = project.duration_frames() / fps
     out_dur = max(0.1, total - xfade_applied)  # overlap transitions shrink output
     v = v.filter("tpad", stop=-1, stop_mode="clone", stop_duration=f"{out_dur:.3f}")
+    if (out_w, out_h) != (W, H):
+        v = v.filter("scale", out_w, out_h, flags="lanczos")
+    if (out_fps_num, out_fps_den) != (plan.fps_num, plan.fps_den):
+        # rational resample; the timeline itself stays on its timebase
+        v = v.filter("fps", fps=f"{out_fps_num}/{out_fps_den}")
 
     _check()
     _report("assembly", len(segments) + 1, len(segments) + 2)
@@ -1030,21 +1446,34 @@ def render_project(s: Settings, project: Project, assets: dict[str, Path], out: 
                            tmp=tmp, cache=cache,
                            on_proc=on_proc, is_cancelled=cancel)
     graph_kwargs: dict[str, Any] = {"cwd": tmp, "on_proc": on_proc, "is_cancelled": cancel}
-    out_opts: dict[str, Any] = {"vcodec": "libx264", "crf": crf, "preset": preset,
-                                "pix_fmt": pix_fmt, "movflags": "+faststart"}
     if hdr is not None:
         # Stock ffmpeg drops -color_trc/-color_primaries on some builds
-        # (verified here), so belt-and-braces: standard tags plus x264 VUI.
+        # (verified here), so belt-and-braces: standard tags plus encoder VUI.
         out_opts.update({"color_primaries": hdr["primaries"],
                          "color_trc": hdr["transfer"],
-                         "colorspace": hdr["space"],
-                         "x264opts": f"transfer={hdr['transfer']}:"
-                                        f"colorprim={hdr['primaries']}:"
-                                        f"colormatrix={hdr['space']}"})
+                         "colorspace": hdr["space"]})
+        if delivery is not None and not delivery.get("ten_bit"):
+            codec = str(delivery.get("codec") or "h264")
+            if codec not in ("hevc", "prores"):
+                raise err("UNSUPPORTED",
+                          "HDR passthrough needs a 10-bit delivery codec "
+                          "(hevc or prores); h264/av1 10-bit is not offered here",
+                          location={"codec": codec},
+                          suggestions=[{"codec": "hevc"}, {"codec": "prores"}])
+            # HDR is inherently 10-bit: upgrade a compatible profile honestly
+            out_pix_fmt = "yuv422p10le" if codec == "prores" else "yuv420p10le"
+        if out_opts.get("vcodec") == "libx264":
+            out_opts["x264opts"] = (f"transfer={hdr['transfer']}:"
+                                    f"colorprim={hdr['primaries']}:"
+                                    f"colormatrix={hdr['space']}")
+        elif out_opts.get("vcodec") == "libx265":
+            out_opts["x265-params"] = (f"colorprim={hdr['primaries']}:"
+                                       f"transfer={hdr['transfer']}:"
+                                       f"colormatrix={hdr['space']}")
+    out_opts["pix_fmt"] = out_pix_fmt
     if mixed is not None:
         _run_graph(ffmpeg.output(v, mixed, str(out), t=f"{out_dur:.3f}",
-                                 acodec="aac", **{"b:a": "192k", "ar": "48000"},
-                                 **out_opts), s, **graph_kwargs)
+                                 **audio_opts, **out_opts), s, **graph_kwargs)
         _report("done", len(segments) + 2, len(segments) + 2)
         return out
     _run_graph(ffmpeg.output(v, str(out), t=f"{out_dur:.3f}",
