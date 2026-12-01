@@ -340,77 +340,107 @@ def timeline_patch(inp: PatchIn) -> dict:
 
     import_srt ops are expanded server-side to add_text first; image_adjust
     stacks persist to the asset manifest only on commit (never on dry-run).
+    ``request_id`` is a durable idempotency key: replaying the same id with
+    byte-identical ops returns the original result without a new revision;
+    reusing it with different ops returns IDEMPOTENCY_CONFLICT.
     """
     try:
         from vidcraft.app.service import apply_asset_edits, expand_import_srt
+        from vidcraft.storage import idempotency as _idem
+        from vidcraft.storage.locks import project_lock
+        from vidcraft.storage.project_id import validate_project_id
 
-        p = load_project(SETTINGS, inp.project_id)
-        if inp.base_revision != p.revision:
-            return {"ok": False, "error": {"code": "CONFLICT", "message": "Stale base_revision",
-                    "details": {"current_revision": p.revision, "base_revision": inp.base_revision},
-                    "recoverable": True,
-                    "suggestions": [{"action": "timeline_get then retry with fresh base_revision"}]}}
-        # server-side macro expansion before validation
-        raw_ops: list[dict] = []
-        srt_cues = 0
-        for op in inp.ops:
-            if isinstance(op, dict) and op.get("op") == "import_srt":
-                expanded, skipped = expand_import_srt(SETTINGS, inp.project_id, op)
-                raw_ops.extend(expanded)
-                srt_cues += len(expanded)
-            else:
-                raw_ops.append(op)
-        if len(raw_ops) > 200:
-            return {"ok": False, "error": {"code": "SCHEMA",
-                    "message": f"Patch too large ({len(raw_ops)} ops > 200); split into smaller patches",
-                    "recoverable": True,
-                    "suggestions": [{"action": "send at most 200 ops per timeline_patch"}]}}
-        # schema gate: unknown ops / bad params rejected with field errors
-        try:
-            ops: list[Op] = TypeAdapter(list[Op]).validate_python(raw_ops)
-        except ValidationError as ve:
-            return {"ok": False, "error": {"code": "SCHEMA",
-                    "message": f"Invalid ops: {ve.errors(include_url=False)[:3]}",
-                    "recoverable": True,
-                    "suggestions": [{"action": "fix op fields per timeline_patch schema"}]}}
-        # effect honesty gate: experimental effects blocked with clear error
-        for op in ops:
-            if op.op == "set_effect":
-                require_tested(op.effect_id)
-        # hash-only trust gate: before any mutation/transaction work. A pending
-        # request is not approval; only a CLI/GUI-approved record passes.
-        for op in ops:
-            if op.op in ("add_vcm_clip", "set_vcm_module"):
-                module_hash = getattr(op, "module_hash", "")
-                if not TRUST_STORE.is_trusted(module_hash):
-                    return _fail(err(
-                        "VCM_UNTRUSTED",
-                        "module hash is not trusted; request trust and approve it in the CLI",
-                        location={"module_hash": module_hash},
-                        suggestions=[
-                            {"action": "codevideo trust_request"},
-                            {"action": "run: vidcraft codevideo trust <hash>"},
-                        ],
-                    ))
-        nxt, impact = apply_ops(p, ops)
-        if srt_cues:
-            impact["srt_cues_imported"] = srt_cues
-        # strict sequence gate (missing refs, cycles, depth) — commit AND dry-run
-        from vidcraft.app import sequences as _seq
-        from vidcraft.domain.sequences import collect_refs as _collect_refs
+        validate_project_id(inp.project_id)
+        with project_lock(SETTINGS, inp.project_id):
+            # Idempotency pre-check (committed results only; dry-runs bypass).
+            ops_hash = ""
+            if inp.request_id and not inp.dry_run:
+                ops_hash = _idem.canonical_ops_hash(inp.ops)
+                prior = _idem.lookup(SETTINGS, inp.project_id, inp.request_id)
+                if prior is not None:
+                    if prior.get("ops_hash") == ops_hash:
+                        replayed = dict(prior.get("result") or {})
+                        replayed["idempotent_replay"] = True
+                        rev = int(replayed.get("new_revision", prior.get("base_revision", 0)))
+                        return _ok(replayed, rev,
+                                   next_actions=["render_storyboard", "render_preview"])
+                    return {"ok": False, "error": {"code": "IDEMPOTENCY_CONFLICT",
+                            "message": "request_id already used with different ops",
+                            "recoverable": True,
+                            "suggestions": [{"action": "use a fresh request_id for new ops"}]}}
 
-        _seq.check_project(SETTINGS, nxt)
-        impact["sequence_refs"] = sorted(_collect_refs(nxt))
-        if inp.dry_run:
-            return _ok({"dry_run": True, "impact": impact, "would_be_revision": p.revision + 1}, p.revision,
-                       next_actions=["timeline_patch(commit)", "render_storyboard"])
-        manifest_touched = apply_asset_edits(SETTINGS, inp.project_id, impact.get("asset_edits", []))
-        nxt.revision = p.revision + 1
-        save_revision(SETTINGS, nxt)
-        if manifest_touched:
-            impact["asset_stacks_updated"] = manifest_touched
-        return _ok({"new_revision": nxt.revision, "impact": impact}, nxt.revision,
-                   next_actions=["render_storyboard", "render_preview"])
+            p = load_project(SETTINGS, inp.project_id)
+            if inp.base_revision != p.revision:
+                return {"ok": False, "error": {"code": "CONFLICT", "message": "Stale base_revision",
+                        "details": {"current_revision": p.revision, "base_revision": inp.base_revision},
+                        "recoverable": True,
+                        "suggestions": [{"action": "timeline_get then retry with fresh base_revision"}]}}
+            # server-side macro expansion before validation
+            raw_ops: list[dict] = []
+            srt_cues = 0
+            for op in inp.ops:
+                if isinstance(op, dict) and op.get("op") == "import_srt":
+                    expanded, skipped = expand_import_srt(SETTINGS, inp.project_id, op)
+                    raw_ops.extend(expanded)
+                    srt_cues += len(expanded)
+                else:
+                    raw_ops.append(op)
+            if len(raw_ops) > 200:
+                return {"ok": False, "error": {"code": "SCHEMA",
+                        "message": f"Patch too large ({len(raw_ops)} ops > 200); split into smaller patches",
+                        "recoverable": True,
+                        "suggestions": [{"action": "send at most 200 ops per timeline_patch"}]}}
+            # schema gate: unknown ops / bad params rejected with field errors
+            try:
+                ops: list[Op] = TypeAdapter(list[Op]).validate_python(raw_ops)
+            except ValidationError as ve:
+                return {"ok": False, "error": {"code": "SCHEMA",
+                        "message": f"Invalid ops: {ve.errors(include_url=False)[:3]}",
+                        "recoverable": True,
+                        "suggestions": [{"action": "fix op fields per timeline_patch schema"}]}}
+            # effect honesty gate: experimental effects blocked with clear error
+            for op in ops:
+                if op.op == "set_effect":
+                    require_tested(op.effect_id)
+            # hash-only trust gate: before any mutation/transaction work. A pending
+            # request is not approval; only a CLI/GUI-approved record passes.
+            for op in ops:
+                if op.op in ("add_vcm_clip", "set_vcm_module"):
+                    module_hash = getattr(op, "module_hash", "")
+                    if not TRUST_STORE.is_trusted(module_hash):
+                        return _fail(err(
+                            "VCM_UNTRUSTED",
+                            "module hash is not trusted; request trust and approve it in the CLI",
+                            location={"module_hash": module_hash},
+                            suggestions=[
+                                {"action": "codevideo trust_request"},
+                                {"action": "run: vidcraft codevideo trust <hash>"},
+                            ],
+                        ))
+            nxt, impact = apply_ops(p, ops)
+            if srt_cues:
+                impact["srt_cues_imported"] = srt_cues
+            # strict sequence gate (missing refs, cycles, depth) — commit AND dry-run
+            from vidcraft.app import sequences as _seq
+            from vidcraft.domain.sequences import collect_refs as _collect_refs
+
+            _seq.check_project(SETTINGS, nxt)
+            impact["sequence_refs"] = sorted(_collect_refs(nxt))
+            if inp.dry_run:
+                return _ok({"dry_run": True, "impact": impact, "would_be_revision": p.revision + 1}, p.revision,
+                           next_actions=["timeline_patch(commit)", "render_storyboard"])
+            manifest_touched = apply_asset_edits(SETTINGS, inp.project_id, impact.get("asset_edits", []))
+            nxt.revision = p.revision + 1
+            save_revision(SETTINGS, nxt)
+            if manifest_touched:
+                impact["asset_stacks_updated"] = manifest_touched
+            result = {"new_revision": nxt.revision, "impact": impact}
+            if inp.request_id:
+                _idem.record(SETTINGS, inp.project_id, inp.request_id,
+                             ops_hash or _idem.canonical_ops_hash(inp.ops),
+                             inp.base_revision, result)
+            return _ok(result, nxt.revision,
+                       next_actions=["render_storyboard", "render_preview"])
     except Exception as e:  # noqa: BLE001
         return _fail(e)
 
@@ -445,9 +475,10 @@ class HistoryIn(BaseModel):
 def timeline_history(inp: HistoryIn) -> dict:
     """List revisions, snapshot a branch, or revert to a prior revision.
 
-    Revert restores the timeline AND its revision-pinned asset manifest
-    (pre-feature revisions keep the current manifest and say so); footage
-    files are never touched."""
+    Revert is monotonic: the requested snapshot is copied forward as a NEW
+    revision (history is never rewound or overwritten). It restores the
+    timeline AND its revision-pinned asset manifest (pre-feature revisions
+    keep the current manifest and say so); footage files are never touched."""
     try:
         if inp.action == "list":
             revs = list_revisions(SETTINGS, inp.project_id)
@@ -464,6 +495,9 @@ def timeline_history(inp: HistoryIn) -> dict:
                 return {"ok": False, "error": {"code": "SCHEMA", "message": "revert needs a revision"}}
             p, report = revert_project(SETTINGS, inp.project_id, inp.revision)
             return _ok({"reverted_to": p.revision,
+                        "new_revision": report.get("new_revision", p.revision),
+                        "restored_from": report.get("restored_from", inp.revision),
+                        "previous_revision": report.get("previous_revision"),
                         "duration_frames": p.duration_frames(),
                         "manifest_restored": report["manifest_restored"],
                         "note": report["note"]}, p.revision)
@@ -799,37 +833,61 @@ def _queue_render(project_id: str, p, assets: dict, meta: dict, out: Path,
         "warnings": list(plan["warnings"]),
     }
 
-    if out.exists() and not seq:
-        # identical output already on disk: completed instantly, no re-encode.
-        # With mounts, the shortcut additionally requires matching nested
-        # revisions (sidecar below) — a nested edit must never serve stale bytes.
+    # Content signature: revision counters alone cannot prove an output is
+    # current (ingests/relinks/edit-stacks mutate bytes without bumping the
+    # timeline revision). The sidecar commits to timeline bytes + asset
+    # manifest bytes + VCM tags + delivery signature; a mismatch re-renders.
+    def _content_signature() -> dict:
+        try:
+            timeline_sha = hashlib.sha256(
+                p.model_dump_json().encode("utf-8")).hexdigest()
+        except Exception:  # noqa: BLE001
+            timeline_sha = f"rev:{p.revision}"
+        try:
+            import json as _jj
+
+            assets_sha = hashlib.sha256(_jj.dumps(
+                meta, sort_keys=True, separators=(",", ":"),
+                ensure_ascii=False, default=str).encode("utf-8")).hexdigest()
+        except Exception:  # noqa: BLE001
+            assets_sha = "unknown"
+        return {"key": key, "timeline_sha": timeline_sha,
+                "assets_sha": assets_sha,
+                "delivery_signature": plan.get("signature", "")}
+
+    def _sidecar_matches(sidecar: Path, sig: dict) -> bool:
+        import json as _jj
+
+        try:
+            if not sidecar.exists():
+                return False
+            recorded = _jj.loads(sidecar.read_text(encoding="utf-8"))
+        except Exception:  # noqa: BLE001 — unreadable sidecar means re-render
+            return False
+        return (recorded.get("key") == sig["key"]
+                and recorded.get("timeline_sha") == sig["timeline_sha"]
+                and recorded.get("assets_sha") == sig["assets_sha"]
+                and recorded.get("delivery_signature") == sig["delivery_signature"])
+
+    sig = _content_signature()
+    sidecar = out.with_name(out.name + ".sig.json")
+    if out.exists() and _sidecar_matches(sidecar, sig):
+        # identical output already on disk and proven current: no re-encode.
+        # Missing or mismatched sidecars (legacy outputs, relinked assets,
+        # changed VCM props, different delivery profile) fall through to a
+        # real render instead of serving stale bytes.
+        note = ("output already existed for this content signature; no re-encode"
+                if not seq else
+                "output already existed for these nested revisions; no re-encode")
         rec = submit(SETTINGS, project_id, f"render.{kind}", p.revision,
                      f"{key}|cached",
                      0.1, lambda ctx: {"preview" if kind == "preview" else "export":
                                        str(out), "revision": p.revision, "cached": True})
         rec = dict(rec)
         rec["delivery"] = delivery_meta
-        rec["note"] = "output already existed for this revision; no re-encode"
+        rec["note"] = note
         rec["next_actions"] = ["render_storyboard", "render_export"]
         return _ok(rec, p.revision, warnings=plan["warnings"])
-    if out.exists() and seq:
-        import json as _json
-
-        sidecar = out.with_suffix(".seqrev.json")
-        try:
-            recorded = _json.loads(sidecar.read_text(encoding="utf-8")) if sidecar.exists() else {}
-        except Exception:  # noqa: BLE001 — unreadable sidecar means re-render
-            recorded = {}
-        if recorded.get("key") == key:
-            rec = submit(SETTINGS, project_id, f"render.{kind}", p.revision,
-                         f"{key}|cached",
-                         0.1, lambda ctx: {"preview" if kind == "preview" else "export":
-                                           str(out), "revision": p.revision, "cached": True})
-            rec = dict(rec)
-            rec["delivery"] = delivery_meta
-            rec["note"] = "output already existed for these nested revisions; no re-encode"
-            rec["next_actions"] = ["render_storyboard", "render_export"]
-            return _ok(rec, p.revision, warnings=plan["warnings"])
 
     total_sec = max(0.1, p.duration_frames() / (p.timebase.fps_num / max(p.timebase.fps_den, 1)))
     n_seg = sum(1 for t in p.tracks for c in t.clips
@@ -853,9 +911,16 @@ def _queue_render(project_id: str, p, assets: dict, meta: dict, out: Path,
             on_proc=lambda proc: mgr.register_proc(ctx.job_id, proc),
             sequences=seq["projects"] if seq else None,
             delivery=plan if explicit else None)
-        if seq:
-            out.with_suffix(".seqrev.json").write_text(
-                _json.dumps({"key": key}, ensure_ascii=False), encoding="utf-8")
+        try:
+            out.with_name(out.name + ".sig.json").write_text(
+                _json.dumps(sig, ensure_ascii=False), encoding="utf-8")
+            if seq:
+                # Keep the legacy seqrev sidecar for older readers; the
+                # content-signature sidecar above is authoritative.
+                out.with_suffix(".seqrev.json").write_text(
+                    _json.dumps({"key": key}, ensure_ascii=False), encoding="utf-8")
+        except Exception:  # noqa: BLE001 — sidecar failure must not fail delivery
+            pass
         return {"preview" if kind == "preview" else "export": str(out_path),
                 "revision": p.revision, "delivery": delivery_meta,
                 "codevideo": cv_report}

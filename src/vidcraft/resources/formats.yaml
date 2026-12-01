@@ -1,0 +1,110 @@
+# Canvas + timebase profiles for project creation (app/projects.py).
+# fps is always a rational (fps_num/fps_den) — never float seconds.
+# Export-time delivery overrides (codec/fps/resolution/bitrate) are separate
+# render_export options; these keys only seed a new project.
+short_vertical:
+  width: 1080
+  height: 1920
+  fps_num: 30
+  fps_den: 1
+  safe: {top: 150, bottom: 350, left: 60, right: 60}
+youtube_landscape:
+  width: 1920
+  height: 1080
+  fps_num: 30
+  fps_den: 1
+  safe: {top: 60, bottom: 80, left: 60, right: 60}
+podcast_landscape:
+  width: 1920
+  height: 1080
+  fps_num: 30
+  fps_den: 1
+  safe: {top: 60, bottom: 140, left: 60, right: 60}
+slideshow_vertical:
+  width: 1080
+  height: 1920
+  fps_num: 30
+  fps_den: 1
+  safe: {top: 150, bottom: 350, left: 60, right: 60}
+square_social:
+  width: 1080
+  height: 1080
+  fps_num: 30
+  fps_den: 1
+  safe: {top: 80, bottom: 120, left: 60, right: 60}
+
+# --- 1080p frame-rate variants (cinema 24, PAL 25, high frame rate 50/60) ---
+youtube_landscape_24:
+  width: 1920
+  height: 1080
+  fps_num: 24
+  fps_den: 1
+  safe: {top: 60, bottom: 80, left: 60, right: 60}
+youtube_landscape_25:
+  width: 1920
+  height: 1080
+  fps_num: 25
+  fps_den: 1
+  safe: {top: 60, bottom: 80, left: 60, right: 60}
+youtube_landscape_50:
+  width: 1920
+  height: 1080
+  fps_num: 50
+  fps_den: 1
+  safe: {top: 60, bottom: 80, left: 60, right: 60}
+youtube_landscape_60:
+  width: 1920
+  height: 1080
+  fps_num: 60
+  fps_den: 1
+  safe: {top: 60, bottom: 80, left: 60, right: 60}
+short_vertical_24:
+  width: 1080
+  height: 1920
+  fps_num: 24
+  fps_den: 1
+  safe: {top: 150, bottom: 350, left: 60, right: 60}
+short_vertical_25:
+  width: 1080
+  height: 1920
+  fps_num: 25
+  fps_den: 1
+  safe: {top: 150, bottom: 350, left: 60, right: 60}
+short_vertical_50:
+  width: 1080
+  height: 1920
+  fps_num: 50
+  fps_den: 1
+  safe: {top: 150, bottom: 350, left: 60, right: 60}
+short_vertical_60:
+  width: 1080
+  height: 1920
+  fps_num: 60
+  fps_den: 1
+  safe: {top: 150, bottom: 350, left: 60, right: 60}
+
+# --- 4K UHD variants (scale-safe margins double the 1080p insets) ---
+youtube_landscape_4k_30:
+  width: 3840
+  height: 2160
+  fps_num: 30
+  fps_den: 1
+  safe: {top: 120, bottom: 160, left: 120, right: 120}
+youtube_landscape_4k_60:
+  width: 3840
+  height: 2160
+  fps_num: 60
+  fps_den: 1
+  safe: {top: 120, bottom: 160, left: 120, right: 120}
+short_vertical_4k_30:
+  width: 2160
+  height: 3840
+  fps_num: 30
+  fps_den: 1
+  safe: {top: 300, bottom: 700, left: 120, right: 120}
+short_vertical_4k_60:
+  width: 2160
+  height: 3840
+  fps_num: 60
+  fps_den: 1
+  safe: {top: 300, bottom: 700, left: 120, right: 120}

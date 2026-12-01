@@ -100,12 +100,26 @@ def assets_snapshot_path(s: Settings, project_id: str, revision: int) -> Path:
 
 
 def save_revision(s: Settings, project: Project) -> Path:
+    """Durably persist one revision (crash-safe, atomic publish).
+
+    Order: snapshot the new revision first (immutable), then publish the
+    live ``timeline.json`` atomically, then snapshot the live asset manifest
+    and update ``project.json``. Every file publish is an atomic
+    tmp-write + fsync + ``os.replace`` + directory fsync, so a crash can
+    leave a stale revision but never a truncated ``timeline.json``.
+    Manifest errors are no longer swallowed here: a timeline commit without
+    a matching manifest pointer is reported to the caller.
+    """
+    from vidcraft.storage.project_id import validate_project_id
+
+    validate_project_id(project.project_id)
     dot = dot_dir(s, project_id=project.project_id)
     dot.mkdir(parents=True, exist_ok=True)
-    cur = dot / "timeline.json"
+    payload = project.model_dump_json(indent=2)
     snap = dot / f"timeline.v{project.revision}.json"
-    cur.write_text(project.model_dump_json(indent=2), encoding="utf-8")
-    shutil.copyfile(cur, snap)
+    _atomic_write_text(snap, payload)
+    cur = dot / "timeline.json"
+    _atomic_write_text(cur, payload)
     # The asset manifest mutates outside timeline revisions (image_adjust
     # edit stacks, transcript flags, ingests). Snapshot it with the revision
     # so revert restores timeline AND manifest together — otherwise an
@@ -113,19 +127,45 @@ def save_revision(s: Settings, project: Project) -> Path:
     try:
         live = assets_manifest_path(s, project.project_id)
         if live.exists():
-            shutil.copyfile(live, assets_snapshot_path(s, project.project_id,
-                                                       project.revision))
-    except Exception:  # noqa: BLE001 — a missed snapshot must not fail a save
-        pass
-    sync_manifest_revision(s, project)
+            _atomic_copy(live, assets_snapshot_path(s, project.project_id,
+                                                    project.revision))
+    except Exception as exc:  # noqa: BLE001 — a missed snapshot must not fail a save
+        import sys as _sys
+
+        print(f"warn: asset snapshot r{project.revision} skipped: {exc}",
+              file=_sys.stderr)
+    # Manifest pointer must follow the durable timeline; surface failures.
+    m = read_manifest(s, project.project_id) or {}
+    m.update({
+        "name": m.get("name", project.project_id),
+        "profile_id": project.profile_id,
+        "canvas": {"width": project.canvas.width, "height": project.canvas.height},
+        "timebase": {"fps_num": project.timebase.fps_num, "fps_den": project.timebase.fps_den},
+        "timeline": ".vidcraft/timeline.json",
+        "asset_manifest": ".vidcraft/assets.json",
+        "current_revision": project.revision,
+    })
+    write_manifest(s, project.project_id, m)
     return cur
 
 
 def load_project(s: Settings, project_id: str) -> Project:
+    from vidcraft.storage.project_id import validate_project_id
+
+    validate_project_id(project_id)
     cur = timeline_path(s, project_id)
     if not cur.exists():
         raise FileNotFoundError(project_id)
-    proj = Project.model_validate(json.loads(cur.read_text(encoding="utf-8")))
+    try:
+        proj = Project.model_validate(json.loads(cur.read_text(encoding="utf-8")))
+    except Exception:
+        # Crash recovery: a torn write to the live timeline must not brick
+        # the project. Fall back to the newest decodable snapshot, republish
+        # it as current, and continue.
+        recovered = _recover_truncated_timeline(s, project_id)
+        if recovered is None:
+            raise
+        proj = recovered
     if proj.project_id != project_id:
         # tolerate folder renames (portable projects): trust folder, keep content
         proj.project_id = project_id
@@ -168,39 +208,130 @@ def branch_project(s: Settings, project_id: str, name: str) -> Path:
 
 
 def revert_project(s: Settings, project_id: str, revision: int) -> tuple[Project, dict]:
-    """Revert timeline.json to a prior snapshot, plus its asset manifest.
+    """Revert by creating a NEW monotonically increasing revision.
 
-    Returns (project, report) where report has manifest_restored bool.
-    Revisions saved before manifest snapshots existed keep the current
-    manifest (report says so); footage files are never touched either way.
+    The requested snapshot is copied forward as ``current_revision + 1`` with
+    its revision-pinned asset manifest, so ``r1 -> r2 -> r3 -> revert(r1)``
+    becomes ``r4`` (history ``r1..r3`` retained, no snapshot id is ever
+    reused or overwritten). Returns ``(project, report)`` where report
+    carries ``restored_from``/``new_revision`` plus the legacy
+    ``manifest_restored`` flag. Footage files are never touched.
     """
+    from vidcraft.storage.project_id import validate_project_id
+
+    validate_project_id(project_id)
     snap = _snapshot_source(s, project_id, revision)
     if snap is None:
         from vidcraft.domain.errors import err as _err
 
         raise _err("NOT_FOUND", f"Revision {revision} not found",
                    location={"project_id": project_id, "revision": revision})
-    cur = dot_dir(s, project_id) / "timeline.json"
-    cur.parent.mkdir(parents=True, exist_ok=True)
-    shutil.copyfile(snap, cur)
-    # Restore the revision-pinned asset manifest when it exists. Newer
-    # ingests vanish from the manifest (their files stay on disk and can be
-    # re-ingested); without a snapshot the current manifest is kept and the
-    # report says so instead of silently mixing eras.
+    cur_proj = load_project(s, project_id)
+    restored = Project.model_validate(json.loads(snap.read_text(encoding="utf-8")))
+    restored.project_id = project_id
+    new_revision = cur_proj.revision + 1
+    restored.revision = new_revision
+    # Restore the revision-pinned asset manifest to live BEFORE snapshotting
+    # the new revision, so save_revision pins the restored manifest at r_new.
+    report: dict[str, Any] = {"manifest_restored": False, "note": "",
+                              "restored_from": revision, "new_revision": new_revision,
+                              "previous_revision": cur_proj.revision}
     manifest_snap = assets_snapshot_path(s, project_id, revision)
-    report: dict[str, Any] = {"manifest_restored": False, "note": ""}
     if manifest_snap.exists():
         try:
             live = dot_dir(s, project_id) / "assets.json"
-            shutil.copyfile(manifest_snap, live)
+            _atomic_copy(manifest_snap, live)
             report["manifest_restored"] = True
-        except Exception as e:  # noqa: BLE001 — timeline revert already done
+        except Exception as e:  # noqa: BLE001 — timeline revert still proceeds
             report["note"] = f"manifest snapshot unreadable: {e}"[:200]
     else:
         report["note"] = (f"no asset snapshot for r{revision} "
                           "(saved before manifest versioning); current "
                           "manifest kept")
+    save_revision(s, restored)
+    # Record provenance in the manifest without touching the timeline.
+    try:
+        m = read_manifest(s, project_id) or {}
+        m["last_revert"] = {"restored_from": revision,
+                            "previous_revision": cur_proj.revision,
+                            "new_revision": new_revision}
+        write_manifest(s, project_id, m)
+    except Exception:  # noqa: BLE001 — provenance is advisory only
+        pass
     return load_project(s, project_id), report
+
+
+def _fsync_dir(d: Path) -> None:
+    try:
+        import os as _os
+
+        fd = _os.open(str(d), _os.O_RDONLY)
+        try:
+            _os.fsync(fd)
+        finally:
+            _os.close(fd)
+    except Exception:  # noqa: BLE001 — best effort (Windows, tmpfs)
+        pass
+
+
+def _atomic_write_text(p: Path, text: str) -> Path:
+    """Atomically publish text: tmp-write + fsync + os.replace + dir fsync."""
+    import os as _os
+    import uuid as _uuid
+
+    p.parent.mkdir(parents=True, exist_ok=True)
+    tmp = p.with_name(f".{p.name}.{_os.getpid()}.{_uuid.uuid4().hex[:8]}.tmp")
+    tmp.write_text(text, encoding="utf-8")
+    with tmp.open("r+b") as fh:
+        fh.flush()
+        try:
+            _os.fsync(fh.fileno())
+        except Exception:  # noqa: BLE001
+            pass
+    _os.replace(tmp, p)
+    _fsync_dir(p.parent)
+    return p
+
+
+def _atomic_copy(src: Path, dst: Path) -> Path:
+    """Atomic file copy (tmp + replace + fsync), same-filesystem safe."""
+    import os as _os
+    import uuid as _uuid
+
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dst.with_name(f".{dst.name}.{_os.getpid()}.{_uuid.uuid4().hex[:8]}.tmp")
+    shutil.copyfile(src, tmp)
+    with tmp.open("r+b") as fh:
+        fh.flush()
+        try:
+            _os.fsync(fh.fileno())
+        except Exception:  # noqa: BLE001
+            pass
+    _os.replace(tmp, dst)
+    _fsync_dir(dst.parent)
+    return dst
+
+
+def _recover_truncated_timeline(s: Settings, project_id: str) -> Project | None:
+    """Restore the live timeline from the newest decodable snapshot."""
+    revs = sorted(list_revisions(s, project_id), reverse=True)
+    for rev in revs:
+        snap = _snapshot_source(s, project_id, rev)
+        if snap is None:
+            continue
+        try:
+            proj = Project.model_validate(json.loads(snap.read_text(encoding="utf-8")))
+        except Exception:  # noqa: BLE001 — try the next older snapshot
+            continue
+        try:
+            cur = dot_dir(s, project_id) / "timeline.json"
+            _atomic_copy(snap, cur)
+        except Exception:  # noqa: BLE001
+            pass
+        if proj.project_id != project_id:
+            proj.project_id = project_id
+        return proj
+    return None
 
 
 def sha256_file(p: Path) -> str:
@@ -212,7 +343,16 @@ def sha256_file(p: Path) -> str:
 
 
 def write_json(p: Path, obj: dict[str, Any]) -> None:
+    import os as _os
+
     p.parent.mkdir(parents=True, exist_ok=True)
     tmp = p.with_suffix(p.suffix + ".tmp")
     tmp.write_text(json.dumps(obj, indent=2, ensure_ascii=False), encoding="utf-8")
+    with tmp.open("r+b") as fh:
+        fh.flush()
+        try:
+            _os.fsync(fh.fileno())
+        except Exception:  # noqa: BLE001
+            pass
     tmp.replace(p)  # atomic on same fs
+    _fsync_dir(p.parent)

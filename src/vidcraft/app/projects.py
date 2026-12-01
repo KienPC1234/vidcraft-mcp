@@ -11,17 +11,30 @@ from vidcraft import __version__
 from vidcraft.app.assets import _resolve_asset, get_assets_manifest
 from vidcraft.domain.errors import err
 from vidcraft.domain.models import Canvas, Project, Timebase, Track
+from vidcraft.resources import packaged_yaml
 from vidcraft.settings import Settings
 from vidcraft.storage import registry
 from vidcraft.storage.store import load_project, read_manifest, save_revision, write_manifest
 
-PRESETS = Path(__file__).resolve().parents[2] / "presets" / "formats.yaml"
-if not PRESETS.exists():
-    PRESETS = Path.cwd() / "presets" / "formats.yaml"
+
+def _formats_path() -> Path | None:
+    # Packaged wheel resources first (CWD-independent), then source-tree
+    # presets for editable checkouts, then legacy CWD fallback.
+    pkg = packaged_yaml("formats.yaml")
+    if pkg is not None and pkg.exists():
+        return pkg
+    repo = Path(__file__).resolve().parents[2] / "presets" / "formats.yaml"
+    if repo.exists():
+        return repo
+    cwd = Path.cwd() / "presets" / "formats.yaml"
+    return cwd if cwd.exists() else None
+
+
+PRESETS = _formats_path()
 
 
 def _formats() -> dict:
-    if PRESETS.exists():
+    if PRESETS is not None and PRESETS.exists():
         with PRESETS.open(encoding="utf-8") as f:
             return yaml.safe_load(f) or {}
     return {}

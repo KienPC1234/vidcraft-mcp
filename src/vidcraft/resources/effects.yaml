@@ -1,0 +1,289 @@
+# Only semantics with a real render path live here. Retired phantom ids and
+# their replacement ops: transform.ken_burns -> motion_add scale keyframes,
+# transform.crop_pan -> motion_add x/y keyframes, time.constant_speed ->
+# set_speed, text.static_title / text.lower_third -> add_text.
+id: transition.cut
+version: 1.0.0
+label: Cut
+family: transition
+params: {}
+requires: {media: [video, image], source_handles: false}
+implementations:
+  - {backend: ffmpeg_concat, status: tested, priority: 10}
+cost: {cpu: low, preview: low}
+fallback: []
+qa: {check: [boundaries, frame_count]}
+---
+id: transition.crossfade
+version: 1.0.0
+label: Crossfade
+family: transition
+params:
+  duration_frames: {type: int, min: 1, max: 60, default: 12}
+requires: {media: [video, image], source_handles: true}
+implementations:
+  - {backend: ffmpeg_xfade_fade, status: tested, priority: 10}
+cost: {cpu: low, preview: low}
+fallback: [transition.cut]
+qa: {check: [boundaries, frame_count, no_black_gap]}
+---
+id: transition.dip_to_black
+version: 1.0.0
+label: Dip to black
+family: transition
+params:
+  duration_frames: {type: int, min: 1, max: 60, default: 12}
+requires: {media: [video, image], source_handles: true}
+implementations:
+  - {backend: ffmpeg_xfade_fadeblack, status: tested, priority: 10}
+cost: {cpu: low, preview: low}
+fallback: [transition.cut]
+qa: {check: [boundaries]}
+---
+id: transition.wipe_left
+version: 1.0.0
+label: Wipe left
+family: transition
+params:
+  duration_frames: {type: int, min: 1, max: 60, default: 12}
+requires: {media: [video, image], source_handles: true}
+implementations:
+  - {backend: ffmpeg_xfade_wipeleft, status: tested, priority: 10}
+cost: {cpu: low, preview: low}
+fallback: [transition.cut]
+qa: {check: [boundaries]}
+---
+id: transition.wipe_right
+version: 1.0.0
+label: Wipe right
+family: transition
+params:
+  duration_frames: {type: int, min: 1, max: 60, default: 12}
+requires: {media: [video, image], source_handles: true}
+implementations:
+  - {backend: ffmpeg_xfade_wiperight, status: tested, priority: 10}
+cost: {cpu: low, preview: low}
+fallback: [transition.cut]
+qa: {check: [boundaries]}
+---
+id: transition.wipe_up
+version: 1.0.0
+label: Wipe up
+family: transition
+params:
+  duration_frames: {type: int, min: 1, max: 60, default: 12}
+requires: {media: [video, image], source_handles: true}
+implementations:
+  - {backend: ffmpeg_xfade_wipeup, status: tested, priority: 10}
+cost: {cpu: low, preview: low}
+fallback: [transition.cut]
+qa: {check: [boundaries]}
+---
+id: transition.wipe_down
+version: 1.0.0
+label: Wipe down
+family: transition
+params:
+  duration_frames: {type: int, min: 1, max: 60, default: 12}
+requires: {media: [video, image], source_handles: true}
+implementations:
+  - {backend: ffmpeg_xfade_wipedown, status: tested, priority: 10}
+cost: {cpu: low, preview: low}
+fallback: [transition.cut]
+qa: {check: [boundaries]}
+---
+id: transition.slide_left
+version: 1.0.0
+label: Slide left
+family: transition
+params:
+  duration_frames: {type: int, min: 1, max: 60, default: 12}
+requires: {media: [video, image], source_handles: true}
+implementations:
+  - {backend: ffmpeg_xfade_slideleft, status: tested, priority: 10}
+cost: {cpu: low, preview: low}
+fallback: [transition.cut]
+qa: {check: [boundaries]}
+---
+id: transition.slide_right
+version: 1.0.0
+label: Slide right
+family: transition
+params:
+  duration_frames: {type: int, min: 1, max: 60, default: 12}
+requires: {media: [video, image], source_handles: true}
+implementations:
+  - {backend: ffmpeg_xfade_slideright, status: tested, priority: 10}
+cost: {cpu: low, preview: low}
+fallback: [transition.cut]
+qa: {check: [boundaries]}
+---
+id: transform.fit
+version: 1.0.0
+label: Fit
+family: transform
+params: {}
+requires: {media: [video, image], source_handles: false}
+implementations:
+  - {backend: ffmpeg_scale_pad, status: tested, priority: 10}
+cost: {cpu: low, preview: low}
+fallback: []
+qa: {check: [dimensions]}
+---
+id: transform.fill
+version: 1.0.0
+label: Fill
+family: transform
+params: {}
+requires: {media: [video, image], source_handles: false}
+implementations:
+  - {backend: ffmpeg_scale_crop, status: tested, priority: 10}
+cost: {cpu: low, preview: low}
+fallback: []
+qa: {check: [dimensions]}
+---
+id: look.brightness_contrast
+version: 1.0.0
+label: Brightness / Contrast
+family: look
+params:
+  brightness: {type: float, min: -1.0, max: 1.0, default: 0.0}
+  contrast: {type: float, min: 0.5, max: 2.0, default: 1.0}
+requires: {media: [video, image], source_handles: false}
+implementations:
+  - {backend: ffmpeg_eq, status: tested, priority: 10}
+cost: {cpu: low, preview: low}
+fallback: []
+qa: {check: [no_clipping]}
+---
+id: look.saturation
+version: 1.0.0
+label: Saturation
+family: look
+params:
+  saturation: {type: float, min: 0.0, max: 3.0, default: 1.0}
+requires: {media: [video, image], source_handles: false}
+implementations:
+  - {backend: ffmpeg_eq, status: tested, priority: 10}
+cost: {cpu: low, preview: low}
+fallback: []
+qa: {check: [no_clipping]}
+---
+id: look.lut
+version: 1.0.0
+label: LUT (3D cube, user file)
+family: look
+params:
+  path: {type: str, default: ""}
+requires: {media: [video, image], source_handles: false}
+implementations:
+  - {backend: ffmpeg_lut3d, status: tested, priority: 10}
+cost: {cpu: medium, preview: medium}
+fallback: [look.brightness_contrast]
+qa: {check: [color_space, file_under_approved_roots]}
+---
+id: look.monochrome
+version: 1.0.0
+label: Monochrome
+family: look
+params: {}
+requires: {media: [video, image], source_handles: false}
+implementations:
+  - {backend: ffmpeg_hue_s0, status: tested, priority: 10}
+cost: {cpu: low, preview: low}
+fallback: []
+qa: {check: []}
+---
+id: time.freeze
+version: 1.1.0
+label: Freeze frame
+family: time
+params:
+  hold_frames: {type: int, min: 1, max: 300, default: 30}
+  hold_frame: {type: str, default: first}
+requires: {media: [video], source_handles: true}
+implementations:
+  - {backend: ffmpeg_select_loop, status: tested, priority: 10}
+cost: {cpu: low, preview: low}
+fallback: []
+qa: {check: [duration]}
+---
+id: time.reverse
+version: 1.0.0
+label: Reverse clip
+family: time
+params: {}
+requires: {media: [video], source_handles: false}
+implementations:
+  - {backend: ffmpeg_reverse, status: tested, priority: 10}
+cost: {cpu: medium, preview: medium}
+fallback: []
+qa: {check: [duration]}
+---
+id: stabilize.deshake
+version: 1.0.0
+label: Deshake (classical stabilization)
+family: stabilize
+params:
+  shakiness: {type: int, min: 4, max: 64, default: 16}
+  edge: {type: str, default: mirror}
+requires: {media: [video], source_handles: false}
+implementations:
+  - {backend: ffmpeg_deshake, status: tested, priority: 10}
+cost: {cpu: high, preview: high}
+fallback: []
+qa: {check: [duration], note: "single-pass classical deshake; edges get mirror-filled, slight softness expected; rx/ry round up to a multiple of 16 (ffmpeg 8 requirement)"}
+---
+id: key.chroma
+version: 1.0.0
+label: Chroma key
+family: key
+params:
+  color: {type: str, default: green}
+  similarity: {type: float, min: 0.01, max: 1.0, default: 0.3}
+  blend: {type: float, min: 0.0, max: 1.0, default: 0.1}
+requires: {media: [video, image], source_handles: false}
+implementations:
+  - {backend: ffmpeg_chromakey, status: tested, priority: 10}
+cost: {cpu: medium, preview: medium}
+fallback: [look.saturation]
+qa: {check: [edge_quality]}
+---
+id: frei0r.brightness
+version: 1.0.0
+label: Brightness (frei0r)
+family: filter
+params:
+  Brightness: {type: float, min: 0.0, max: 1.0, default: 0.5}
+requires: {media: [video, image], source_handles: false}
+implementations:
+  - {backend: ffmpeg_frei0r_brightness, status: experimental, priority: 10}
+cost: {cpu: low, preview: low}
+fallback: [look.brightness_contrast]
+qa: {check: [golden_on_linked_build], note: "flips to tested only after a golden render with --enable-frei0r ffmpeg"}
+---
+id: frei0r.contrast
+version: 1.0.0
+label: Contrast (frei0r)
+family: filter
+params:
+  Contrast: {type: float, min: 0.0, max: 2.0, default: 1.0}
+requires: {media: [video, image], source_handles: false}
+implementations:
+  - {backend: ffmpeg_frei0r_contrast0r, status: experimental, priority: 10}
+cost: {cpu: low, preview: low}
+fallback: [look.brightness_contrast]
+qa: {check: [golden_on_linked_build], note: "flips to tested only after a golden render with --enable-frei0r ffmpeg"}
+---
+id: frei0r.saturation
+version: 1.0.0
+label: Saturation (frei0r)
+family: filter
+params:
+  Saturation: {type: float, min: 0.0, max: 2.0, default: 1.0}
+requires: {media: [video, image], source_handles: false}
+implementations:
+  - {backend: ffmpeg_frei0r_saturat0r, status: experimental, priority: 10}
+cost: {cpu: low, preview: low}
+fallback: [look.saturation]
+qa: {check: [golden_on_linked_build], note: "flips to tested only after a golden render with --enable-frei0r ffmpeg"}

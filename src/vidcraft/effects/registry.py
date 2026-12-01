@@ -12,6 +12,8 @@ from pathlib import Path
 import yaml
 from pydantic import BaseModel, Field
 
+from vidcraft.resources import packaged_yaml
+
 REPO_ROOT = Path(__file__).resolve().parents[3]
 DEFAULT_CATALOG = REPO_ROOT / "presets" / "effects.yaml"
 
@@ -36,6 +38,11 @@ class EffectDef(BaseModel):
 
 
 def _catalog_path() -> Path:
+    # Packaged wheel resources first so an installed wheel works from any
+    # CWD; fall back to the source-tree presets for editable checkouts.
+    pkg = packaged_yaml("effects.yaml")
+    if pkg is not None and pkg.exists():
+        return pkg
     if DEFAULT_CATALOG.exists():
         return DEFAULT_CATALOG
     # installed package layout fallback

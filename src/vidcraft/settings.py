@@ -110,6 +110,9 @@ class Settings:
         return self.ffprobe_bin
 
     def project_dir(self, project_id: str) -> Path:
+        from vidcraft.storage.project_id import validate_project_id
+
+        validate_project_id(project_id)
         return self.data_dir / project_id
 
     @property

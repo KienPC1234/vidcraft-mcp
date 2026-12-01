@@ -53,7 +53,8 @@ def test_revert_restores_manifest_edit_stack(tmp_path):
     assert len(get_assets_manifest(s, p.project_id)[aid]["edit_stack"]) == 1
 
     back, report = revert_project(s, p.project_id, 2)
-    assert back.revision == 2
+    assert back.revision == 4
+    assert report["restored_from"] == 2
     assert report["manifest_restored"] is True
     assert get_assets_manifest(s, p.project_id)[aid].get("edit_stack", []) == []
 
@@ -71,7 +72,7 @@ def test_revert_without_snapshot_keeps_manifest_honestly(tmp_path):
     # simulate a revision saved before manifest versioning existed
     assets_snapshot_path(s, p.project_id, 2).unlink()
     back, report = revert_project(s, p.project_id, 2)
-    assert back.revision == 2
+    assert back.revision == 4
     assert report["manifest_restored"] is False
     assert "no asset snapshot" in report["note"]
     # current manifest (with the stack) is kept, not silently mixed
@@ -86,5 +87,5 @@ def test_branch_and_revert_still_hold(tmp_path):
     assert list_revisions(s, p.project_id) == [1, 2]
     assert branch_project(s, p.project_id, "hook_B").exists()
     back, _report = revert_project(s, p.project_id, 1)
-    assert back.revision == 1
-    assert list_revisions(s, p.project_id) == [1, 2]
+    assert back.revision == 3
+    assert list_revisions(s, p.project_id) == [1, 2, 3]

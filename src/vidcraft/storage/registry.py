@@ -87,7 +87,14 @@ def rebuild_from_workspace(s: Settings) -> int:
     for child in sorted(s.data_dir.iterdir()):
         if not child.is_dir() or child.name.startswith((".", "cache")) or child.suffix:
             continue
-        m = read_manifest(s, child.name)
+        from vidcraft.storage.project_id import is_valid_project_id
+
+        if not is_valid_project_id(child.name):
+            continue
+        try:
+            m = read_manifest(s, child.name)
+        except Exception:  # noqa: BLE001 — invalid/unreadable manifest: skip
+            continue
         if not m and (child / "timeline.json").exists():
             try:
                 from vidcraft.storage.store import load_project as _load
