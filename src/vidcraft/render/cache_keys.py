@@ -254,3 +254,28 @@ def plan_cache_report(plan: RenderPlanV2, reusable: Iterable[str]) -> dict[str, 
         "reusable": reusable_sorted,
         "invalidated": invalidated_sorted,
     }
+
+
+def manifest_key(entries: Sequence[Any]) -> str:
+    """Key a manifest entry list (segment or asset manifest digest).
+
+    Entries are canonicalised individually and sorted, so entry order never
+    changes the key but any entry change does.  The manifest that is
+    published under this key must list exactly these entries; verification
+    re-hashes and compares before any byte is reused.
+    """
+    canonical = sorted(canonical_json(entry) for entry in entries)
+    return hash_key(*key_payload("manifest", canonical))
+
+
+def delivery_key(plan_fingerprint_hex: str, delivery_settings: Any) -> str:
+    """Key a delivery profile bound to one render graph.
+
+    The same graph rendered with different delivery settings (codec,
+    container, bitrate, warnings) must never share cache entries with the
+    profiled render; the fingerprint binds the graph, the settings bind the
+    profile.  Mirrors the ``delivery_signature`` side of the ``*.sig.json``
+    content signature in the v1 path.
+    """
+    return hash_key(*key_payload(
+        "delivery", plan_fingerprint_hex, delivery_settings))

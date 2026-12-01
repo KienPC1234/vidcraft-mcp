@@ -55,6 +55,32 @@ single-frame producer stand in for a one-frame sequence). No v2 node emits a
 compositor/sequence pass. ``transition.progress`` is optional: when omitted the
 backend derives progress from ``params`` (``{"progress": 0..1}``).
 
+Semantic parity with the v1 executor (``compiler.compile_project`` +
+``ffmpeg_backend.render_project``)
+---------------------------------------------------------------
+v2 carries the same editorial meaning as v1, only earlier (typed graph
+instead of ffmpeg strings):
+
+* ``effect`` wraps one source with the v1 ``_picture`` order — user
+  transform, motion (x/y/scale/opacity keyframes), tone/effect stack, then
+  tracked masks — so ``params`` round-trips ``effects``, ``transform``,
+  ``motion``, ``masks``, ``speed``, ``speed_curve`` and ``speed_interp``.
+* ``caption`` is one timed text clip (the v1 libass burn source). ``params``
+  carry ``text``, ``style_id``, ``font_family``, ``words`` (karaoke) and
+  ``motion``; the executor burns it ASS-equivalently on its window.
+* ``adjustment`` is one full-frame grade (v1 adjustment track): ``params``
+  carry ``effects`` + ``transform`` and the node covers the clip window.
+* ``transition`` is an overlap, not a concat: ``a`` contributes its tail,
+  ``b`` its head, and the node range is the overlap window. The output is
+  shorter than ``a + b`` by ``duration_frames`` (the v1 xfade rule
+  ``out = A[0:da-d] + xfade(A_tail, B_head) + B[d:]``). ``params`` name the
+  v1 ``Transition`` (``transition_id``, ``effect_id``, ``left_clip_id``,
+  ``right_clip_id``) plus the native xfade filter when one exists.
+* ``duck`` is the v1 sidechain policy: ``voice`` keys compression of
+  ``music`` with ``threshold_db``/``ratio``/``attack_ms``/``release_ms``.
+* ``loudness`` is the v1 master bus (single-pass ``loudnorm`` by default,
+  ``mode: two_pass`` measures the bed first, then applies linear gain).
+
 Cache nodes are intentionally absent: there is no concrete port type for a
 cache payload yet, and inventing one would overstate what the executor can do.
 """
@@ -166,6 +192,23 @@ NODE_PORTS: dict[str, dict[str, dict[str, IRPort]]] = {
                    "progress": _port("progress", "scalar", optional=True)},
         "outputs": {"frame": _port("frame", _VF)},
     },
+    # One timed text clip (v1 libass burn source); composited by the executor.
+    "caption": {"inputs": {}, "outputs": {"frame": _port("frame", _VF)}},
+    # Full-frame grade (v1 adjustment track) over the clip window.
+    "adjustment": {"inputs": {"frame": _port("frame", _VF)},
+                   "outputs": {"frame": _port("frame", _VF)}},
+    # Generic clip look stack in v1 _picture order (transform -> motion ->
+    # tone/effects -> masks); params carry the whole stack verbatim.
+    "effect": {"inputs": {"frame": _port("frame", _VF)},
+               "outputs": {"frame": _port("frame", _VF)}},
+    # Project audio policy (v1 audio_duck / audio_loudness).
+    "duck": {
+        "inputs": {"voice": _port("voice", _AS),
+                   "music": _port("music", _AS, optional=True)},
+        "outputs": {"samples": _port("samples", _AS)},
+    },
+    "loudness": {"inputs": {"samples": _port("samples", _AS)},
+                 "outputs": {"samples": _port("samples", _AS)}},
 }
 
 NODE_KINDS: frozenset[str] = frozenset(NODE_PORTS)
