@@ -6,7 +6,9 @@ import zipfile
 from pathlib import Path
 
 from vidcraft.app.assets import _resolve_asset, get_assets_manifest, save_assets_manifest
-from vidcraft.domain.errors import err
+from vidcraft.app.codevideo import list_codevideo_modules
+from vidcraft.domain.errors import DomainError, err
+from vidcraft.domain.models import Project
 from vidcraft.settings import Settings
 from vidcraft.storage.store import load_project, read_manifest, write_manifest
 
@@ -126,9 +128,115 @@ def cleanup_project(s: Settings, project_id: str) -> dict:
     return {"removed_files": removed, "freed_bytes": freed}
 
 
+def _module_hash_key(value: str) -> str:
+    """Compare timeline hashes with package digests despite the optional prefix."""
+    return value.removeprefix("sha256:").strip().lower()
+
+
+def _vcm_health(s: Settings, project: Project,
+                project_id: str) -> tuple[list[dict], dict]:
+    """Cross-check VCM clip references against the project module directory.
+
+    Modules are read through :func:`list_codevideo_modules` once; a broken
+    module is reported inline by that listing and never hides its neighbours.
+    Health itself stays readable if the listing fails: the failure becomes a
+    ``VCM_HEALTH_UNAVAILABLE`` warning instead of an exception.  Disabled clips
+    are not rendered, so they are counted but never block export.
+    """
+    empty = {"modules": 0, "valid_modules": 0, "invalid_modules": 0,
+             "issues": [], "skipped_disabled_vcm_clips": 0}
+    try:
+        listing = list_codevideo_modules(s, project_id)
+    except DomainError as exc:
+        payload = exc.payload
+        issue = {"severity": "warn", "code": "VCM_HEALTH_UNAVAILABLE",
+                 "error": {"code": str(payload.get("code", "ERROR")),
+                           "message": str(payload.get("message", ""))[:200]},
+                 "hint": "codevideo(action=library)"}
+        return [issue], {**empty, "issues": [issue]}
+    except Exception as exc:  # noqa: BLE001 — health must never crash
+        issue = {"severity": "warn", "code": "VCM_HEALTH_UNAVAILABLE",
+                 "error": {"code": "INTERNAL", "message": str(exc)[:200]},
+                 "hint": "codevideo(action=library)"}
+        return [issue], {**empty, "issues": [issue]}
+
+    entries = [entry for entry in listing.get("modules", [])
+               if isinstance(entry, dict)]
+    ok_by_id: dict[str, set[str]] = {}
+    broken_by_id: dict[str, list[str]] = {}
+    broken_entries: list[dict] = []
+    valid_modules = 0
+    invalid_modules = 0
+    for entry in entries:
+        name = str(entry.get("name", ""))
+        if entry.get("ok") is True:
+            valid_modules += 1
+            module_id = str(entry.get("id", ""))
+            digest = str(entry.get("sha256", ""))
+            if module_id and digest:
+                ok_by_id.setdefault(module_id, set()).add(digest)
+            continue
+        invalid_modules += 1
+        error = entry.get("error") if isinstance(entry.get("error"), dict) else {}
+        code = str(error.get("code", "ERROR"))
+        broken_by_id.setdefault(name, []).append(code)
+        broken_entries.append({"name": name, "code": code,
+                               "message": str(error.get("message", ""))[:200]})
+
+    issues: list[dict] = []
+    skipped_disabled = 0
+    for track in project.tracks:
+        for clip in track.clips:
+            vcm = clip.vcm
+            if vcm is None:
+                continue
+            if not clip.enabled:
+                skipped_disabled += 1
+                continue
+            available = ok_by_id.get(vcm.module_id)
+            if available is None:
+                # Attribute a broken module only when its directory/package
+                # name actually matches this id; an unrelated broken neighbour
+                # must not be blamed for a different missing module.
+                matches = [broken for broken in broken_entries
+                           if broken["name"] in (vcm.module_id,
+                                                 f"{vcm.module_id}.vcm")]
+                if matches:
+                    broken = matches[0]
+                    issues.append({
+                        "severity": "block", "code": "VCM_MODULE_INVALID",
+                        "clip_id": clip.id, "module_id": vcm.module_id,
+                        "broken": broken["name"],
+                        "error": {"code": broken["code"],
+                                  "message": broken["message"]},
+                        "hint": "codevideo(action=build/validate) or register the module",
+                    })
+                else:
+                    issues.append({
+                        "severity": "block", "code": "VCM_MODULE_MISSING",
+                        "clip_id": clip.id, "module_id": vcm.module_id,
+                        "hint": "codevideo(action=build/validate) or register the module",
+                    })
+                continue
+            if _module_hash_key(vcm.module_hash) not in {
+                    _module_hash_key(digest) for digest in available}:
+                issue = {
+                    "severity": "block", "code": "VCM_HASH_MISMATCH",
+                    "clip_id": clip.id, "module_id": vcm.module_id,
+                    "expected": vcm.module_hash, "available": sorted(available),
+                }
+                if broken_by_id:
+                    issue["broken"] = sorted(broken_by_id)
+                issues.append(issue)
+
+    return issues, {"modules": len(entries), "valid_modules": valid_modules,
+                    "invalid_modules": invalid_modules, "issues": issues,
+                    "skipped_disabled_vcm_clips": skipped_disabled}
+
+
 def project_health(s: Settings, project_id: str) -> dict:
     """Read-only project checkup: offline assets, probe errors, dangling refs,
-    missing exports, revision count. No repairs (relink/package do that)."""
+    VCM modules, missing exports, revision count. No repairs (relink/package do that)."""
     try:
         p = load_project(s, project_id)
     except FileNotFoundError:
@@ -149,6 +257,8 @@ def project_health(s: Settings, project_id: str) -> dict:
             if c.asset_id and c.asset_id not in known and t.type != "text":
                 issues.append({"severity": "block", "code": "DANGLING_REF",
                                "clip_id": c.id, "asset_id": c.asset_id})
+    vcm_issues, codevideo = _vcm_health(s, p, project_id)
+    issues.extend(vcm_issues)
     root = s.project_dir(project_id)
     has_export = any((root / "exports").glob("*.mp4")) if (root / "exports").exists() else False
     from vidcraft.storage.store import list_revisions
@@ -156,7 +266,8 @@ def project_health(s: Settings, project_id: str) -> dict:
     return {"project_id": project_id, "revision": p.revision,
             "issues": issues, "issue_count": len(issues),
             "assets": len(manifest), "has_export": has_export,
-            "revisions": len(list_revisions(s, project_id))}
+            "revisions": len(list_revisions(s, project_id)),
+            "codevideo": codevideo}
 
 
 def retarget_project(s: Settings, project_id: str, profile: str) -> dict:

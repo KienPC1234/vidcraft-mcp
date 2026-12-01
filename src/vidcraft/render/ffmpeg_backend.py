@@ -153,6 +153,44 @@ def _run_graph(stream: Any, s: Settings, timeout: int = 600, cwd: Path | None = 
     _run(cmd, timeout=timeout, cwd=cwd, on_proc=on_proc, is_cancelled=is_cancelled)
 
 
+def encode_alpha_png_sequence(s: Settings, frames_dir: Path, pattern: str,
+                              fps_num: int, fps_den: int, out: Path,
+                              timeout: int = 600) -> Path:
+    """Encode a numbered PNG sequence to a lossless QTRLE alpha movie.
+
+    List-only argv (no shell), pinned ``settings.ffmpeg_bin``, ``cwd`` at the
+    frame directory so the caller can pass a relative ``pattern``.  QTRLE with
+    ``argb`` keeps straight alpha; it is an intermediate, never a deliverable
+    codec claim.
+    """
+    target = Path(out)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    _run(
+        [
+            s.ffmpeg_bin,
+            "-y",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-framerate",
+            f"{int(fps_num)}/{int(fps_den)}",
+            "-i",
+            str(pattern),
+            "-c:v",
+            "qtrle",
+            "-pix_fmt",
+            "argb",
+            str(target),
+        ],
+        timeout=timeout,
+        cwd=Path(frames_dir),
+    )
+    if not target.is_file() or target.stat().st_size <= 0:
+        raise RuntimeError(f"alpha overlay encoder produced no file: {target.name}")
+    return target
+
+
+
 def _seg_hash(asset_key: str, src_in: int, dur: int, W: int, H: int,
               fps_n: int, fps_d: int, extra: str = "") -> str:
     import hashlib
@@ -597,14 +635,22 @@ def _overlay_motion_expr(motion: dict, prop: str, start: float,
 
 
 def _overlay_width(motion: dict, start: float, end: float, fps: float,
-                   base_scale: float = 1.0) -> str:
+                   base_scale: float = 1.0, base_width: float = 480.0) -> str:
+    """Scaled overlay width expression.
+
+    ``base_width`` is 480 for a normal footage PiP and the project width for a
+    full-canvas code-video overlay, so ``transform.scale``/motion scale mean
+    the same fraction of the overlay canvas in both cases.
+    """
+    label = (str(int(base_width)) if float(base_width).is_integer()
+             else f"{base_width:g}")
     keys = (motion or {}).get("scale", [])
     if len(keys) < 2:
-        return f"480*{base_scale:.3f}" if base_scale != 1.0 else "480"
+        return f"{label}*{base_scale:.3f}" if base_scale != 1.0 else label
     from vidcraft.render import motion as _motion
 
     absolute = [{"t": round(start + k["frame"] / fps, 4),
-                 "value": 480.0 * base_scale * k["value"],
+                 "value": float(base_width) * base_scale * k["value"],
                  "interp": k.get("interp", "linear")} for k in keys]
     absolute.sort(key=lambda k: k["t"])
     return f"({_motion.build_expr(absolute, var='t')})"
@@ -1388,6 +1434,10 @@ def render_project(s: Settings, project: Project, assets: dict[str, Path], out: 
         osrc = assets.get(ov.params["asset_id"])
         if osrc is None or not Path(osrc).exists():
             continue
+        info = meta.get(ov.params["asset_id"], {}) or {}
+        alpha = bool(info.get("alpha"))
+        full_frame_vcm = bool(info.get("vcm"))
+        overlay_pix = "rgba" if alpha else "yuv420p"
         start = ov.start_frame / fps
         end = (ov.start_frame + ov.duration_frames) / fps
         om = ov.params.get("motion", {}) or {}
@@ -1416,7 +1466,7 @@ def render_project(s: Settings, project: Project, assets: dict[str, Path], out: 
                     if pc["rate"] != 1.0:
                         part = part.filter("setpts", f"PTS/{pc['rate']}")
                     parts.append(part.filter("fps", fps=plan_fps)
-                                 .filter("format", "yuv420p"))
+                                 .filter("format", overlay_pix))
                     in_off += pc["read_sec"]
                 pip = ffmpeg.concat(*parts) if len(parts) > 1 else parts[0]
             else:
@@ -1429,23 +1479,49 @@ def render_project(s: Settings, project: Project, assets: dict[str, Path], out: 
                 pip = ffmpeg.input(str(osrc), **opts).video
                 if rate != 1.0:
                     pip = pip.filter("setpts", f"PTS/{rate}")
-                pip = pip.filter("fps", fps=plan_fps).filter("format", "yuv420p")
-        pw = _overlay_width(om, start, end, fps, float(tf.get("scale", 1.0) or 1.0))
+                pip = pip.filter("fps", fps=plan_fps).filter("format", overlay_pix)
+        # A code-video overlay is rendered at the full project canvas. Unless
+        # the clip author supplies an explicit scale/motion, place it 1:1 at
+        # (0,0); the generic PiP default (480px wide, bottom-right) is for
+        # footage overlays and would push a full-canvas composition off-screen.
+        # Authored scale/motion are fractions of the overlay canvas, not of a
+        # 480px PiP box.
+        authored_scale = ("scale" in tf) or bool(om.get("scale"))
+        width_base = float(W) if full_frame_vcm else 480.0
+        if full_frame_vcm and not authored_scale:
+            pw = str(int(W))
+        else:
+            pw = _overlay_width(om, start, end, fps,
+                                float(tf.get("scale", 1.0) or 1.0),
+                                base_width=width_base)
         pip = pip.filter("scale", pw, -1)
+        if alpha:
+            # QTRLE decodes as straight ARGB; keep the alpha plane explicit
+            # through scale/grade/fade and let overlay pick a compatible format.
+            pip = pip.filter("format", "rgba")
         if str(tf.get("flip", "none")) in ("h", "hv"):
             pip = pip.filter("hflip")
         if str(tf.get("flip", "none")) in ("v", "hv"):
             pip = pip.filter("vflip")
         pip = _apply_video_grade(pip, om, fps)
         pip = _apply_overlay_opacity(pip, om, start, end, fps)
-        ox, oy = _overlay_xy(om, start, end, fps, tf)
+        if full_frame_vcm:
+            # Default origin is top-left for code-video, including when only
+            # one axis has motion keys; explicit transform/motion still wins.
+            vcm_tf = {"x": 0, "y": 0, **tf}
+            ox, oy = _overlay_xy(om, start, end, fps, vcm_tf)
+        else:
+            ox, oy = _overlay_xy(om, start, end, fps, tf)
         en = f"between(t,{start:.3f},{end:.3f})"
         if blend == "normal":
-            v = ffmpeg.overlay(v, pip, x=ox, y=oy, enable=en)
+            if alpha:
+                v = ffmpeg.overlay(v, pip, x=ox, y=oy, enable=en, format="auto")
+            else:
+                v = ffmpeg.overlay(v, pip, x=ox, y=oy, enable=en)
         else:
             full = pip.filter("scale", W, H, force_original_aspect_ratio="increase")
             full = full.filter("crop", W, H, "(in_w-out_w)/2", "(in_h-out_h)/2")
-            full = full.filter("format", "yuv420p")
+            full = full.filter("format", overlay_pix)
             v = ffmpeg.filter([v, full], "blend", all_mode=blend,
                               all_opacity=1, enable=en)
 
@@ -1880,4 +1956,94 @@ def storyboard(s: Settings, video: Path, out: Path, n: int = 6) -> Path:
         cv2.imwrite(str(out.parent / f"sb_{i:02d}.jpg"),
                     frame, [cv2.IMWRITE_JPEG_QUALITY, 85])
     cv2.imwrite(str(out), _frames.contact_sheet(grabbed))
+    return out
+
+
+def compose_slot(s: Settings, base: Path, slot_source: Path, matte: Path,
+                 out: Path, *, x: int, y: int, width: int, height: int,
+                 fit: str = "cover", duration_sec: float | None = None,
+                 timeout: int = 600) -> Path:
+    """Composite one image/video into a VideoSlot rectangle on a base media file.
+
+    H2 groundwork (master plan v3.6 §26, §39): the precomputed Pillow matte is
+    an 8-bit grayscale PNG exactly ``width x height``; ``x``/``y`` place it on
+    the base. The base is never rescaled. One fixed, allow-listed filter graph:
+
+        [0:v]setsar=1[base]
+        [1:v]scale/crop(+setsar=1)[slot]
+        [2:v]format=gray,scale=W:H[matte]
+        [slot][matte]alphamerge[slotA]
+        [base][slotA]overlay=x:X:y:Y:format=auto:shortest=1[outv]
+
+    Images are looped; videos play as-is. Image outputs grab one frame, video
+    outputs encode libx264/yuv420p + optional base audio. No shell, one argv
+    list, no caller-supplied filter strings.
+    """
+    import math
+
+    from PIL import Image
+
+    for name, value, minimum in (("x", x, 0), ("y", y, 0),
+                                 ("width", width, 1), ("height", height, 1)):
+        if not isinstance(value, int) or isinstance(value, bool) or value < minimum:
+            raise ValueError(
+                f"{name} must be an integer >= {minimum}, got {value!r}")
+    if fit not in ("cover", "contain"):
+        raise ValueError(f"fit must be 'cover' or 'contain', got {fit!r}")
+    if duration_sec is not None:
+        if (not isinstance(duration_sec, (int, float))
+                or isinstance(duration_sec, bool)
+                or not math.isfinite(float(duration_sec))
+                or float(duration_sec) <= 0):
+            raise ValueError(
+                f"duration_sec must be a positive finite number, got {duration_sec!r}")
+
+    try:
+        with Image.open(matte) as matte_img:
+            matte_size, matte_mode = matte_img.size, matte_img.mode
+    except Exception as exc:  # noqa: BLE001 — surface a clear, local error
+        raise RuntimeError(f"cannot read VideoSlot matte {matte}: {exc}") from exc
+    if matte_size != (width, height):
+        raise RuntimeError(
+            f"VideoSlot matte must be {width}x{height}, got "
+            f"{matte_size[0]}x{matte_size[1]} ({matte})")
+    if matte_mode != "L":
+        raise RuntimeError(
+            f"VideoSlot matte must be 8-bit grayscale (mode L), got {matte_mode!r} "
+            f"({matte})")
+
+    if fit == "cover":
+        slot_chain = (f"scale={width}:{height}:force_original_aspect_ratio=increase,"
+                      f"crop={width}:{height}")
+    else:
+        slot_chain = (f"scale={width}:{height}:force_original_aspect_ratio=decrease,"
+                      f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2:color=black@0")
+    graph = ";".join([
+        "[0:v]setsar=1[base]",
+        f"[1:v]{slot_chain},setsar=1[slot]",
+        f"[2:v]format=gray,scale={width}:{height}[matte]",
+        "[slot][matte]alphamerge[slotA]",
+        f"[base][slotA]overlay=x={x}:y={y}:format=auto:shortest=1[outv]",
+    ])
+
+    cmd = [s.ffmpeg_bin, "-y", "-hide_banner", "-loglevel", "error"]
+    if _is_image(base):
+        cmd += ["-loop", "1"]
+    cmd += ["-i", str(base)]
+    if _is_image(slot_source):
+        cmd += ["-loop", "1"]
+    cmd += ["-i", str(slot_source), "-i", str(matte)]
+    cmd += ["-filter_complex", graph, "-map", "[outv]"]
+
+    if out.suffix.lower() in _IMAGE_EXTS:
+        cmd += ["-frames:v", "1"]
+    else:
+        cmd += ["-map", "0:a?", "-c:v", "libx264", "-pix_fmt", "yuv420p",
+                "-c:a", "aac", "-shortest"]
+        if duration_sec is not None:
+            cmd += ["-t", f"{float(duration_sec):.3f}"]
+    cmd += [str(out)]
+
+    out.parent.mkdir(parents=True, exist_ok=True)
+    _run(cmd, timeout=timeout)
     return out

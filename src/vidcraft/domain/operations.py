@@ -350,6 +350,57 @@ class MountSequence(BaseModel):
     snap_frames: int = 0  # >0: snap at_frame to nearest edge/marker
 
 
+class AddVcmClip(BaseModel):
+    """Place a locally built code-video module on a video/overlay track.
+
+    The module must already be built and trusted (this op never builds or
+    downloads anything; PR 1 only records the reference). `module_hash`
+    pins the exact bundle so a rebuild is an explicit module change, not a
+    silent render difference. Exactly one source per clip: this clip carries
+    `vcm` and an empty asset_id."""
+    op: Literal["add_vcm_clip"] = "add_vcm_clip"
+    track_id: str  # video or overlay
+    module_id: str  # reverse-domain
+    module_hash: str  # sha256 of the built bundle
+    entrypoint: str = "scene"
+    at_frame: int | None = Field(default=None, ge=0)  # None = append
+    duration_frames: int  # >0, project frames
+    # Project-frame offset into the module timeline: split/trim adjust it like
+    # any other clip window, and the renderer scales it to composition frames.
+    src_in: int = 0
+    props: dict = Field(default_factory=dict)
+    bindings: dict[str, str] = Field(default_factory=dict)  # port -> asset_id
+    snap_frames: int = 0  # >0: snap at_frame to nearest edge/marker
+
+
+class SetVcmProps(BaseModel):
+    """Update module input props. merge is a SHALLOW update (a nested object
+    is replaced wholesale, never deep-merged); None deletes a key.
+    mode="replace" swaps the whole props object."""
+    op: Literal["set_vcm_props"] = "set_vcm_props"
+    clip_id: str
+    props: dict
+    mode: str = "merge"  # merge | replace
+
+
+class SetVcmBinding(BaseModel):
+    """Bind one module input port to a project asset, or clear it with ""."""
+    op: Literal["set_vcm_binding"] = "set_vcm_binding"
+    clip_id: str
+    port: str  # non-empty
+    asset_id: str = ""  # empty clears the binding
+
+
+class SetVcmModule(BaseModel):
+    """Repoint a VCM clip at another build/entrypoint. Timing, src_in,
+    props, and bindings are kept; the new module is revalidated at render."""
+    op: Literal["set_vcm_module"] = "set_vcm_module"
+    clip_id: str
+    module_id: str
+    module_hash: str
+    entrypoint: str = "scene"
+
+
 class MulticamGroup(BaseModel):
     """Declare overlapping video clips on one track as angles of one take.
     The earliest clip stays enabled (active angle); ties break by list order
@@ -410,7 +461,8 @@ class SetCaptionFont(BaseModel):
 Op = Annotated[
     InsertClip | RemoveClip | SplitAt | TrimClip | MoveClip | SetGain | SetEffect | RemoveEffect | SetTransition | AddText
     | ReplaceClip | DuplicateClip | AddMarker | SetSpeed | SetFade | SetTransform | SetLock | ImageAdjust | ImportSrt
-    | RippleDelete | RemoveSilence | Slip | Slide | Roll | SetEq | SetDucking | SetLoudness | MotionAdd | MotionClear | AddTrack | SetChannels | CaptionWords | JCut | MountSequence | MulticamGroup | MulticamCut | MaskTrackAdd | MaskTrackClear | SetCaptionFont | SetAudioSpace | SetSpeedCurve,
+    | RippleDelete | RemoveSilence | Slip | Slide | Roll | SetEq | SetDucking | SetLoudness | MotionAdd | MotionClear | AddTrack | SetChannels | CaptionWords | JCut | MountSequence | MulticamGroup | MulticamCut | MaskTrackAdd | MaskTrackClear | SetCaptionFont | SetAudioSpace | SetSpeedCurve
+    | AddVcmClip | SetVcmProps | SetVcmBinding | SetVcmModule,
     Field(discriminator="op"),
 ]
 

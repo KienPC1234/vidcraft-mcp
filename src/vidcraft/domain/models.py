@@ -3,9 +3,9 @@ from __future__ import annotations
 
 from typing import Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
-SCHEMA_VERSION = "3.0"
+SCHEMA_VERSION = "3.1"
 
 TrackType = Literal["video", "overlay", "audio", "text", "adjustment"]
 
@@ -35,15 +35,36 @@ class Transition(BaseModel):
     params: dict = Field(default_factory=dict)
 
 
+class VcmRef(BaseModel):
+    """Reference to an immutable, locally built code-video module (v3.6 §34).
+
+    The timeline stores the module identity and its content hash, never the
+    bundle bytes: the compiler resolves module_hash against the local build
+    registry at render time. `bindings` maps module input ports to project
+    asset ids; an empty string is not stored (the op clears the key instead).
+    """
+
+    module_id: str = Field(min_length=1)  # reverse-domain
+    module_hash: str = Field(min_length=1)  # sha256 of the built bundle
+    entrypoint: str = Field(default="scene", min_length=1)
+    props: dict = Field(default_factory=dict)
+    bindings: dict[str, str] = Field(default_factory=dict)  # port -> asset_id
+    local_offset_frames: int = Field(default=0, ge=0)  # trim offset inside the scene
+
+
 class Clip(BaseModel):
     id: str
     asset_id: str
     track_id: str
-    # nested sequence mount (Batch B): exactly one of asset_id / sequence_id
-    # is set on video clips. sequence range reuses src_in/src_out, counted in
-    # the MOUNTED project's timebase; mount clips are pure windows (speed 1,
+    # nested sequence mount (Batch B): exactly one of asset_id / sequence_id /
+    # vcm is set on video clips. sequence range reuses src_in/src_out, counted
+    # in the MOUNTED project's timebase; mount clips are pure windows (speed 1,
     # no transform/effects — styling mounts is P3, rejected at patch time).
     sequence_id: str = ""
+    # code-video module mount (v3.6 §34). Exactly one source per video clip is
+    # enforced at patch time (transaction), not on the model: text/audio clips
+    # legitimately carry no source at all.
+    vcm: VcmRef | None = None
     # source interval in source frames + source rate (VFR-safe, master §6)
     src_in: int = 0
     src_out: int = 0  # exclusive
@@ -70,6 +91,20 @@ class Clip(BaseModel):
     font_family: str = ""  # per-clip caption face; "" = project/global stack
     words: list = Field(default_factory=list)  # [{text,start_ms,end_ms}] karaoke, clip-relative
     enabled: bool = True
+
+    @model_validator(mode="after")
+    def _vcm_excludes_other_sources(self):
+        """A module clip is its own source: vcm plus asset_id/sequence_id is
+        ambiguous. Only this pair is rejected here — clips with no source at
+        all stay valid for text/audio, and the transaction still enforces the
+        video "exactly one source" rule because assignment (replace_clip)
+        bypasses validators."""
+        if self.vcm is not None and (self.asset_id or self.sequence_id):
+            raise ValueError(
+                "VCM clips allow exactly one source: vcm cannot be combined "
+                "with asset_id or sequence_id"
+            )
+        return self
 
 
 class Track(BaseModel):
@@ -98,6 +133,18 @@ class Project(BaseModel):
     # project-level audio policy (P1): duck voice-over-music, loudness target
     audio_duck: dict = Field(default_factory=dict)  # {voice_track, music_tracks[], threshold_db, ratio, attack_ms, release_ms}
     audio_loudness: dict = Field(default_factory=dict)  # {target_lufs, true_peak}
+
+    @model_validator(mode="before")
+    @classmethod
+    def _migrate_schema(cls, data):
+        """3.0 -> 3.1 migration: stamp the current version, change nothing else.
+
+        Clip.vcm already defaults to None, so old timelines load untouched.
+        Unknown/newer versions are left alone (never relabel a future file).
+        """
+        if isinstance(data, dict) and data.get("schema_version") in (None, "", "3.0"):
+            data = {**data, "schema_version": SCHEMA_VERSION}
+        return data
 
     def track(self, track_id: str) -> Track:
         for t in self.tracks:

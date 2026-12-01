@@ -1,6 +1,7 @@
 """MCP facade: typed P0 tools only. No raw ffmpeg/shell/URL tools (master §18)."""
 from __future__ import annotations
 
+import hashlib
 from fractions import Fraction
 from pathlib import Path
 from typing import Literal
@@ -12,6 +13,7 @@ from vidcraft.app.codevideo import (
     describe_codevideo,
     inspect_codevideo,
     list_codevideo_modules,
+    preview_codevideo,
 )
 from vidcraft.app.service import (
     asset_paths,
@@ -27,17 +29,25 @@ from vidcraft.app.service import (
     relink_project,
     retarget_project,
 )
+from vidcraft.codevideo.trust import TrustStore
 from vidcraft.domain.errors import DomainError, err
 from vidcraft.domain.operations import Op
 from vidcraft.effects.registry import catalog_list, inspect_effect, require_tested
 from vidcraft.render import audio_export, ffmpeg_backend, qa
 from vidcraft.render import subtitles as subtitle_export
+from vidcraft.render.cache_store import CacheStore
+from vidcraft.render.lowering import lower_project
+from vidcraft.render.planner import cache_report as segment_cache_report
 from vidcraft.settings import SETTINGS
 from vidcraft.storage.jobs import cancel_job, estimate_render, get_job, submit
 from vidcraft.storage.store import branch_project, list_revisions, load_project, revert_project, save_revision
 from vidcraft.timeline.transaction import apply_ops
 
 mcp = FastMCP("vidcraft")
+
+# Hash-only .vcm trust. Approval is CLI/GUI-only; this module only requests
+# trust and reads the store for the timeline gate (tests monkeypatch it).
+TRUST_STORE = TrustStore()
 
 
 def _ok(data: dict, revision: int = 0, warnings: list | None = None, next_actions: list | None = None) -> dict:
@@ -159,22 +169,74 @@ def project_maintain(inp: MaintainIn) -> dict:
 
 
 class CodeVideoIn(BaseModel):
-    action: Literal["validate", "describe", "library"] = "validate"
+    action: Literal[
+        "validate", "describe", "library", "build", "trust_request", "trust_status",
+        "preview",
+    ] = "validate"
     project_id: str = ""
     path: str = ""
+    out_path: str = ""
+    force: bool = False
+    hash: str = ""  # sha256 of a built .vcm (trust_request)
+    package_id: str = ""  # module/package identity (trust_request)
+    level: str = "third_party"  # reserved label; approval is CLI-only
+    frame: int = 0  # preview: non-negative integer local frame
+    entrypoint: str = ""  # preview: entrypoint id (default: scene, else first)
 
 
 @mcp.tool()
 def codevideo(inp: CodeVideoIn) -> dict:
-    """Validate/describe `.vcm` packages and list a project's modules.
-    Read-only: never builds, executes, trusts, registers or renders."""
+    """Validate/describe `.vcm` packages, list project modules, build plain
+    HTML/JS/CSS module sources, and render one preview frame. Build compiles
+    nothing: packages that need a JS toolchain return NEEDS_EXTRA.
+
+    ``preview`` runs package JavaScript, so it requires an already-approved
+    package hash; a pending trust request is not enough. ``trust_request`` only
+    queues a hash for human approval and never grants trust. Use the CLI
+    (``vidcraft codevideo trust``) to approve."""
     try:
+        if inp.action == "trust_request":
+            module_hash = inp.hash.strip()
+            package_id = inp.package_id.strip()
+            if not module_hash:
+                raise err("SCHEMA", "codevideo trust_request needs a hash",
+                          suggestions=[{"action": "codevideo validate"}])
+            if not package_id:
+                raise err("SCHEMA", "codevideo trust_request needs a package_id",
+                          suggestions=[{"action": "pass the module/package id"}])
+            trust = TRUST_STORE.request(package_id, module_hash)
+            return _ok({"trust": trust}, 0,
+                       next_actions=["run: vidcraft codevideo trust <hash>"])
+        if inp.action == "trust_status":
+            return _ok(TRUST_STORE.status(), 0)
+        if inp.action == "preview":
+            path = inp.path.strip()
+            if not path:
+                raise err("SCHEMA", "codevideo preview needs a .vcm or module directory",
+                          suggestions=[{"action": "pass_vcm_or_module_dir"}])
+            data = preview_codevideo(SETTINGS, path, frame=inp.frame,
+                                     project_id=inp.project_id,
+                                     trust_store=TRUST_STORE,
+                                     entrypoint=inp.entrypoint)
+            return _ok(data, 0)
         if inp.action == "library":
             project_id = inp.project_id.strip()
             if not project_id:
                 raise err("SCHEMA", "codevideo library needs project_id",
                           suggestions=[{"action": "project_list"}])
             return _ok(list_codevideo_modules(SETTINGS, project_id), 0)
+        if inp.action == "build":
+            path = inp.path.strip()
+            if not path:
+                raise err("SCHEMA", "codevideo build needs a module source directory",
+                          suggestions=[{"action": "pass_module_dir"}])
+            from vidcraft.codevideo.build import build_module
+
+            data = build_module(SETTINGS, path,
+                                out_path=inp.out_path or None,
+                                project_id=inp.project_id,
+                                force=inp.force)
+            return _ok(data, 0)
         if inp.action == "validate":
             path = inp.path.strip()
             if not path:
@@ -315,6 +377,21 @@ def timeline_patch(inp: PatchIn) -> dict:
         for op in ops:
             if op.op == "set_effect":
                 require_tested(op.effect_id)
+        # hash-only trust gate: before any mutation/transaction work. A pending
+        # request is not approval; only a CLI/GUI-approved record passes.
+        for op in ops:
+            if op.op in ("add_vcm_clip", "set_vcm_module"):
+                module_hash = getattr(op, "module_hash", "")
+                if not TRUST_STORE.is_trusted(module_hash):
+                    return _fail(err(
+                        "VCM_UNTRUSTED",
+                        "module hash is not trusted; request trust and approve it in the CLI",
+                        location={"module_hash": module_hash},
+                        suggestions=[
+                            {"action": "codevideo trust_request"},
+                            {"action": "run: vidcraft codevideo trust <hash>"},
+                        ],
+                    ))
         nxt, impact = apply_ops(p, ops)
         if srt_cues:
             impact["srt_cues_imported"] = srt_cues
@@ -497,6 +574,12 @@ def settings_capabilities() -> dict:
             info["ai_backends"] = _ai.status()
         except Exception:  # noqa: BLE001 — diagnostics must survive AI faults
             pass
+        try:
+            from vidcraft.codevideo.runtime import probe_codevideo
+
+            info["codevideo"] = probe_codevideo()
+        except Exception:  # noqa: BLE001 — diagnostics must survive probe faults
+            pass
         store = SecretsStore()
         info["providers_configured"] = [k for k, v in store.status_all().items() if v["configured"]]
         return _ok(info)
@@ -505,6 +588,90 @@ def settings_capabilities() -> dict:
 
 
 # ---------- render ----------
+
+# Which executor backend owns each lowered node kind. The plan is read-only
+# here; this map only summarises what a future executor would need.
+_BACKEND_BY_KIND: dict[str, str] = {
+    "media_decode": "ffmpeg",
+    "image_decode": "ffmpeg",
+    "color_source": "ffmpeg",
+    "code_scene": "chromium",
+    "code_overlay": "chromium",
+    "concat": "ffmpeg",
+    "transform2d": "ffmpeg",
+    "color_correct": "ffmpeg",
+    "blend": "ffmpeg",
+    "composite": "ffmpeg",
+    "mask": "ffmpeg",
+    "transition": "ffmpeg",
+    "audio_decode": "ffmpeg",
+    "audio_mix": "ffmpeg",
+    "encode": "ffmpeg",
+    "mux": "ffmpeg",
+}
+
+
+class RenderCompileIn(BaseModel):
+    project_id: str
+    profile: str = "preview"
+    dry_run: bool = True
+    range_start: int = 0
+    range_end: int | None = None
+
+
+@mcp.tool()
+def render_compile(inp: RenderCompileIn) -> dict:
+    """Dry-run only: lower the flat timeline to a validated RenderPlanV2 and
+    report diagnostics. Never renders, queues a job, writes files, or calls
+    qa.preflight. ``dry_run=false`` returns UNSUPPORTED by design."""
+    try:
+        if not inp.dry_run:
+            return _fail(err(
+                "UNSUPPORTED",
+                "render_compile is dry-run only; use render_preview/render_export to submit",
+                suggestions=[{"action": "render_preview"}, {"action": "render_export"}],
+            ))
+        p = load_project(SETTINGS, inp.project_id)
+        meta = get_assets_manifest(SETTINGS, inp.project_id)
+        plan, diagnostics = lower_project(
+            p, asset_meta=meta,
+            range_start=inp.range_start, range_end=inp.range_end,
+        )
+        plan_id = hashlib.sha256(
+            plan.model_dump_json().encode("utf-8")).hexdigest()[:16]
+        # lower_project validated the range; report the resolved project range
+        # (plan times are range-relative and the base is padded to plan_len).
+        resolved_end = p.duration_frames() if inp.range_end is None else inp.range_end
+        backends = sorted({_BACKEND_BY_KIND.get(n.kind, "") for n in plan.nodes} - {""})
+        executable = not any(d.get("severity") == "block" for d in diagnostics)
+        warnings = [d["message"] for d in diagnostics if d["severity"] == "warn"]
+        # Read-only cache probe: segment keys are content-addressed per chunk.
+        segment_cache = segment_cache_report(
+            plan, CacheStore(SETTINGS.shared_cache_dir / "render"))
+        return _ok({
+            "plan_id": plan_id,
+            "timeline_revision": p.revision,
+            "range_frames": [inp.range_start, resolved_end],
+            "plan_frames": [0, resolved_end - inp.range_start],
+            "profile": inp.profile,
+            "node_count": len(plan.nodes),
+            "outputs": plan.outputs,
+            "backends": backends,
+            "executable": executable,
+            "diagnostics": diagnostics,
+            "cache": {
+                "reusable_nodes": segment_cache["reusable_nodes"],
+                "invalidated_nodes": segment_cache["invalidated_nodes"],
+                "segments": segment_cache["segments"],
+                "cached_segments": segment_cache["cached_segments"],
+                "missing_segments": segment_cache["missing_segments"],
+            },
+            "estimated_peak_memory_mb": None,
+        }, p.revision, warnings=warnings,
+            next_actions=["timeline_patch", "render_preview"])
+    except Exception as e:  # noqa: BLE001
+        return _fail(e)
+
 
 @mcp.tool()
 def render_storyboard(project_id: str, n: int = 6) -> dict:
@@ -517,7 +684,7 @@ def render_storyboard(project_id: str, n: int = 6) -> dict:
         meta = get_assets_manifest(SETTINGS, project_id)
         seq = _seq_context(p)
         pre = qa.preflight(p, {k: str(v) for k, v in assets.items()}, meta, SETTINGS,
-                           seq=seq or None)
+                           seq=seq or None, trust_store=TRUST_STORE)
         if not pre["ok"]:
             return {"ok": False, "error": {"code": "PREFLIGHT", "message": "; ".join(pre["blocks"])}}
         preview = SETTINGS.project_dir(project_id) / "renders" / f"preview_r{p.revision}.mp4"
@@ -605,6 +772,22 @@ def _queue_render(project_id: str, p, assets: dict, meta: dict, out: Path,
         out = out.with_name(f"{out.stem}_{plan['tag']}.{plan['container']}")
 
     key = f"{kind}|{project_id}|r{p.revision}|{preset}|{crf}{seq_tag}"
+    # A VCM change (module bytes or props) must never coalesce with an old job
+    # whose plan was built from a different overlay.  The tag is stable for the
+    # same timeline and does not depend on the job/start time.
+    import json as _json
+
+    vcm_tags = []
+    for _t in p.tracks:
+        for _c in _t.clips:
+            if _c.enabled and _c.vcm is not None:
+                props = _json.dumps(
+                    _c.vcm.props or {}, sort_keys=True, separators=(",", ":"),
+                    ensure_ascii=False, default=str)
+                props_hash = hashlib.sha256(props.encode("utf-8")).hexdigest()
+                vcm_tags.append(f"{_c.id}:{_c.vcm.module_hash}:{props_hash}")
+    if vcm_tags:
+        key = f"{key}|vcm:" + ",".join(sorted(vcm_tags))
     if explicit:
         key = f"{key}|{plan['signature']}"
     delivery_meta = {
@@ -655,9 +838,16 @@ def _queue_render(project_id: str, p, assets: dict, meta: dict, out: Path,
     def _work(ctx):
         import json as _json
 
+        from vidcraft.render.codevideo_render import prepare_codevideo_project
+
         mgr = _jm._MANAGER
+        ctx.progress("codevideo", 0, 1)
+        prepared, prepared_assets, prepared_meta, cv_report = prepare_codevideo_project(
+            SETTINGS, p, assets, meta, trust_store=TRUST_STORE)
+        ctx.progress("codevideo", 1, 1)
         out_path = ffmpeg_backend.render_project(
-            SETTINGS, p, assets, out, crf=crf, preset=preset, asset_meta=meta,
+            SETTINGS, prepared, prepared_assets, out, crf=crf, preset=preset,
+            asset_meta=prepared_meta,
             progress=ctx.progress,
             cancel=lambda: ctx.cancelled,
             on_proc=lambda proc: mgr.register_proc(ctx.job_id, proc),
@@ -667,7 +857,8 @@ def _queue_render(project_id: str, p, assets: dict, meta: dict, out: Path,
             out.with_suffix(".seqrev.json").write_text(
                 _json.dumps({"key": key}, ensure_ascii=False), encoding="utf-8")
         return {"preview" if kind == "preview" else "export": str(out_path),
-                "revision": p.revision, "delivery": delivery_meta}
+                "revision": p.revision, "delivery": delivery_meta,
+                "codevideo": cv_report}
 
     rec = submit(SETTINGS, project_id, f"render.{kind}", p.revision, key,
                  estimate_render(total_sec * float(plan["estimate_factor"]),
@@ -780,7 +971,7 @@ def render_preview(project_id: str,
         meta = get_assets_manifest(SETTINGS, project_id)
         seq = _seq_context(p)
         pre = qa.preflight(p, {k: str(v) for k, v in assets.items()}, meta, SETTINGS,
-                           seq=seq or None)
+                           seq=seq or None, trust_store=TRUST_STORE)
         if not pre["ok"]:
             return {"ok": False, "error": {"code": "PREFLIGHT", "message": "; ".join(pre["blocks"])}}
         out = SETTINGS.project_dir(project_id) / "renders" / f"preview_r{p.revision}.mp4"
@@ -831,7 +1022,7 @@ def render_export(project_id: str,
         meta = get_assets_manifest(SETTINGS, project_id)
         seq = _seq_context(p)
         pre = qa.preflight(p, {k: str(v) for k, v in assets.items()}, meta, SETTINGS,
-                           seq=seq or None)
+                           seq=seq or None, trust_store=TRUST_STORE)
         if not pre["ok"]:
             return {"ok": False, "error": {"code": "PREFLIGHT", "message": "; ".join(pre["blocks"])}}
         exports = SETTINGS.project_dir(project_id) / "exports"
@@ -1084,7 +1275,7 @@ def qa_inspect(inp: QAInspectIn) -> dict:
         assets = asset_paths(SETTINGS, inp.project_id)
         meta = get_assets_manifest(SETTINGS, inp.project_id)
         pre = _qa.preflight(p, {k: str(v) for k, v in assets.items()}, meta, SETTINGS,
-                            seq=_seq_context(p) or None)
+                            seq=_seq_context(p) or None, trust_store=TRUST_STORE)
         out: dict = {"preflight": pre}
         if inp.artifact:
             art = Path(inp.artifact).expanduser()

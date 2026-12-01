@@ -30,6 +30,7 @@ dependencies = [
 [project.optional-dependencies]
 settings = ["keyring>=25"]  # OS credential store; without it, restricted-file fallback is used
 image-large = ["pyvips>=2.2"]  # optional batch/large-image backend (POC §25 before default use)
+codevideo-render = ["playwright>=1.50"]  # managed Chromium; install browser explicitly with `playwright install chromium`
 stt = ["faster-whisper>=1.0", "huggingface-hub>=0.20"]
 vision = ["open-clip-torch>=2.0", "torch>=2.2"]
 interop = ["opentimelineio>=0.16"]

@@ -5,7 +5,7 @@ import uuid
 
 from vidcraft.domain import errors as E
 from vidcraft.domain.image_edits import validate_image_ops
-from vidcraft.domain.models import Clip, Project, Track, Transition
+from vidcraft.domain.models import Clip, Project, Track, Transition, VcmRef
 
 
 def _new_id(prefix: str) -> str:
@@ -732,6 +732,158 @@ def apply_ops(project: Project, ops: list) -> tuple[Project, dict]:
                 track.clips.append(clip)
                 touched.append(clip.id)
 
+            elif kind == "add_vcm_clip":
+                tid = op.track_id if hasattr(op, "track_id") else op["track_id"]
+                track = _ensure_unlocked(nxt, tid, "add_vcm_clip")
+                if track.type not in ("video", "overlay"):
+                    raise E.err(
+                        "UNSUPPORTED",
+                        "add_vcm_clip needs a video or overlay track",
+                        location={"track_id": track.id},
+                        details={"track_type": track.type},
+                        suggestions=[{"hint": "put the module clip on V1/V2; "
+                                              "audio-only modules are not supported yet"}],
+                    )
+                module_id = str(op.module_id if hasattr(op, "module_id")
+                                else op.get("module_id", "") or "").strip()
+                module_hash = str(op.module_hash if hasattr(op, "module_hash")
+                                  else op.get("module_hash", "") or "").strip()
+                entrypoint = str(op.entrypoint if hasattr(op, "entrypoint")
+                                 else op.get("entrypoint", "scene") or "scene").strip()
+                for fname, fval in (("module_id", module_id),
+                                    ("module_hash", module_hash),
+                                    ("entrypoint", entrypoint)):
+                    if not fval:
+                        raise E.err(
+                            "SCHEMA",
+                            f"add_vcm_clip needs a non-empty {fname}",
+                            location={"track_id": track.id},
+                            suggestions=[{"hint": "build/register the module locally first, "
+                                                  "then pass its id, hash and entrypoint"}],
+                        )
+                dur = int(op.duration_frames if hasattr(op, "duration_frames")
+                          else op.get("duration_frames", 0))
+                if dur <= 0:
+                    raise E.err("SCHEMA", "add_vcm_clip duration_frames must be > 0",
+                                location={"track_id": track.id},
+                                suggestions=[{"op": "add_vcm_clip", "duration_frames": 120}])
+                src_in = int(op.src_in if hasattr(op, "src_in") else op.get("src_in", 0) or 0)
+                if src_in < 0:
+                    raise E.err("SCHEMA", "add_vcm_clip src_in must be >= 0",
+                                location={"track_id": track.id},
+                                suggestions=[{"src_in": 0}])
+                props = op.props if hasattr(op, "props") else op.get("props", {})
+                if not isinstance(props, dict):
+                    raise E.err("SCHEMA", "add_vcm_clip props must be an object",
+                                location={"track_id": track.id},
+                                suggestions=[{"props": {"title": "text"}}])
+                raw_bindings = op.bindings if hasattr(op, "bindings") else op.get("bindings", {})
+                bindings = _vcm_bindings(raw_bindings, track.id)
+                requested_at = op.at_frame if hasattr(op, "at_frame") else op.get("at_frame")
+                at = requested_at
+                if at is None:
+                    at = max([c.start_frame + c.duration_frames for c in track.clips], default=0)
+                if int(at) < 0:
+                    raise E.err("SCHEMA", "add_vcm_clip at_frame must be >= 0",
+                                location={"track_id": track.id},
+                                suggestions=[{"at_frame": 0}])
+                if requested_at is not None:
+                    tol = _snap_tol(op)
+                    if tol > 0:
+                        fixed, to = _snap_frame(nxt, track.id, int(at), tol)
+                        if fixed != int(at):
+                            snapped.append({"op": "add_vcm_clip", "requested": int(at),
+                                            "applied": fixed, "snapped_to": to})
+                        at = fixed
+                clip = Clip(
+                    id=_new_id("clip"),
+                    asset_id="",
+                    track_id=track.id,
+                    src_in=src_in,
+                    src_out=src_in + dur,
+                    start_frame=int(at),
+                    duration_frames=dur,
+                    vcm=VcmRef(module_id=module_id, module_hash=module_hash,
+                               entrypoint=entrypoint, props=dict(props),
+                               bindings=bindings),
+                )
+                track.clips.append(clip)
+                # same policy as insert_clip: reject same-track overlap on video
+                # (audio/text/overlay stacking is allowed by _check_no_overlap)
+                _check_no_overlap(track, _group_of(nxt))
+                touched.append(clip.id)
+
+            elif kind == "set_vcm_props":
+                _t, c = _must_find_unlocked(nxt, _cid(op), "set_vcm_props")
+                vcm = _require_vcm(c, "set_vcm_props")
+                props = op.props if hasattr(op, "props") else op.get("props")
+                if not isinstance(props, dict):
+                    raise E.err("SCHEMA", "set_vcm_props props must be an object",
+                                location={"clip_id": c.id},
+                                suggestions=[{"props": {"title": "text"}}])
+                mode = op.mode if hasattr(op, "mode") else op.get("mode", "merge")
+                if mode not in ("merge", "replace"):
+                    raise E.err("SCHEMA", "set_vcm_props mode must be merge|replace",
+                                location={"clip_id": c.id},
+                                suggestions=[{"mode": "merge"}])
+                if mode == "replace":
+                    vcm.props = dict(props)
+                else:
+                    merged = dict(vcm.props or {})
+                    for k, v in props.items():
+                        if v is None:
+                            merged.pop(k, None)  # None deletes a key (master §35)
+                        else:
+                            merged[k] = v  # shallow: nested objects replaced whole
+                    vcm.props = merged
+                touched.append(c.id)
+
+            elif kind == "set_vcm_binding":
+                _t, c = _must_find_unlocked(nxt, _cid(op), "set_vcm_binding")
+                vcm = _require_vcm(c, "set_vcm_binding")
+                port = str(op.port if hasattr(op, "port") else op.get("port", "") or "").strip()
+                if not port:
+                    raise E.err("SCHEMA", "set_vcm_binding port must be non-empty",
+                                location={"clip_id": c.id},
+                                suggestions=[{"hint": "use an input port declared by "
+                                                      "the module entrypoint"}])
+                aid = op.asset_id if hasattr(op, "asset_id") else op.get("asset_id", "")
+                if not isinstance(aid, str):
+                    raise E.err("SCHEMA", "set_vcm_binding asset_id must be a string",
+                                location={"clip_id": c.id, "port": port},
+                                suggestions=[{"asset_id": ""}])
+                bindings = dict(vcm.bindings or {})
+                if aid == "":
+                    bindings.pop(port, None)
+                else:
+                    bindings[port] = aid
+                vcm.bindings = bindings
+                touched.append(c.id)
+
+            elif kind == "set_vcm_module":
+                _t, c = _must_find_unlocked(nxt, _cid(op), "set_vcm_module")
+                vcm = _require_vcm(c, "set_vcm_module")
+                module_id = str(op.module_id if hasattr(op, "module_id")
+                                else op.get("module_id", "") or "").strip()
+                module_hash = str(op.module_hash if hasattr(op, "module_hash")
+                                  else op.get("module_hash", "") or "").strip()
+                entrypoint = str(op.entrypoint if hasattr(op, "entrypoint")
+                                 else op.get("entrypoint", "scene") or "scene").strip()
+                for fname, fval in (("module_id", module_id),
+                                    ("module_hash", module_hash),
+                                    ("entrypoint", entrypoint)):
+                    if not fval:
+                        raise E.err("SCHEMA", f"set_vcm_module needs a non-empty {fname}",
+                                    location={"clip_id": c.id},
+                                    suggestions=[{"op": "add_vcm_clip",
+                                                  "hint": "create a new clip instead of "
+                                                          "retargeting to an unnamed module"}])
+                # timing (start/duration/src_in), props and bindings stay put
+                vcm.module_id = module_id
+                vcm.module_hash = module_hash
+                vcm.entrypoint = entrypoint
+                touched.append(c.id)
+
             elif kind == "multicam_group":
                 ids = list(op.clip_ids if hasattr(op, "clip_ids") else op.get("clip_ids", []))
                 if len(ids) < 2:
@@ -893,7 +1045,17 @@ def apply_ops(project: Project, ops: list) -> tuple[Project, dict]:
                     raise E.err("SCHEMA", "Clip has no duration", location={"clip_id": c.id})
                 has_asset = bool(c.asset_id)
                 has_seq = bool(getattr(c, "sequence_id", "") or "")
-                if t.type == "video" and has_asset == has_seq:
+                has_vcm = getattr(c, "vcm", None) is not None
+                if has_vcm and (has_asset or has_seq):
+                    raise E.err(
+                        "SCHEMA",
+                        "VCM clips cannot also carry asset_id / sequence_id "
+                        "(exactly one source per clip)",
+                        location={"clip_id": c.id},
+                        suggestions=[{"hint": "set asset_id/sequence_id to empty, or "
+                                              "drop the vcm reference"}],
+                    )
+                if t.type == "video" and not has_vcm and has_asset == has_seq:
                     raise E.err("SCHEMA", "Video clips need exactly one of asset_id / sequence_id",
                                 location={"clip_id": c.id})
                 if has_seq and t.type != "video":
@@ -1231,6 +1393,44 @@ def _validate_words(raw: list, clip_id: str) -> list[dict]:
 
 def _cid(op, key: str = "clip_id") -> str:
     return op.__getattribute__(key) if hasattr(op, key) else op[key]
+
+
+def _require_vcm(clip: Clip, op_name: str) -> VcmRef:
+    """Return the clip's VCM reference or fail with a fixable schema error."""
+    if clip.vcm is None:
+        raise E.err(
+            "SCHEMA",
+            f"{op_name} needs a code-video clip; {clip.id} has no vcm reference",
+            location={"clip_id": clip.id},
+            suggestions=[{"op": "add_vcm_clip",
+                          "hint": "add the module clip first, then edit its "
+                                  "props/bindings/module"}],
+        )
+    return clip.vcm
+
+
+def _vcm_bindings(raw, track_id: str) -> dict[str, str]:
+    """Validate port -> asset_id bindings; empty asset ids are not stored."""
+    if raw is None:
+        return {}
+    if not isinstance(raw, dict):
+        raise E.err("SCHEMA", "vcm bindings must be an object of port -> asset_id",
+                    location={"track_id": track_id},
+                    suggestions=[{"bindings": {"product_video": "asset_laptop_01"}}])
+    out: dict[str, str] = {}
+    for port, aid in raw.items():
+        port = str(port or "").strip()
+        if not port:
+            raise E.err("SCHEMA", "vcm binding ports must be non-empty",
+                        location={"track_id": track_id},
+                        suggestions=[{"bindings": {"product_video": "asset_laptop_01"}}])
+        if not isinstance(aid, str):
+            raise E.err("SCHEMA", f"vcm binding '{port}' must map to an asset id string",
+                        location={"track_id": track_id, "port": port},
+                        suggestions=[{"bindings": {port: "asset_laptop_01"}}])
+        if aid:
+            out[port] = aid
+    return out
 
 
 def _purge_clip_from_groups(nxt: Project, clip_id: str) -> None:

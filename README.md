@@ -21,6 +21,7 @@ Master design documents: `VIDCraft-MCP_MASTER_PLAN_v3.3_Effect_Packs.md` (implem
 * Manual captions plus SRT import with skip reporting; no speech recognition in the core
 * Real crossfade and dip transitions with handle validation; honest cut fallback with reasons
 * Storyboard and low-res preview in seconds, full export on demand
+* Code-video: `.vcm` validation, plain copy-build with lockfile, trusted VCM timeline clips, managed-Chromium `codevideo preview`, automatic trusted-overlay pre-render (QTRLE alpha) composited over raw footage, range-sliced dry-run RenderIR v2, content-addressed cache/segment planner, VideoSlot mattes, and `compose_slot()`; H2 video slots, the esbuild build compiler, TTS and 3D adapters remain gated
 * Workspace model: source code stays in the repo, projects live in a user folder with a portable manifest, copy or link ingest modes, relink, packaging, and cache cleanup
 * Settings GUI (Dear PyGui, dark theme, separate process) plus a secrets store backed by the OS credential locker, with a restricted file fallback
 * Agent-safe MCP surface: status booleans only, keys never cross the process boundary
@@ -48,6 +49,15 @@ uv pip install nvidia-cublas-cu12 nvidia-cuda-runtime-cu12 nvidia-cuda-nvrtc-cu1
 ```
 
 VIDCraft preloads those sonames (plus the cuDNN already present) before the first CUDA encode, so no `LD_LIBRARY_PATH` is needed. `device=auto` uses CUDA when a tiny smoke encode succeeds and otherwise falls back to CPU int8 with a note in the result; `device=cuda` stays loud. `settings_capabilities` reports `clip_cuda` and `stt_cuda` separately, so "has an NVIDIA card" is never confused with "this stack can use it". `uv pip install` additions are pruned by a later `uv sync`; re-run the line above after syncing.
+
+### Optional code-video rendering (Playwright)
+
+```bash
+uv sync --extra codevideo-render
+uv run playwright install chromium   # explicit opt-in; managed, version-pinned
+```
+
+The executor uses **Playwright's managed Chromium only**, never the host `chromium`/`chrome` on PATH. `codevideo preview` requires the package hash to be approved first (`vidcraft codevideo trust <sha256>`); an agent can request trust but cannot approve it. Chromium's own sandbox is active; an OS sandbox helper (bubblewrap/nsjail/sandbox-exec) is reported separately as a hardening step, and only approved package hashes may execute.
 
 ### Named models and custom engines
 

@@ -254,7 +254,11 @@ def transcribe_cmd(project_id: str, asset_id: str, model: str, lang: str,
 
     rep = _stt.transcribe(SETTINGS, project_id, asset_id,
                           model or None, lang or None, max_sec,
-                          device or None, engine or None, binary or None)
+                          device or None, engine or None, binary or None,
+                          task=task or None,
+                          vad_threshold=vad_threshold or None,
+                          min_silence_ms=min_silence_ms or None,
+                          speech_pad_ms=speech_pad_ms or None)
     tag = _stt.lang_tag(lang, rep.get("language"))
     if rep["cues"]:
         attached = _tr.attach_transcript(SETTINGS, project_id, asset_id,
@@ -316,6 +320,51 @@ def settings_status_cmd() -> None:
         click.echo(f"  {pid}: {state}")
     click.echo(f"whisper_model: {cfg.ai.whisper_model}")
     click.echo(f"workspace_override: {manager.effective_workspace(cfg) or '(env/default)'}")
+
+
+@main.group("codevideo")
+def codevideo_grp() -> None:
+    """Human approval for hash-only `.vcm` trust. Agents can only request."""
+
+
+@codevideo_grp.command("trust")
+@click.argument("sha256")
+@click.option("--level", default="third_party",
+              type=click.Choice(["bundled", "local", "third_party"]))
+@click.option("--package-id", "package_id", default="", help="Module/package identity")
+@click.option("--signer", default="", help="Label only; not signature verification")
+def codevideo_trust_cmd(sha256: str, level: str, package_id: str, signer: str) -> None:
+    """Approve one exact package hash (human action; no PKI claim)."""
+    import json
+
+    from vidcraft.codevideo.trust import TrustStore
+
+    record = TrustStore().approve(sha256, level=level, signer=signer,
+                                   package_id=package_id)
+    click.echo(json.dumps(record, indent=2, ensure_ascii=False))
+
+
+@codevideo_grp.command("untrust")
+@click.argument("sha256")
+def codevideo_untrust_cmd(sha256: str) -> None:
+    """Remove an approved record and any pending request."""
+    from vidcraft.codevideo.trust import TrustStore
+
+    removed = TrustStore().revoke(sha256)
+    if not removed:
+        click.echo(f"not found: {sha256}")
+        raise SystemExit(1)
+    click.echo(f"removed: {sha256}")
+
+
+@codevideo_grp.command("trust-status")
+def codevideo_trust_status_cmd() -> None:
+    """Show approved hashes, pending requests, and store warnings."""
+    import json
+
+    from vidcraft.codevideo.trust import TrustStore
+
+    click.echo(json.dumps(TrustStore().status(), indent=2, ensure_ascii=False))
 
 
 @main.command("diagnostics")

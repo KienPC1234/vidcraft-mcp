@@ -1,0 +1,826 @@
+"""Synchronous Playwright frame executor for code-video compositions.
+
+The executor loads one local composition directory in **Playwright's managed,
+version-pinned Chromium** (never the host ``chromium``/``chrome`` on PATH),
+injects deterministic shims before the package runs, seeks to integer frames,
+and returns straight RGBA pixels captured with ``omit_background``.
+
+Security posture
+----------------
+* The entry file is canonicalized with :meth:`Path.resolve` and must stay inside
+  ``composition_dir`` (symlinks are re-resolved); ``..`` cannot escape.
+* By default only ``file:``, ``data:``, ``blob:`` and ``about:`` requests are
+  allowed (an allow-list, so ``chrome:``, ``filesystem:`` and every other
+  scheme is aborted too); ``allow_network=True`` additionally permits
+  ``http``/``https``/``ws``/``wss``.  ``file:`` requests must resolve inside
+  ``composition_dir``, so a package cannot read arbitrary host files.  Service
+  workers are blocked by the browser context.
+* The Playwright driver and Chromium are stopped on every failure and by
+  :meth:`BrowserExecutor.close` (idempotent).  Errors are domain envelopes with
+  truncated reasons; no raw traceback crosses the MCP boundary.
+* The process model stays one Chromium per executor (one browser per job), as
+  required by master plan v3.6 §9/§38.  The executor is synchronous and must be
+  driven by the thread/process that created it.
+
+Determinism shims (installed before navigation)
+-----------------------------------------------
+* ``Math.random`` is a mulberry32 PRNG reseeded from ``seed ^ frame`` on every
+  ``window.__vcmSetFrame(f)``; packages should call the injected seek contract.
+* ``Date.now()`` is ``0`` and ``new Date()`` is the Unix epoch;
+  ``Date.parse``/``Date.UTC`` still behave normally.
+* ``performance.now()`` is ``0``.
+* ``crypto.getRandomValues`` is filled from a separate seeded stream when the
+  property is writable.
+* ``requestAnimationFrame`` only queues callbacks in ``window.__vcmRaf``;
+  ``window.__vcmFlushRaf(t=0)`` runs the current queue.  No wall-clock rAF is
+  used to settle a frame.
+* ``setTimeout``/``setInterval`` are **not** virtualized.  Packages must not
+  rely on wall-clock timers; a timer that fires between frames is outside the
+  determinism contract.
+* Web Workers are not shimmed by the page init script; composition code must
+  keep frame-critical work on the main thread.  Service workers are blocked.
+* ``cancelAnimationFrame`` removes a queued callback; callbacks queued after a
+  flush wait for the next flush.  The executor flushes twice per frame, so a
+  package should not need to drain the queue itself.
+* ``seek`` must not await a queued ``requestAnimationFrame``: callbacks are
+  flushed after ``seek`` resolves, not while its promise is pending.  Update
+  the DOM/canvas synchronously inside ``seek`` and let the executor flush.
+* The executor reseeds clocks/randomness per frame but does not reset arbitrary
+  DOM or module state.  A package must make ``seek`` idempotent; the out-of-order
+  probe (§3.2) decides whether random-access caching is allowed.
+
+Known determinism limits
+-------------------------
+* CSS animations/transitions are not paused or driven by the executor; packages
+  must freeze them (or use ``seek``) themselves.
+* WebGL/2D canvas rasterization can differ across GPU drivers and OS font
+  stacks.  The screenshot waits for fonts, image decode and two rAF ticks, but
+  does not call ``gl.finish()`` inside package code; vendor-to-vendor pixel
+  identity is a tolerance, not a guarantee (§3.2, §9).
+* Network blocking is enforced at the browser request layer; a package must not
+  be treated as sandboxed by this alone.  Chromium's own sandbox is active.
+  ``codevideo.runtime.probe_render`` reports an OS sandbox helper separately
+  (bubblewrap/nsjail/sandbox-exec); OS-level wrapping is a hardening step. The
+  trust gate in ``codevideo preview``/``timeline_patch`` is what keeps
+  unapproved hashes from executing.
+"""
+from __future__ import annotations
+
+import io
+from pathlib import Path
+from typing import Any, Literal
+from urllib.parse import urlparse
+from urllib.request import url2pathname
+
+from PIL import Image
+from pydantic import BaseModel, ConfigDict, Field
+
+from vidcraft.codevideo import runtime
+from vidcraft.domain.errors import DomainError, err
+
+__all__ = ["BrowserExecutor", "FrameRequest", "FrameResult", "Rational"]
+
+_MAX_REASON = 400
+
+#: Chromium flags favouring stable, non-adaptive rasterization.  Best effort:
+#: the GPU compositor still decides how pixels are produced on a given host.
+_LAUNCH_ARGS: tuple[str, ...] = (
+    "--force-color-profile=srgb",
+    "--disable-lcd-text",
+    "--font-render-hinting=none",
+    "--hide-scrollbars",
+    "--disable-background-timer-throttling",
+    "--disable-renderer-backgrounding",
+    "--disable-backgrounding-occluded-windows",
+    "--run-all-compositor-stages-before-draw",
+    "--disable-features=CalculateNativeWinOcclusion",
+    "--disable-dev-shm-usage",
+)
+
+_CONTRACT_JS = (
+    "() => !!(window.VidCraft && typeof window.VidCraft.seek === 'function')"
+)
+
+_FONTS_JS = (
+    "() => (document.fonts && document.fonts.ready "
+    "? document.fonts.ready.then(() => true) : true)"
+)
+
+_IMAGES_JS = """
+() => Promise.all(Array.from(document.images).map((img) => {
+    if (typeof img.decode === "function") {
+        return img.decode().catch(() => undefined);
+    }
+    return Promise.resolve();
+}))
+"""
+
+_FLUSH_RAF_JS = """
+() => {
+    if (typeof window.__vcmFlushRaf === "function") {
+        return window.__vcmFlushRaf(0);
+    }
+    return 0;
+}
+"""
+
+#: ``__VCM_SEED__`` is replaced with the integer seed before the script is
+#: installed.  The script is intentionally self-contained and uses no imports.
+_INIT_SCRIPT = r"""
+(() => {
+    "use strict";
+
+    const SEED = __VCM_SEED__ >>> 0;
+    let currentFrame = 0;
+    let randomState = null;
+    let cryptoState = null;
+
+    const mulberry32 = (a) => {
+        a = a >>> 0;
+        return function () {
+            a = (a + 0x6D2B79F5) | 0;
+            let t = a;
+            t = Math.imul(t ^ (t >>> 15), 1 | t);
+            t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+            return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+        };
+    };
+
+    const reseed = () => {
+        randomState = mulberry32((SEED ^ currentFrame) >>> 0);
+        cryptoState = mulberry32((SEED ^ currentFrame ^ 0x9E3779B9) >>> 0);
+    };
+    reseed();
+
+    const rafQueue = [];
+    let rafNextId = 1;
+    window.__vcmRaf = rafQueue;
+    window.__vcmSeed = SEED;
+    window.__vcmFrame = 0;
+    window.__VCM_FRAME__ = 0;
+    window.__VCM_PROPS__ = {};
+
+    window.__vcmSetFrame = (frame) => {
+        const value = Number(frame) | 0;
+        currentFrame = value;
+        window.__vcmFrame = value;
+        window.__VCM_FRAME__ = value;
+        reseed();
+        return value;
+    };
+
+    Math.random = () => randomState();
+
+    const NativeDate = Date;
+    const FIXED_TIME = 0;
+    function VCMDate(...args) {
+        if (!new.target) {
+            return new NativeDate(FIXED_TIME).toString();
+        }
+        if (args.length === 0) {
+            return new NativeDate(FIXED_TIME);
+        }
+        return new NativeDate(...args);
+    }
+    VCMDate.prototype = NativeDate.prototype;
+    VCMDate.now = () => FIXED_TIME;
+    VCMDate.parse = NativeDate.parse;
+    VCMDate.UTC = NativeDate.UTC;
+    try {
+        Object.defineProperty(VCMDate, "name", { value: "Date" });
+        // Keep ``new Date().constructor === Date`` true for packages that
+        // branch on the constructor.
+        Object.defineProperty(NativeDate.prototype, "constructor", {
+            configurable: true,
+            writable: true,
+            value: VCMDate,
+        });
+    } catch (error) {
+        /* non-critical */
+    }
+    window.Date = VCMDate;
+
+    try {
+        Object.defineProperty(window.performance, "now", {
+            configurable: true,
+            writable: true,
+            value: () => 0,
+        });
+    } catch (error) {
+        try {
+            window.performance.now = () => 0;
+        } catch (ignored) {
+            /* non-critical */
+        }
+    }
+
+    try {
+        if (window.crypto && typeof window.crypto.getRandomValues === "function") {
+            const fill = (array) => {
+                if (!array || !array.buffer) {
+                    throw new TypeError("getRandomValues expects an integer array");
+                }
+                const view = new Uint8Array(
+                    array.buffer, array.byteOffset, array.byteLength
+                );
+                for (let i = 0; i < view.length; i += 1) {
+                    view[i] = Math.floor(cryptoState() * 256) & 0xff;
+                }
+                return array;
+            };
+            Object.defineProperty(window.crypto, "getRandomValues", {
+                configurable: true,
+                writable: true,
+                value: fill,
+            });
+        }
+    } catch (error) {
+        /* Some engines expose a non-configurable crypto object; the other shims
+           still apply, and this limitation is reported in the module docs. */
+    }
+
+    window.requestAnimationFrame = (callback) => {
+        if (typeof callback !== "function") {
+            return 0;
+        }
+        const id = rafNextId;
+        rafNextId += 1;
+        rafQueue.push({ id, callback });
+        return id;
+    };
+    window.cancelAnimationFrame = (id) => {
+        const index = rafQueue.findIndex((entry) => entry.id === id);
+        if (index >= 0) {
+            rafQueue.splice(index, 1);
+        }
+    };
+
+    window.__vcmFlushRaf = (timestamp = 0) => {
+        const pending = rafQueue.splice(0, rafQueue.length);
+        for (const entry of pending) {
+            entry.callback(timestamp);
+        }
+        return pending.length;
+    };
+})();
+"""
+
+
+class Rational(BaseModel):
+    """Integer rational rate, e.g. ``30000/1001`` for 29.97 fps."""
+
+    model_config = ConfigDict(frozen=True)
+
+    num: int = Field(gt=0)
+    den: int = Field(gt=0)
+
+    def seconds(self, frame: int) -> float:
+        """Derived display time; canonical time remains the integer frame."""
+        return (frame * self.den) / self.num
+
+
+class FrameRequest(BaseModel):
+    """Everything the executor needs for one deterministic frame."""
+
+    frame: int = Field(ge=0)
+    fps: Rational
+    width: int = Field(gt=0)
+    height: int = Field(gt=0)
+    seed: int = 0
+    props: dict[str, Any] = Field(default_factory=dict)
+
+
+class FrameResult(BaseModel):
+    """Straight, sRGB, 8-bit RGBA pixels for one composition-local frame.
+
+    ``rgba`` is the canonical payload (row-major, ``width * height * 4`` bytes,
+    straight alpha).  ``png`` keeps the exact browser screenshot for tests and
+    debugging; callers writing video frames should drop it to save memory.
+    """
+
+    model_config = ConfigDict(frozen=True)
+
+    frame: int = Field(ge=0)
+    width: int = Field(gt=0)
+    height: int = Field(gt=0)
+    pixel_format: Literal["rgba8"] = "rgba8"
+    alpha_mode: Literal["straight"] = "straight"
+    color_space: Literal["srgb"] = "srgb"
+    rgba: bytes
+    png: bytes | None = None
+
+
+def _clip(value: object, limit: int = _MAX_REASON) -> str:
+    """Collapse whitespace and truncate a reason before it enters an envelope."""
+    text = " ".join(str(value).split())
+    if len(text) <= limit:
+        return text
+    return text[: limit - 1] + "\u2026"
+
+
+def _browser_error(
+    code: str,
+    message: object,
+    *,
+    location: dict[str, Any] | None = None,
+    details: dict[str, Any] | None = None,
+    recoverable: bool = True,
+    suggestions: list[dict[str, Any]] | None = None,
+) -> DomainError:
+    return err(
+        code,
+        _clip(message),
+        location=location,
+        details=details,
+        recoverable=recoverable,
+        suggestions=suggestions,
+    )
+
+
+def _needs_extra(reason: object) -> DomainError:
+    return err(
+        "NEEDS_EXTRA",
+        _clip("browser frame rendering is not configured: " + str(reason)),
+        recoverable=True,
+        details={"stage": "render", "reason": _clip(reason)},
+        suggestions=[
+            {
+                "action": "install_playwright_chromium",
+                "reason": "run `playwright install chromium`; VIDCraft never "
+                "downloads a browser during render and never uses the host "
+                "chromium/chrome on PATH",
+            },
+            {
+                "action": "install_os_sandbox",
+                "reason": "provide bubblewrap/nsjail on Linux or sandbox-exec "
+                "on macOS before running untrusted compositions",
+            },
+        ],
+    )
+
+
+class BrowserExecutor:
+    """One managed Chromium, one local composition, integer frames.
+
+    ``entry`` must resolve inside ``composition_dir``; the check runs in the
+    constructor so a traversal attempt is rejected before a browser starts.
+    Use as a context manager or call :meth:`start` / :meth:`close` explicitly.
+
+    ``evaluate`` is a read-only inspection hook for tests and diagnostics; it
+    is deliberately not part of the package-facing contract and must not be
+    wired into MCP tools or package code.
+    """
+
+    def __init__(
+        self,
+        composition_dir: Path,
+        entry: str,
+        *,
+        width: int,
+        height: int,
+        fps: Rational,
+        seed: int = 0,
+        timeout_ms: int = 15000,
+        allow_network: bool = False,
+    ) -> None:
+        try:
+            root = Path(composition_dir).resolve()
+        except (OSError, ValueError) as exc:
+            raise _browser_error(
+                "BROWSER_LOAD_FAILED",
+                "composition directory is not a usable path",
+                location={"composition_dir": "composition_dir"},
+            ) from exc
+        if not root.is_dir():
+            raise _browser_error(
+                "BROWSER_LOAD_FAILED",
+                "composition directory does not exist",
+                location={"composition_dir": "composition_dir"},
+            )
+
+        try:
+            entry_path = Path(entry)
+            target = (
+                entry_path.resolve()
+                if entry_path.is_absolute()
+                else (root / entry_path).resolve()
+            )
+        except (OSError, ValueError) as exc:
+            raise _browser_error(
+                "BROWSER_LOAD_FAILED",
+                "entry path cannot be resolved inside the composition directory",
+                location={"entry": "entry"},
+            ) from exc
+        if not target.is_relative_to(root):
+            raise _browser_error(
+                "BROWSER_LOAD_FAILED",
+                "entry must resolve inside the composition directory; "
+                "path traversal and symlink escapes are refused",
+                location={"entry": "entry"},
+            )
+        if not target.is_file():
+            raise _browser_error(
+                "BROWSER_LOAD_FAILED",
+                "entry file does not exist inside the composition directory",
+                location={"entry": "entry"},
+            )
+
+        if (
+            isinstance(width, bool)
+            or not isinstance(width, int)
+            or isinstance(height, bool)
+            or not isinstance(height, int)
+            or width <= 0
+            or height <= 0
+        ):
+            raise _browser_error(
+                "BROWSER_START_FAILED", "width and height must be positive integers"
+            )
+
+        self.composition_dir = root
+        self.entry = target.relative_to(root).as_posix()
+        self.width = width
+        self.height = height
+        if isinstance(fps, Rational):
+            self.fps = fps
+        elif isinstance(fps, int) and not isinstance(fps, bool) and fps > 0:
+            self.fps = Rational(num=fps, den=1)
+        else:
+            try:
+                self.fps = Rational.model_validate(fps)
+            except Exception as exc:  # noqa: BLE001 - pydantic input boundary
+                raise _browser_error(
+                    "BROWSER_START_FAILED",
+                    "fps must be a positive rational such as {num: 30000, den: 1001}",
+                ) from exc
+        self.seed = int(seed)
+        self.timeout_ms = max(1, int(timeout_ms))
+        self.allow_network = bool(allow_network)
+
+        self._entry_uri = target.as_uri()
+        self._driver: Any | None = None
+        self._browser: Any | None = None
+        self._context: Any | None = None
+        self._page: Any | None = None
+        self._started = False
+
+    # -- capability ---------------------------------------------------------
+
+    @staticmethod
+    def probe() -> dict[str, Any]:
+        """Read-only capability report; never starts Playwright or Chromium."""
+        report = runtime.probe_render()
+        return {
+            "configured": bool(report.get("configured")),
+            "reason": str(report.get("reason", "")),
+            "chromium": report.get("chromium"),
+        }
+
+    # Alias: the API may be called either ``probe()`` or ``available()``.
+    available = probe
+
+    # -- lifecycle ----------------------------------------------------------
+
+    def start(self) -> BrowserExecutor:
+        """Launch managed Chromium, load the entry and install shims.
+
+        Raises ``NEEDS_EXTRA`` when the managed browser is absent.  The host
+        browser is never used as a fallback.  Chromium's own sandbox is active;
+        an OS sandbox helper is reported separately by the runtime probe.
+        Every failure tears the browser down before raising.
+        """
+        if self._started:
+            return self
+
+        report = self.probe()
+        if not report["configured"]:
+            raise _needs_extra(report["reason"])
+
+        managed = runtime._managed_chromium_path()
+        if not managed:
+            raise _needs_extra(
+                "Playwright's version-pinned managed Chromium executable was not "
+                "found; the host browser is intentionally not used"
+            )
+
+        try:
+            from playwright.sync_api import sync_playwright
+        except Exception as exc:  # noqa: BLE001 - optional dependency boundary
+            raise _needs_extra(
+                "the playwright Python package is not importable: " + str(exc)
+            ) from exc
+
+        try:
+            self._driver = sync_playwright().start()
+        except Exception as exc:  # noqa: BLE001 - driver errors are external
+            self._driver = None
+            raise _browser_error(
+                "BROWSER_START_FAILED",
+                "could not start the Playwright driver: " + str(exc),
+            ) from exc
+
+        try:
+            self._browser = self._driver.chromium.launch(
+                headless=True,
+                executable_path=managed,
+                args=list(_LAUNCH_ARGS),
+                timeout=self.timeout_ms,
+            )
+        except Exception as exc:  # noqa: BLE001
+            self._shutdown()
+            raise _browser_error(
+                "BROWSER_START_FAILED",
+                "could not launch the managed Chromium: " + str(exc),
+            ) from exc
+
+        try:
+            self._context = self._browser.new_context(
+                viewport={"width": self.width, "height": self.height},
+                device_scale_factor=1,
+                reduced_motion="reduce",
+                color_scheme="light",
+                service_workers="block",
+                timezone_id="UTC",
+            )
+            self._context.set_default_timeout(self.timeout_ms)
+            self._context.set_default_navigation_timeout(self.timeout_ms)
+            self._install_request_guard()
+            self._context.add_init_script(
+                script=_INIT_SCRIPT.replace("__VCM_SEED__", str(self.seed))
+            )
+            self._page = self._context.new_page()
+        except Exception as exc:  # noqa: BLE001
+            self._shutdown()
+            raise _browser_error(
+                "BROWSER_START_FAILED",
+                "could not create the browser context: " + str(exc),
+            ) from exc
+
+        try:
+            self._page.goto(self._entry_uri, wait_until="load", timeout=self.timeout_ms)
+        except Exception as exc:  # noqa: BLE001
+            self._shutdown()
+            raise _browser_error(
+                "BROWSER_LOAD_FAILED",
+                "could not load the composition entry: " + str(exc),
+                location={"entry": self.entry},
+            ) from exc
+
+        try:
+            # Explicit host-side polling: the page's rAF is virtualized and must
+            # not be relied on by the readiness check itself.
+            self._page.wait_for_function(
+                _CONTRACT_JS, timeout=self.timeout_ms, polling=100
+            )
+        except Exception as exc:  # noqa: BLE001
+            self._shutdown()
+            raise _browser_error(
+                "BROWSER_CONTRACT_MISSING",
+                "the composition entry must expose window.VidCraft.seek(frame) "
+                "before rendering starts: " + str(exc),
+                location={"entry": self.entry},
+            ) from exc
+
+        try:
+            self._settle()
+        except Exception as exc:  # noqa: BLE001
+            self._shutdown()
+            raise _browser_error(
+                "BROWSER_LOAD_FAILED",
+                "could not settle fonts, images and frame callbacks after load: "
+                + str(exc),
+            ) from exc
+
+        self._started = True
+        return self
+
+    def close(self) -> None:
+        """Stop the page, browser and Playwright driver.  Safe to call twice."""
+        self._shutdown()
+
+    def _shutdown(self) -> None:
+        self._started = False
+        for attribute in ("_page", "_context", "_browser"):
+            handle = getattr(self, attribute, None)
+            if handle is not None:
+                try:
+                    handle.close()
+                except Exception:  # noqa: BLE001 - cleanup never masks the error
+                    pass
+                setattr(self, attribute, None)
+        if self._driver is not None:
+            try:
+                self._driver.stop()
+            except Exception:  # noqa: BLE001
+                pass
+            self._driver = None
+
+    def __enter__(self) -> BrowserExecutor:
+        return self.start()
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        self.close()
+
+    # -- network ------------------------------------------------------------
+
+    def _install_request_guard(self) -> None:
+        """Block network schemes (unless opted in) and confine file reads."""
+        context = self._context
+        if context is None:
+            return
+
+        blocked = {"http", "https", "ws", "wss"}
+        local_schemes = {"file", "data", "blob", "about"}
+
+        def _file_is_inside_root(url: str) -> bool:
+            parsed = urlparse(url)
+            if parsed.netloc not in ("", "localhost"):
+                return False  # UNC / remote file share
+            candidate = Path(url2pathname(parsed.path)).resolve()
+            return candidate.is_relative_to(self.composition_dir)
+
+        def _route(route: Any) -> None:
+            try:
+                url = route.request.url
+                scheme = url.split(":", 1)[0].lower()
+            except Exception:  # noqa: BLE001 - malformed request: block it
+                route.abort()
+                return
+            if not self.allow_network and (
+                    scheme in blocked or scheme not in local_schemes):
+                # Default posture is an allow-list, not just "no http": a
+                # package must not reach chrome://, filesystem: or another
+                # unvetted scheme.
+                route.abort()
+                return
+            if scheme == "file":
+                try:
+                    allowed = _file_is_inside_root(url)
+                except (OSError, ValueError):
+                    allowed = False
+                if not allowed:
+                    route.abort()
+                    return
+            route.continue_()
+
+        context.route("**/*", _route)
+
+        # WebSockets are not HTTP requests; close them through the dedicated
+        # router when the Playwright version exposes it.  An explicit
+        # ``allow_network=True`` opts out of this block as well.
+        route_web_socket = getattr(context, "route_web_socket", None)
+        if not self.allow_network and callable(route_web_socket):
+            try:
+                route_web_socket("**/*", lambda ws: ws.close())
+            except Exception:  # noqa: BLE001 - HTTP blocking already applies
+                pass
+
+    # -- rendering ----------------------------------------------------------
+
+    def _require_page(self) -> Any:
+        if not self._started or self._page is None:
+            raise _browser_error(
+                "BROWSER_START_FAILED",
+                "browser executor is not started; call start() or use it as a "
+                "context manager before rendering",
+            )
+        return self._page
+
+    def _page_handle(self) -> Any:
+        """Page available during startup before ``_started`` flips true."""
+        if self._page is None:
+            raise _browser_error(
+                "BROWSER_START_FAILED", "the browser page is not available"
+            )
+        return self._page
+
+    def _flush_raf(self) -> None:
+        page = self._page_handle()
+        page.evaluate(_FLUSH_RAF_JS)
+
+    def _settle(self) -> None:
+        """Fonts + image decode + two virtual animation ticks (no wall clock)."""
+        page = self._page_handle()
+        page.evaluate(_FONTS_JS)
+        page.evaluate(_IMAGES_JS)
+        self._flush_raf()
+        page.evaluate(_FONTS_JS)
+        page.evaluate(_IMAGES_JS)
+        self._flush_raf()
+
+    def render(self, frame: int, props: dict[str, Any] | None = None) -> FrameResult:
+        """Seek to ``frame`` and capture one straight-RGBA screenshot.
+
+        ``props`` is exposed to the page as ``window.__VCM_PROPS__`` (and is kept
+        on the :class:`FrameRequest`); the required seek contract itself takes
+        the integer frame, matching master plan v3.6 §3.1/§25.
+        """
+        if isinstance(frame, bool) or not isinstance(frame, int):
+            raise _browser_error(
+                "BROWSER_RENDER_FAILED",
+                "frame must be a non-negative integer",
+                location={"frame": str(frame)},
+            )
+        if frame < 0:
+            raise _browser_error(
+                "BROWSER_RENDER_FAILED",
+                "frame must be a non-negative integer",
+                location={"frame": frame},
+            )
+        if props is not None and not isinstance(props, dict):
+            raise _browser_error(
+                "BROWSER_RENDER_FAILED", "props must be a mapping or None"
+            )
+
+        request = FrameRequest(
+            frame=frame,
+            fps=self.fps,
+            width=self.width,
+            height=self.height,
+            seed=self.seed,
+            props=props or {},
+        )
+        page = self._require_page()
+
+        try:
+            page.evaluate(
+                """
+                ([frame, props]) => {
+                    window.__VCM_PROPS__ = props;
+                    window.__VCM_FRAME__ = frame;
+                    if (typeof window.__vcmSetFrame !== "function") {
+                        throw new Error("deterministic frame shim is missing");
+                    }
+                    window.__vcmSetFrame(frame);
+                }
+                """,
+                [request.frame, request.props],
+            )
+            page.evaluate("(frame) => window.VidCraft.seek(frame)", request.frame)
+            self._settle()
+            png = page.screenshot(
+                omit_background=True,
+                type="png",
+                full_page=False,
+                timeout=self.timeout_ms,
+            )
+        except DomainError:
+            self._shutdown()
+            raise
+        except Exception as exc:  # noqa: BLE001 - browser errors are external
+            self._shutdown()
+            raise _browser_error(
+                "BROWSER_RENDER_FAILED",
+                "frame " + str(request.frame) + " failed: " + str(exc),
+                location={"frame": request.frame},
+            ) from exc
+
+        try:
+            rgba, png_bytes = self._decode_png(png)
+        except Exception as exc:  # noqa: BLE001
+            self._shutdown()
+            raise _browser_error(
+                "BROWSER_RENDER_FAILED",
+                "frame " + str(request.frame) + " produced an invalid capture: "
+                + str(exc),
+                location={"frame": request.frame},
+            ) from exc
+
+        return FrameResult(
+            frame=request.frame,
+            width=self.width,
+            height=self.height,
+            rgba=rgba,
+            png=png_bytes,
+        )
+
+    def _decode_png(self, png: bytes) -> tuple[bytes, bytes]:
+        """Convert a browser PNG to row-major straight RGBA and verify size."""
+        data = bytes(png)
+        with Image.open(io.BytesIO(data)) as image:
+            image.load()
+            if image.size != (self.width, self.height):
+                raise ValueError(
+                    "capture is " + str(image.size) + ", expected "
+                    + str((self.width, self.height))
+                )
+            rgba = image.convert("RGBA").tobytes("raw", "RGBA")
+        expected = self.width * self.height * 4
+        if len(rgba) != expected:
+            raise ValueError(
+                "RGBA length is " + str(len(rgba)) + ", expected " + str(expected)
+            )
+        return rgba, data
+
+    # -- diagnostics --------------------------------------------------------
+
+    def evaluate(self, script: str, arg: Any = None) -> Any:
+        """Evaluate a read-only expression/page function for tests and checks.
+
+        This is **not** for package code or MCP exposure: it exists so tests can
+        inspect DOM state (network status, clock values) without another tool.
+        """
+        page = self._require_page()
+        if arg is None:
+            return page.evaluate(script)
+        return page.evaluate(script, arg)

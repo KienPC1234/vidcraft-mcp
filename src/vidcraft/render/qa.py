@@ -5,6 +5,8 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
+from vidcraft.codevideo.runtime import probe_render
+from vidcraft.codevideo.trust import TrustStore
 from vidcraft.domain.models import Project
 
 
@@ -40,13 +42,17 @@ _NATIVE_XFADE_MAP = {
 
 def preflight(project: Project, assets: dict, asset_meta: dict | None = None,
               settings: object | None = None,
-              seq: dict | None = None) -> dict:
+              seq: dict | None = None,
+              trust_store: TrustStore | None = None) -> dict:
     """Static gates. asset_meta (manifest) enables source-range and handle
     checks; without it those checks are skipped, never faked.
 
     seq (Batch B) carries nested-sequence context:
     {"projects": {pid: Project}, "assets": {aid: path}, "meta": {aid: info}}.
     Without it, mounts get SEQUENCES_UNVERIFIED (warn) instead of checks.
+
+    trust_store is the hash-only VCM approval store; the server passes its
+    process-wide store so preflight and the render path agree.
     """
     blocks: list[str] = []
     warns: list[str] = []
@@ -195,6 +201,7 @@ def preflight(project: Project, assets: dict, asset_meta: dict | None = None,
         blocks.append("EMPTY_TIMELINE: duration is 0")
     _check_multicam(project, blocks, warns)
     _check_sequences(project, seq, blocks, warns)
+    _check_vcm(project, seq, blocks, warns, settings, trust_store)
     _check_hdr_delivery(project, meta, blocks, warns)
     duck = project.audio_duck or {}
     if duck:
@@ -212,6 +219,139 @@ def preflight(project: Project, assets: dict, asset_meta: dict | None = None,
                          "verify with media.scan loudness and human listening")
     warns.extend(_check_fonts(project, settings, meta, assets))
     return {"ok": not blocks, "blocks": blocks, "warns": warns}
+
+
+def _vcm_ignored_features(clip) -> list[str]:
+    """Clip properties the v1 overlay compositor silently drops on a VCM clip.
+
+    The prepared clip becomes an ordinary alpha-overlay asset, and the overlay
+    branch applies transform + x/y/scale/opacity motion only.  Speed would
+    resample the pre-rendered alpha movie, and effects/masks/fades are not
+    emitted for overlay nodes at all; blocking here keeps the gate honest
+    instead of producing a render that ignores them.
+    """
+    features: list[str] = []
+    try:
+        speed = float(clip.speed)
+    except (TypeError, ValueError):
+        speed = 1.0
+    if abs(speed - 1.0) > 1e-9:
+        features.append(f"speed {speed:g}")
+    if getattr(clip, "speed_curve", None):
+        features.append("a speed curve")
+    effects = [
+        str(getattr(effect, "id", "") or "")
+        for effect in (getattr(clip, "effects", None) or [])
+    ]
+    effects = [effect for effect in effects if effect]
+    if effects:
+        features.append("effect(s) " + ", ".join(effects))
+    if getattr(clip, "masks", None):
+        features.append("tracked mask(s)")
+    if getattr(clip, "fade_in_frames", 0) or getattr(clip, "fade_out_frames", 0):
+        features.append("fade in/out")
+    if getattr(clip, "eq", None):
+        features.append("clip EQ")
+    motion = getattr(clip, "motion", None) or {}
+    grade_motion = [prop for prop in ("brightness", "contrast", "saturation")
+                    if motion.get(prop)]
+    if grade_motion:
+        features.append("grade motion (" + ", ".join(grade_motion) + ")")
+    transform = getattr(clip, "transform", None) or {}
+    blend = str(transform.get("blend", "normal") or "normal")
+    if blend != "normal":
+        features.append(f"blend mode {blend!r} on the alpha overlay")
+    unsupported_transform = sorted(
+        key for key in ("mode", "scale_x", "scale_y", "rotation_deg")
+        if transform.get(key) not in (None, "", 0, 1.0)
+    )
+    if unsupported_transform:
+        features.append("transform " + ", ".join(unsupported_transform))
+    return features
+
+
+def _check_vcm(project: Project, seq: dict | None, blocks: list[str],
+               warns: list[str], settings: object | None = None,
+               trust_store: TrustStore | None = None) -> None:
+    """Hybrid VCM gate: trust + browser + supported feature set.
+
+    A flat, trusted VCM overlay with a configured browser is rendered by
+    ``render.codevideo_render`` during the job; it must not block.  An
+    unapproved hash, media bindings/video slots, a missing managed Chromium, or
+    a clip property the alpha-overlay path cannot apply still blocks honestly
+    (never a black placeholder or a silently ignored effect).  The trust gate
+    is reported first so a security failure is never masked by a feature gate.
+    Mounted sequences remain unsupported because the v1 compiler flattens their
+    clips.
+    """
+    store = trust_store if trust_store is not None else TrustStore()
+    probe = None
+    seen: set[tuple[str, str]] = set()
+
+    def _vcm_block(clip, track_id: str, label: str) -> str | None:
+        nonlocal probe
+        ref = clip.vcm
+        head = f"{label} on {track_id} ({ref.module_id}#{ref.entrypoint})"
+        if not store.is_trusted(ref.module_hash):
+            return (f"VCM_UNTRUSTED: {head} — module hash "
+                    f"{ref.module_hash} is not approved in the trust store; "
+                    "hybrid overlay rendering only executes trusted packages")
+        if ref.bindings:
+            ports = ", ".join(sorted(ref.bindings))
+            return (f"UNSUPPORTED: {head} uses media bindings ({ports}); VCM "
+                    "video slots are not implemented in the hybrid render path")
+        ignored = _vcm_ignored_features(clip)
+        if ignored:
+            return (f"UNSUPPORTED: {head} sets {', '.join(ignored)}; H1 renders "
+                    "the module to an alpha movie and does not apply these clip "
+                    "features, so the result would be wrong rather than slower")
+        if probe is None:
+            probe = probe_render()
+        if not probe.get("configured"):
+            reason = str(probe.get("reason", "not configured"))
+            return (f"NEEDS_EXTRA: {head} needs the managed Chromium browser: "
+                    f"{reason}")
+        return None
+
+    for t in project.tracks:
+        for c in t.clips:
+            if not c.enabled or c.vcm is None:
+                continue
+            key = (project.project_id, c.id)
+            if key in seen:
+                continue
+            seen.add(key)
+            block = _vcm_block(c, t.id, c.id)
+            if block is not None:
+                blocks.append(block)
+            elif t.type == "video":
+                warns.append(
+                    f"VCM_ON_VIDEO_TRACK: {c.id} on {t.id} "
+                    f"({c.vcm.module_id}#{c.vcm.entrypoint}) is rendered as an "
+                    "opaque video; transparent pixels decode over black. Put "
+                    "the module on an overlay track unless the scene is fully "
+                    "opaque.")
+
+
+    projects = (seq or {}).get("projects", {}) or {}
+    for pid, nested in projects.items():
+        if not isinstance(nested, Project):
+            continue
+        for t in nested.tracks:
+            for c in t.clips:
+                if not c.enabled or getattr(c, "vcm", None) is None:
+                    continue
+                key = (pid, c.id)
+                if key in seen:
+                    continue
+                seen.add(key)
+                ref = c.vcm
+                blocks.append(
+                    f"VCM_NESTED_UNSUPPORTED: nested:{pid}/{c.id} on {t.id} "
+                    f"({ref.module_id}#{ref.entrypoint}) — code-video modules "
+                    "inside mounted sequences are not implemented; render the "
+                    "module in its own project or flatten it first"
+                )
 
 
 def _check_multicam(project: Project, blocks: list[str], warns: list[str]) -> None:
