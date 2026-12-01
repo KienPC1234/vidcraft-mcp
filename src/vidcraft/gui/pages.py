@@ -1,206 +1,237 @@
-"""Settings GUI pages. All reads/writes go through config.manager + SecretsStore.
+"""Settings GUI pages (Dear PyGui, immediate-style retained widgets).
 
-Keys are shown as configured/not-configured only; entry fields hold the typed
-value transiently and write straight to the OS credential store on Save.
+All reads/writes go through gui.state (pure logic) + config.manager +
+SecretsStore. Keys are shown as configured/not-configured only; entry fields
+hold the typed value transiently and are wiped after Save/Test.
 """
 from __future__ import annotations
 
 from typing import Any
 
 
-def build_all(notebook: Any) -> dict:
+def build_all(parent: Any = None) -> dict:
+    """Create the tab bar with all five tabs. Returns {tab_name: tab_tag}."""
+    import dearpygui.dearpygui as dpg
+
     from vidcraft.config import manager, secrets as secrets_mod
-    from vidcraft.config.schema import AppConfig
+    from vidcraft.gui import state as st
 
-    cfg: AppConfig = manager.load()
+    cfg = manager.load()
     store = secrets_mod.SecretsStore()
-    frames = {
-        "providers": build_providers(notebook, store),
-        "ai": build_ai(notebook, cfg),
-        "render": build_render(notebook, cfg),
-        "storage": build_storage(notebook, cfg),
-        "diagnostics": build_diagnostics(notebook),
-    }
-    return frames
+    snap = st.load_state(cfg, store)
+    # parent=None means "current container stack"; DPG rejects an explicit
+    # None, so only forward a real parent.
+    bar = (dpg.tab_bar(tag="vidcraft_tabs", parent=parent) if parent is not None
+           else dpg.tab_bar(tag="vidcraft_tabs"))
+    with bar:
+        tabs = {
+            "providers": build_providers(store, snap),
+            "ai": build_ai(cfg, snap),
+            "render": build_render(cfg, snap),
+            "storage": build_storage(cfg, snap),
+            "diagnostics": build_diagnostics(),
+        }
+    return tabs
 
 
-def _save_cfg(cfg) -> str:
-    from vidcraft.config import manager
+def select_tab(tabs: dict, name: str) -> None:
+    """Activate a tab by name; unknown names keep the default tab."""
+    import dearpygui.dearpygui as dpg
 
-    manager.save(cfg)
-    return "Saved."
-
-
-def build_providers(nb: Any, store: Any) -> Any:
-    from tkinter import ttk
-    from vidcraft.config import provider_test
-    from vidcraft.config.schema import PROVIDERS
-
-    frame = ttk.Frame(nb)
-    nb.add(frame, text="Providers")
-    ttk.Label(frame, text="Provider Connections",
-              font=("TkDefaultFont", 12, "bold")).pack(anchor="w", padx=10, pady=(10, 2))
-    ttk.Label(frame, text="Keys go to the OS credential store. This window never prints them.",
-              foreground="gray").pack(anchor="w", padx=10, pady=(0, 8))
-    for p in PROVIDERS:
-        pid = p["id"]
-        box = ttk.LabelFrame(frame, text=f"{p['label']} — {p['desc']}")
-        box.pack(fill="x", padx=10, pady=4)
-        status = ttk.Label(box, text=_status_text(store.is_configured(pid)))
-        status.grid(row=0, column=0, padx=6, pady=4, sticky="w")
-        import tkinter as tk
-
-        entry = ttk.Entry(box, show="•", width=44)
-        entry.grid(row=0, column=1, padx=6, pady=4)
-        msg = ttk.Label(box, text="", foreground="gray")
-        msg.grid(row=1, column=0, columnspan=4, padx=6, sticky="w")
-
-        def _save(pid=pid, entry=entry, status=status, msg=msg):
-            store.set(pid, entry.get())
-            entry.delete(0, tk.END)
-            status.config(text=_status_text(store.is_configured(pid)))
-            msg.config(text="Saved to credential store.")
-
-        def _test(pid=pid, entry=entry, msg=msg):
-            typed = entry.get().strip()
-            key = typed if typed else (store.get(pid) or "")
-            if not key:
-                msg.config(text="No key to test.")
-                return
-            msg.config(text="Testing…")
-            msg.update_idletasks()
-            # NOTE: key is used in-process only, result carries no secret
-            res = provider_test.test_provider(pid, key)
-            entry.delete(0, tk.END)
-            msg.config(text=f"{res['code']} ({res['latency_ms']} ms)")
-
-        def _clear(pid=pid, status=status, msg=msg, entry=entry):
-            store.delete(pid)
-            entry.delete(0, tk.END)
-            status.config(text=_status_text(False))
-            msg.config(text="Removed.")
-
-        ttk.Button(box, text="Save", command=_save).grid(row=0, column=2, padx=2)
-        ttk.Button(box, text="Test", command=_test).grid(row=0, column=3, padx=2)
-        ttk.Button(box, text="Clear", command=_clear).grid(row=0, column=4, padx=2)
-    return frame
-
-
-def _status_text(configured: bool) -> str:
-    return "● Configured" if configured else "○ Not configured"
-
-
-def build_ai(nb: Any, cfg: Any) -> Any:
-    from tkinter import ttk
-
-    frame = ttk.Frame(nb)
-    nb.add(frame, text="AI Local")
-    ttk.Label(frame, text="Local AI Models", font=("TkDefaultFont", 12, "bold")).pack(anchor="w", padx=10, pady=(10, 8))
-    import tkinter as tk
-
-    model = tk.StringVar(value=cfg.ai.whisper_model)
-    ttk.Label(frame, text="Whisper model (tiny = fastest, larger = more accurate):").pack(anchor="w", padx=10)
-    ttk.Combobox(frame, textvariable=model,
-                 values=["tiny", "base", "small", "medium", "large-v3", "turbo"],
-                 state="readonly", width=20).pack(anchor="w", padx=10, pady=4)
-    device = tk.StringVar(value=cfg.ai.device)
-    ttk.Label(frame, text="Device:").pack(anchor="w", padx=10)
-    ttk.Combobox(frame, textvariable=device, values=["auto", "cpu", "cuda"],
-                 state="readonly", width=20).pack(anchor="w", padx=10, pady=4)
-    msg = ttk.Label(frame, text="", foreground="gray")
-    msg.pack(anchor="w", padx=10, pady=8)
-
-    def _save():
-        cfg.ai.whisper_model = model.get()
-        cfg.ai.device = device.get()
-        msg.config(text=_save_cfg(cfg))
-
-    ttk.Button(frame, text="Save", command=_save).pack(anchor="w", padx=10)
-    return frame
-
-
-def build_render(nb: Any, cfg: Any) -> Any:
-    from tkinter import ttk
-    import tkinter as tk
-
-    frame = ttk.Frame(nb)
-    nb.add(frame, text="Render")
-    ttk.Label(frame, text="Render Settings", font=("TkDefaultFont", 12, "bold")).pack(anchor="w", padx=10, pady=(10, 8))
-    hw = tk.StringVar(value=cfg.render.hwaccel)
-    ttk.Label(frame, text="Hardware acceleration:").pack(anchor="w", padx=10)
-    ttk.Combobox(frame, textvariable=hw,
-                 values=["auto", "off", "cuda", "qsv", "videotoolbox"],
-                 state="readonly", width=20).pack(anchor="w", padx=10, pady=4)
-    crf_e = tk.StringVar(value=str(cfg.render.crf_export))
-    ttk.Label(frame, text="Export CRF (lower = better, 18 default):").pack(anchor="w", padx=10)
-    ttk.Entry(frame, textvariable=crf_e, width=10).pack(anchor="w", padx=10, pady=4)
-    msg = ttk.Label(frame, text="", foreground="gray")
-    msg.pack(anchor="w", padx=10, pady=8)
-
-    def _save():
+    tag = tabs.get(name)
+    if tag is not None:
         try:
-            cfg.render.crf_export = max(0, min(51, int(crf_e.get())))
-        except ValueError:
-            msg.config(text="CRF must be a number.")
-            return
-        cfg.render.hwaccel = hw.get()
-        msg.config(text=_save_cfg(cfg))
-
-    ttk.Button(frame, text="Save", command=_save).pack(anchor="w", padx=10)
-    return frame
+            dpg.set_value("vidcraft_tabs", tag)
+        except Exception:  # noqa: BLE001 — theme/viewport quirks keep tab 0
+            pass
 
 
-def build_storage(nb: Any, cfg: Any) -> Any:
-    from tkinter import filedialog, ttk
-    import tkinter as tk
+def _header(text: str) -> None:
+    import dearpygui.dearpygui as dpg
 
-    frame = ttk.Frame(nb)
-    nb.add(frame, text="Storage")
-    ttk.Label(frame, text="Workspace & Cache", font=("TkDefaultFont", 12, "bold")).pack(anchor="w", padx=10, pady=(10, 8))
-    ws = tk.StringVar(value=cfg.storage.workspace or "(follow VIDCRAFT_WORKSPACE env)")
-    ttk.Label(frame, text="Workspace folder (empty = env/default):").pack(anchor="w", padx=10)
-    ttk.Entry(frame, textvariable=ws, width=64).pack(anchor="w", padx=10, pady=4)
-    msg = ttk.Label(frame, text="", foreground="gray")
-    msg.pack(anchor="w", padx=10, pady=4)
-
-    def _browse():
-        d = filedialog.askdirectory()
-        if d:
-            ws.set(d)
-
-    def _save():
-        v = ws.get().strip()
-        cfg.storage.workspace = "" if v.startswith("(follow") else v
-        msg.config(text=_save_cfg(cfg))
-
-    ttk.Button(frame, text="Browse…", command=_browse).pack(anchor="w", padx=10)
-    ttk.Button(frame, text="Save", command=_save).pack(anchor="w", padx=10, pady=(6, 0))
-    return frame
+    dpg.add_text(text, color=(140, 200, 255))
 
 
-def build_diagnostics(nb: Any) -> Any:
-    from tkinter import ttk
+def _msg_tag(prefix: str, pid: str = "") -> str:
+    return f"vidcraft_msg_{prefix}_{pid}" if pid else f"vidcraft_msg_{prefix}"
 
-    frame = ttk.Frame(nb)
-    nb.add(frame, text="Diagnostics")
-    ttk.Label(frame, text="System Diagnostics", font=("TkDefaultFont", 12, "bold")).pack(anchor="w", padx=10, pady=(10, 4))
-    import tkinter as tk
 
-    out = tk.Text(frame, height=20, width=80, wrap="word")
-    out.pack(fill="both", expand=True, padx=10, pady=4)
+def build_providers(store: Any, snap: dict) -> Any:
+    import dearpygui.dearpygui as dpg
 
-    def _run():
-        from vidcraft.config import diagnostics as diag
-        from vidcraft.settings import SETTINGS
+    from vidcraft.gui import state as st
 
-        out.delete("1.0", tk.END)
-        out.insert(tk.END, "Collecting (includes ~1s encode benchmark)…\n")
-        out.update_idletasks()
-        info = diag.collect(SETTINGS, bench=True)
-        import json
+    with dpg.tab(label="Providers", tag="vidcraft_tab_providers") as tab:
+        _header("Provider Connections")
+        dpg.add_text("Keys go to the OS credential store. This window never prints them.")
+        dpg.add_separator()
+        for p in snap["providers"]:
+            pid = p["id"]
+            with dpg.collapsing_header(label=f"{p['label']} — {p['desc']}",
+                                       default_open=True):
+                status_tag = f"vidcraft_status_{pid}"
+                entry_tag = f"vidcraft_entry_{pid}"
+                msg_tag = _msg_tag("provider", pid)
+                with dpg.group(horizontal=True):
+                    dpg.add_text(st.status_text(p["configured"]),
+                                 tag=status_tag,
+                                 color=(110, 220, 130) if p["configured"]
+                                 else (150, 150, 150))
+                    dpg.add_input_text(tag=entry_tag, password=True,
+                                       width=340, hint="paste key to save/test")
+                    dpg.add_button(
+                        label="Save",
+                        callback=_make_provider_save(
+                            store, pid, entry_tag, status_tag, msg_tag))
+                    dpg.add_button(
+                        label="Test",
+                        callback=_make_provider_test(
+                            store, pid, entry_tag, msg_tag))
+                    dpg.add_button(
+                        label="Clear",
+                        callback=_make_provider_clear(
+                            store, pid, entry_tag, status_tag, msg_tag))
+                dpg.add_text("", tag=msg_tag)
+    return tab
 
-        out.delete("1.0", tk.END)
-        out.insert(tk.END, json.dumps(info, indent=2, ensure_ascii=False))
 
-    ttk.Button(frame, text="Run checks", command=_run).pack(anchor="w", padx=10, pady=6)
-    return frame
+def _make_provider_save(store, pid, entry_tag, status_tag, msg_tag):
+    def _cb(sender, app_data):
+        import dearpygui.dearpygui as dpg
+
+        from vidcraft.gui import state as st
+
+        typed = dpg.get_value(entry_tag) or ""
+        status, msg = st.provider_save(store, pid, typed)
+        dpg.set_value(entry_tag, "")
+        dpg.set_value(status_tag, status)
+        dpg.set_value(msg_tag, msg)
+    return _cb
+
+
+def _make_provider_test(store, pid, entry_tag, msg_tag):
+    def _cb(sender, app_data):
+        import dearpygui.dearpygui as dpg
+
+        from vidcraft.gui import state as st
+
+        typed = dpg.get_value(entry_tag) or ""
+        dpg.set_value(msg_tag, "Testing…")
+        dpg.set_value(msg_tag, st.provider_test(store, pid, typed))
+        dpg.set_value(entry_tag, "")
+    return _cb
+
+
+def _make_provider_clear(store, pid, entry_tag, status_tag, msg_tag):
+    def _cb(sender, app_data):
+        import dearpygui.dearpygui as dpg
+
+        from vidcraft.gui import state as st
+
+        status, msg = st.provider_clear(store, pid)
+        dpg.set_value(entry_tag, "")
+        dpg.set_value(status_tag, status)
+        dpg.set_value(msg_tag, msg)
+    return _cb
+
+
+def build_ai(cfg: Any, snap: dict) -> Any:
+    import dearpygui.dearpygui as dpg
+
+    from vidcraft.gui import state as st
+
+    with dpg.tab(label="AI Local", tag="vidcraft_tab_ai") as tab:
+        _header("Local AI Models")
+        dpg.add_text("Whisper model (tiny = fastest, larger = more accurate):")
+        dpg.add_combo(list(st.WHISPER_MODELS), tag="vidcraft_ai_model",
+                      default_value=snap["whisper_model"], width=220)
+        dpg.add_text("Device:")
+        dpg.add_combo(list(st.AI_DEVICES), tag="vidcraft_ai_device",
+                      default_value=snap["ai_device"], width=220)
+        dpg.add_text("", tag=_msg_tag("ai"))
+
+        def _save(sender, app_data):
+            _cfg, msg = st.apply_ai(cfg, dpg.get_value("vidcraft_ai_model"),
+                                    dpg.get_value("vidcraft_ai_device"))
+            dpg.set_value(_msg_tag("ai"), msg)
+
+        dpg.add_button(label="Save", callback=_save)
+    return tab
+
+
+def build_render(cfg: Any, snap: dict) -> Any:
+    import dearpygui.dearpygui as dpg
+
+    from vidcraft.gui import state as st
+
+    with dpg.tab(label="Render", tag="vidcraft_tab_render") as tab:
+        _header("Render Settings")
+        dpg.add_text("Hardware acceleration:")
+        dpg.add_combo(list(st.HWACCELS), tag="vidcraft_render_hw",
+                      default_value=snap["hwaccel"], width=220)
+        dpg.add_text("Export CRF (lower = better, 18 default):")
+        dpg.add_input_text(tag="vidcraft_render_crf",
+                           default_value=snap["crf_export"], width=120)
+        dpg.add_text("", tag=_msg_tag("render"))
+
+        def _save(sender, app_data):
+            _cfg, msg = st.apply_render(cfg, dpg.get_value("vidcraft_render_hw"),
+                                        dpg.get_value("vidcraft_render_crf"))
+            dpg.set_value(_msg_tag("render"), msg)
+
+        dpg.add_button(label="Save", callback=_save)
+    return tab
+
+
+def build_storage(cfg: Any, snap: dict) -> Any:
+    import dearpygui.dearpygui as dpg
+
+    from vidcraft.gui import state as st
+
+    with dpg.tab(label="Storage", tag="vidcraft_tab_storage") as tab:
+        _header("Workspace & Cache")
+        dpg.add_text("Workspace folder (empty = env/default):")
+        dpg.add_input_text(tag="vidcraft_storage_ws",
+                           default_value=snap["workspace"], width=520)
+        dpg.add_text("", tag=_msg_tag("storage"))
+
+        def _browse(sender, app_data):
+            dpg.show_item("vidcraft_folder_dialog")
+
+        def _picked(sender, app_data):
+            dpg.set_value("vidcraft_storage_ws", app_data.get("file_path_name", ""))
+
+        with dpg.file_dialog(directory_selector=True, show=False,
+                             tag="vidcraft_folder_dialog",
+                             callback=_picked, width=640, height=420):
+            pass
+
+        def _save(sender, app_data):
+            _cfg, msg = st.apply_storage(
+                cfg, dpg.get_value("vidcraft_storage_ws"))
+            dpg.set_value(_msg_tag("storage"), msg)
+
+        with dpg.group(horizontal=True):
+            dpg.add_button(label="Browse…", callback=_browse)
+            dpg.add_button(label="Save", callback=_save)
+    return tab
+
+
+def build_diagnostics() -> Any:
+    import dearpygui.dearpygui as dpg
+
+    from vidcraft.gui import state as st
+
+    with dpg.tab(label="Diagnostics", tag="vidcraft_tab_diagnostics") as tab:
+        _header("System Diagnostics")
+
+        def _run(sender, app_data):
+            dpg.set_value("vidcraft_diag_out",
+                          "Collecting (includes ~1s encode benchmark)…")
+            dpg.set_value("vidcraft_diag_out", st.diagnostics_text())
+
+        dpg.add_button(label="Run checks", callback=_run)
+        dpg.add_input_text(tag="vidcraft_diag_out", multiline=True,
+                           readonly=True, width=-1, height=-1,
+                           default_value="Press Run checks.")
+    return tab

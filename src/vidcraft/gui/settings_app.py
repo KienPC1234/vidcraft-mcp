@@ -1,7 +1,9 @@
-"""Settings GUI entry point. Runs in its OWN process, never inside the MCP server.
+"""Settings GUI entry point (Dear PyGui). Runs in its OWN process, never inside the MCP server.
 
 Launch: `python -m vidcraft.gui.settings_app [--tab providers|ai|render|storage|diagnostics]`
 Headless (no desktop session): exits 2 with a CLI/env hint instead of hanging.
+Requires the `dearpygui` package (`uv pip install dearpygui`; re-run after
+`uv sync`, which prunes non-locked packages).
 """
 from __future__ import annotations
 
@@ -18,7 +20,7 @@ class HeadlessError(RuntimeError):
 
 def has_display() -> bool:
     if sys.platform == "win32" or sys.platform == "darwin":
-        return True  # still guarded by TclError at Tk() creation
+        return True  # still guarded by viewport creation errors below
     return bool(os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY"))
 
 
@@ -53,31 +55,38 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--tab", default="providers", choices=TABS)
     args = ap.parse_args(argv)
     try:
-        import tkinter as tk
-        from tkinter import ttk
+        import dearpygui.dearpygui as dpg
     except Exception as e:  # noqa: BLE001
-        print(f"tkinter unavailable: {e}", file=sys.stderr)
+        print(f"dearpygui unavailable: {e}", file=sys.stderr)
+        print("Install it with `uv pip install dearpygui` (re-run after `uv sync`).",
+              file=sys.stderr)
         return 2
-    try:
-        root = tk.Tk()
-    except Exception as e:  # noqa: BLE001 — e.g. TclError: no display
-        print(f"cannot open display: {e}", file=sys.stderr)
+    if not has_display():
         print("Headless machine: use `vidcraft settings-status` or environment config.",
               file=sys.stderr)
         return 2
-    root.title("VIDCraft Settings — Local Configuration Manager")
-    root.geometry("720x520")
+    dpg.create_context()
     try:
-        from vidcraft.gui import pages
+        try:
+            dpg.create_viewport(title="VIDCraft Settings — Local Configuration Manager",
+                                width=860, height=620)
+        except Exception as e:  # noqa: BLE001 — no GL/display after all
+            print(f"cannot open display: {e}", file=sys.stderr)
+            return 2
+        dpg.set_global_font_scale(1.12)
+        with dpg.window(tag="vidcraft_main", no_title_bar=True, no_move=True,
+                        no_resize=True, no_close=True):
+            from vidcraft.gui import pages
 
-        nb = ttk.Notebook(root)
-        nb.pack(fill="both", expand=True, padx=8, pady=8)
-        frames = pages.build_all(nb)
-        nb.select(frames.get(args.tab, frames["providers"]))
-        root.mainloop()
+            tabs = pages.build_all()
+            pages.select_tab(tabs, args.tab)
+        dpg.setup_dearpygui()
+        dpg.show_viewport()
+        dpg.set_primary_window("vidcraft_main", True)
+        dpg.start_dearpygui()
     finally:
         try:
-            root.destroy()
+            dpg.destroy_context()
         except Exception:  # noqa: BLE001
             pass
     return 0

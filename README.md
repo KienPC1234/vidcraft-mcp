@@ -22,7 +22,7 @@ Master design documents: `VIDCraft-MCP_MASTER_PLAN_v3.3_Effect_Packs.md` (implem
 * Real crossfade and dip transitions with handle validation; honest cut fallback with reasons
 * Storyboard and low-res preview in seconds, full export on demand
 * Workspace model: source code stays in the repo, projects live in a user folder with a portable manifest, copy or link ingest modes, relink, packaging, and cache cleanup
-* Settings GUI (Tkinter, separate process) plus a secrets store backed by the OS credential locker, with a restricted file fallback
+* Settings GUI (Dear PyGui, dark theme, separate process) plus a secrets store backed by the OS credential locker, with a restricted file fallback
 * Agent-safe MCP surface: status booleans only, keys never cross the process boundary
 
 ## Requirements
@@ -146,9 +146,10 @@ Custom resources live in the project, not the repo: ingest `.ttf`/`.otf` fonts (
 
 ## Settings and secrets
 
-Prefer the GUI for configuration:
+Prefer the GUI for configuration (needs a display; headless machines get a CLI pointer instead):
 
 ```powershell
+uv pip install dearpygui   # one-time (re-run after `uv sync`, which prunes it)
 uv run vidcraft settings
 uv run vidcraft settings-status
 uv run vidcraft diagnostics
@@ -170,7 +171,7 @@ src/vidcraft/
   render/            IR compiler, ffmpeg-python backend, OpenCV sampling, QA
   effects/           versioned registry plus backend adapters
   config/            user config, secrets, diagnostics, provider checks
-  gui/               Tkinter settings app (separate process)
+  gui/               Dear PyGui settings app (separate process; state.py is headless-tested)
   mcp/server.py      typed MCP tools
   cli.py             human friendly command line
 presets/             output profiles and the effect catalog

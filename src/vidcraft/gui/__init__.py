@@ -1,1 +1,5 @@
-"""VIDCraft Settings GUI package. Tkinter, stdlib only, separate OS process."""
+"""VIDCraft Settings GUI package. Dear PyGui, separate OS process.
+
+`state.py` holds all logic (headless-testable); `pages.py` renders it;
+`settings_app.py` owns the viewport + headless guard.
+"""
