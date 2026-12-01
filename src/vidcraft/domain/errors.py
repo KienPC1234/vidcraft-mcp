@@ -1,6 +1,7 @@
 """Domain error envelope. MCP never sees raw tracebacks (master §7.4)."""
 from __future__ import annotations
 
+import re
 from typing import Any, Literal, TypedDict
 
 
@@ -12,6 +13,30 @@ class ErrorDetail(TypedDict, total=False):
     details: dict[str, Any]
     recoverable: bool
     suggestions: list[dict[str, Any]]
+
+
+#: Stable machine-readable codes returned over MCP. Anything else is a bug:
+#: unexpected failures are logged server-side and surfaced as INTERNAL with
+#: a correlation id (see mcp/server._fail).
+STABLE_CODES = frozenset({
+    "SCHEMA", "CONFLICT", "NOT_FOUND", "OVERLAP", "POLICY", "PREFLIGHT",
+    "UNSUPPORTED", "VCM_UNTRUSTED", "MEDIA", "INTERNAL", "IDEMPOTENCY_CONFLICT",
+    "INTERRUPTED", "HEADLESS_NO_DISPLAY",
+})
+
+_SECRET_PATTERNS = (
+    re.compile(r"(?i)(api[_-]?key|secret|token|password|bearer)\s*[:=]\s*\S+"),
+    re.compile(r"sk-[A-Za-z0-9_-]{8,}"),
+    re.compile(r"(?i)https?://[^/\s]*:[^@/\s]*@[^\s]+"),
+)
+
+
+def scrub_secrets(text: str) -> str:
+    """Remove key material before anything crosses the MCP boundary."""
+    redacted = text
+    for pat in _SECRET_PATTERNS:
+        redacted = pat.sub("[redacted]", redacted)
+    return redacted
 
 
 class DomainError(Exception):

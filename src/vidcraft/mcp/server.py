@@ -56,9 +56,25 @@ def _ok(data: dict, revision: int = 0, warnings: list | None = None, next_action
 
 
 def _fail(e: Exception) -> dict:
+    import sys
+    import uuid
+
+    from vidcraft.domain.errors import scrub_secrets
     if isinstance(e, DomainError):
         return e.envelope()
-    return {"ok": False, "error": {"code": "INTERNAL", "message": str(e)[:800]}}
+    # Unexpected failure: log server-side with correlation id, return a
+    # stable sanitized envelope. Never echo raw tracebacks or secrets.
+    cid = uuid.uuid4().hex[:12]
+    try:
+        print(f"vidcraft INTERNAL cid={cid}: {type(e).__name__}: {e!r}",
+              file=sys.stderr)
+    except Exception:  # noqa: BLE001 — logging must not break the envelope
+        pass
+    return {"ok": False, "error": {"code": "INTERNAL",
+            "message": scrub_secrets(f"Unexpected internal error (ref {cid})"),
+            "correlation_id": cid, "recoverable": False,
+            "suggestions": [{"action": "retry once; if it persists, report ref "
+                             + cid + " with server logs"}]}}
 
 
 # ---------- project ----------
