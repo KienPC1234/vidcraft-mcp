@@ -331,20 +331,27 @@ def _inline_tracks(nested: Project, kind: str, mount: Clip,
 
 
 def _video_node(p: Project, c: Clip) -> IRNode:
+    from vidcraft.domain import timemap as _tm
+
+    params = {
+        "asset_id": c.asset_id,
+        "src_in": c.src_in,
+        "duration_frames": c.duration_frames,
+        "speed": c.speed,
+        "speed_curve": [dict(k) for k in (c.speed_curve or [])],
+        "speed_interp": getattr(c, "speed_interp", "linear") or "linear",
+        "effects": [e.model_dump() for e in c.effects],
+        "transform": dict(c.transform or {}),
+        "motion": dict(c.motion or {}),
+        "masks": [dict(m) for m in (c.masks or [])],
+    }
+    # P1-01 source timebase: rational seek metadata rides along; the backend
+    # keeps its legacy ``src_in / project_fps`` seek until it opts in, so a
+    # clip without a usable src_rate emits byte-identical params ({} added).
+    params.update(_tm.seek_for_node(c, _tm.project_rate(p)))
     return IRNode(
         id=c.id, kind="video",
-        params={
-            "asset_id": c.asset_id,
-            "src_in": c.src_in,
-            "duration_frames": c.duration_frames,
-            "speed": c.speed,
-            "speed_curve": [dict(k) for k in (c.speed_curve or [])],
-            "speed_interp": getattr(c, "speed_interp", "linear") or "linear",
-            "effects": [e.model_dump() for e in c.effects],
-            "transform": dict(c.transform or {}),
-            "motion": dict(c.motion or {}),
-            "masks": [dict(m) for m in (c.masks or [])],
-        },
+        params=params,
         start_frame=c.start_frame, duration_frames=c.duration_frames,
     )
 
