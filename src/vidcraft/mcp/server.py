@@ -1014,6 +1014,37 @@ def footage_track(inp: FootageTrackIn) -> dict:
         return _fail(e)
 
 
+class FootageDetectIn(BaseModel):
+    project_id: str
+    asset_id: str
+    model: str = Field(default="", description="preset name or local .pt (default yolov8n, fetched explicitly)")
+    classes: str = Field(default="person", description="comma list, e.g. 'person,car'; empty = all COCO")
+    conf: float = Field(default=0.25, ge=0.01, le=1.0)
+    start_sec: float = 0.0
+    end_sec: float = 0.0  # 0 = to end
+    max_frames: int = Field(default=12, ge=1, le=48)
+    device: str = Field(default="auto", description="auto|cpu|cuda (cpu never needs NVIDIA)")
+
+
+@mcp.tool()
+def footage_detect(inp: FootageDetectIn) -> dict:
+    """Local object detection (YOLO, optional weights, never downloads).
+    Returns per-frame boxes + IoU-associated tracks with requires_review=true;
+    the agent verifies identity and reframes with motion_add. Boxes are
+    normalized [x,y,w,h]; use op_inspect(motion_add) for the keyframe shape."""
+    try:
+        from vidcraft.ai import DetectOptions
+        from vidcraft.media import detect as _dt
+
+        opts = DetectOptions(model=inp.model, device=inp.device,
+                             classes=inp.classes, conf=inp.conf,
+                             max_frames=inp.max_frames)
+        return _ok(_dt.detect_asset(SETTINGS, inp.project_id, inp.asset_id,
+                                    opts, inp.start_sec, inp.end_sec))
+    except Exception as e:  # noqa: BLE001
+        return _fail(e)
+
+
 class QAInspectIn(BaseModel):
     project_id: str
     artifact: str = ""  # optional rendered file to post-verify (exports/...)
@@ -1117,6 +1148,10 @@ class TranscriptTranscribeIn(BaseModel):
     vad: bool = Field(default=True, description="advanced: VAD speech filter")
     word_timestamps: bool = Field(default=True, description="advanced: per-word timings (faster-whisper only)")
     temperature: float = Field(default=0.0, ge=0.0, le=1.0, description="advanced: sampling temperature")
+    task: str = Field(default="", description="advanced: transcribe (default) or translate to English (faster-whisper only)")
+    vad_threshold: float = Field(default=0.0, ge=0.0, le=1.0, description="advanced: VAD speech threshold (0 = backend default 0.5)")
+    min_silence_ms: int = Field(default=0, ge=0, le=10000, description="advanced: VAD min silence ms (0 = backend default 2000)")
+    speech_pad_ms: int = Field(default=0, ge=0, le=5000, description="advanced: VAD speech padding ms (0 = backend default 400)")
     initial_prompt: str = Field(default="", description="advanced: whisper initial prompt")
 
 
@@ -1142,6 +1177,10 @@ def transcript_transcribe(inp: TranscriptTranscribeIn) -> dict:
                               vad=inp.vad,
                               word_timestamps=inp.word_timestamps,
                               temperature=inp.temperature or None,
+                              task=inp.task or None,
+                              vad_threshold=inp.vad_threshold or None,
+                              min_silence_ms=inp.min_silence_ms or None,
+                              speech_pad_ms=inp.speech_pad_ms or None,
                               initial_prompt=inp.initial_prompt or None)
         # Tag what the content actually is: explicit request, else the engine's
         # detected language, else 'und' — never a fake 'en' (AGENTS §0.12).
@@ -1172,7 +1211,7 @@ class AiModelIn(BaseModel):
     action: str = Field(default="status",
                         description="status|backends|inspect|register|remove")
     name: str = Field(default="", description="preset name for inspect/register/remove")
-    kind: str = Field(default="", description="register: stt|embedding")
+    kind: str = Field(default="", description="register: stt|embedding|detect")
     backend: str = Field(default="auto", description="register: backend name")
     path: str = Field(default="", description="register: local checkpoint dir/file")
     repo: str = Field(default="", description="register: source repo id (record only)")

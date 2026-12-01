@@ -99,6 +99,31 @@ class OpenClipEmbedding:
         return semantic.run_encode_text(bundle, text, opts)
 
 
+class UltralyticsDetect:
+    name = "ultralytics"
+    priority = 100
+    requires = ("ultralytics",)
+    description = ("Ultralytics YOLO object detection (local .pt only, e.g. "
+                   "yolov8n; torch device auto|cpu|cuda)")
+
+    def available(self) -> bool:
+        return _has("ultralytics")
+
+    def unavailable_reason(self) -> str:
+        return ("install ultralytics (uv pip install ultralytics) and fetch "
+                "weights explicitly: vidcraft models fetch --detect")
+
+    def load(self, settings: Any, opts: Any):
+        from vidcraft.media import detect
+
+        return detect.run_load(settings, opts)
+
+    def detect(self, bundle: Any, images: list, opts: Any) -> list:
+        from vidcraft.media import detect
+
+        return detect.run_detect(bundle, images, opts)
+
+
 def register_defaults(reg: Registry) -> None:
     reg.register(Backend(kind="stt", name=FasterWhisperStt.name,
                          priority=FasterWhisperStt.priority,
@@ -115,3 +140,8 @@ def register_defaults(reg: Registry) -> None:
                          requires=OpenClipEmbedding.requires,
                          handler=OpenClipEmbedding(),
                          description=OpenClipEmbedding.description))
+    reg.register(Backend(kind="detect", name=UltralyticsDetect.name,
+                         priority=UltralyticsDetect.priority,
+                         requires=UltralyticsDetect.requires,
+                         handler=UltralyticsDetect(),
+                         description=UltralyticsDetect.description))

@@ -283,6 +283,9 @@ def _stt_opts(*, model: str | None = None, language: str | None = None,
               compute_type: str | None = None, beam_size: int | None = None,
               vad: bool | None = None, word_timestamps: bool | None = None,
               temperature: float | None = None,
+              task: str | None = None, vad_threshold: float | None = None,
+              min_silence_ms: int | None = None,
+              speech_pad_ms: int | None = None,
               initial_prompt: str | None = None) -> Any:
     """Build typed SttOptions, resolving named model presets first.
 
@@ -315,6 +318,14 @@ def _stt_opts(*, model: str | None = None, language: str | None = None,
         base["word_timestamps"] = word_timestamps
     if temperature is not None:
         base["temperature"] = temperature
+    if task is not None:
+        base["task"] = task
+    if vad_threshold is not None:
+        base["vad_threshold"] = vad_threshold
+    if min_silence_ms is not None:
+        base["min_silence_ms"] = min_silence_ms
+    if speech_pad_ms is not None:
+        base["speech_pad_ms"] = speech_pad_ms
     if initial_prompt is not None:
         base["initial_prompt"] = initial_prompt
     try:
@@ -351,7 +362,14 @@ def run_faster_whisper(s: Settings, wav: str, opts: Any) -> dict:
     gen: dict[str, Any] = {"beam_size": int(opts.beam_size),
                            "vad_filter": bool(opts.vad),
                            "word_timestamps": bool(opts.word_timestamps),
-                           "temperature": float(opts.temperature)}
+                           "temperature": float(opts.temperature),
+                           "task": str(getattr(opts, "task", "") or "transcribe")}
+    if bool(opts.vad):
+        gen["vad_parameters"] = {
+            "threshold": float(getattr(opts, "vad_threshold", 0.5) or 0.0),
+            "min_silence_duration_ms": int(getattr(opts, "min_silence_ms", 2000) or 0),
+            "speech_pad_ms": int(getattr(opts, "speech_pad_ms", 400) or 0),
+        }
     if opts.initial_prompt:
         gen["initial_prompt"] = opts.initial_prompt
     segments, info = model_obj.transcribe(
@@ -389,6 +407,13 @@ def run_whisper_cpp(s: Settings, wav: str, opts: Any) -> dict:
     marks word_timestamps as unavailable. Model is the preset path, the
     opts.model path, or the legacy WHISPER_MODEL value.
     """
+    if str(getattr(opts, "task", "") or "transcribe") == "translate":
+        from vidcraft.domain.errors import err as _err
+
+        raise _err("UNSUPPORTED", "task=translate needs backend=faster-whisper; "
+                                  "whisper.cpp only transcribes",
+                   location={"task": "translate", "backend": "whisper.cpp"},
+                   suggestions=[{"backend": "faster-whisper"}])
     from vidcraft.media import stt_cpp as _cpp
 
     model_name = opts.model or s.whisper_model or "tiny"
@@ -414,6 +439,9 @@ def transcribe(s: Settings, project_id: str, asset_id: str,
                beam_size: int | None = None, vad: bool | None = None,
                word_timestamps: bool | None = None,
                temperature: float | None = None,
+               task: str | None = None, vad_threshold: float | None = None,
+               min_silence_ms: int | None = None,
+               speech_pad_ms: int | None = None,
                initial_prompt: str | None = None) -> dict:
     """Transcribe an ingested audio/video asset to timed cues (local only).
 
@@ -421,10 +449,12 @@ def transcribe(s: Settings, project_id: str, asset_id: str,
     cuda (fails loudly without a GPU). Tiny models run realtime-ish on CPU.
     engine: auto | faster-whisper | whisper.cpp | <registered plugin>
     (Vulkan-capable whisper.cpp builds exist; point WHISPER_CPP_BIN at one).
-    model: preset name, local path, or HF cache name. The advanced options
-    (compute_type, beam_size, vad, word_timestamps, temperature,
-    initial_prompt) are validated up front and override preset values.
-    No engine ever downloads weights.
+    model: preset name, local path, or HF cache name. task: transcribe keeps
+    the source language, translate renders English (faster-whisper only;
+    whisper.cpp ignores it). The advanced options (compute_type, beam_size,
+    vad + vad_threshold/min_silence_ms/speech_pad_ms, word_timestamps,
+    temperature, initial_prompt) are validated up front and override preset
+    values. No engine ever downloads weights.
     """
     import subprocess
     import tempfile
@@ -467,7 +497,9 @@ def transcribe(s: Settings, project_id: str, asset_id: str,
         model=model, language=language, max_sec=max_sec, device=device,
         engine=engine, binary=binary, compute_type=compute_type,
         beam_size=beam_size, vad=vad, word_timestamps=word_timestamps,
-        temperature=temperature, initial_prompt=initial_prompt)
+        temperature=temperature, task=task, vad_threshold=vad_threshold,
+        min_silence_ms=min_silence_ms, speech_pad_ms=speech_pad_ms,
+        initial_prompt=initial_prompt)
     eng = _pick_engine(opts.backend)
     with tempfile.TemporaryDirectory(prefix="vidcraft_stt_") as td:
         wav = str(Path(td) / "in.wav")

@@ -63,7 +63,11 @@ vidcraft models register clip-remote embedding --arch ViT-L-14 \
 vidcraft models presets        # what is registered (paths only, no weights moved)
 ```
 
-`transcript_transcribe` accepts the preset name as `model` plus advanced knobs (`compute_type`, `beam_size`, `vad`, `word_timestamps`, `temperature`, `initial_prompt`) that override preset values; `footage_search(mode=semantic)` accepts `model` and `arch`. `ai_status` / `ai_model` expose the same surface over MCP, and `settings_capabilities` now includes the backend list under `ai_backends`. Nothing here downloads: `models fetch` stays the single blessed network path.
+`transcript_transcribe` accepts the preset name as `model` plus advanced knobs (`compute_type`, `beam_size`, `vad` + `vad_threshold`/`min_silence_ms`/`speech_pad_ms`, `word_timestamps`, `temperature`, `task=transcribe|translate`, `initial_prompt`) that override preset values; `task=translate` renders English from any source language (faster-whisper only); the response always carries the detected BCP-47 `language`. `footage_search(mode=semantic)` accepts `model` and `arch`.
+
+Object detection is a third registry kind (`detect`, backend `ultralytics`, YOLOv8n; AGPL-3.0 weights, compatible with this project). Same opt-in rules: `uv pip install ultralytics`, then `vidcraft models fetch --detect yolov8n`, then `footage_detect` (classes/conf/device/range) returns normalized boxes + IoU-associated tracks with `requires_review=true` — the agent verifies identity and reframes with `motion_add`. Nothing is ever auto-cut.
+
+`ai_status` / `ai_model` expose the same surface over MCP, and `settings_capabilities` now includes the backend list under `ai_backends`. Nothing here downloads: `models fetch` stays the single blessed network path.
 
 ## Quickstart
 

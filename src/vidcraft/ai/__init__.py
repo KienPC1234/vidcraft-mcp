@@ -10,8 +10,8 @@
 from __future__ import annotations
 
 from vidcraft.ai import models
-from vidcraft.ai.base import EmbeddingBackend, SttBackend
-from vidcraft.ai.options import EmbedOptions, SttOptions
+from vidcraft.ai.base import DetectBackend, EmbeddingBackend, SttBackend
+from vidcraft.ai.options import DetectOptions, EmbedOptions, SttOptions
 from vidcraft.ai.registry import (
     PLUGIN_ENV,
     PLUGIN_GROUP,
@@ -35,7 +35,8 @@ def status() -> dict:
 
 
 __all__ = [
-    "Backend", "EmbedOptions", "EmbeddingBackend", "PLUGIN_ENV", "PLUGIN_GROUP",
-    "Registry", "SttBackend", "SttOptions", "describe", "models", "register",
+    "Backend", "DetectBackend", "DetectOptions", "EmbedOptions",
+    "EmbeddingBackend", "PLUGIN_ENV", "PLUGIN_GROUP", "Registry",
+    "SttBackend", "SttOptions", "describe", "models", "register",
     "registry", "resolve", "status",
 ]

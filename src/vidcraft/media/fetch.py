@@ -13,6 +13,9 @@ Supported:
 - CLIP (open-clip ViT-B-32): laion2b_s34b_b79k checkpoint.
   Source: Hugging Face `laion/CLIP-ViT-B-32-laion2B-s34B-b79K`.
   License: MIT (code) + LAION checkpoint terms; user verifies.
+- Detection (Ultralytics YOLO): yolov8n.
+  Source: pinned Ultralytics release asset. License: AGPL-3.0 (weights +
+  code), compatible with this project's AGPL-3.0-only license.
 
 Network use is confined here (plus provider key tests). No other module
 may fetch.
@@ -47,7 +50,79 @@ def status() -> dict:
     except Exception:  # noqa: BLE001
         out["stt_cached"] = []
         out["clip_cached"] = []
+    try:
+        from vidcraft.media.detect import cache_dir  # noqa: PLC0415
+
+        out["detect_cached"] = sorted(p.name for p in cache_dir().glob("*.pt"))
+    except Exception:  # noqa: BLE001
+        out["detect_cached"] = []
     return out
+
+
+def fetch_detect(model: str = "yolov8n") -> dict:
+    """Download one YOLO checkpoint with explicit user consent.
+
+    Pinned release asset over plain HTTPS (urllib, timeout, size floor, sha256
+    receipt). The file is validated by loading it through ultralytics when
+    the package is present; otherwise the receipt records bytes + hash and
+    loading is deferred to first use (which fails loudly if corrupt).
+    """
+    from vidcraft.media.detect import DETECT_ASSETS, cache_dir
+
+    if model not in DETECT_ASSETS:
+        from vidcraft.domain.errors import err as _err
+
+        raise _err("SCHEMA", f"detect model must be one of {list(DETECT_ASSETS)}",
+                   location={"model": model})
+    spec = DETECT_ASSETS[model]
+    dest_dir = cache_dir()
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    dest = dest_dir / f"{model}.pt"
+    import hashlib
+    import urllib.request
+
+    req = urllib.request.Request(spec["url"],
+                                 headers={"User-Agent": "vidcraft-models-fetch/1.0"})
+    digest = hashlib.sha256()
+    size = 0
+    try:
+        with urllib.request.urlopen(req, timeout=300) as r, \
+                open(dest, "wb") as f:
+            while True:
+                chunk = r.read(1 << 20)
+                if not chunk:
+                    break
+                f.write(chunk)
+                digest.update(chunk)
+                size += len(chunk)
+    except Exception as e:  # noqa: BLE001 — network trouble is a plain error
+        try:
+            dest.unlink(missing_ok=True)
+        except Exception:  # noqa: BLE001
+            pass
+        raise RuntimeError(f"detect fetch failed: {e}") from e
+    if size < 1_000_000:
+        dest.unlink(missing_ok=True)
+        raise RuntimeError(f"detect fetch too small ({size} bytes); "
+                           "release asset may have moved")
+    receipt = {"model": model, "url": spec["url"], "path": str(dest),
+               "sha256": digest.hexdigest(), "bytes": size,
+               "license_note": f"YOLO weights: {spec['license']}; user verifies"}
+    try:
+        (dest_dir / f"{model}.receipt.json").write_text(
+            __import__("json").dumps(receipt, indent=2), encoding="utf-8")
+    except Exception:  # noqa: BLE001 — receipt is advisory
+        pass
+    try:
+        from ultralytics import YOLO  # noqa: PLC0415
+
+        YOLO(str(dest))  # validates the checkpoint format now, loudly
+        receipt["validated"] = True
+    except ImportError:
+        receipt["validated"] = False
+        receipt["note"] = ("ultralytics not installed; checkpoint saved, "
+                           "format checked on first use")
+    return receipt
 
 
 def fetch_stt(model: str = "tiny") -> dict:

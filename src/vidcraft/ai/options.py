@@ -12,6 +12,7 @@ from typing import Literal
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 Device = Literal["auto", "cpu", "cuda"]
+Task = Literal["transcribe", "translate"]
 _COMPUTE_TYPES = ("", "auto", "float16", "float32", "int8", "int8_float16",
                   "int8_float32", "bfloat16")
 
@@ -27,8 +28,12 @@ class SttOptions(BaseModel):
     language: str = ""             # BCP-47 hint; "" = auto-detect
     beam_size: int = Field(default=5, ge=1, le=10)
     vad: bool = True
+    vad_threshold: float = Field(default=0.5, ge=0.0, le=1.0)
+    min_silence_ms: int = Field(default=2000, ge=0, le=10000)
+    speech_pad_ms: int = Field(default=400, ge=0, le=5000)
     word_timestamps: bool = True
     temperature: float = Field(default=0.0, ge=0.0, le=1.0)
+    task: Task = "transcribe"      # transcribe | translate (to English)
     initial_prompt: str = ""
     max_sec: float = Field(default=600.0, gt=0.0, le=3600.0)
     binary: str = ""               # whisper.cpp executable override
@@ -47,6 +52,14 @@ class SttOptions(BaseModel):
         text = str(v or "").strip().lower()
         if text not in _COMPUTE_TYPES:
             raise ValueError(f"compute_type must be one of {_COMPUTE_TYPES}")
+        return text
+
+    @field_validator("task", mode="before")
+    @classmethod
+    def _task(cls, v):
+        text = str(v or "transcribe").strip().lower()
+        if text not in ("transcribe", "translate"):
+            raise ValueError("task must be transcribe|translate")
         return text
 
     @field_validator("backend", mode="before")
@@ -83,3 +96,41 @@ class EmbedOptions(BaseModel):
     def _backend(cls, v):
         text = str(v or "auto").strip()
         return text or "auto"
+
+
+class DetectOptions(BaseModel):
+    """Object detection request (Ultralytics YOLO by default, plugins allowed)."""
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    backend: str = "auto"          # auto | ultralytics | <plugin>
+    model: str = ""                # local .pt path or preset name
+    device: Device = "auto"
+    classes: list[str] = Field(default_factory=list)  # e.g. ["person"]; empty = all COCO
+    conf: float = Field(default=0.25, ge=0.01, le=1.0)
+    iou: float = Field(default=0.45, ge=0.01, le=1.0)
+    image_size: int = Field(default=640, ge=160, le=2048)
+    max_frames: int = Field(default=12, ge=1, le=128)
+    min_track_gap_sec: float = Field(default=1.0, ge=0.0, le=30.0)
+
+    @field_validator("device", mode="before")
+    @classmethod
+    def _device(cls, v):
+        text = str(v or "auto").strip().lower()
+        if text not in ("auto", "cpu", "cuda"):
+            raise ValueError("device must be auto|cpu|cuda")
+        return text
+
+    @field_validator("backend", mode="before")
+    @classmethod
+    def _backend(cls, v):
+        text = str(v or "auto").strip()
+        return text or "auto"
+
+    @field_validator("classes", mode="before")
+    @classmethod
+    def _classes(cls, v):
+        if v is None:
+            return []
+        if isinstance(v, str):
+            v = [c.strip() for c in v.split(",")]
+        return [str(c).strip().lower() for c in v if str(c).strip()]

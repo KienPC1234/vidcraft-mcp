@@ -235,11 +235,17 @@ def track_cmd(project_id: str, asset_id: str, mode: str, start_sec: float,
 @click.option("--model", default="", help="Whisper model name or local path")
 @click.option("--lang", default="", help="Language hint, empty = auto-detect")
 @click.option("--max-sec", default=600.0, type=float)
-@click.option("--engine", default="auto", type=click.Choice(["auto", "faster-whisper", "whisper.cpp"]))
+@click.option("--engine", default="auto", help="auto|faster-whisper|whisper.cpp|<plugin>")
 @click.option("--device", default="auto", type=click.Choice(["auto", "cpu", "cuda"]))
 @click.option("--binary", default="", help="whisper.cpp binary override")
+@click.option("--task", default="transcribe", type=click.Choice(["transcribe", "translate"]))
+@click.option("--vad-threshold", default=0.0, type=float, help="VAD threshold (0 = default 0.5)")
+@click.option("--min-silence-ms", default=0, type=int, help="VAD min silence ms (0 = default 2000)")
+@click.option("--speech-pad-ms", default=0, type=int, help="VAD speech padding ms (0 = default 400)")
 def transcribe_cmd(project_id: str, asset_id: str, model: str, lang: str,
-                   max_sec: float, engine: str, device: str, binary: str) -> None:
+                   max_sec: float, engine: str, device: str, binary: str,
+                   task: str, vad_threshold: float, min_silence_ms: int,
+                   speech_pad_ms: int) -> None:
     """Local STT (optional engines, never downloads weights) + attach."""
     import json
 
@@ -340,19 +346,22 @@ def models_status_cmd() -> None:
 @models_grp.command("fetch")
 @click.option("--stt", "stt_model", default="", help="faster-whisper model: tiny|base|small|medium|large-v3")
 @click.option("--clip", "clip_flag", is_flag=True, help="fetch default CLIP ViT-B-32 checkpoint")
-def models_fetch_cmd(stt_model: str, clip_flag: bool) -> None:
+@click.option("--detect", "detect_model", default="", help="fetch YOLO checkpoint, e.g. --detect yolov8n")
+def models_fetch_cmd(stt_model: str, clip_flag: bool, detect_model: str) -> None:
     """Download weights with explicit consent (logs license terms)."""
     import json
 
     from vidcraft.media import fetch as _fetch
 
-    if not stt_model and not clip_flag:
-        raise SystemExit("nothing to fetch: use --stt tiny|--clip (or both)")
+    if not stt_model and not clip_flag and not detect_model:
+        raise SystemExit("nothing to fetch: use --stt tiny|--clip|--detect yolov8n")
     out: dict = {}
     if stt_model:
         out["stt"] = _fetch.fetch_stt(stt_model)
     if clip_flag:
         out["clip"] = _fetch.fetch_clip()
+    if detect_model:
+        out["detect"] = _fetch.fetch_detect(detect_model)
     click.echo(json.dumps(out, indent=2))
 
 
@@ -379,7 +388,7 @@ def models_presets_cmd() -> None:
 
 @models_grp.command("register")
 @click.argument("name")
-@click.argument("kind", type=click.Choice(["stt", "embedding"]))
+@click.argument("kind", type=click.Choice(["stt", "embedding", "detect"]))
 @click.option("--backend", default="auto", help="backend name (default auto)")
 @click.option("--path", default="", help="local checkpoint dir/file")
 @click.option("--repo", default="", help="source repo id (record only, never fetched)")

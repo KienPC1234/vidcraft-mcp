@@ -37,7 +37,7 @@ class ModelPreset(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
     name: str
-    kind: Literal["stt", "embedding"]
+    kind: Literal["stt", "embedding", "detect"]
     backend: str = "auto"
     path: str = ""                 # local checkpoint directory/file
     repo: str = ""                 # HF repo id (for status only; never fetched here)

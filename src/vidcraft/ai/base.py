@@ -53,3 +53,26 @@ class EmbeddingBackend(Protocol):
     def encode_images(self, bundle: Any, images: list, opts: Any) -> list: ...
 
     def encode_text(self, bundle: Any, text: str, opts: Any) -> Any: ...
+
+
+@runtime_checkable
+class DetectBackend(Protocol):
+    """Object detection backend contract.
+
+    `load` returns an opaque bundle cached by model_cache; `detect` consumes
+    RGB frames (PIL or numpy) and returns a list per frame of dicts:
+      [{cls: str, conf: float, box: [x, y, w, h] (normalized 0..1)}]
+    Class names are the model's own labels, lowercased by the caller.
+    Boxes are measurements; tracking/reframing decisions belong to the
+    reviewing agent. Backends must not download weights.
+    """
+    name: str
+    priority: int
+    requires: tuple[str, ...]
+    description: str
+
+    def available(self) -> bool: ...
+
+    def load(self, settings: Any, opts: Any) -> Any: ...
+
+    def detect(self, bundle: Any, images: list, opts: Any) -> list: ...
