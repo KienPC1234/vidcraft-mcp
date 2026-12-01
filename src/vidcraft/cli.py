@@ -384,19 +384,21 @@ def models_presets_cmd() -> None:
 @click.option("--path", default="", help="local checkpoint dir/file")
 @click.option("--repo", default="", help="source repo id (record only, never fetched)")
 @click.option("--arch", default="ViT-B-32", help="embedding arch (default ViT-B-32)")
+@click.option("--pretrained", default="", help="embedding cached tag (else local path)")
 @click.option("--device", default="auto", type=click.Choice(["auto", "cpu", "cuda"]))
 @click.option("--language", default="", help="preferred BCP-47 hint")
 @click.option("--license", "license_", default="", help="model terms the user accepted")
 def models_register_cmd(name: str, kind: str, backend: str, path: str,
-                        repo: str, arch: str, device: str, language: str,
-                        license_: str) -> None:
+                        repo: str, arch: str, pretrained: str, device: str,
+                        language: str, license_: str) -> None:
     """Register a named local checkpoint preset (records only, no download)."""
     import json
 
     from vidcraft.ai import models as _models
 
     item = _models.ModelPreset(name=name, kind=kind, backend=backend or "auto",
-                               path=path, repo=repo, arch=arch, device=device,
+                               path=path, repo=repo, arch=arch,
+                               pretrained=pretrained, device=device,
                                language=language, license=license_)
     saved = _models.save_preset(item)
     click.echo(json.dumps({"saved": str(saved),

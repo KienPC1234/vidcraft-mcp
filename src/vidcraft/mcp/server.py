@@ -1138,6 +1138,7 @@ def transcript_transcribe(inp: TranscriptTranscribeIn) -> dict:
                     "chars": chars, "model": rep["model"],
                     "engine": rep["engine"],
                     "backend": rep.get("backend", "?"),
+                    "language": rep.get("language", "und"),
                     "note": rep["note"]})
     except Exception as e:  # noqa: BLE001
         return _fail(e)
@@ -1152,6 +1153,7 @@ class AiModelIn(BaseModel):
     path: str = Field(default="", description="register: local checkpoint dir/file")
     repo: str = Field(default="", description="register: source repo id (record only)")
     arch: str = Field(default="ViT-B-32", description="register: embedding arch")
+    pretrained: str = Field(default="", description="register: embedding cached tag (else local path)")
     device: str = Field(default="auto", description="register: auto|cpu|cuda")
     language: str = Field(default="", description="register: preferred BCP-47 hint")
     license: str = Field(default="", description="register: model terms the user accepted")
@@ -1198,7 +1200,8 @@ def ai_model(inp: AiModelIn) -> dict:
             item = _ai.models.ModelPreset(
                 name=inp.name, kind=inp.kind, backend=inp.backend or "auto",
                 path=inp.path, repo=inp.repo,
-                arch=inp.arch or "ViT-B-32", device=inp.device,
+                arch=inp.arch or "ViT-B-32", pretrained=inp.pretrained,
+                device=inp.device,
                 language=inp.language, license=inp.license,
                 options=dict(inp.options or {}))
             path = _ai.models.save_preset(item)
@@ -1211,6 +1214,32 @@ def ai_model(inp: AiModelIn) -> dict:
             return _ok({"removed": inp.name})
         return {"ok": False, "error": {"code": "SCHEMA",
                 "message": "action must be status|backends|inspect|register|remove"}}
+    except Exception as e:  # noqa: BLE001
+        return _fail(e)
+
+
+@mcp.tool()
+def op_catalog() -> dict:
+    """Every timeline_patch op with its one-line summary and required fields.
+    Generated from the Pydantic schema, so it never drifts from what the
+    transaction accepts; use op_inspect for the full schema of one op."""
+    try:
+        from vidcraft.domain import op_catalog as _oc
+
+        return _ok({"ops": _oc.catalog(), "count": len(_oc.op_names())})
+    except Exception as e:  # noqa: BLE001
+        return _fail(e)
+
+
+@mcp.tool()
+def op_inspect(op: str) -> dict:
+    """Full JSON schema + docstring for one timeline_patch op (e.g.
+    remove_silence, motion_add, mount_sequence). Unknown names return
+    NOT_FOUND with the valid op list."""
+    try:
+        from vidcraft.domain import op_catalog as _oc
+
+        return _ok(_oc.inspect_op(op))
     except Exception as e:  # noqa: BLE001
         return _fail(e)
 

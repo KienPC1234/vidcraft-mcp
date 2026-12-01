@@ -7,6 +7,7 @@ from pydantic import BaseModel, Field
 
 
 class InsertClip(BaseModel):
+    """Place an asset on a track (append or at a frame, with source window)."""
     op: Literal["insert_clip"] = "insert_clip"
     track_id: str
     asset_id: str
@@ -21,17 +22,20 @@ class InsertClip(BaseModel):
 
 
 class RemoveClip(BaseModel):
+    """Lift a clip out, leaving a gap (use ripple_delete to close it)."""
     op: Literal["remove_clip"] = "remove_clip"
     clip_id: str
 
 
 class SplitAt(BaseModel):
+    """Cut one clip into two at a project timeline frame."""
     op: Literal["split_at"] = "split_at"
     clip_id: str
     at_frame: int  # project timeline frame
 
 
 class TrimClip(BaseModel):
+    """Change a clip's start, duration, or source window in place."""
     op: Literal["trim"] = "trim"
     clip_id: str
     start_frame: int | None = None
@@ -41,6 +45,7 @@ class TrimClip(BaseModel):
 
 
 class MoveClip(BaseModel):
+    """Move a clip to another track and/or frame (overlap-checked)."""
     op: Literal["move_clip"] = "move_clip"
     clip_id: str
     to_track_id: str | None = None
@@ -49,12 +54,14 @@ class MoveClip(BaseModel):
 
 
 class SetGain(BaseModel):
+    """Per-clip static volume in dB (use motion_add gain for envelopes)."""
     op: Literal["set_gain"] = "set_gain"
     clip_id: str
     gain_db: float
 
 
 class SetEffect(BaseModel):
+    """Attach a catalog effect to a clip (only status:tested ids apply)."""
     op: Literal["set_effect"] = "set_effect"
     clip_id: str
     effect_id: str
@@ -62,12 +69,14 @@ class SetEffect(BaseModel):
 
 
 class RemoveEffect(BaseModel):
+    """Detach one effect from a clip."""
     op: Literal["remove_effect"] = "remove_effect"
     clip_id: str
     effect_id: str
 
 
 class SetTransition(BaseModel):
+    """Blend between two clips (crossfade/dip/wipe; cut = duration 0)."""
     op: Literal["set_transition"] = "set_transition"
     left_clip_id: str
     right_clip_id: str
@@ -76,6 +85,7 @@ class SetTransition(BaseModel):
 
 
 class AddText(BaseModel):
+    """Burned-in caption clip on a text track (Unicode, styled by style_id)."""
     op: Literal["add_text"] = "add_text"
     track_id: str = "T1"
     text: str
@@ -85,12 +95,14 @@ class AddText(BaseModel):
 
 
 class ReplaceClip(BaseModel):
+    """Swap a clip's source asset, keeping its timing on the timeline."""
     op: Literal["replace_clip"] = "replace_clip"
     clip_id: str
     asset_id: str  # keep timing, swap source; handles revalidated at render
 
 
 class DuplicateClip(BaseModel):
+    """Copy a clip (with effects and motion) to a frame on the same track."""
     op: Literal["duplicate_clip"] = "duplicate_clip"
     clip_id: str
     at_frame: int | None = None  # None = append after original, ripple-checked
@@ -98,6 +110,7 @@ class DuplicateClip(BaseModel):
 
 
 class AddMarker(BaseModel):
+    """Named timeline marker for navigation and snap targets."""
     op: Literal["add_marker"] = "add_marker"
     frame: int
     label: str = ""
@@ -105,6 +118,7 @@ class AddMarker(BaseModel):
 
 
 class SetSpeed(BaseModel):
+    """Constant playback rate 0.25..4 (video setpts + pitch-safe audio)."""
     op: Literal["set_speed"] = "set_speed"
     clip_id: str
     rate: float  # 0.25..4; images always safe, video needs source handles
@@ -123,6 +137,7 @@ class SetSpeedCurve(BaseModel):
 
 
 class SetFade(BaseModel):
+    """Audio bed fades in frames (video opacity uses motion_add instead)."""
     op: Literal["set_fade"] = "set_fade"
     clip_id: str
     fade_in_frames: int = 0
@@ -130,12 +145,14 @@ class SetFade(BaseModel):
 
 
 class SetTransform(BaseModel):
+    """Static framing: fit/fill mode, pan, zoom, rotation, flip."""
     op: Literal["set_transform"] = "set_transform"
     clip_id: str
     transform: dict  # {mode, x, y, scale, scale_x, scale_y, rotation_deg, flip}
 
 
 class SetLock(BaseModel):
+    """Lock/unlock a track against edits."""
     op: Literal["set_lock"] = "set_lock"
     track_id: str
     locked: bool
@@ -271,6 +288,7 @@ class MotionAdd(BaseModel):
 
 
 class MotionClear(BaseModel):
+    """Remove keyframed animation (one property, or all when empty)."""
     op: Literal["motion_clear"] = "motion_clear"
     clip_id: str
     property: str = ""  # empty = all
