@@ -93,7 +93,7 @@ Timeline: `timeline_get` (summary now includes per-track clip ids + spans, trans
 
 Effects: `effect_catalog` (only lists effects the backend really renders), `effect_inspect`.
 
-Render: `render_storyboard` (instant from cached preview), `render_preview` and `render_export` (queue on a one-worker background queue and return immediately with a time estimate; identical requests coalesce), `job_get` (poll no faster than `poll_interval_ms`), `job_cancel` (kills the running ffmpeg).
+Render: `render_storyboard` (instant from cached preview), `render_preview` and `render_export` (queue on a one-worker background queue and return immediately with a time estimate; identical requests coalesce), `job_get` (poll no faster than `poll_interval_ms`), `job_cancel` (kills the running ffmpeg). Both render tools accept optional delivery overrides — `codec` (h264/hevc/av1/prores), `rate_control` (crf/cbr/vbr) + `bitrate`, `fps` (24/25/30/50/60 or a rational like `30000/1001`), `resolution` (`1080p`, `4k`, `1920x1080`; canvas aspect kept), `audio_bitrate`, `channels`, `hwaccel` (auto/off) and `ten_bit` (hevc/prores). Defaults keep the previous libx264/aac path; NVENC/QSV are used only when a runtime probe proves them usable, and any software fallback is reported in `delivery.warnings` (never labelled as hardware).
 
 Media analysis: `media_scan` (silence, black, freeze, loudness suggestions; suggestions only, never auto-cut).
 
@@ -116,6 +116,8 @@ uv run vidcraft settings
 uv run vidcraft settings-status
 uv run vidcraft diagnostics
 ```
+
+A single ffmpeg process is capped at `VIDCRAFT_FFMPEG_MAXRSS_MB` (default `8192`; `0` disables) so a runaway filter graph fails locally instead of triggering a system-wide OOM.
 
 API keys go to the OS credential store (`uv sync --extra settings` enables keyring support for Windows Credential Locker, macOS Keychain, and Secret Service). Without keyring, keys fall back to a file with owner-only permissions, and the active backend is always reported so there is no silent downgrade. The GUI runs as its own process with a fixed argument list, and it refuses to start on headless machines with a pointer to the CLI instead.
 
