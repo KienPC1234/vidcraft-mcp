@@ -18,6 +18,10 @@ from vidcraft.settings import Settings
 
 MAX_ANALYZE_SEC = 600.0
 SR = 48000
+# Minimum summed positive log-magnitude flux for a frame to count as an onset
+# candidate (measured on 4096/2048-hop STFT). Steady tones stay well below it;
+# real transients clear it by one to three orders of magnitude.
+ABS_ONSET_FLUX = 1.0
 
 
 def decode_mono(s: Settings, path: Path, sr: int = SR,
@@ -159,7 +163,13 @@ def beats(data: np.ndarray, sr: int, min_bpm: float = 60.0,
             flux[c0 + 1:c1] = d.sum(axis=1)
         prev = mag[-1]
     mx = float(flux.max())
-    if mx <= 0:
+    # Absolute floor BEFORE normalizing by max. A steady tone only wobbles by
+    # spectral leakage (max flux ~0.1 on a 440 Hz sine at full scale), yet
+    # dividing by that tiny max would turn the wobble into "onsets". Real
+    # broadband transients are orders of magnitude larger (a click track is
+    # ~700, a -34 dBFS click still ~40), so this floor is level-safe and
+    # rejects pure tones without hiding quiet real beats.
+    if mx < ABS_ONSET_FLUX:
         return {"bpm": 0.0, "period_sec": 0.0, "beats": [], "confidence": "low",
                 "note": "no onsets detected (silence or pure tone?)"}
     flux = flux / mx
