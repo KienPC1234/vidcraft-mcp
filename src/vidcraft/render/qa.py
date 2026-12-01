@@ -472,6 +472,14 @@ def _bit_depth(pix_fmt: str, raw_bits: str = "") -> int | None:
     """Bits per component from the ffprobe pix_fmt suffix (yuv420p10le -> 10).
     Unknown formats return None: unverified, never assumed 8-bit."""
     fmt = str(pix_fmt or "").strip().lower()
+    # packed RGB packs all components into one word (rgb48le = 3x16), so the
+    # suffix is the total, not the per-component depth.
+    packed = re.fullmatch(r"(rgba|bgra|argb|abgr|rgb|bgr)(\d+)(?:le|be)?", fmt)
+    if packed:
+        comps = 4 if packed.group(1) in ("rgba", "bgra", "argb", "abgr") else 3
+        total = int(packed.group(2))
+        if total in (24, 32, 48, 64) and total % comps == 0:
+            return total // comps
     m = re.search(r"(\d{2})(?:le|be)$", fmt)
     if m:
         return int(m.group(1))

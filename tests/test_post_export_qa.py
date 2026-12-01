@@ -95,6 +95,16 @@ def test_wrong_fps_blocks(artifact, monkeypatch):
     assert not next(c for c in rep["checks"] if c["name"] == "fps")["ok"]
 
 
+def test_bit_depth_is_per_component():
+    # planar formats carry per-component depth; packed RGB carries the total
+    assert qa._bit_depth("yuv420p10le") == 10
+    assert qa._bit_depth("yuv420p") == 8
+    assert qa._bit_depth("rgb48le") == 16
+    assert qa._bit_depth("rgba64le") == 16
+    assert qa._bit_depth("bgra") == 8
+    assert qa._bit_depth("gbrp16le") == 16
+
+
 def test_wrong_bit_depth_blocks(artifact, monkeypatch):
     _probe(monkeypatch, pix_fmt="yuv420p", bit_depth=8)
     rep = qa.post_export(Settings(), artifact, expected=EXPECTED)
