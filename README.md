@@ -6,7 +6,9 @@ AI-native video editing engine. MCP-first, local-first, open source (AGPL-3.0).
 
 VIDCraft lets an AI agent assemble finished videos from raw footage, photos, audio, and titles. The agent edits a validated timeline, previews cheap storyboards, and exports broadcast-ready files. It never touches raw ffmpeg commands. The backend owns every filter graph.
 
-Master design document: `VIDCraft-MCP_MASTER_PLAN_v3.3_Effect_Packs.md`.
+Master design documents: `VIDCraft-MCP_MASTER_PLAN_v3.3_Effect_Packs.md` (implemented baseline),
+`VIDCraft-MCP_MASTER_PLAN_v3.4_Editor_First.md` (current editor-first plan), and
+`VIDCraft-MCP_MASTER_PLAN_v3.6_Code_Video.md` (proposal: code video, unified compiler, hybrid raw footage).
 
 ## Features
 
@@ -46,6 +48,22 @@ uv pip install nvidia-cublas-cu12 nvidia-cuda-runtime-cu12 nvidia-cuda-nvrtc-cu1
 ```
 
 VIDCraft preloads those sonames (plus the cuDNN already present) before the first CUDA encode, so no `LD_LIBRARY_PATH` is needed. `device=auto` uses CUDA when a tiny smoke encode succeeds and otherwise falls back to CPU int8 with a note in the result; `device=cuda` stays loud. `settings_capabilities` reports `clip_cuda` and `stt_cuda` separately, so "has an NVIDIA card" is never confused with "this stack can use it". `uv pip install` additions are pruned by a later `uv sync`; re-run the line above after syncing.
+
+### Named models and custom engines
+
+Backends are resolved through an open registry (`src/vidcraft/ai/`): built-ins (`faster-whisper`, `whisper.cpp`, `open-clip`), entry-point plugins (`vidcraft.ai.backends` group), and explicit local files in `VIDCRAFT_AI_PLUGINS/`. Project timelines can never load code — plugins are machine-level only, and project-level customization stays data (checkpoints for self-hosted models, never executables).
+
+Local checkpoints get names instead of paths:
+
+```bash
+vidcraft models register fw-vi-small stt --backend faster-whisper \
+  --path /models/faster-whisper-small-vi --language vi --license MIT
+vidcraft models register clip-remote embedding --arch ViT-L-14 \
+  --device cuda --license "LAION terms"
+vidcraft models presets        # what is registered (paths only, no weights moved)
+```
+
+`transcript_transcribe` accepts the preset name as `model` plus advanced knobs (`compute_type`, `beam_size`, `vad`, `word_timestamps`, `temperature`, `initial_prompt`) that override preset values; `footage_search(mode=semantic)` accepts `model` and `arch`. `ai_status` / `ai_model` expose the same surface over MCP, and `settings_capabilities` now includes the backend list under `ai_backends`. Nothing here downloads: `models fetch` stays the single blessed network path.
 
 ## Quickstart
 
