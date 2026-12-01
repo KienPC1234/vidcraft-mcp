@@ -366,7 +366,11 @@ class HistoryIn(BaseModel):
 
 @mcp.tool()
 def timeline_history(inp: HistoryIn) -> dict:
-    """List revisions, snapshot a branch, or revert to a prior revision (assets untouched)."""
+    """List revisions, snapshot a branch, or revert to a prior revision.
+
+    Revert restores the timeline AND its revision-pinned asset manifest
+    (pre-feature revisions keep the current manifest and say so); footage
+    files are never touched."""
     try:
         if inp.action == "list":
             revs = list_revisions(SETTINGS, inp.project_id)
@@ -381,8 +385,11 @@ def timeline_history(inp: HistoryIn) -> dict:
         if inp.action == "revert":
             if not inp.revision:
                 return {"ok": False, "error": {"code": "SCHEMA", "message": "revert needs a revision"}}
-            p = revert_project(SETTINGS, inp.project_id, inp.revision)
-            return _ok({"reverted_to": p.revision, "duration_frames": p.duration_frames()}, p.revision)
+            p, report = revert_project(SETTINGS, inp.project_id, inp.revision)
+            return _ok({"reverted_to": p.revision,
+                        "duration_frames": p.duration_frames(),
+                        "manifest_restored": report["manifest_restored"],
+                        "note": report["note"]}, p.revision)
         return {"ok": False, "error": {"code": "SCHEMA", "message": f"unknown action {inp.action}"}}
     except Exception as e:  # noqa: BLE001
         return _fail(e)
@@ -727,15 +734,28 @@ def _queue_audio_export(project_id: str, p, assets: dict, seq: dict,
     return _ok(rec, p.revision)
 
 
-def _delivery_request(codec: str, rate_control: str, bitrate: str,
-                      crf: int | None, preset: str, fps: str, resolution: str,
-                      audio_bitrate: str, channels: int, hwaccel: str,
-                      ten_bit: bool) -> ffmpeg_backend.DeliveryRequest:
-    return ffmpeg_backend.DeliveryRequest(
-        codec=codec, rate_control=rate_control, bitrate=bitrate, crf=crf,
-        preset=preset, fps=fps, resolution=resolution,
-        audio_bitrate=audio_bitrate, channels=channels, hwaccel=hwaccel,
-        ten_bit=ten_bit)
+class DeliveryIn(BaseModel):
+    """Shared delivery overrides for render_preview/render_export.
+
+    One definition of names, defaults, and validation so the two tools
+    cannot drift apart: both flat signatures mirror these fields (pinned by
+    tests/test_delivery_surface.py) and both construct through here.
+    """
+    codec: str = Field(default="h264", description="h264|hevc|av1|prores")
+    rate_control: str = Field(default="crf", description="crf|cbr|vbr (cbr/vbr need bitrate)")
+    bitrate: str = Field(default="", description="cbr/vbr target, e.g. '8M'")
+    crf: int | None = Field(default=None, description="None = kind default (18 export / 30 preview)")
+    preset: str = Field(default="", description="encoder preset; ProRes: proxy|lt|standard|hq|4444")
+    fps: str = Field(default="", description="'24' | '29.97' | rational '30000/1001'")
+    resolution: str = Field(default="", description="'1080p' | '4k' | '1920x1080', canvas aspect kept")
+    audio_bitrate: str = Field(default="192k", description="audio bitrate, e.g. '128k'")
+    channels: int = Field(default=0, description="0 = keep source, 1 = mono, 2 = stereo")
+    hwaccel: str = Field(default="off", description="auto|off (auto uses probed NVENC/QSV, falls back loudly)")
+    ten_bit: bool = Field(default=False, description="hevc/prores only")
+
+
+def _delivery_request(inp: DeliveryIn) -> ffmpeg_backend.DeliveryRequest:
+    return ffmpeg_backend.DeliveryRequest(**inp.model_dump())
 
 
 @mcp.tool()
@@ -766,10 +786,12 @@ def render_preview(project_id: str,
         out = SETTINGS.project_dir(project_id) / "renders" / f"preview_r{p.revision}.mp4"
         rec = _queue_render(project_id, p, assets, meta, out,
                             crf=30, preset="veryfast", kind="preview",
-                            delivery=_delivery_request(
-                                codec, rate_control, bitrate, crf, preset, fps,
-                                resolution, audio_bitrate, channels, hwaccel,
-                                ten_bit))
+                            delivery=_delivery_request(DeliveryIn(
+                                codec=codec, rate_control=rate_control,
+                                bitrate=bitrate, crf=crf, preset=preset,
+                                fps=fps, resolution=resolution,
+                                audio_bitrate=audio_bitrate, channels=channels,
+                                hwaccel=hwaccel, ten_bit=ten_bit)))
         if rec.get("ok"):
             rec.setdefault("data", {}).setdefault("warnings", pre["warns"])
         return rec
@@ -827,10 +849,12 @@ def render_export(project_id: str,
         out = exports / f"export_r{p.revision}.mp4"
         rec = _queue_render(project_id, p, assets, meta, out,
                             crf=18, preset="medium", kind="export",
-                            delivery=_delivery_request(
-                                codec, rate_control, bitrate, crf, preset, fps,
-                                resolution, audio_bitrate, channels, hwaccel,
-                                ten_bit))
+                            delivery=_delivery_request(DeliveryIn(
+                                codec=codec, rate_control=rate_control,
+                                bitrate=bitrate, crf=crf, preset=preset,
+                                fps=fps, resolution=resolution,
+                                audio_bitrate=audio_bitrate, channels=channels,
+                                hwaccel=hwaccel, ten_bit=ten_bit)))
         if rec.get("ok"):
             rec.setdefault("data", {}).setdefault("warnings", pre["warns"])
             if srt_path is not None:

@@ -94,6 +94,11 @@ def sync_manifest_revision(s: Settings, project: Project, extra: dict[str, Any] 
         pass
 
 
+def assets_snapshot_path(s: Settings, project_id: str, revision: int) -> Path:
+    """Revision-pinned copy of the asset manifest (edit stacks included)."""
+    return dot_dir(s, project_id) / f"assets.v{revision}.json"
+
+
 def save_revision(s: Settings, project: Project) -> Path:
     dot = dot_dir(s, project_id=project.project_id)
     dot.mkdir(parents=True, exist_ok=True)
@@ -101,6 +106,17 @@ def save_revision(s: Settings, project: Project) -> Path:
     snap = dot / f"timeline.v{project.revision}.json"
     cur.write_text(project.model_dump_json(indent=2), encoding="utf-8")
     shutil.copyfile(cur, snap)
+    # The asset manifest mutates outside timeline revisions (image_adjust
+    # edit stacks, transcript flags, ingests). Snapshot it with the revision
+    # so revert restores timeline AND manifest together — otherwise an
+    # image_adjust followed by revert leaves a skewed project.
+    try:
+        live = assets_manifest_path(s, project.project_id)
+        if live.exists():
+            shutil.copyfile(live, assets_snapshot_path(s, project.project_id,
+                                                       project.revision))
+    except Exception:  # noqa: BLE001 — a missed snapshot must not fail a save
+        pass
     sync_manifest_revision(s, project)
     return cur
 
@@ -151,8 +167,13 @@ def branch_project(s: Settings, project_id: str, name: str) -> Path:
     return out
 
 
-def revert_project(s: Settings, project_id: str, revision: int) -> Project:
-    """Revert timeline.json to a prior snapshot. Assets untouched (master §7.5)."""
+def revert_project(s: Settings, project_id: str, revision: int) -> tuple[Project, dict]:
+    """Revert timeline.json to a prior snapshot, plus its asset manifest.
+
+    Returns (project, report) where report has manifest_restored bool.
+    Revisions saved before manifest snapshots existed keep the current
+    manifest (report says so); footage files are never touched either way.
+    """
     snap = _snapshot_source(s, project_id, revision)
     if snap is None:
         from vidcraft.domain.errors import err as _err
@@ -162,7 +183,24 @@ def revert_project(s: Settings, project_id: str, revision: int) -> Project:
     cur = dot_dir(s, project_id) / "timeline.json"
     cur.parent.mkdir(parents=True, exist_ok=True)
     shutil.copyfile(snap, cur)
-    return load_project(s, project_id)
+    # Restore the revision-pinned asset manifest when it exists. Newer
+    # ingests vanish from the manifest (their files stay on disk and can be
+    # re-ingested); without a snapshot the current manifest is kept and the
+    # report says so instead of silently mixing eras.
+    manifest_snap = assets_snapshot_path(s, project_id, revision)
+    report: dict[str, Any] = {"manifest_restored": False, "note": ""}
+    if manifest_snap.exists():
+        try:
+            live = dot_dir(s, project_id) / "assets.json"
+            shutil.copyfile(manifest_snap, live)
+            report["manifest_restored"] = True
+        except Exception as e:  # noqa: BLE001 — timeline revert already done
+            report["note"] = f"manifest snapshot unreadable: {e}"[:200]
+    else:
+        report["note"] = (f"no asset snapshot for r{revision} "
+                          "(saved before manifest versioning); current "
+                          "manifest kept")
+    return load_project(s, project_id), report
 
 
 def sha256_file(p: Path) -> str:

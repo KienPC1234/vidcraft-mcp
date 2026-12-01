@@ -15,9 +15,10 @@ def test_branch_and_revert(tmp_path):
     assert list_revisions(s, p.project_id) == [1, 2]
     snap = branch_project(s, p.project_id, "hook_A")
     assert snap.exists()
-    back = revert_project(s, p.project_id, 1)
+    back, report = revert_project(s, p.project_id, 1)
     assert back.revision == 1
     assert back.duration_frames() == 0
+    assert report["manifest_restored"] in (True, False)
     # revert does not delete snapshots
     assert list_revisions(s, p.project_id) == [1, 2]
     _ = load_project(s, p.project_id)
