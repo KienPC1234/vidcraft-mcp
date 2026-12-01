@@ -1,6 +1,7 @@
 """MCP facade: typed P0 tools only. No raw ffmpeg/shell/URL tools (master §18)."""
 from __future__ import annotations
 
+from fractions import Fraction
 from pathlib import Path
 
 from fastmcp import FastMCP
@@ -20,10 +21,11 @@ from vidcraft.app.service import (
     relink_project,
     retarget_project,
 )
-from vidcraft.domain.errors import DomainError
+from vidcraft.domain.errors import DomainError, err
 from vidcraft.domain.operations import Op
 from vidcraft.effects.registry import catalog_list, inspect_effect, require_tested
-from vidcraft.render import ffmpeg_backend, qa
+from vidcraft.render import audio_export, ffmpeg_backend, qa
+from vidcraft.render import subtitles as subtitle_export
 from vidcraft.settings import SETTINGS
 from vidcraft.storage.jobs import cancel_job, estimate_render, get_job, submit
 from vidcraft.storage.store import branch_project, list_revisions, load_project, revert_project, save_revision
@@ -614,6 +616,60 @@ def _queue_render(project_id: str, p, assets: dict, meta: dict, out: Path,
     return _ok(rec, p.revision, warnings=plan["warnings"])
 
 
+def _queue_audio_export(project_id: str, p, assets: dict, seq: dict,
+                        exports: Path, audio_bitrate: str, channels: int,
+                        srt_path: Path | None) -> dict:
+    """Audio-only delivery on the same single worker, distinct dedupe key.
+
+    Validation happens here (synchronously) so a project with no usable sound
+    fails the call instead of sitting in a doomed background job. The video
+    render path is never touched.
+    """
+    from vidcraft.storage import jobs as _jm
+
+    audio_export.validate_options(audio_bitrate, channels)
+    sequences = seq["projects"] if seq else None
+    if not audio_export.usable_audio_nodes(p, assets, sequences):
+        raise err("MEDIA", "no usable audio in this project; audio-only export "
+                  "needs at least one enabled audio clip with a present source",
+                  location={"project_id": project_id},
+                  suggestions=[{"op": "insert_clip", "track_id": "A1"},
+                               {"audio_only": False}])
+
+    seq_tag = ""
+    if seq:
+        seq_tag = "|seq:" + ",".join(sorted(f"{pid}@r{pr.revision}"
+                                            for pid, pr in seq["projects"].items()))
+    key = (f"audio|{project_id}|r{p.revision}|{audio_bitrate}"
+           f"|ch{channels}{seq_tag}")
+    fps = p.timebase.fps_num / max(p.timebase.fps_den, 1)
+    total_sec = max(0.1, p.duration_frames() / fps)
+    out = exports / f"audio_r{p.revision}.m4a"
+
+    def _work(ctx):
+        mgr = _jm._MANAGER
+        path = audio_export.render_audio_only(
+            SETTINGS, p, assets, out, bitrate=audio_bitrate, channels=channels,
+            loudness=getattr(p, "audio_loudness", None) or None,
+            duck=getattr(p, "audio_duck", None) or None,
+            on_proc=lambda proc: mgr.register_proc(ctx.job_id, proc),
+            is_cancelled=lambda: ctx.cancelled, sequences=sequences)
+        artifacts = {"audio": str(path), "revision": p.revision}
+        if srt_path is not None:
+            artifacts["subtitles"] = str(srt_path)
+        return artifacts
+
+    rec = submit(SETTINGS, project_id, "render.audio", p.revision, key,
+                 estimate_render(total_sec * 0.25, 1, "veryfast"), _work)
+    rec = dict(rec)
+    if srt_path is not None:
+        rec["subtitles"] = str(srt_path)
+    rec["poll_hint"] = (f"poll job_get no faster than every "
+                        f"{rec.get('poll_interval_ms', 2000)}ms")
+    rec["next_actions"] = ["job_get (poll)", "render_export"]
+    return _ok(rec, p.revision)
+
+
 def _delivery_request(codec: str, rate_control: str, bitrate: str,
                       crf: int | None, preset: str, fps: str, resolution: str,
                       audio_bitrate: str, channels: int, hwaccel: str,
@@ -670,7 +726,8 @@ def render_export(project_id: str,
                   bitrate: str = "", crf: int | None = None,
                   preset: str = "", fps: str = "", resolution: str = "",
                   audio_bitrate: str = "192k", channels: int = 0,
-                  hwaccel: str = "off", ten_bit: bool = False) -> dict:
+                  hwaccel: str = "off", ten_bit: bool = False,
+                  audio_only: bool = False, subtitles: bool = False) -> dict:
     """Queue the final export on the background worker. Same contract as
     render_preview: immediate return, estimate, poll job_get.
 
@@ -682,7 +739,13 @@ def render_export(project_id: str,
     aspect kept); audio_bitrate; channels 0|1|2; hwaccel auto|off (auto uses
     a probed h264_nvenc/hevc_nvenc/h264_qsv/hevc_qsv and says so in
     delivery.warnings when it falls back to software); ten_bit (hevc/prores
-    only). Unknown codecs or missing encoders return UNSUPPORTED."""
+    only). Unknown codecs or missing encoders return UNSUPPORTED.
+
+    audio_only=true renders just the mixed audio bed (AAC .m4a) instead of
+    the video; it still honours audio_bitrate and channels, and reports the
+    path in artifacts.audio. subtitles=true writes exports/export_r<N>.srt
+    from the timeline's text clips next to the export (also with audio_only).
+    Both default to false, keeping the previous byte-for-byte video path."""
     try:
         p = load_project(SETTINGS, project_id)
         assets = asset_paths(SETTINGS, project_id)
@@ -692,7 +755,19 @@ def render_export(project_id: str,
                            seq=seq or None)
         if not pre["ok"]:
             return {"ok": False, "error": {"code": "PREFLIGHT", "message": "; ".join(pre["blocks"])}}
-        out = SETTINGS.project_dir(project_id) / "exports" / f"export_r{p.revision}.mp4"
+        exports = SETTINGS.project_dir(project_id) / "exports"
+        srt_path = None
+        if subtitles:
+            rate = Fraction(p.timebase.fps_num, max(p.timebase.fps_den, 1))
+            srt_path = subtitle_export.write_srt(
+                p, rate, exports / f"export_r{p.revision}.srt")
+        if audio_only:
+            rec = _queue_audio_export(project_id, p, assets, seq, exports,
+                                      audio_bitrate, channels, srt_path)
+            if rec.get("ok"):
+                rec.setdefault("data", {}).setdefault("warnings", pre["warns"])
+            return rec
+        out = exports / f"export_r{p.revision}.mp4"
         rec = _queue_render(project_id, p, assets, meta, out,
                             crf=18, preset="medium", kind="export",
                             delivery=_delivery_request(
@@ -701,6 +776,8 @@ def render_export(project_id: str,
                                 ten_bit))
         if rec.get("ok"):
             rec.setdefault("data", {}).setdefault("warnings", pre["warns"])
+            if srt_path is not None:
+                rec["data"]["subtitles"] = str(srt_path)
         return rec
     except Exception as e:  # noqa: BLE001
         return _fail(e)
