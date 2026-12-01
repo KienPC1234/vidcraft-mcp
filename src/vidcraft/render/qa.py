@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import re
+from pathlib import Path
+
 from vidcraft.domain.models import Project
 
 
@@ -443,36 +446,222 @@ def _check_fonts(project: Project, settings: object | None = None,
     return out
 
 
-def post_export(s, path, profile: str = "final") -> dict:
+_CODEC_ALIASES = {
+    "h264": "h264", "avc": "h264", "avc1": "h264", "libx264": "h264",
+    "hevc": "hevc", "h265": "hevc", "hvc1": "hevc", "hev1": "hevc", "libx265": "hevc",
+    "prores": "prores", "prores_ks": "prores",
+    "av1": "av1", "libaom-av1": "av1", "libsvtav1": "av1", "svt-av1": "av1",
+}
+
+# 8-bit planar/interleaved formats ffprobe reports without a depth suffix.
+_PIX_8BIT = frozenset({
+    "yuv420p", "yuvj420p", "yuv422p", "yuvj422p", "yuv444p", "yuvj444p",
+    "nv12", "nv21", "gray", "gbrp", "rgb24", "bgr24", "rgba", "bgra",
+})
+
+_FPS_TOLERANCE = 0.01  # 30000/1001 vs 30 must fail; rounding noise must not
+_DURATION_TOLERANCE = 0.25  # seconds; one delivery frame plus muxer slack
+
+
+def _norm_codec(name: str) -> str:
+    key = str(name or "").strip().lower()
+    return _CODEC_ALIASES.get(key, key)
+
+
+def _bit_depth(pix_fmt: str, raw_bits: str = "") -> int | None:
+    """Bits per component from the ffprobe pix_fmt suffix (yuv420p10le -> 10).
+    Unknown formats return None: unverified, never assumed 8-bit."""
+    fmt = str(pix_fmt or "").strip().lower()
+    m = re.search(r"(\d{2})(?:le|be)$", fmt)
+    if m:
+        return int(m.group(1))
+    if fmt in _PIX_8BIT:
+        return 8
+    try:
+        return int(raw_bits) or None
+    except (TypeError, ValueError):
+        return None
+
+
+def _probe_delivery(s, path, timeout: int = 30) -> dict:
+    """ffprobe the delivered file. List args, pinned binary, no shell."""
+    import json
+    import subprocess
+
+    cmd = [str(getattr(s, "ffprobe_bin", "") or "ffprobe"), "-v", "error",
+           "-show_format", "-show_streams", "-of", "json", str(path)]
+    try:
+        out = subprocess.run(cmd, capture_output=True, text=True,
+                             timeout=timeout, shell=False)
+    except (OSError, ValueError) as e:
+        raise RuntimeError(f"ffprobe unavailable: {e}") from e
+    if out.returncode != 0:
+        raise RuntimeError((out.stderr or "ffprobe failed").strip()[:300])
+    data = json.loads(out.stdout or "{}")
+    streams = data.get("streams") or []
+    video = next((x for x in streams if x.get("codec_type") == "video"), {})
+    audio = next((x for x in streams if x.get("codec_type") == "audio"), {})
+    try:
+        bitrate_kbps = round(int(audio.get("bit_rate")) / 1000, 1) if audio.get("bit_rate") else None
+    except (TypeError, ValueError):
+        bitrate_kbps = None
+    return {
+        "vcodec": _norm_codec(video.get("codec_name", "")),
+        "width": int(video.get("width") or 0),
+        "height": int(video.get("height") or 0),
+        "fps": str(video.get("avg_frame_rate") or video.get("r_frame_rate") or "0/1"),
+        "pix_fmt": str(video.get("pix_fmt") or ""),
+        "bit_depth": _bit_depth(video.get("pix_fmt", ""), video.get("bits_per_raw_sample", "")),
+        "acodec": str(audio.get("codec_name", "") or "").lower(),
+        "channels": int(audio.get("channels") or 0),
+        "sample_rate": int(audio.get("sample_rate") or 0),
+        "audio_bitrate": bitrate_kbps,
+        "duration": float((data.get("format") or {}).get("duration") or 0),
+    }
+
+
+def _as_rate(value) -> float | None:
+    """Rational ("30000/1001") or numeric fps to float; None when unparseable."""
+    from fractions import Fraction
+
+    try:
+        if isinstance(value, (int, float)):
+            return float(Fraction(value).limit_denominator(1000001))
+        return float(Fraction(str(value).strip()))
+    except (TypeError, ValueError, ZeroDivisionError):
+        return None
+
+
+def _delivery_checks(actual: dict, expected: dict) -> tuple[list[dict], list[str], list[str]]:
+    """Compare the probe against the requested delivery. Mismatches block;
+    quantities the container does not report warn as unverified."""
+    checks: list[dict] = []
+    blocks: list[str] = []
+    warns: list[str] = []
+
+    def add(name: str, exp, act, ok: bool, unverified: bool = False) -> None:
+        checks.append({"name": name, "expected": exp, "actual": act, "ok": bool(ok)})
+        if not ok:
+            if unverified:
+                warns.append(f"DELIVERY_UNVERIFIED: {name} expected {exp}, probe gave {act}")
+            else:
+                blocks.append(f"DELIVERY_MISMATCH: {name} expected {exp}, got {act}")
+
+    codec = expected.get("vcodec", expected.get("codec"))
+    if codec:
+        exp = _norm_codec(codec)
+        add("vcodec", exp, actual["vcodec"], actual["vcodec"] == exp)
+    if expected.get("width"):
+        add("width", int(expected["width"]), actual["width"],
+            actual["width"] == int(expected["width"]))
+    if expected.get("height"):
+        add("height", int(expected["height"]), actual["height"],
+            actual["height"] == int(expected["height"]))
+    if expected.get("fps") is not None:
+        exp_fps = _as_rate(expected["fps"])
+        act_fps = _as_rate(actual["fps"])
+        ok = (exp_fps is not None and act_fps is not None
+              and abs(act_fps - exp_fps) <= _FPS_TOLERANCE)
+        add("fps", str(expected["fps"]), actual["fps"], ok,
+            unverified=act_fps is None)
+    if expected.get("pix_fmt"):
+        exp_pix = str(expected["pix_fmt"]).strip().lower()
+        act_pix = str(actual["pix_fmt"]).strip().lower()
+        add("pix_fmt", exp_pix, act_pix, act_pix == exp_pix,
+            unverified=not act_pix)
+    if expected.get("bit_depth") is not None:
+        exp_bits = int(expected["bit_depth"])
+        add("bit_depth", exp_bits, actual["bit_depth"],
+            actual["bit_depth"] == exp_bits, unverified=actual["bit_depth"] is None)
+    acodec = expected.get("audio_codec", expected.get("acodec"))
+    if acodec:
+        exp = str(acodec).strip().lower()
+        add("audio_codec", exp, actual["acodec"], actual["acodec"] == exp)
+    if expected.get("channels") is not None:
+        add("channels", int(expected["channels"]), actual["channels"],
+            actual["channels"] == int(expected["channels"]))
+    if expected.get("sample_rate") is not None:
+        add("sample_rate", int(expected["sample_rate"]), actual["sample_rate"],
+            actual["sample_rate"] == int(expected["sample_rate"]))
+    if expected.get("audio_bitrate") is not None:
+        exp_kbps = float(expected["audio_bitrate"])
+        act_kbps = actual["audio_bitrate"]
+        # encoders round (128 -> 127.4); 5% + 1 kbps is measurement slack
+        ok = act_kbps is not None and abs(act_kbps - exp_kbps) <= max(1.0, exp_kbps * 0.05)
+        add("audio_bitrate", exp_kbps, act_kbps, ok, unverified=act_kbps is None)
+    dur_exp = expected.get("duration_sec", expected.get("duration"))
+    if dur_exp is not None:
+        tol = float(expected.get("duration_tolerance", _DURATION_TOLERANCE))
+        add("duration_sec", float(dur_exp), round(float(actual["duration"]), 3),
+            abs(float(actual["duration"]) - float(dur_exp)) <= tol)
+    return checks, blocks, warns
+
+
+def post_export(s, path, profile: str = "final", expected: dict | None = None) -> dict:
     """Post-render verification of the actual file: black/frozen ranges and
     audio clipping. Warn-only; gates stay in preflight where fixes are cheap.
-    Skips gracefully when the file is too long for in-RAM audio analysis."""
+    Skips gracefully when the file is too long for in-RAM audio analysis.
+
+    expected (optional) verifies the delivery against the request via ffprobe:
+    vcodec/codec, width, height, fps, pix_fmt, bit_depth, audio_codec/acodec,
+    channels, sample_rate, audio_bitrate (kbps), duration_sec/duration (+
+    duration_tolerance). Mismatches block; missing/unprobeable files block
+    with a reason instead of raising."""
     from vidcraft.media import audio_dsp as _dsp
     from vidcraft.render import frames as _frames
     from vidcraft.render import scan as _scan
 
+    p = Path(path)
     issues: list[dict] = []
+    checks: list[dict] = []
+    blocks: list[str] = []
+    warns: list[str] = []
+    if not p.is_file():
+        blocks.append(f"DELIVERY_MISSING: {p} is not a readable file")
+        issues.append({"kind": "UNREADABLE", "detail": str(p)})
+        return {"ok": False, "checks": checks, "blocks": blocks, "warns": warns,
+                "issues": issues, "duration_sec": 0.0}
     try:
-        dur = _frames.duration_sec(path)
-    except Exception:  # noqa: BLE001
-        return {"ok": False, "issues": [{"kind": "UNREADABLE", "detail": str(path)}]}
-    for r in _scan.scan_black(s, path):
-        issues.append({"kind": "black_range", **r})
-    for r in _scan.scan_freeze(s, path):
-        issues.append({"kind": "frozen_range", **r})
+        dur = _frames.duration_sec(p)
+    except Exception as e:  # noqa: BLE001 — a broken file is a finding, not a crash
+        dur = 0.0
+        blocks.append(f"DELIVERY_UNREADABLE: {p} ({str(e)[:120]})")
+        issues.append({"kind": "UNREADABLE", "detail": str(e)[:200]})
+    try:
+        for r in _scan.scan_black(s, p):
+            issues.append({"kind": "black_range", **r})
+    except Exception as e:  # noqa: BLE001
+        issues.append({"kind": "black_unchecked", "detail": str(e)[:200]})
+    try:
+        for r in _scan.scan_freeze(s, p):
+            issues.append({"kind": "frozen_range", **r})
+    except Exception as e:  # noqa: BLE001
+        issues.append({"kind": "freeze_unchecked", "detail": str(e)[:200]})
     if dur <= _dsp.MAX_ANALYZE_SEC:
         try:
-            data, _sr = _dsp.decode_mono(s, path)
-            rep = {"clipped": bool((abs(data) >= 1.0).any())}
-            if rep["clipped"]:
+            data, _sr = _dsp.decode_mono(s, p)
+            if bool((abs(data) >= 1.0).any()):
                 issues.append({"kind": "audio_clipped", "detail": "samples at/above 0 dBFS"})
         except Exception as e:  # noqa: BLE001
             issues.append({"kind": "audio_unchecked", "detail": str(e)[:200]})
     else:
         issues.append({"kind": "audio_skipped",
                        "detail": f"file longer than {_dsp.MAX_ANALYZE_SEC:.0f}s; spot-check manually"})
-    return {"ok": not any(i["kind"] in ("black_range", "frozen_range", "audio_clipped") for i in issues),
-            "issues": issues, "duration_sec": round(dur, 2)}
+    if expected:
+        try:
+            actual = _probe_delivery(s, p)
+        except Exception as e:  # noqa: BLE001 — never a traceback through MCP
+            blocks.append(f"DELIVERY_UNPROBED: {p} ({str(e)[:200]})")
+        else:
+            c, b, w = _delivery_checks(actual, expected)
+            checks.extend(c)
+            blocks.extend(b)
+            warns.extend(w)
+            if not dur and actual.get("duration"):
+                dur = actual["duration"]
+    bad = any(i["kind"] in ("black_range", "frozen_range", "audio_clipped") for i in issues)
+    return {"ok": not bad and not blocks, "checks": checks, "blocks": blocks,
+            "warns": warns, "issues": issues, "duration_sec": round(dur, 2)}
 
 
 def _check_lut(effect, clip_id: str, settings, meta: dict | None = None,
