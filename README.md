@@ -32,6 +32,21 @@ Master design document: `VIDCraft-MCP_MASTER_PLAN_v3.3_Effect_Packs.md`.
   * Ubuntu: `apt install ffmpeg`
 * Python 3.11 or newer (uv manages this automatically)
 
+### Optional AI on GPU
+
+```bash
+uv sync --extra stt --extra vision
+uv run vidcraft models fetch --stt tiny --clip   # explicit opt-in, never automatic
+```
+
+CLIP semantic search uses torch CUDA automatically when `torch.cuda.is_available()`. Speech-to-text goes through faster-whisper/ctranslate2, which in 4.9 is built against **CUDA 12**; on a host that only ships CUDA 13 (e.g. a current torch cu13 wheel), install the matching runtime once:
+
+```bash
+uv pip install nvidia-cublas-cu12 nvidia-cuda-runtime-cu12 nvidia-cuda-nvrtc-cu12
+```
+
+VIDCraft preloads those sonames (plus the cuDNN already present) before the first CUDA encode, so no `LD_LIBRARY_PATH` is needed. `device=auto` uses CUDA when a tiny smoke encode succeeds and otherwise falls back to CPU int8 with a note in the result; `device=cuda` stays loud. `settings_capabilities` reports `clip_cuda` and `stt_cuda` separately, so "has an NVIDIA card" is never confused with "this stack can use it". `uv pip install` additions are pruned by a later `uv sync`; re-run the line above after syncing.
+
 ## Quickstart
 
 ```powershell
