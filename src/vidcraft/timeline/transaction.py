@@ -594,13 +594,20 @@ def apply_ops(project: Project, ops: list) -> tuple[Project, dict]:
             elif kind == "motion_add":
                 _t, c = _must_find_unlocked(nxt, _cid(op), "motion_add")
                 prop = op.property if hasattr(op, "property") else op["property"]
-                if prop not in ("scale", "x", "y", "opacity", "gain"):
+                if prop not in ("scale", "x", "y", "opacity", "gain", *_GRADE_PROPS):
                     raise E.err("SCHEMA", f"Unknown motion property '{prop}'",
                                 location={"clip_id": c.id},
-                                suggestions=[{"property": ["scale", "x", "y", "opacity", "gain"]}])
+                                suggestions=[{"property": ["scale", "x", "y", "opacity", "gain",
+                                                           *_GRADE_PROPS]}])
                 if prop == "gain" and _t.type != "audio":
                     raise E.err("SCHEMA", "motion gain envelopes need an audio clip",
                                 location={"clip_id": c.id, "track_id": _t.id})
+                if prop in _GRADE_PROPS and _t.type not in ("video", "overlay"):
+                    raise E.err("SCHEMA",
+                                f"motion {prop} needs a video, overlay, or image clip "
+                                f"(track {_t.id} is {_t.type})",
+                                location={"clip_id": c.id, "track_id": _t.id},
+                                suggestions=[{"hint": "grades animate picture; use gain for audio"}])
                 mode = op.mode if hasattr(op, "mode") else op.get("mode", "append")
                 if mode not in ("append", "replace"):
                     raise E.err("SCHEMA", "motion mode must be append|replace",
@@ -918,7 +925,11 @@ _TRANSFORM_BLENDS = ("normal", "screen", "multiply", "add", "darken", "lighten")
 _MOTION_RANGES = {
     "scale": (0.1, 4.0), "x": (-8192.0, 8192.0), "y": (-8192.0, 8192.0),
     "gain": (-60.0, 24.0),
+    # keyframed grade (video/overlay/image only): eq units, neutral is
+    # brightness 0, contrast 1, saturation 1
+    "brightness": (-1.0, 1.0), "contrast": (0.0, 2.0), "saturation": (0.0, 2.0),
 }
+_GRADE_PROPS = ("brightness", "contrast", "saturation")
 
 
 def _validate_mask_track(raw: list, shape: str, params: dict, clip_id: str) -> list[dict]:

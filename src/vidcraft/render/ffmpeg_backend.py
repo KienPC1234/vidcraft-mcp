@@ -238,10 +238,40 @@ def _picture(v: Any, W: int, H: int, plan_fps: str, effects: list[dict],
         v = v.filter("vflip")
     v = _apply_stack_tone(v, stack, W, H)
     v = _apply_effects_tone(v, effects)
+    v = _apply_video_grade(v, mo, seg_fps)
     v = _apply_video_opacity(v, mo, seg_fps)
     v = _apply_tracked_masks(v, masks, W, H, seg_fps)
     pix = "yuv420p10le" if ten_bit else "yuv420p"
     return v.filter("setsar", 1).filter("fps", fps=plan_fps).filter("format", pix)
+
+
+def _apply_video_grade(v: Any, motion: dict, fps: float) -> Any:
+    """Keyframed eq grade (brightness/contrast/saturation) at clip-local time.
+
+    Per-frame expression evaluation: `eq(..., eval="frame")` reads the
+    segment-local `t` (clip keyframes are clip-local, and each rendered
+    segment starts at t=0), matching motion.x/y/fades. Unkeyed components are
+    left out of the filter so eq keeps its neutral defaults (a brightness-only
+    ramp never resets contrast/saturation). Runs after the look/LUT chain and
+    before the fade stage, so a fade-out still ends on black.
+    """
+    from vidcraft.render import motion as _motion
+
+    if not isinstance(motion, dict):
+        return v
+    exprs: dict[str, str] = {}
+    for prop in ("brightness", "contrast", "saturation"):
+        keys = motion.get(prop, []) or []
+        if not keys:
+            continue
+        ks = sorted(({"t": round(k["frame"] / fps, 4),
+                      "value": float(k["value"]),
+                      "interp": k.get("interp", "linear")} for k in keys),
+                    key=lambda k: k["t"])
+        exprs[prop] = _motion.build_expr(ks, var="t")
+    if not exprs:  # only add the filter when something is actually keyed
+        return v
+    return v.filter("eq", eval="frame", **exprs)
 
 
 def _apply_video_opacity(v: Any, motion: dict, fps: float) -> Any:
@@ -1238,6 +1268,7 @@ def render_project(s: Settings, project: Project, assets: dict[str, Path], out: 
                 v = _apply_effects_tone(v, effects)
                 if base_tf.get("tonemap"):
                     v = _apply_tonemap(v, str(base_tf["tonemap"]), tl)
+                v = _apply_video_grade(v, motion, fps)
                 v = _apply_video_opacity(v, motion, fps)
                 v = _apply_tracked_masks(v, masks, W, H, fps)
                 v = v.filter("setsar", 1).filter("format", pix_fmt)
@@ -1273,6 +1304,7 @@ def render_project(s: Settings, project: Project, assets: dict[str, Path], out: 
                         parts.append(pv)
                         in_off += pc["read_sec"]
                     v = ffmpeg.concat(*parts) if len(parts) > 1 else parts[0]
+                    v = _apply_video_grade(v, motion, fps)
                     v = _apply_video_opacity(v, motion, fps)
                     v = _apply_tracked_masks(v, masks, W, H, fps)
                 else:
@@ -1404,6 +1436,7 @@ def render_project(s: Settings, project: Project, assets: dict[str, Path], out: 
             pip = pip.filter("hflip")
         if str(tf.get("flip", "none")) in ("v", "hv"):
             pip = pip.filter("vflip")
+        pip = _apply_video_grade(pip, om, fps)
         pip = _apply_overlay_opacity(pip, om, start, end, fps)
         ox, oy = _overlay_xy(om, start, end, fps, tf)
         en = f"between(t,{start:.3f},{end:.3f})"
