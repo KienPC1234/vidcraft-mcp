@@ -72,6 +72,21 @@ def test_freeze_hold_last(tmp_path):
     assert b > 100 > r  # held LAST frame: blue everywhere (was red-first)
 
 
+def test_ffmpeg_memory_guard(monkeypatch):
+    """Runaway ffmpeg fails locally instead of triggering a system OOM."""
+    import os
+
+    assert ffmpeg_backend._rss_mb(os.getpid()) is None or \
+        ffmpeg_backend._rss_mb(os.getpid()) > 0
+    assert ffmpeg_backend._rss_mb(0) is None
+    monkeypatch.setenv("VIDCRAFT_FFMPEG_MAXRSS_MB", "123")
+    assert ffmpeg_backend._mem_cap_mb() == 123
+    monkeypatch.setenv("VIDCRAFT_FFMPEG_MAXRSS_MB", "0")
+    assert ffmpeg_backend._mem_cap_mb() == 0
+    monkeypatch.setenv("VIDCRAFT_FFMPEG_MAXRSS_MB", "nonsense")
+    assert ffmpeg_backend._mem_cap_mb() == 8192
+
+
 def test_deshake_renders_and_catalogued(tmp_path):
     require_tested("stabilize.deshake")  # advertised = renders here
     s = Settings(data_dir=tmp_path / "ws")

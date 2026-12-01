@@ -187,9 +187,14 @@ def test_tonemap_graph_and_render(tmp_path):
 # ---------- frei0r: gated, honest, no fake effects ----------
 
 def test_frei0r_gate_and_args():
+    from vidcraft.config import diagnostics as D
     from vidcraft.settings import SETTINGS
 
-    assert FR.is_available(SETTINGS) is False  # this build: no wrapper
+    # Whether the wrapper is linked depends on the build, so assert the
+    # contract instead of one machine: the adapter and diagnostics must agree.
+    # Either way the effects stay experimental until a golden render passes
+    # on this platform (the assertions below), so nothing is advertised falsely.
+    assert D.ffmpeg_caps(SETTINGS)["frei0r"] is FR.is_available(SETTINGS)
     args = FR.build_args("brightness", {"Brightness": 0.5})
     assert args == {"filter_name": "brightness", "filter_params": "0.5000"}
     with pytest.raises(DomainError):

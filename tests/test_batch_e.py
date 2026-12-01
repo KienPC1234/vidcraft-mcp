@@ -199,9 +199,14 @@ def test_stt_device_and_capabilities():
     dev, compute = STT._pick_device()
     assert (dev, compute) in (("cuda", "float16"), ("cpu", "int8"))
     from vidcraft.config import diagnostics as D
+    from vidcraft.render import frei0r as FR
 
-    caps = D.ffmpeg_caps(Settings(data_dir=Path(".")))
-    assert caps["tonemap"] is True and caps["frei0r"] is False and caps["ocio"] is False
+    settings = Settings(data_dir=Path("."))
+    caps = D.ffmpeg_caps(settings)
+    assert caps["tonemap"] is True
+    # build-dependent: the adapter and the capability probe must never disagree
+    assert caps["frei0r"] is FR.is_available(settings)
+    assert caps["ocio"] is False
     ai = D.ai_backends()
     assert set(ai) >= {"faster_whisper", "torch", "onnxruntime", "cuda"}
     assert ai["cuda"] in ("yes", "no", "unknown")
