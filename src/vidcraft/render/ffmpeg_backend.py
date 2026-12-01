@@ -598,6 +598,24 @@ def _apply_clip_effect(v: Any, e: dict) -> Any:
     if eid == "look.lut":
         # path arrives tmp-relative (see _localize_lut_paths); validated there
         return v.filter("lut3d", str(p.get("path", "")))
+    if eid == "stabilize.deshake":
+        # Classical single-pass deshake (no models, no 2-pass files).
+        # rx/ry = max shake px corrected; mirror edges (no black borders).
+        from vidcraft.domain.errors import err as _err
+
+        try:
+            rx = ry = int(p.get("shakiness", 16))
+        except (TypeError, ValueError):
+            raise _err("SCHEMA", "deshake shakiness must be an integer",
+                       location={"effect": eid}) from None
+        if not 4 <= rx <= 64:
+            raise _err("SCHEMA", f"deshake shakiness {rx} out of range [4, 64]",
+                       location={"effect": eid})
+        edge = str(p.get("edge", "mirror"))
+        if edge not in ("blank", "original", "clamp", "mirror"):
+            raise _err("SCHEMA", "deshake edge must be blank|original|clamp|mirror",
+                       location={"effect": eid})
+        return v.filter("deshake", rx=rx, ry=ry, edge=edge)
     if eid.startswith("frei0r."):
         # gated upstream: require_tested blocks experimental at patch time,
         # and render_project refuses the whole plan when the binary lacks the
@@ -811,10 +829,22 @@ def render_project(s: Settings, project: Project, assets: dict[str, Path], out: 
                     inp = ffmpeg.input(str(src), **opts).video
                     eids = {e.get("id") for e in n.params["effects"]}
                     if "time.freeze" in eids:
-                        # hold the first decoded frame for the whole segment
+                        # hold one decoded frame for the whole segment: the
+                        # first by default, the last with hold_frame=last
+                        # (double-reverse trick — exact, no frame counting).
+                        hold = next((e.get("params", {}) or {}).get("hold_frame", "first")
+                                    for e in n.params["effects"]
+                                    if e.get("id") == "time.freeze")
+                        if str(hold) not in ("first", "last"):
+                            raise RuntimeError(
+                                f"time.freeze hold_frame must be first|last, got '{hold}'")
+                        if str(hold) == "last":
+                            inp = inp.filter("reverse").filter("setpts", "PTS-STARTPTS")
                         inp = (inp.filter("select", "eq(n,0)")
                                .filter("loop", loop=-1, size=max(1, n.duration_frames))
                                .filter("setpts", "N/FRAME_RATE/TB"))
+                        if str(hold) == "last":
+                            inp = inp.filter("reverse").filter("setpts", "PTS-STARTPTS")
                     v = _picture(inp, W, H, plan_fps, effects,
                                  base_tf, stack, src_w, src_h,
                                  motion=motion, masks=masks, seg_fps=fps,

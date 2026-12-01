@@ -130,13 +130,44 @@ def _validate_cues(raw: list) -> list[dict]:
 
             raise _err("SCHEMA", f"cues[{i}] has empty text or bad range",
                        location={})
-        clean.append({"start_ms": st, "end_ms": en, "text": txt})
+        cue: dict = {"start_ms": st, "end_ms": en, "text": txt}
+        words = _validate_words(c.get("words"), st, en, i)
+        if words:
+            cue["words"] = words
+        clean.append(cue)
     clean.sort(key=lambda c: c["start_ms"])
     for a, b in zip(clean, clean[1:]):
         if b["start_ms"] < a["end_ms"]:
             from vidcraft.domain.errors import err as _err
 
             raise _err("SCHEMA", "cues must not overlap", location={})
+    return clean
+
+
+def _validate_words(raw: object, st: float, en: float, index: int) -> list[dict]:
+    """Optional per-cue word timings (karaoke source). Validates, clamps into
+    the cue range, drops empties; malformed lists are ignored, never fatal."""
+    if not isinstance(raw, list) or not raw:
+        return []
+    if len(raw) > 500:
+        from vidcraft.domain.errors import err as _err
+
+        raise _err("SCHEMA", f"cues[{index}] has too many words ({len(raw)} > 500)",
+                   location={})
+    clean = []
+    for w in raw:
+        if not isinstance(w, dict):
+            continue
+        try:
+            ws, we = float(w["start_ms"]), float(w["end_ms"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        wt = str(w.get("text", "")).strip()
+        if not wt or we <= ws:
+            continue
+        clean.append({"start_ms": max(ws, st), "end_ms": min(we, en), "text": wt})
+    clean = [w for w in clean if w["end_ms"] > w["start_ms"]]
+    clean.sort(key=lambda w: w["start_ms"])
     return clean
 
 

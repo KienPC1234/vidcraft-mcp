@@ -147,6 +147,65 @@ def test_stt_stub_model_cached_and_empty_ok(monkeypatch, tmp_path):
         _mc.clear()
 
 
+def test_stt_word_timings_flow_to_transcript(monkeypatch, tmp_path):
+    """Stub segments with word timings: cues carry words, attach preserves
+    them for caption_words karaoke; junk words are dropped, never fatal."""
+    import sys
+    import types
+    from types import SimpleNamespace
+
+    import numpy as np
+    import soundfile as sf
+
+    from vidcraft.app.projects import create_project
+    from vidcraft.app.service import ingest_local
+    from vidcraft.media import model_cache as _mc
+    from vidcraft.media import transcripts as _tr
+
+    class _FakeModel:
+        def __init__(self, *a, **k):
+            pass
+
+        def transcribe(self, wav, **k):
+            assert k.get("word_timestamps") is True
+            sg = SimpleNamespace(
+                start=1.0, end=2.0, text="hello world",
+                words=[SimpleNamespace(start=1.0, end=1.4, word="hello"),
+                       SimpleNamespace(start=1.5, end=1.9, word="world"),
+                       SimpleNamespace(start=9.0, end=8.0, word="junk"),
+                       SimpleNamespace(start=1.2, end=1.3, word="  ")])
+            return ([sg], None)
+
+    stub = types.ModuleType("faster_whisper")
+    stub.WhisperModel = _FakeModel
+    monkeypatch.setitem(sys.modules, "faster_whisper", stub)
+    monkeypatch.setattr(STT, "_has_faster_whisper", lambda: True)
+
+    from vidcraft.settings import Settings
+
+    s = Settings(data_dir=tmp_path / "ws")
+    p = create_project(s, "words", "square_social")
+    src = tmp_path / "b.wav"
+    sf.write(str(src), (0.2 * np.ones(32000, dtype=np.float32)), 16000)
+    aid = ingest_local(s, p.project_id, src)["asset_id"]
+    model_dir = tmp_path / "tiny"
+    model_dir.mkdir()
+    _mc.clear()
+    try:
+        rep = STT.transcribe(s, p.project_id, aid, model=str(model_dir))
+        assert rep["words"] == 2, rep
+        assert [w["text"] for w in rep["cues"][0]["words"]] == ["hello", "world"]
+        attached = _tr.attach_transcript(s, p.project_id, aid, cues=rep["cues"])
+        assert attached["cues"] == 1
+        stored = _tr._load_transcript(s, p.project_id, aid)
+        assert [w["text"] for w in stored["cues"][0]["words"]] == ["hello", "world"]
+        # malformed words list never breaks attach
+        bad = [{"start_ms": 0, "end_ms": 100, "text": "x", "words": "nope"}]
+        assert _tr.attach_transcript(s, p.project_id, aid, cues=bad)["cues"] == 1
+    finally:
+        _mc.clear()
+
+
 def test_audio_space_op_and_bypass():
     from vidcraft.domain.models import Clip, Project, Track
     from vidcraft.timeline.transaction import apply_ops

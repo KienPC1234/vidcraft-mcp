@@ -236,17 +236,40 @@ def transcribe(s: Settings, project_id: str, asset_id: str,
 
             rep = _cpp.transcribe_wav(s, wav, model or s.whisper_model or "tiny",
                                       language, binary, duration)
+            # whisper.cpp -oj emits segment timings only (no word tokens on
+            # long-stable flags); word timings need the faster-whisper engine.
+            for c in rep.get("cues", []) or []:
+                c.setdefault("words", [])
+            rep["words"] = 0
+            rep["note"] = (rep.get("note", "") + " word timings need engine=faster-whisper."
+                           ).strip()
         else:
             model_obj, model_ref = _load_model(s, model, device)
             segments, _ = model_obj.transcribe(wav, language=language or None,
-                                               beam_size=5, vad_filter=True)
-            cues = [{"start_ms": int(round(sg.start * 1000.0)),
-                     "end_ms": int(round(sg.end * 1000.0)),
-                     "text": (sg.text or "").strip()}
-                    for sg in segments]
-            cues = [c for c in cues if c["text"] and c["end_ms"] > c["start_ms"]]
+                                               beam_size=5, vad_filter=True,
+                                               word_timestamps=True)
+            cues = []
+            for sg in segments:
+                text = (sg.text or "").strip()
+                st, en = int(round(sg.start * 1000.0)), int(round(sg.end * 1000.0))
+                if not text or en <= st:
+                    continue
+                words = []
+                for w in (getattr(sg, "words", None) or []):
+                    try:
+                        ws, we = int(round(w.start * 1000.0)), int(round(w.end * 1000.0))
+                    except (AttributeError, TypeError, ValueError):
+                        continue
+                    wt = str(getattr(w, "word", "") or "").strip()
+                    if wt and we > ws and ws >= st - 200 and we <= en + 200:
+                        words.append({"start_ms": max(ws, st), "end_ms": min(we, en),
+                                      "text": wt})
+                words.sort(key=lambda x: x["start_ms"])
+                cues.append({"start_ms": st, "end_ms": en, "text": text,
+                             "words": words})
             rep = {"cues": cues, "model": model_ref,
-                   "backend": _pick_device(device)[0]}
+                   "backend": _pick_device(device)[0],
+                   "words": sum(len(c.get("words", [])) for c in cues)}
         rep["asset_id"] = asset_id
         rep["engine"] = eng
         rep["language"] = language or "auto"

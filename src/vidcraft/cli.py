@@ -123,7 +123,7 @@ def retarget_cmd(project_id: str, profile: str) -> None:
 @main.command("scan")
 @click.argument("project_id")
 @click.argument("asset_id")
-@click.option("--kinds", default="silence", help="Comma list: silence,black,freeze,loudness")
+@click.option("--kinds", default="silence", help="Comma list: silence,black,freeze,loudness,beats")
 def scan_cmd(project_id: str, asset_id: str, kinds: str) -> None:
     """Signal-based findings (silence/black/freeze/loudness) as suggestions. Never auto-cuts."""
     import json
@@ -257,6 +257,7 @@ def transcribe_cmd(project_id: str, asset_id: str, model: str, lang: str,
                                          lang=lang or "en",
                                          text="(no speech detected)")
     click.echo(json.dumps({"asset_id": asset_id, "cues": len(rep["cues"]),
+                           "words": int(rep.get("words", 0) or 0),
                            "chars": attached["chars"], "model": rep["model"],
                            "engine": rep["engine"],
                            "backend": rep.get("backend", "?"),

@@ -607,21 +607,22 @@ class MediaScanIn(BaseModel):
     project_id: str = Field(description="Project containing the asset")
     asset_id: str = Field(description="Ingested asset id to analyze")
     kinds: list[str] = Field(default=["silence"],
-                             description="Subset of silence|black|freeze|loudness (classical DSP, no ML)")
+                             description="Subset of silence|black|freeze|loudness|beats (classical DSP, no ML)")
 
 
 @mcp.tool()
 def media_scan(inp: MediaScanIn) -> dict:
-    """Signal-based media findings (silence/black/freeze ranges) as edit
-    suggestions. Nothing is cut automatically; agent dry-runs, user approves."""
+    """Signal-based media findings (silence/black/freeze ranges, loudness,
+    beat grid) as edit suggestions. Nothing is cut automatically; agent
+    dry-runs, user approves."""
     try:
         from vidcraft.render import scan as _scan
 
-        allowed = {"silence", "black", "freeze", "loudness"}
+        allowed = {"silence", "black", "freeze", "loudness", "beats"}
         kinds = [k for k in inp.kinds if k in allowed]
         if not kinds:
             return {"ok": False, "error": {"code": "SCHEMA",
-                    "message": "kinds must be a non-empty subset of silence|black|freeze|loudness"}}
+                    "message": "kinds must be a non-empty subset of silence|black|freeze|loudness|beats"}}
         paths = asset_paths(SETTINGS, inp.project_id)
         src = paths.get(inp.asset_id)
         if src is None or not Path(src).exists():
@@ -828,10 +829,11 @@ class TranscriptTranscribeIn(BaseModel):
 def transcript_transcribe(inp: TranscriptTranscribeIn) -> dict:
     """Transcribe an asset locally (optional engines, never downloads
     weights) and attach the cues as its transcript. faster-whisper runs
-    CPU int8 everywhere (CUDA float16 when seen); whisper.cpp runs whatever
-    the user-provided binary supports (CPU/CUDA/Vulkan builds exist).
-    Machine output, unverified until reviewed — same sidecar the agent
-    reads via footage_search."""
+    CPU int8 everywhere (CUDA float16 when seen) and returns word timings
+    the agent can feed to caption_words for karaoke; whisper.cpp runs
+    whatever the user-provided binary supports (CPU/CUDA/Vulkan builds
+    exist) but returns segment timings only. Machine output, unverified
+    until reviewed — same sidecar the agent reads via footage_search."""
     try:
         from vidcraft.media import stt as _stt
         from vidcraft.media import transcripts as _tr
@@ -853,6 +855,7 @@ def transcript_transcribe(inp: TranscriptTranscribeIn) -> dict:
                                              text="(no speech detected)")
             chars = attached["chars"]
         return _ok({"asset_id": inp.asset_id, "cues": len(rep["cues"]),
+                    "words": int(rep.get("words", 0) or 0),
                     "chars": chars, "model": rep["model"],
                     "engine": rep["engine"],
                     "backend": rep.get("backend", "?"),

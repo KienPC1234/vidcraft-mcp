@@ -1,4 +1,5 @@
-"""Classical signal-based media scan: silence, black, frozen frames.
+"""Classical signal-based media scan: silence, black, frozen frames,
+loudness, and beat grid.
 
 No ML, no speech understanding — these are DSP detectors whose ranges become
 edit SUGGESTIONS (dry-run first, user approves). v3.4 §13.3.
@@ -104,4 +105,13 @@ def scan_media(s: Settings, path: Path, kinds: list[str],
         out["findings"]["freeze"] = scan_freeze(s, path)
     if "loudness" in kinds:
         out["findings"]["loudness"] = scan_loudness(s, path)
+    if "beats" in kinds:
+        from vidcraft.media import audio_dsp as _dsp
+
+        try:
+            data, sr = _dsp.decode_mono(s, path, sr=48000)
+            out["findings"]["beats"] = _dsp.beats(data, sr)
+        except Exception as e:  # noqa: BLE001 — bounded DSP; report, don't crash scan
+            out["findings"]["beats"] = {"bpm": 0.0, "beats": [],
+                                        "note": f"beat scan failed: {e}"[:200]}
     return out

@@ -61,6 +61,9 @@ def preflight(project: Project, assets: dict, asset_meta: dict | None = None,
             if t.type == "adjustment" and (c.transform or {}):
                 warns.append(f"ADJUST_TRANSFORM_IGNORED: {c.id} grades apply effects "
                              "only; transforms on adjustment layers do nothing")
+            if any(e.id == "time.reverse" for e in c.effects) and (motion or {}):
+                warns.append(f"MOTION_REVERSED: {c.id} motion keyframes play backwards "
+                             "under time.reverse (keyframes address output time)")
             if t.type == "video" and isinstance(motion.get("scale"), list) and len(motion["scale"]) >= 2:
                 _ext = str(assets.get(c.asset_id, "")).lower().rsplit(".", 1)[-1] if c.asset_id else ""
                 if _ext not in ("png", "jpg", "jpeg", "webp", "bmp", "gif"):

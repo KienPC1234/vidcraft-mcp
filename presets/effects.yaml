@@ -264,6 +264,7 @@ label: Freeze frame
 family: time
 params:
   hold_frames: {type: int, min: 1, max: 300, default: 30}
+  hold_frame: {type: str, default: first}
 requires: {media: [video], source_handles: true}
 implementations:
   - {backend: ffmpeg_select_loop, status: tested, priority: 10}
@@ -282,6 +283,20 @@ implementations:
 cost: {cpu: medium, preview: medium}
 fallback: []
 qa: {check: [duration]}
+---
+id: stabilize.deshake
+version: 1.0.0
+label: Deshake (classical stabilization)
+family: stabilize
+params:
+  shakiness: {type: int, min: 4, max: 64, default: 16}
+  edge: {type: str, default: mirror}
+requires: {media: [video], source_handles: false}
+implementations:
+  - {backend: ffmpeg_deshake, status: tested, priority: 10}
+cost: {cpu: high, preview: high}
+fallback: []
+qa: {check: [duration], note: "single-pass classical deshake; edges get mirror-filled, slight softness expected"}
 ---
 id: key.chroma
 version: 1.0.0
