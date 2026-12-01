@@ -24,6 +24,9 @@ Read `VIDCraft-MCP_MASTER_PLAN_v3.3_Effect_Packs.md` §12–§18, §28 before ch
 - Type everything crossing layers with Pydantic v2. Domain errors use `domain/errors.py` envelope `{code, message, location, suggestions[]}` — no raw traceback to MCP.
 - Multi-platform: `pathlib` only, no hardcoded `C:\` or `/tmp`. FFmpeg path via `settings.ffmpeg_bin()`. Temp via `tempfile`. Newlines/encodings explicit (UTF-8).
 - Small diffs, one concern per commit: `feat(domain): ...`, `feat(render): ...`, `feat(mcp): ...`, `test: ...`, `chore: ...`.
+- Commit hygiene (docs/COMMIT_POLICY.md): gom đủ lớn mới commit, cấm commit
+  rác (`wip/tmp/debug/typo`), sửa review bằng amend/rebase-squash, merge về
+  master bằng `git merge --squash` (1 commit/1 PR), gate pytest+ruff xanh.
 - Do not add a new MCP tool to fix one use-case. Prefer new typed `op` or new `effect_id`. Tool count is a cost (target ≤12 P0 in M1).
 - No network in unit tests. Golden fixtures live in `tests/fixtures/`, small (<2 MB). Provider tests are mocked.
 
