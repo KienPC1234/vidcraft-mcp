@@ -3,10 +3,16 @@ from __future__ import annotations
 
 from fractions import Fraction
 from pathlib import Path
+from typing import Literal
 
 from fastmcp import FastMCP
 from pydantic import BaseModel, Field, TypeAdapter, ValidationError
 
+from vidcraft.app.codevideo import (
+    describe_codevideo,
+    inspect_codevideo,
+    list_codevideo_modules,
+)
 from vidcraft.app.service import (
     asset_paths,
     cleanup_project,
@@ -152,6 +158,42 @@ def project_maintain(inp: MaintainIn) -> dict:
         return _fail(e)
 
 
+class CodeVideoIn(BaseModel):
+    action: Literal["validate", "describe", "library"] = "validate"
+    project_id: str = ""
+    path: str = ""
+
+
+@mcp.tool()
+def codevideo(inp: CodeVideoIn) -> dict:
+    """Validate/describe `.vcm` packages and list a project's modules.
+    Read-only: never builds, executes, trusts, registers or renders."""
+    try:
+        if inp.action == "library":
+            project_id = inp.project_id.strip()
+            if not project_id:
+                raise err("SCHEMA", "codevideo library needs project_id",
+                          suggestions=[{"action": "project_list"}])
+            return _ok(list_codevideo_modules(SETTINGS, project_id), 0)
+        if inp.action == "validate":
+            path = inp.path.strip()
+            if not path:
+                raise err("SCHEMA", "codevideo validate needs a path",
+                          suggestions=[{"action": "pass_vcm_or_module_dir"}])
+            data = inspect_codevideo(SETTINGS, path)
+            return _ok(data, 0, warnings=data.get("warnings"))
+        if inp.action == "describe":
+            path = inp.path.strip()
+            if not path:
+                raise err("SCHEMA", "codevideo describe needs a path",
+                          suggestions=[{"action": "pass_vcm_or_module_dir"}])
+            data = describe_codevideo(SETTINGS, path)
+            return _ok(data, 0, warnings=data.get("warnings"))
+        raise err("SCHEMA", f"unknown codevideo action {inp.action}")
+    except Exception as e:  # noqa: BLE001
+        return _fail(e)
+
+
 class AssetIngestIn(BaseModel):
     project_id: str
     path: str = Field(description="Local file path inside approved folder")
@@ -195,8 +237,17 @@ def timeline_get(project_id: str, summary: bool = True) -> dict:
         if summary:
             tracks = []
             for t in p.tracks:
-                spans = [{"id": c.id, "start": c.start_frame, "dur": c.duration_frames,
-                          "enabled": c.enabled} for c in t.clips[:200]]
+                spans = []
+                for c in t.clips[:200]:
+                    span = {"id": c.id, "start": c.start_frame,
+                            "dur": c.duration_frames, "enabled": c.enabled}
+                    if c.vcm is not None:
+                        span["vcm"] = {
+                            "module_id": c.vcm.module_id,
+                            "module_hash": c.vcm.module_hash,
+                            "entrypoint": c.vcm.entrypoint,
+                        }
+                    spans.append(span)
                 tracks.append({"id": t.id, "type": t.type, "clips": len(t.clips),
                                "clip_list": spans, "truncated": len(t.clips) > 200})
             return _ok({"project_id": p.project_id, "revision": p.revision,
@@ -433,6 +484,12 @@ def settings_capabilities() -> dict:
         from vidcraft.config.secrets import SecretsStore
 
         info = diagnostics.collect(SETTINGS, bench=False)
+        try:
+            from vidcraft import ai as _ai
+
+            info["ai_backends"] = _ai.status()
+        except Exception:  # noqa: BLE001 — diagnostics must survive AI faults
+            pass
         store = SecretsStore()
         info["providers_configured"] = [k for k, v in store.status_all().items() if v["configured"]]
         return _ok(info)
@@ -995,6 +1052,8 @@ class FootageSearchIn(BaseModel):
     limit: int = Field(default=10, ge=1, le=50)
     mode: str = Field(default="keyword", description="keyword (always) or semantic (vision extra)")
     device: str = Field(default="auto", description="semantic mode: auto|cpu|cuda (cpu never needs NVIDIA)")
+    model: str = Field(default="", description="semantic mode: preset name, path, or HF cache name")
+    arch: str = Field(default="", description="semantic mode: CLIP architecture (default ViT-B-32)")
 
 
 @mcp.tool()
@@ -1007,7 +1066,9 @@ def footage_search(inp: FootageSearchIn) -> dict:
             from vidcraft.media import semantic as _sem
 
             return _ok(_sem.search(SETTINGS, inp.project_id, inp.query,
-                                   limit=inp.limit, device=inp.device or None))
+                                   model=inp.model or None, limit=inp.limit,
+                                   device=inp.device or None,
+                                   arch=inp.arch or None))
         if inp.mode != "keyword":
             return {"ok": False, "error": {"code": "SCHEMA",
                      "message": "mode must be keyword|semantic"}}
@@ -1021,12 +1082,18 @@ def footage_search(inp: FootageSearchIn) -> dict:
 class TranscriptTranscribeIn(BaseModel):
     project_id: str
     asset_id: str
-    model: str = Field(default="", description="Whisper model name or local path (default WHISPER_MODEL)")
+    model: str = Field(default="", description="Preset name, Whisper model name or local path (default WHISPER_MODEL)")
     language: str = Field(default="", description="BCP-47 hint, empty = auto-detect")
     max_sec: float = Field(default=600.0, ge=1, le=3600)
-    engine: str = Field(default="auto", description="auto|faster-whisper|whisper.cpp (Vulkan-capable builds exist)")
+    engine: str = Field(default="auto", description="auto|faster-whisper|whisper.cpp|<plugin> (Vulkan-capable builds exist)")
     device: str = Field(default="auto", description="auto|cpu|cuda (cpu never needs NVIDIA)")
     binary: str = Field(default="", description="whisper.cpp binary override (else WHISPER_CPP_BIN/PATH)")
+    compute_type: str = Field(default="", description="advanced: e.g. float16, int8, int8_float16 (backend default when empty)")
+    beam_size: int = Field(default=0, ge=0, le=10, description="advanced: beam 1-10 (0 = backend default 5)")
+    vad: bool = Field(default=True, description="advanced: VAD speech filter")
+    word_timestamps: bool = Field(default=True, description="advanced: per-word timings (faster-whisper only)")
+    temperature: float = Field(default=0.0, ge=0.0, le=1.0, description="advanced: sampling temperature")
+    initial_prompt: str = Field(default="", description="advanced: whisper initial prompt")
 
 
 @mcp.tool()
@@ -1045,7 +1112,13 @@ def transcript_transcribe(inp: TranscriptTranscribeIn) -> dict:
         rep = _stt.transcribe(SETTINGS, inp.project_id, inp.asset_id,
                               inp.model or None, inp.language or None,
                               inp.max_sec, inp.device or None,
-                              inp.engine or None, inp.binary or None)
+                              inp.engine or None, inp.binary or None,
+                              compute_type=inp.compute_type or None,
+                              beam_size=inp.beam_size or None,
+                              vad=inp.vad,
+                              word_timestamps=inp.word_timestamps,
+                              temperature=inp.temperature or None,
+                              initial_prompt=inp.initial_prompt or None)
         # Tag what the content actually is: explicit request, else the engine's
         # detected language, else 'und' — never a fake 'en' (AGENTS §0.12).
         tag = _stt.lang_tag(inp.language, rep.get("language"))
@@ -1066,6 +1139,78 @@ def transcript_transcribe(inp: TranscriptTranscribeIn) -> dict:
                     "engine": rep["engine"],
                     "backend": rep.get("backend", "?"),
                     "note": rep["note"]})
+    except Exception as e:  # noqa: BLE001
+        return _fail(e)
+
+
+class AiModelIn(BaseModel):
+    action: str = Field(default="status",
+                        description="status|backends|inspect|register|remove")
+    name: str = Field(default="", description="preset name for inspect/register/remove")
+    kind: str = Field(default="", description="register: stt|embedding")
+    backend: str = Field(default="auto", description="register: backend name")
+    path: str = Field(default="", description="register: local checkpoint dir/file")
+    repo: str = Field(default="", description="register: source repo id (record only)")
+    arch: str = Field(default="ViT-B-32", description="register: embedding arch")
+    device: str = Field(default="auto", description="register: auto|cpu|cuda")
+    language: str = Field(default="", description="register: preferred BCP-47 hint")
+    license: str = Field(default="", description="register: model terms the user accepted")
+    options: dict = Field(default_factory=dict, description="register: backend extras")
+
+
+@mcp.tool()
+def ai_status() -> dict:
+    """Open AI backends + named model presets. Lists what is installed and
+    usable on this machine (never downloads); `ai_model` registers a local
+    checkpoint preset for STT or semantic search."""
+    try:
+        from vidcraft import ai as _ai
+
+        return _ok(_ai.status())
+    except Exception as e:  # noqa: BLE001
+        return _fail(e)
+
+
+@mcp.tool()
+def ai_model(inp: AiModelIn) -> dict:
+    """Manage named local-model presets (register/remove/inspect) or list
+    backends. Registration only records a local checkpoint — no download, no
+    execution. Status-only for secrets and weights."""
+    try:
+        from vidcraft import ai as _ai
+
+        action = (inp.action or "status").strip().lower()
+        if action == "status":
+            return _ok({"models": _ai.models.overview(),
+                        "file": str(_ai.models.presets_path())})
+        if action == "backends":
+            return _ok({"backends": _ai.describe()})
+        if action == "inspect":
+            preset = _ai.models.get_preset(inp.name)
+            if preset is None:
+                return {"ok": False, "error": {"code": "NOT_FOUND",
+                        "message": f"model preset '{inp.name}' not found"}}
+            return _ok(_ai.models.status(preset))
+        if action == "register":
+            if not inp.name or not inp.kind:
+                return {"ok": False, "error": {"code": "SCHEMA",
+                        "message": "register needs name and kind=stt|embedding"}}
+            item = _ai.models.ModelPreset(
+                name=inp.name, kind=inp.kind, backend=inp.backend or "auto",
+                path=inp.path, repo=inp.repo,
+                arch=inp.arch or "ViT-B-32", device=inp.device,
+                language=inp.language, license=inp.license,
+                options=dict(inp.options or {}))
+            path = _ai.models.save_preset(item)
+            return _ok({"saved": str(path), **_ai.models.status(item)})
+        if action == "remove":
+            removed = _ai.models.delete_preset(inp.name)
+            if not removed:
+                return {"ok": False, "error": {"code": "NOT_FOUND",
+                        "message": f"model preset '{inp.name}' not found"}}
+            return _ok({"removed": inp.name})
+        return {"ok": False, "error": {"code": "SCHEMA",
+                "message": "action must be status|backends|inspect|register|remove"}}
     except Exception as e:  # noqa: BLE001
         return _fail(e)
 

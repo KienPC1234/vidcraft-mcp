@@ -1,0 +1,55 @@
+"""Protocols for pluggable AI backends.
+
+A backend is a small object registered under a (kind, name) pair. It owns
+availability probing and the actual inference call; the registry owns
+selection, ordering and error messages. Keeping the protocol this thin is
+what lets a local engine (faster-whisper, whisper.cpp, CLIP, a future ONNX
+model) drop in without touching the MCP layer or the timeline.
+"""
+from __future__ import annotations
+
+from typing import Any, Protocol, runtime_checkable
+
+
+@runtime_checkable
+class SttBackend(Protocol):
+    """Speech-to-text backend contract.
+
+    `transcribe` receives a 16 kHz mono WAV path (already extracted by the
+    caller with the pinned ffmpeg) and returns a dict:
+      {cues: [{start_ms, end_ms, text, words?}], model, backend, language?,
+       words?, note?}
+    It must not download weights and must raise DomainError for missing
+    extras/models (NEEDS_EXTRA / NEEDS_MODEL / NEEDS_BINARY).
+    """
+    name: str
+    priority: int
+    requires: tuple[str, ...]
+    description: str
+
+    def available(self) -> bool: ...
+
+    def transcribe(self, settings: Any, wav: str, opts: Any) -> dict: ...
+
+
+@runtime_checkable
+class EmbeddingBackend(Protocol):
+    """Image/text embedding backend contract.
+
+    `load` returns an opaque bundle cached by model_cache; `encode_images`
+    and `encode_text` consume it and return unit-normalized float vectors
+    (numpy) or lists of them. Backends must never normalize away the vector
+    space identity: the caller keys caches by the model reference.
+    """
+    name: str
+    priority: int
+    requires: tuple[str, ...]
+    description: str
+
+    def available(self) -> bool: ...
+
+    def load(self, settings: Any, opts: Any) -> Any: ...
+
+    def encode_images(self, bundle: Any, images: list, opts: Any) -> list: ...
+
+    def encode_text(self, bundle: Any, text: str, opts: Any) -> Any: ...

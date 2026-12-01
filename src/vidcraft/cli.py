@@ -356,6 +356,64 @@ def models_fetch_cmd(stt_model: str, clip_flag: bool) -> None:
     click.echo(json.dumps(out, indent=2))
 
 
+@models_grp.command("backends")
+def models_backends_cmd() -> None:
+    """List local AI backends (kind, availability, source: builtin/plugin)."""
+    import json
+
+    from vidcraft import ai as _ai
+
+    click.echo(json.dumps(_ai.describe(), indent=2, default=str))
+
+
+@models_grp.command("presets")
+def models_presets_cmd() -> None:
+    """List registered named model presets (local checkpoints only)."""
+    import json
+
+    from vidcraft.ai import models as _models
+
+    click.echo(json.dumps({"file": str(_models.presets_path()),
+                           "models": _models.overview()}, indent=2))
+
+
+@models_grp.command("register")
+@click.argument("name")
+@click.argument("kind", type=click.Choice(["stt", "embedding"]))
+@click.option("--backend", default="auto", help="backend name (default auto)")
+@click.option("--path", default="", help="local checkpoint dir/file")
+@click.option("--repo", default="", help="source repo id (record only, never fetched)")
+@click.option("--arch", default="ViT-B-32", help="embedding arch (default ViT-B-32)")
+@click.option("--device", default="auto", type=click.Choice(["auto", "cpu", "cuda"]))
+@click.option("--language", default="", help="preferred BCP-47 hint")
+@click.option("--license", "license_", default="", help="model terms the user accepted")
+def models_register_cmd(name: str, kind: str, backend: str, path: str,
+                        repo: str, arch: str, device: str, language: str,
+                        license_: str) -> None:
+    """Register a named local checkpoint preset (records only, no download)."""
+    import json
+
+    from vidcraft.ai import models as _models
+
+    item = _models.ModelPreset(name=name, kind=kind, backend=backend or "auto",
+                               path=path, repo=repo, arch=arch, device=device,
+                               language=language, license=license_)
+    saved = _models.save_preset(item)
+    click.echo(json.dumps({"saved": str(saved),
+                           **_models.status(item)}, indent=2))
+
+
+@models_grp.command("remove")
+@click.argument("name")
+def models_remove_cmd(name: str) -> None:
+    """Remove a named model preset (weights on disk are untouched)."""
+    import json
+
+    from vidcraft.ai import models as _models
+
+    click.echo(json.dumps({"removed": _models.delete_preset(name)}))
+
+
 @main.command("demo")
 @click.option("--out", default="", help="Output mp4 path (default: ./projects/demo.mp4)")
 def demo(out: str) -> None:

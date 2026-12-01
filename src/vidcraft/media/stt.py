@@ -9,6 +9,7 @@ ctranslate2 sees a GPU, else CPU int8 (no torch needed either way).
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Any
 
 from vidcraft.settings import Settings
 
@@ -55,7 +56,8 @@ def _pick_device(prefer: str | None = None) -> tuple[str, str]:
     return "cpu", "int8"
 
 
-def _load_model(s: Settings, model: str | None, device: str | None = None):
+def _load_model(s: Settings, model: str | None, device: str | None = None,
+                compute_type: str | None = None):
     # cheap local validation first: bad device fails before any heavy import.
     dev, _compute = _pick_device(device)
     try:
@@ -73,11 +75,12 @@ def _load_model(s: Settings, model: str | None, device: str | None = None):
 
     want = model or s.whisper_model or "tiny"
     allow_cpu = (device or "auto").strip().lower() != "cuda"
+    ct_key = (compute_type or "").strip().lower()
     lp = Path(str(want)).expanduser()
     if lp.exists():
-        key = ("fw", f"path:{lp}", dev)
+        key = ("fw", f"path:{lp}", dev, ct_key)
     else:
-        key = ("fw", f"cached:{want}", dev)
+        key = ("fw", f"cached:{want}", dev, ct_key)
 
     def _init():
         # local path wins; otherwise only an already-cached checkpoint is used.
@@ -91,7 +94,8 @@ def _load_model(s: Settings, model: str | None, device: str | None = None):
         try:
             if lp.exists():
                 return _init_with_fallback(WhisperModel, str(lp), dev,
-                                           allow_cpu=allow_cpu)
+                                           allow_cpu=allow_cpu,
+                                           compute_type=compute_type)
             try:
                 from huggingface_hub import scan_cache_dir  # type: ignore
             except ImportError:
@@ -115,7 +119,8 @@ def _load_model(s: Settings, model: str | None, device: str | None = None):
                                                  "vidcraft models fetch --stt tiny "
                                                  "(or set WHISPER_MODEL to a local directory)"}])
             return _init_with_fallback(WhisperModel, want, dev,
-                                       allow_cpu=allow_cpu)
+                                       allow_cpu=allow_cpu,
+                                       compute_type=compute_type)
         finally:
             if _prev is None:
                 _os.environ.pop("HF_HUB_OFFLINE", None)
@@ -182,17 +187,26 @@ def _ensure_cuda_libs() -> None:
 
 
 def _init_with_fallback(WhisperModel, name: str, dev: str,
-                        allow_cpu: bool = False):
+                        allow_cpu: bool = False,
+                        compute_type: str | None = None):
     """Init with compute fallback: float16 first on CUDA (fast), float32 if
     the GPU predates FP16 compute; int8 on CPU. Returns (model, ref).
 
     allow_cpu: device=auto may land on a GPU whose CUDA libs ctranslate2
     cannot load (e.g. a cuBLAS 12 build on a CUDA-13-only host). Falling back
     to the universal CPU int8 path keeps STT working; device=cuda stays loud.
+
+    compute_type: explicit advanced option ("int8", "float16", ...); when set
+    it is used verbatim instead of the automatic ladder, so a user asking for
+    int8 on a GPU gets exactly that (and a loud error if it is unsupported).
     """
     if dev == "cuda":
         _ensure_cuda_libs()
-    computes = ["float16", "float32"] if dev == "cuda" else ["int8"]
+    explicit = (compute_type or "").strip().lower()
+    if explicit and explicit != "auto":
+        computes = [explicit]
+    else:
+        computes = ["float16", "float32"] if dev == "cuda" else ["int8"]
     last: Exception | None = None
     for ct in computes:
         try:
@@ -232,50 +246,185 @@ def _has_faster_whisper() -> bool:
         return False
 
 
-def _pick_engine(explicit: str | None) -> str:
-    """auto prefers the best-tested local engine; explicit names validated.
+_ENGINE_ALIASES = {"whispercpp": "whisper.cpp", "cpp": "whisper.cpp",
+                   "faster_whisper": "faster-whisper"}
 
-    faster-whisper (ctranslate2: CPU int8 everywhere, CUDA float16 when seen)
-    is the default. whisper.cpp runs whatever the user-built binary supports
-    (CPU/CUDA/Metal/OpenCL/Vulkan variants exist) — same no-download rules.
+
+def _pick_engine(explicit: str | None) -> str:
+    """Resolve an STT backend through the open registry.
+
+    Explicit names are only validated (so a caller can inspect a backend it
+    will install later); `auto` requires at least one usable backend, with a
+    typed NEEDS_EXTRA error when none is present. Third-party engines appear
+    here as soon as they register, with no change to this module.
     """
-    want = (explicit or "auto").strip().lower()
-    if want not in ("auto", "faster-whisper", "whisper.cpp", "whispercpp", "cpp"):
+    from vidcraft.ai.registry import registry as _reg
+
+    want = (explicit or "auto").strip()
+    if want.lower() in _ENGINE_ALIASES:
+        want = _ENGINE_ALIASES[want.lower()]
+    if want.lower() != "auto":
+        backend = _reg.get("stt", want)
+        if backend is None:
+            from vidcraft.domain.errors import err as _err
+
+            names = [b.name for b in _reg.list("stt")]
+            raise _err("SCHEMA",
+                       f"engine must be auto|{'|'.join(names)}",
+                       location={"engine": explicit},
+                       suggestions=[{"engine": n} for n in ["auto", *names]])
+        return backend.name
+    return _reg.resolve("stt", "auto").name
+
+
+def _stt_opts(*, model: str | None = None, language: str | None = None,
+              max_sec: float = MAX_SEC_DEFAULT, device: str | None = None,
+              engine: str | None = None, binary: str | None = None,
+              compute_type: str | None = None, beam_size: int | None = None,
+              vad: bool | None = None, word_timestamps: bool | None = None,
+              temperature: float | None = None,
+              initial_prompt: str | None = None) -> Any:
+    """Build typed SttOptions, resolving named model presets first.
+
+    A preset name (from the user models file) wins over a raw path; raw paths
+    and HF cache names pass through unchanged. Backend-specific extras ride
+    in preset options and are merged with explicit kwargs winning.
+    """
+    from vidcraft.ai import SttOptions
+    from vidcraft.ai import models as _models
+
+    preset, model_arg = _models.resolve_for("stt", (model or "").strip())
+    base: dict[str, Any] = {"backend": engine or "auto",
+                            "model": model_arg,
+                            "device": device or "auto",
+                            "language": language or "",
+                            "max_sec": max_sec,
+                            "binary": binary or ""}
+    if preset is not None:
+        base["backend"] = (engine or preset.backend or "auto")
+        base["language"] = (language or preset.language or "")
+        base["device"] = (device or preset.device or "auto")
+        base.update(dict(preset.options or {}))
+    if compute_type is not None:
+        base["compute_type"] = compute_type
+    if beam_size is not None:
+        base["beam_size"] = beam_size
+    if vad is not None:
+        base["vad"] = vad
+    if word_timestamps is not None:
+        base["word_timestamps"] = word_timestamps
+    if temperature is not None:
+        base["temperature"] = temperature
+    if initial_prompt is not None:
+        base["initial_prompt"] = initial_prompt
+    try:
+        return SttOptions(**base), preset
+    except Exception as e:  # noqa: BLE001 — pydantic message is machine-first
         from vidcraft.domain.errors import err as _err
 
-        raise _err("SCHEMA", "engine must be auto|faster-whisper|whisper.cpp",
-                   location={"engine": explicit})
-    if want in ("whisper.cpp", "whispercpp", "cpp"):
-        return "whisper.cpp"
-    if want == "faster-whisper":
-        return "faster-whisper"
-    if _has_faster_whisper():
-        return "faster-whisper"
+        raise _err("SCHEMA", f"bad STT options: {e}",
+                   location={"model": model, "engine": engine}) from e
+
+
+def run_faster_whisper(s: Settings, wav: str, opts: Any) -> dict:
+    """faster-whisper transcription of an extracted 16 kHz mono wav.
+
+    The wav is already decoded by the pinned ffmpeg; it is read with
+    soundfile (instead of faster-whisper's PyAV path) and transcribed with
+    VAD + word timings. Returns cues + detected language + word count.
+    """
+    model_obj, model_ref = _load_model(s, opts.model or None,
+                                       opts.device,
+                                       compute_type=opts.compute_type or None)
+    # Feed a 16 kHz mono float32 array instead of the file path:
+    # faster-whisper's own decoder goes through PyAV (`metadata_errors=...`),
+    # which some PyAV releases reject. The caller already extracted exactly
+    # this layout with the pinned ffmpeg, so decode with soundfile and skip
+    # that path entirely.
+    import soundfile as _sf
+
+    audio, audio_sr = _sf.read(wav, dtype="float32", always_2d=False)
+    if getattr(audio, "ndim", 1) > 1:
+        audio = audio.mean(axis=1, dtype="float32")
+    if int(audio_sr) != 16000:
+        raise RuntimeError(f"STT audio extract gave {audio_sr} Hz, expected 16000")
+    gen: dict[str, Any] = {"beam_size": int(opts.beam_size),
+                           "vad_filter": bool(opts.vad),
+                           "word_timestamps": bool(opts.word_timestamps),
+                           "temperature": float(opts.temperature)}
+    if opts.initial_prompt:
+        gen["initial_prompt"] = opts.initial_prompt
+    segments, info = model_obj.transcribe(
+        audio, language=opts.language or None, **gen)
+    detected = str(getattr(info, "language", "") or "")
+    cues = []
+    for sg in segments:
+        text = (sg.text or "").strip()
+        st, en = int(round(sg.start * 1000.0)), int(round(sg.end * 1000.0))
+        if not text or en <= st:
+            continue
+        words = []
+        for w in (getattr(sg, "words", None) or []):
+            try:
+                ws, we = int(round(w.start * 1000.0)), int(round(w.end * 1000.0))
+            except (AttributeError, TypeError, ValueError):
+                continue
+            wt = str(getattr(w, "word", "") or "").strip()
+            if wt and we > ws and ws >= st - 200 and we <= en + 200:
+                words.append({"start_ms": max(ws, st), "end_ms": min(we, en),
+                              "text": wt})
+        words.sort(key=lambda x: x["start_ms"])
+        cues.append({"start_ms": st, "end_ms": en, "text": text, "words": words})
+    backend_name = ("cpu" if model_ref.endswith("@cpu") else
+                    "cuda" if "@cuda" in model_ref else "cpu")
+    return {"cues": cues, "model": model_ref, "detected": detected,
+            "backend": backend_name,
+            "words": sum(len(c.get("words", [])) for c in cues)}
+
+
+def run_whisper_cpp(s: Settings, wav: str, opts: Any) -> dict:
+    """whisper.cpp transcription of an extracted 16 kHz mono wav.
+
+    Segment timings only (no word tokens on long-stable flags); the caller
+    marks word_timestamps as unavailable. Model is the preset path, the
+    opts.model path, or the legacy WHISPER_MODEL value.
+    """
     from vidcraft.media import stt_cpp as _cpp
 
-    try:
-        _cpp.resolve_binary(None)
-        return "whisper.cpp"
-    except Exception:  # noqa: BLE001 — DomainError means "no binary"
-        from vidcraft.domain.errors import err as _err
-
-        raise _err("NEEDS_EXTRA", "No local STT engine: install the stt extra "
-                                  "(uv sync --extra stt) for faster-whisper, or point "
-                                  "WHISPER_CPP_BIN at a whisper.cpp build",
-                   location={}, recoverable=True) from None
+    model_name = opts.model or s.whisper_model or "tiny"
+    rep = _cpp.transcribe_wav(s, wav, model_name, opts.language or None,
+                              opts.binary or None, float(opts.max_sec))
+    # whisper.cpp -oj emits segment timings only (no word tokens on
+    # long-stable flags); word timings need the faster-whisper engine.
+    for c in rep.get("cues", []) or []:
+        c.setdefault("words", [])
+    rep["words"] = 0
+    rep["detected"] = ""
+    rep["note"] = (rep.get("note", "")
+                   + " word timings need backend=faster-whisper.").strip()
+    return rep
 
 
 def transcribe(s: Settings, project_id: str, asset_id: str,
                model: str | None = None, language: str | None = None,
                max_sec: float = MAX_SEC_DEFAULT,
                device: str | None = None, engine: str | None = None,
-               binary: str | None = None) -> dict:
+               binary: str | None = None,
+               compute_type: str | None = None,
+               beam_size: int | None = None, vad: bool | None = None,
+               word_timestamps: bool | None = None,
+               temperature: float | None = None,
+               initial_prompt: str | None = None) -> dict:
     """Transcribe an ingested audio/video asset to timed cues (local only).
 
     device: auto (CUDA when present, else CPU) | cpu (never needs NVIDIA) |
     cuda (fails loudly without a GPU). Tiny models run realtime-ish on CPU.
-    engine: auto | faster-whisper | whisper.cpp (Vulkan-capable builds exist;
-    point WHISPER_CPP_BIN at one). No engine ever downloads weights.
+    engine: auto | faster-whisper | whisper.cpp | <registered plugin>
+    (Vulkan-capable whisper.cpp builds exist; point WHISPER_CPP_BIN at one).
+    model: preset name, local path, or HF cache name. The advanced options
+    (compute_type, beam_size, vad, word_timestamps, temperature,
+    initial_prompt) are validated up front and override preset values.
+    No engine ever downloads weights.
     """
     import subprocess
     import tempfile
@@ -314,7 +463,12 @@ def transcribe(s: Settings, project_id: str, asset_id: str,
 
         raise _err("SCHEMA", f"Asset {asset_id} has no audio track to transcribe",
                    location={"asset_id": asset_id})
-    eng = _pick_engine(engine)
+    opts, _preset = _stt_opts(
+        model=model, language=language, max_sec=max_sec, device=device,
+        engine=engine, binary=binary, compute_type=compute_type,
+        beam_size=beam_size, vad=vad, word_timestamps=word_timestamps,
+        temperature=temperature, initial_prompt=initial_prompt)
+    eng = _pick_engine(opts.backend)
     with tempfile.TemporaryDirectory(prefix="vidcraft_stt_") as td:
         wav = str(Path(td) / "in.wav")
         cmd = [s.ffmpeg_bin, "-hide_banner", "-y", "-i", str(src),
@@ -325,66 +479,20 @@ def transcribe(s: Settings, project_id: str, asset_id: str,
             raise RuntimeError("ffmpeg not found") from e
         if r.returncode != 0:
             raise RuntimeError(f"audio extract failed: {(r.stderr or '')[-500:]}")
-        detected = ""
-        if eng == "whisper.cpp":
-            from vidcraft.media import stt_cpp as _cpp
+        from vidcraft.ai.registry import registry as _reg
 
-            rep = _cpp.transcribe_wav(s, wav, model or s.whisper_model or "tiny",
-                                      language, binary, duration)
-            # whisper.cpp -oj emits segment timings only (no word tokens on
-            # long-stable flags); word timings need the faster-whisper engine.
-            for c in rep.get("cues", []) or []:
-                c.setdefault("words", [])
-            rep["words"] = 0
-            rep["note"] = (rep.get("note", "") + " word timings need engine=faster-whisper."
-                           ).strip()
-        else:
-            model_obj, model_ref = _load_model(s, model, device)
-            # Feed a 16 kHz mono float32 array instead of the file path:
-            # faster-whisper's own decoder goes through PyAV
-            # (`metadata_errors=...`), which some PyAV releases reject. We
-            # already extracted exactly this layout with the pinned ffmpeg
-            # above, so decode with soundfile and skip that path entirely.
-            import soundfile as _sf
-
-            audio, audio_sr = _sf.read(wav, dtype="float32", always_2d=False)
-            if getattr(audio, "ndim", 1) > 1:
-                audio = audio.mean(axis=1, dtype="float32")
-            if int(audio_sr) != 16000:
-                raise RuntimeError(f"STT audio extract gave {audio_sr} Hz, expected 16000")
-            segments, info = model_obj.transcribe(audio, language=language or None,
-                                                  beam_size=5, vad_filter=True,
-                                                  word_timestamps=True)
-            detected = str(getattr(info, "language", "") or "")
-            cues = []
-            for sg in segments:
-                text = (sg.text or "").strip()
-                st, en = int(round(sg.start * 1000.0)), int(round(sg.end * 1000.0))
-                if not text or en <= st:
-                    continue
-                words = []
-                for w in (getattr(sg, "words", None) or []):
-                    try:
-                        ws, we = int(round(w.start * 1000.0)), int(round(w.end * 1000.0))
-                    except (AttributeError, TypeError, ValueError):
-                        continue
-                    wt = str(getattr(w, "word", "") or "").strip()
-                    if wt and we > ws and ws >= st - 200 and we <= en + 200:
-                        words.append({"start_ms": max(ws, st), "end_ms": min(we, en),
-                                      "text": wt})
-                words.sort(key=lambda x: x["start_ms"])
-                cues.append({"start_ms": st, "end_ms": en, "text": text,
-                             "words": words})
-            backend = ("cpu" if model_ref.endswith("@cpu") else
-                       "cuda" if "@cuda" in model_ref else _pick_device(device)[0])
-            rep = {"cues": cues, "model": model_ref, "backend": backend,
-                   "words": sum(len(c.get("words", [])) for c in cues)}
-            if backend == "cpu" and (device or "auto").strip().lower() != "cpu":
+        plugin = _reg.resolve("stt", opts.backend)
+        rep = plugin.handler.transcribe(s, wav, opts)
+        backend_name = str(rep.get("backend") or "")
+        model_ref = str(rep.get("model") or "")
+        if engine is None or str(engine).strip().lower() == "auto":
+            if backend_name == "cpu" and opts.device != "cpu":
                 rep["note"] = ("CUDA init failed in this environment; STT ran on "
                                "CPU int8 instead. ")
         rep["asset_id"] = asset_id
         rep["engine"] = eng
-        rep["language"] = lang_tag(language, detected)
+        rep["language"] = lang_tag(opts.language, rep.pop("detected", ""))
+        rep["model"] = str(rep.get("model") or model_ref)
         rep.setdefault("note", "")
         rep["note"] = (rep["note"] +
                        "machine transcript, unverified — review before captioning").strip()
