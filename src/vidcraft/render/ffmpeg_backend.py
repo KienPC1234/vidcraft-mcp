@@ -6,6 +6,7 @@ subprocess because ffmpeg-python cannot set timeouts or custom binaries.
 """
 from __future__ import annotations
 
+import os
 import subprocess
 from pathlib import Path
 from typing import Any
@@ -41,6 +42,32 @@ def _is_image(p: Path) -> bool:
     return p.suffix.lower() in _IMAGE_EXTS
 
 
+def _mem_cap_mb() -> int:
+    """Per-process RSS cap for ffmpeg, MiB. 0 disables the guard.
+
+    A runaway filter graph (e.g. reversing an infinite stream) can otherwise
+    allocate tens of GB and trigger a system-wide OOM kill. The cap turns that
+    into a clear, local ffmpeg error.
+    """
+    raw = os.environ.get("VIDCRAFT_FFMPEG_MAXRSS_MB", "8192").strip()
+    try:
+        return max(0, int(raw))
+    except ValueError:
+        return 8192
+
+
+def _rss_mb(pid: int) -> float | None:
+    """Resident set size in MiB via /proc (Linux); None elsewhere."""
+    try:
+        with open(f"/proc/{pid}/status", encoding="ascii", errors="ignore") as f:
+            for line in f:
+                if line.startswith("VmRSS:"):
+                    return int(line.split()[1]) / 1024.0
+    except Exception:  # noqa: BLE001 — no /proc (Windows/macOS) or gone
+        return None
+    return None
+
+
 def _run(cmd: list[str], timeout: int = 600, cwd: Path | None = None,
          on_proc=None, is_cancelled=None) -> None:
     """Blocking run that can be killed on cancellation (job manager).
@@ -62,6 +89,7 @@ def _run(cmd: list[str], timeout: int = 600, cwd: Path | None = None,
         import time as _time
 
         start = _time.monotonic()
+        mem_cap = _mem_cap_mb()
         while True:
             rc = proc.poll()
             if rc is not None:
@@ -72,6 +100,17 @@ def _run(cmd: list[str], timeout: int = 600, cwd: Path | None = None,
                 except Exception:  # noqa: BLE001
                     pass
                 raise Cancelled("cancel requested during ffmpeg run")
+            if mem_cap:
+                rss = _rss_mb(proc.pid)
+                if rss is not None and rss > mem_cap:
+                    try:
+                        proc.kill()
+                    except Exception:  # noqa: BLE001
+                        pass
+                    raise RuntimeError(
+                        f"ffmpeg exceeded memory cap {mem_cap} MiB "
+                        f"(RSS {rss:.0f} MiB); set VIDCRAFT_FFMPEG_MAXRSS_MB=0 "
+                        f"to disable")
             if _time.monotonic() - start > timeout:
                 try:
                     proc.kill()
@@ -604,13 +643,17 @@ def _apply_clip_effect(v: Any, e: dict) -> Any:
         from vidcraft.domain.errors import err as _err
 
         try:
-            rx = ry = int(p.get("shakiness", 16))
+            want = int(p.get("shakiness", 16))
         except (TypeError, ValueError):
             raise _err("SCHEMA", "deshake shakiness must be an integer",
                        location={"effect": eid}) from None
-        if not 4 <= rx <= 64:
-            raise _err("SCHEMA", f"deshake shakiness {rx} out of range [4, 64]",
+        if not 4 <= want <= 64:
+            raise _err("SCHEMA", f"deshake shakiness {want} out of range [4, 64]",
                        location={"effect": eid})
+        # ffmpeg >= 8 rejects deshake rx/ry that are not multiples of 16
+        # ("rx must be a multiple of 16"). Round up to the next valid step so
+        # the same request renders on old and new binaries.
+        rx = ry = min(64, max(16, ((want + 15) // 16) * 16))
         edge = str(p.get("edge", "mirror"))
         if edge not in ("blank", "original", "clamp", "mirror"):
             raise _err("SCHEMA", "deshake edge must be blank|original|clamp|mirror",
@@ -831,7 +874,8 @@ def render_project(s: Settings, project: Project, assets: dict[str, Path], out: 
                     if "time.freeze" in eids:
                         # hold one decoded frame for the whole segment: the
                         # first by default, the last with hold_frame=last
-                        # (double-reverse trick — exact, no frame counting).
+                        # (reverse once, then select frame 0 — exact, no
+                        # frame counting).
                         hold = next((e.get("params", {}) or {}).get("hold_frame", "first")
                                     for e in n.params["effects"]
                                     if e.get("id") == "time.freeze")
@@ -840,11 +884,14 @@ def render_project(s: Settings, project: Project, assets: dict[str, Path], out: 
                                 f"time.freeze hold_frame must be first|last, got '{hold}'")
                         if str(hold) == "last":
                             inp = inp.filter("reverse").filter("setpts", "PTS-STARTPTS")
+                        # After selecting a single frame the `loop` filter emits
+                        # that frame forever; a second `reverse` would wait for
+                        # EOF on an infinite stream and buffer every frame in
+                        # RAM (unbounded growth, OOM on long holds). Repeating
+                        # one frame is direction-agnostic, so no reverse.
                         inp = (inp.filter("select", "eq(n,0)")
                                .filter("loop", loop=-1, size=max(1, n.duration_frames))
                                .filter("setpts", "N/FRAME_RATE/TB"))
-                        if str(hold) == "last":
-                            inp = inp.filter("reverse").filter("setpts", "PTS-STARTPTS")
                     v = _picture(inp, W, H, plan_fps, effects,
                                  base_tf, stack, src_w, src_h,
                                  motion=motion, masks=masks, seg_fps=fps,

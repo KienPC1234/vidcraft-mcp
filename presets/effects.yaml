@@ -296,7 +296,7 @@ implementations:
   - {backend: ffmpeg_deshake, status: tested, priority: 10}
 cost: {cpu: high, preview: high}
 fallback: []
-qa: {check: [duration], note: "single-pass classical deshake; edges get mirror-filled, slight softness expected"}
+qa: {check: [duration], note: "single-pass classical deshake; edges get mirror-filled, slight softness expected; rx/ry round up to a multiple of 16 (ffmpeg 8 requirement)"}
 ---
 id: key.chroma
 version: 1.0.0
