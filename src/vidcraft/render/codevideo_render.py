@@ -592,6 +592,27 @@ def _data_uri(path: Path) -> str:
     return f"data:{mime};base64," + base64.b64encode(path.read_bytes()).decode("ascii")
 
 
+def _slot_start_sec(src_in: int, project_fps: Fraction,
+                    asset_info: dict | None = None) -> Fraction:
+    """Clip source offset in exact source seconds for a bound video slot.
+
+    Uses the stamped asset rate (``fps_num``/``fps_den`` off the asset
+    manifest — the same field names ``_stamp_src_rates`` copies onto clips)
+    when it is usable, so a trimmed module clip starts the bound footage at
+    the same source moment on mixed-rate timelines. Missing/invalid stamps
+    fall back to ``src_in / project fps`` — byte-identical to before.
+    """
+    try:
+        info = asset_info or {}
+        n = int(info.get("fps_num") or 0)
+        d = int(info.get("fps_den") or 0)
+    except (TypeError, ValueError):
+        n, d = 0, 0
+    if n > 0 and d > 0:
+        return Fraction(int(src_in), 1) / Fraction(n, d)
+    return Fraction(int(src_in), 1) / project_fps
+
+
 def _extract_slot_frames(s: Settings, asset: Path, duration: int,
                          project_fps: Fraction, out_dir: Path,
                          start_sec: Fraction | None = None) -> list[Path]:
@@ -599,7 +620,8 @@ def _extract_slot_frames(s: Settings, asset: Path, duration: int,
 
     Decoding stays on the host: JavaScript only receives PNG data URIs.
     One batched ``fps`` filter run, never one process per frame. ``start_sec``
-    is the clip's source offset in seconds (``src_in / project fps``), so a
+    is the clip's source offset in seconds (stamped asset rate when known,
+    else ``src_in / project fps`` — see :func:`_slot_start_sec`), so a
     trimmed module clip starts the bound footage at the same moment.
     """
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -837,6 +859,9 @@ def prepare_codevideo_project(
                 media_digest[slot.name] = digest
                 bound_media[slot.name] = (Path(asset_path),
                                           str(info.get("kind", "")))
+            # Port -> asset id for the stamped slot-clock lookup below.
+            slot_asset_ids = {slot.name: slot.asset_id
+                              for slot in slot_bindings}
 
             key = _cache_key(
                 package_sha,
@@ -866,10 +891,12 @@ def prepare_codevideo_project(
                         if kind == "image":
                             media_frames[port] = [asset_path] * duration
                         else:
+                            slot_info = meta.get(slot_asset_ids.get(port, "")) or {}
                             media_frames[port] = _extract_slot_frames(
                                 s, asset_path, duration, project_fps_frac,
                                 staging / "slots" / port,
-                                start_sec=Fraction(src_in, 1) / project_fps_frac)
+                                start_sec=_slot_start_sec(
+                                    src_in, project_fps_frac, slot_info))
                     overlay = _render_alpha_overlay(
                         s,
                         composition,

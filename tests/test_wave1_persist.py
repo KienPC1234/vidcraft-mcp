@@ -217,9 +217,11 @@ def test_record_failure_propagates_and_patch_warns(tmp_path, monkeypatch):
     def _fail(_p, _o):
         raise OSError("disk full (injected)")
 
+    _orig_write_json = _store.write_json
     monkeypatch.setattr(_store, "write_json", _fail)
     with pytest.raises(OSError):
         _idem.record(s, p.project_id, "req-x", "h", 1, {"new_revision": 2})
+    monkeypatch.setattr(_store, "write_json", _orig_write_json)
 
     # patch level: commit stands, warning rides along (no silent swallow)
     monkeypatch.setattr(_idem, "record",

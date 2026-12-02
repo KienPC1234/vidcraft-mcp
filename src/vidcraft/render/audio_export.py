@@ -82,12 +82,17 @@ def render_audio_only(s: Settings, project: Project, assets: dict[str, Path],
                       out: Path, *, bitrate: str = "192k", channels: int = 0,
                       loudness: dict | None = None, duck: dict | None = None,
                       on_proc=None, is_cancelled=None,
-                      sequences: dict[str, Project] | None = None) -> Path:
+                      sequences: dict[str, Project] | None = None,
+                      asset_meta: dict | None = None) -> Path:
     """Render the project's audio bed to ``out`` (``.m4a``/``.wav``).
 
     Duration is exactly ``project.duration_frames()`` in the project
     timebase; silence pads the tail when the bed is shorter. Raises
-    ``MEDIA`` when the timeline has no usable audio.
+    ``MEDIA`` when the timeline has no usable audio. ``asset_meta`` is the
+    shared asset manifest (``fps_num``/``fps_den``, ``vfr_suspect``); it is
+    forwarded to the backend bed so the VFR remap guard covers audio-only
+    export too. Omitted (``None``) keeps the legacy behavior exactly — the
+    guard sees no manifest and non-VFR timelines render bit-identically.
     """
     validate_options(bitrate, channels)
     frames = _duration_frames(project)
@@ -131,7 +136,8 @@ def render_audio_only(s: Settings, project: Project, assets: dict[str, Path],
         duck=duck if duck is not None else (getattr(project, "audio_duck", None) or None),
         loudness=(loudness if loudness is not None
                   else (getattr(project, "audio_loudness", None) or None)),
-        tmp=tmp, cache=cache, on_proc=on_proc, is_cancelled=is_cancelled)
+        tmp=tmp, cache=cache, on_proc=on_proc, is_cancelled=is_cancelled,
+        asset_meta=asset_meta)
     if mixed is None:
         raise err("MEDIA", "the audio bed mixed down to nothing; check clip "
                   "assets, mute/solo state and ducking voice/music tracks",

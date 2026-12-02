@@ -8,7 +8,6 @@ layered on top by callers — this package only exposes the built-in defaults.
 from __future__ import annotations
 
 import hashlib
-import os
 import tempfile
 from importlib import resources
 from pathlib import Path
@@ -91,8 +90,9 @@ def packaged_yaml(name: str) -> Path | None:
                 # Unpacked install (pip wheel, editable checkout): a real
                 # filesystem path, still valid after this function returns.
                 return ref
+            fspath = getattr(ref, "__fspath__", None)
             try:
-                candidate = Path(os.fspath(ref))
+                candidate = Path(fspath()) if callable(fspath) else None
             except TypeError:
                 candidate = None
             if candidate is not None and candidate.is_file():

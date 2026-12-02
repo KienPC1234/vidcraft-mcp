@@ -1,7 +1,10 @@
 """Clip lifecycle ops: insert/remove/split/trim/move/duplicate/replace/ripple/silence."""
 from __future__ import annotations
 
+from fractions import Fraction
+
 from vidcraft.domain import errors as E
+from vidcraft.domain import timemap as _tm
 from vidcraft.domain.image_edits import validate_image_ops
 from vidcraft.domain.models import Clip
 
@@ -19,6 +22,37 @@ from .context import (
     split_clip,
 )
 from .validators import validate_silence_ranges
+
+
+def _edit_rates(ctx: OpCtx, c: Clip) -> tuple[Fraction | None, Fraction | None]:
+    """(proj_rate, src_rate) for rate-aware src math, else (None, None).
+
+    Mirrors the commit-boundary stamping in ``mcp/tools/timeline.py``
+    (``_stamp_src_rates`` reads ``fps_num``/``fps_den`` off the asset
+    manifest into ``Clip.src_rate_num/den``): a clip carries a usable source
+    rate exactly when :func:`timemap.has_src_rate` holds. Otherwise — or
+    when the project timebase is unparseable — callers keep the legacy 1:1
+    advance byte-identically.
+    """
+    try:
+        proj = _tm.project_rate(ctx.nxt)
+    except (ValueError, TypeError, AttributeError):
+        return None, None
+    src = _tm.clip_src_rate(c)
+    if src is None:
+        return None, None
+    return proj, src
+
+
+def _clip_speed_curve(c: Clip):
+    """Speed/curve/interp triple for :func:`timemap.consumed_src_frames`."""
+    try:
+        speed = float(getattr(c, "speed", 1.0) or 1.0)
+    except (TypeError, ValueError):
+        speed = 1.0
+    curve = list(getattr(c, "speed_curve", None) or [])
+    interp = str(getattr(c, "speed_interp", None) or "linear")
+    return speed, curve, interp
 
 
 def handle_insert_clip(ctx: OpCtx, op) -> None:
@@ -88,7 +122,7 @@ def handle_split_at(ctx: OpCtx, op) -> None:
             location={"clip_id": c.id},
             details={"at_frame": at, "span": [c.start_frame, c.start_frame + c.duration_frames]},
         )
-    right = split_clip(_t, c, at)
+    right = split_clip(_t, c, at, ctx.nxt.timebase)
     ctx.touched += [c.id, right.id]
 
 
@@ -97,14 +131,37 @@ def handle_trim(ctx: OpCtx, op, kind: str) -> None:
     _t, c = must_find_unlocked(nxt, cid(op), kind)
     ns = op_get(op, "start_frame")
     nd = op_get(op, "duration_frames")
+    proj, src = _edit_rates(ctx, c)
     if ns is not None:
         delta = int(ns) - c.start_frame
+        if proj is not None and src is not None and delta != 0:
+            if delta >= 0:
+                # Trim-left is a split that drops the left half: advance by
+                # what the dropped window CONSUMED (speed/curve + src/proj
+                # ratio, floored once), not by the raw timeline offset.
+                new_src_in = _tm.split_right_src_in(c, delta, proj, src)
+            else:
+                # Extending left reveals earlier source: walk the same
+                # consumption curve backwards (unclamped, like the legacy
+                # ``src_in += delta`` it replaces).
+                speed, curve, interp = _clip_speed_curve(c)
+                back = _tm.consumed_src_frames(-delta, speed, proj, src,
+                                               curve, interp)
+                new_src_in = c.src_in - int(back // 1)
+            c.src_in = new_src_in
+        else:
+            c.src_in += delta
         c.start_frame = int(ns)
-        c.src_in += delta
         c.duration_frames -= delta
     if nd is not None:
         c.duration_frames = int(nd)
-        c.src_out = c.src_in + int(nd)
+        if proj is not None and src is not None:
+            speed, curve, interp = _clip_speed_curve(c)
+            consumed = _tm.consumed_src_frames(int(nd), speed, proj, src,
+                                               curve, interp)
+            c.src_out = c.src_in + int(consumed // 1)
+        else:
+            c.src_out = c.src_in + int(nd)
     if c.duration_frames <= 0:
         raise E.err("SCHEMA", "trim results in empty clip", location={"clip_id": c.id})
     ctx.touched.append(c.id)
@@ -184,10 +241,11 @@ def handle_remove_silence(ctx: OpCtx, op) -> None:
             raise E.err("SCHEMA", "silence range lost its clip",
                         location={"clip_id": c.id})
         if target.start_frame < origin + a:
-            target = split_clip(track, target, origin + a)
+            target = split_clip(track, target, origin + a, ctx.nxt.timebase)
             created.append(target.id)
         if origin + b < target.start_frame + target.duration_frames:
-            created.append(split_clip(track, target, origin + b).id)
+            created.append(split_clip(track, target, origin + b,
+                                      ctx.nxt.timebase).id)
         removed += ripple_remove(nxt, track, target)
     lineage = {c.id, *created}
     ctx.touched += [x.id for x in track.clips if x.id in lineage]

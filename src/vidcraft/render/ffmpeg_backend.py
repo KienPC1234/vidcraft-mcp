@@ -14,7 +14,7 @@ import subprocess
 import uuid
 from fractions import Fraction
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import ffmpeg
 from pydantic import BaseModel, ConfigDict
@@ -755,7 +755,7 @@ def _localize_lut_paths(s: Settings, effects: list[dict], tmp: Path,
 
 
 def _overlay_motion_expr(motion: dict, prop: str, start: float,
-                         fps: float, default: float) -> str:
+                         fps: float, default: float | str) -> str:
     """Absolute-timeline expression for an overlay x/y/scale property."""
     from vidcraft.render import motion as _motion
 
@@ -1197,8 +1197,10 @@ def resolve_delivery(request: DeliveryRequest | dict | None = None, *,
         else:
             opts.update({"preset": preset})
         if rc == "cbr":
+            # Guarded above: cbr/vbr without a bitrate raises SCHEMA, so the
+            # cast below only guides the type checker (runtime no-op).
             opts.update({"minrate": rate, "maxrate": rate,
-                         "bufsize": f"{kbps * 2}k"})
+                         "bufsize": f"{cast(int, kbps) * 2}k"})
 
     container = str(info["container"])
     if container == "mp4":
@@ -1265,6 +1267,24 @@ def resolve_delivery(request: DeliveryRequest | dict | None = None, *,
         "tag": tag,
         "estimate_factor": round(estimate, 3),
     }
+
+
+def _xfade_shift(frame: int, node_end: dict[str, int],
+                 spans: list[tuple[str, str, float]] | None) -> float:
+    """Post-xfade output-clock shift for an authored-timeline frame.
+
+    Each applied transition shrinks the timeline by its duration, so content
+    at or after a folded boundary shifts left by the spans folded before it.
+    ``node_end`` maps plan node ids to their authored end frames; ``spans``
+    is the ``_apply_transitions`` ``[(left_id, right_id, seconds)]`` list.
+    Empty/None spans (the common case) sum to exactly 0 — ``x - 0 == x`` in
+    IEEE — so enable windows and delays format byte-identically to the
+    authored clock.
+    """
+    if not spans:
+        return 0
+    return sum(d for (lid, _rid, d) in spans
+               if node_end.get(lid, frame + 1) <= frame)
 
 
 def render_project(s: Settings, project: Project, assets: dict[str, Path], out: Path,
@@ -1550,8 +1570,7 @@ def render_project(s: Settings, project: Project, assets: dict[str, Path], out: 
     _node_end = {nd.id: nd.start_frame + nd.duration_frames for nd in plan.nodes}
 
     def _xshift(frame: int) -> float:
-        return sum(d for (lid, _rid, d) in xfade_spans
-                   if _node_end.get(lid, frame + 1) <= frame)
+        return _xfade_shift(frame, _node_end, xfade_spans)
 
     list_file = tmp / "concat.txt"
     list_file.write_text("\n".join(f"file '{p.resolve().as_posix()}'" for p in seg_files),
@@ -1604,7 +1623,8 @@ def render_project(s: Settings, project: Project, assets: dict[str, Path], out: 
         ov_rate = float(ov.params.get("speed", 1.0) or 1.0)
         ov_curve = ov.params.get("speed_curve", []) or []
         _vfr_remap_guard(info, where=f"overlay {ov.id}", src_in=ov_src_in,
-                         speed=ov_rate, curve=ov_curve, effects=[])
+                         speed=ov_rate, curve=ov_curve,
+                         effects=ov.params.get("effects", []) or [])
         if _is_image(osrc):
             pip = ffmpeg.input(str(osrc)).video
         else:
@@ -1619,10 +1639,10 @@ def render_project(s: Settings, project: Project, assets: dict[str, Path], out: 
                 parts, in_off = [], 0.0
                 for pc in _ramp.ramp_pieces(curve, interp, ov.duration_frames, fps):
                     ss = float(ov_seek_base) + in_off
-                    po: dict[str, Any] = {"t": f"{pc['read_sec']:.3f}"}
+                    pop: dict[str, Any] = {"t": f"{pc['read_sec']:.3f}"}
                     if ss > 0:
-                        po["ss"] = f"{ss:.3f}"
-                    part = ffmpeg.input(str(osrc), **po).video
+                        pop["ss"] = f"{ss:.3f}"
+                    part = ffmpeg.input(str(osrc), **pop).video
                     if pc["rate"] != 1.0:
                         part = part.filter("setpts", f"PTS/{pc['rate']}")
                     parts.append(part.filter("fps", fps=plan_fps)
@@ -1632,11 +1652,11 @@ def render_project(s: Settings, project: Project, assets: dict[str, Path], out: 
             else:
                 rate = ov_rate
                 read_len = dur * rate
-                opts: dict[str, Any] = {}
+                oopts: dict[str, Any] = {}
                 if ov_src_in > 0:
-                    opts["ss"] = f"{float(ov_seek_base):.3f}"
-                opts["t"] = f"{read_len:.3f}"
-                pip = ffmpeg.input(str(osrc), **opts).video
+                    oopts["ss"] = f"{float(ov_seek_base):.3f}"
+                oopts["t"] = f"{read_len:.3f}"
+                pip = ffmpeg.input(str(osrc), **oopts).video
                 if rate != 1.0:
                     pip = pip.filter("setpts", f"PTS/{rate}")
                 pip = pip.filter("fps", fps=plan_fps).filter("format", overlay_pix)
@@ -1688,9 +1708,12 @@ def render_project(s: Settings, project: Project, assets: dict[str, Path], out: 
     # Adjustment layers: full-frame grades over a timeline range. Effects
     # only (look.* etc.); per-clip transforms on a grade are ignored with a
     # QA warn. Applied in track order after overlays, before the tail pad.
+    # Same post-shrink clock as overlays: a folded xfade moves the grade
+    # window left with the picture (zero spans shift nothing).
     for gr in compiler.adjustment_nodes(plan):
-        gstart = gr.start_frame / fps
-        gend = (gr.start_frame + gr.duration_frames) / fps
+        gstart = gr.start_frame / fps - _xshift(gr.start_frame)
+        gend = (gr.start_frame + gr.duration_frames) / fps - _xshift(
+            gr.start_frame + gr.duration_frames)
         gsplit = v.filter_multi_output("split")
         gmain, gsrc = gsplit.stream(0), gsplit.stream(1)
         gpatch = _apply_effects_tone(gsrc, gr.params.get("effects", []) or [])
@@ -1714,7 +1737,7 @@ def render_project(s: Settings, project: Project, assets: dict[str, Path], out: 
                            loudness=getattr(project, "audio_loudness", None) or None,
                            tmp=tmp, cache=cache,
                            on_proc=on_proc, is_cancelled=cancel,
-                           asset_meta=meta)
+                           asset_meta=meta, xfade_spans=xfade_spans)
     graph_kwargs: dict[str, Any] = {"cwd": tmp, "on_proc": on_proc, "is_cancelled": cancel}
     if hdr is not None:
         # Stock ffmpeg drops -color_trc/-color_primaries on some builds
@@ -1848,16 +1871,18 @@ def _apply_audio_space(au: Any, space: dict | None) -> Any:
 
 
 def _apply_gain_envelope(au: Any, motion: dict, start_frame: int,
-                         dur_frames: int, fps: float) -> Any:
+                         dur_frames: int, fps: float,
+                         base_shift_sec: float = 0.0) -> Any:
     """Per-clip volume envelope from motion.gain keyframes (dB, on top of the
     static gain_db already applied). Absolute-timeline expression evaluated
-    per frame; empty envelope = bypass."""
+    per frame; empty envelope = bypass. ``base_shift_sec`` is the post-xfade
+    output-clock correction (0 = authored clock, byte-identical)."""
     from vidcraft.render import motion as _motion
 
     keys = (motion or {}).get("gain", []) if isinstance(motion, dict) else []
     if len(keys) < 1:
         return au
-    absolute = [{"t": round(start_frame / fps + k["frame"] / fps, 4),
+    absolute = [{"t": round(start_frame / fps - base_shift_sec + k["frame"] / fps, 4),
                  "value": float(k["value"]),
                  "interp": k.get("interp", "linear")} for k in keys]
     absolute.sort(key=lambda k: k["t"])
@@ -1877,15 +1902,27 @@ def _mix_audio_bed(s: Settings, plan, assets: dict[str, Path],
                    fps: float, out_dur: float, duck: dict | None = None,
                    loudness: dict | None = None, tmp: Path | None = None,
                    cache: Path | None = None, on_proc=None, is_cancelled=None,
-                   asset_meta: dict | None = None):
+                   asset_meta: dict | None = None,
+                   xfade_spans: list[tuple[str, str, float]] | None = None):
     """Mix enabled audio clips: atempo -> EQ -> gain -> per-clip fades ->
     timeline delay -> (optional sidechain duck) -> amix -> limiter ->
     (optional single-pass loudnorm). Returns None when no usable audio
     (caller renders silent). `asset_meta` enables the VFR remap guard;
-    omitted (e.g. audio-only export) skips that check."""
+    omitted (e.g. audio-only export) skips that check. `xfade_spans` is the
+    ``_apply_transitions`` span list: a folded video xfade shrinks the output
+    clock, so delays (and the gain envelope's absolute base) shift left with
+    the picture. None/empty (audio-only export, or no transitions) shifts
+    exactly 0 — byte-identical to the authored clock."""
     groups: dict[str, list] = {"voice": [], "music": [], "all": []}
     voice_track = (duck or {}).get("voice_track")
     music_tracks = set((duck or {}).get("music_tracks", []))
+    # Post-xfade output clock (same helper as overlay/adjustment windows):
+    # authored clip starts after a folded transition sit earlier in the mix.
+    _bend = {n.id: n.start_frame + n.duration_frames
+             for n in (getattr(plan, "nodes", []) or [])}
+
+    def _ashift(frame: int) -> float:
+        return _xfade_shift(frame, _bend, xfade_spans)
 
     def _chain(a) -> Any:
         asrc = assets.get(a.params["asset_id"])
@@ -1901,7 +1938,8 @@ def _mix_audio_bed(s: Settings, plan, assets: dict[str, Path],
         a_src_in = int(a.params.get("src_in", 0) or 0)
         a_seek_base = float(_seek_sec(a_src_in, arn, ard))
         _vfr_remap_guard(ameta, where=f"audio {a.id}", src_in=a_src_in,
-                         speed=arate, curve=curve, effects=[])
+                         speed=arate, curve=curve,
+                         effects=a.params.get("effects", []) or [])
         if curve:
             # Ramp: windowed decode per interval (src_in honored here, unlike
             # the constant path which keeps its legacy full-decode behavior),
@@ -1936,15 +1974,20 @@ def _mix_audio_bed(s: Settings, plan, assets: dict[str, Path],
         au = _apply_audio_space(au, a.params.get("audio_space", {}) or {})
         au = au.filter("volume", db_to_gain(a.params.get("gain_db", 0.0)))
         au = _apply_gain_envelope(au, a.params.get("motion", {}) or {},
-                                 a.start_frame, a.duration_frames, fps)
+                                 a.start_frame, a.duration_frames, fps,
+                                 base_shift_sec=_ashift(a.start_frame))
         fi = int(a.params.get("fade_in_frames", 0) or 0) / fps
         fo = int(a.params.get("fade_out_frames", 0) or 0) / fps
         if fi > 0:
             au = au.filter("afade", t="in", st=0, d=f"{fi:.3f}")
         if fo > 0:
+            # Clip-local fade-out (pre-delay stream): unaffected by the
+            # output-clock shrink, no shift needed.
             start = max(0.0, a.duration_frames / fps - fo)
             au = au.filter("afade", t="out", st=f"{start:.3f}", d=f"{fo:.3f}")
-        delay = int(a.start_frame / fps * 1000)
+        # Timeline delay on the post-shrink clock: content after a folded
+        # xfade sits earlier in the output (same _xshift as overlays).
+        delay = int(max(0.0, a.start_frame / fps - _ashift(a.start_frame)) * 1000)
         return au.filter("adelay", f"{delay}|{delay}")
 
     for a in plan.audio_nodes:
@@ -1980,8 +2023,11 @@ def _mix_audio_bed(s: Settings, plan, assets: dict[str, Path],
             return None
     mixed = mixed.filter("alimiter", limit=0.9)
     if loudness:
+        # tmp/cache are always set on loudness paths (callers pass the render
+        # dirs); the casts only guide the type checker (runtime no-ops).
         mixed = _apply_loudness(s, plan, assets, fps, mixed, loudness, duck,
-                                tmp, cache, on_proc=on_proc, is_cancelled=is_cancelled)
+                                cast(Path, tmp), cast(Path, cache),
+                                on_proc=on_proc, is_cancelled=is_cancelled)
     return mixed
 
 
@@ -2066,8 +2112,8 @@ def _apply_transitions(s: Settings, cache: Path, plan_fps: str,
     content hashes) + exact transition frame counts + kind. No absolute
     paths (cache-dir moves keep keys) and no ``:.3f`` rounding (frame-exact).
     """
-    items = [{"kind": k, "file": f, "dur": d}
-             for f, d, k in zip(files, durs, kinds)]
+    items: list[dict[str, Any]] = [{"kind": k, "file": f, "dur": d}
+                                     for f, d, k in zip(files, durs, kinds)]
     applied = 0.0
     spans: list[tuple[str, str, float]] = []
 
