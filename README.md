@@ -93,11 +93,33 @@ agent op → timeline_patch (validate + dry-run) → atomic transaction → revi
 
 No inflated claims. The shipping gate is `docs/STATUS.md` (evidence-based, 2026-12-02). Still missing / gated:
 
-- RenderIR v2 executes via parity harness only — v1 remains the delivery path.
-- VCM `effect`/`transition` roles, TTS, 3D adapters: `UNSUPPORTED`, never faked.
+- RenderIR v2: still-stage executor (color/effect/transition/grade nodes)
+  plus the parity harness — v1 remains the delivery path for motion/video.
+- VCM `effect`/`transition` *roles* (user JS/HTML): `UNSUPPORTED`, never
+  faked. CPU `fx.*`/`tx.*` code-effects do execute on real frames.
 - Sandbox verified on Linux (`bwrap` + UID); Windows/macOS paths exist but need platform runs.
 - Video slots play from bound asset start (`src_in` trim not applied — bind a pre-trimmed asset).
 - Benchmarks: single 1080p software-x264 run in `docs/BENCHMARKS.md`; no GPU/4K numbers quoted.
+
+## Expansion track (Batch 1–4, local working tree)
+
+Beyond the M1 core above, this checkout carries the expansion milestone
+(docs: `docs/engineering/EXPANSION_*.md`):
+
+- HTML-free thumbnail engine: editable `ThumbnailSpec`, 7 templates,
+  A/B variants, Pillow offline renderer (`src/vidcraft/render/thumbnail.py`,
+  `render/thumbnails/`, `render/design_tokens.py`).
+- RenderIR v2 still executor + parity slice: color/correct/adjust/effect/
+  transition nodes, 7 blend modes, CPU `fx.*`/`tx.*` registry
+  (`render/executor_v2.py`, `render/code_effects.py`,
+  `render/compositing.py`, `render/frame_ports.py`).
+- VCM multi-scene compositions + nested precomps + TSX component library
+  (`codevideo/composition.py`, `codevideo/components.py`).
+- Advanced image verbs (`white_balance`/`hsl`/`levels`, Pillow + ffmpeg),
+  `set_layout` overlay op, CPU grid/PiP layouts.
+- 8 Agent Skills (`skills/`) mapped to real MCP tools; E2E thumbnail +
+  hybrid-video demos; `bench/bench_expansion.py`.
+- Browser/GPU motion paths remain NOT_VERIFIED on hosts without Playwright/GPU.
 
 ## Docs
 

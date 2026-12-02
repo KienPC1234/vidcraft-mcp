@@ -79,6 +79,55 @@ def handle_set_transform(ctx: OpCtx, op) -> None:
     ctx.touched.append(c.id)
 
 
+#: Overlay placement presets. Values are (scale, x_expr, y_expr) factories
+#: over the project canvas (W, H), assuming 16:9 overlay content; the
+#: handler resolves them to the numeric pixels v1 renders.
+_LAYOUT_PRESETS = (
+    "pip_bottom_right", "pip_bottom_left", "pip_top_right", "pip_top_left",
+    "pip_small_bottom_right", "split_left", "split_right", "center",
+)
+
+
+def _layout_placement(preset: str, W: int, H: int) -> dict:
+    m = 40  # corner margin, px
+    if preset == "pip_bottom_right":
+        return {"scale": 1.0, "x": W - 520, "y": H - 310}
+    if preset == "pip_bottom_left":
+        return {"scale": 1.0, "x": m, "y": H - 310}
+    if preset == "pip_top_right":
+        return {"scale": 1.0, "x": W - 520, "y": m}
+    if preset == "pip_top_left":
+        return {"scale": 1.0, "x": m, "y": m}
+    if preset == "pip_small_bottom_right":
+        return {"scale": 0.5, "x": W - 280, "y": H - 175}
+    if preset in ("split_left", "split_right"):
+        scale = round((W / 2) / 480, 4)
+        y = round((H - (W / 2) * 9 / 16) / 2, 2)
+        return {"scale": scale, "x": 0 if preset == "split_left" else W // 2,
+                "y": y}
+    return {"scale": 1.0, "x": round((W - 480) / 2, 2),
+            "y": round((H - 270) / 2, 2)}  # center
+
+
+def handle_set_layout(ctx: OpCtx, op) -> None:
+    nxt = ctx.nxt
+    track, c = must_find_unlocked(nxt, cid(op), "set_layout")
+    if track.type != "overlay":
+        raise E.err("SCHEMA", "set_layout needs an overlay clip",
+                    location={"clip_id": c.id, "track_id": track.id})
+    preset = op_get(op, "preset", "")
+    if preset not in _LAYOUT_PRESETS:
+        raise E.err("SCHEMA", f"Unknown layout preset '{preset}'",
+                    location={"clip_id": c.id},
+                    suggestions=[{"preset": list(_LAYOUT_PRESETS)}])
+    W, H = int(nxt.canvas.width), int(nxt.canvas.height)
+    placement = _layout_placement(preset, W, H)
+    merged = {**c.transform, **placement}
+    validate_transform(merged, c.id)
+    c.transform = merged
+    ctx.touched.append(c.id)
+
+
 def handle_motion_add(ctx: OpCtx, op) -> None:
     nxt = ctx.nxt
     _t, c = must_find_unlocked(nxt, cid(op), "motion_add")

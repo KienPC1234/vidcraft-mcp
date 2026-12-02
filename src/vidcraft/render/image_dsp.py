@@ -58,6 +58,12 @@ def apply_stack(img: Image.Image, stack: list[dict]) -> Image.Image:
             img = img.convert("L").convert("RGB")
         elif name == "warm":
             img = _warm(img, p["value"])
+        elif name == "white_balance":
+            img = _white_balance(img, p["temp"], p.get("tint", 0.0))
+        elif name == "hsl":
+            img = _hsl(img, p["hue_deg"], p["saturation"], p["lightness"])
+        elif name == "levels":
+            img = _levels(img, p["black"], p["white"], p["gamma"])
         elif name == "curves":
             img = _apply_curves(img, p["channel"], p["points"])
         elif name == "masked_tone":
@@ -135,6 +141,60 @@ def _warm(img: Image.Image, w: float) -> Image.Image:
     a[:, :, 0] = np.clip(a[:, :, 0] * (1.0 + 0.10 * w), 0, 255)
     a[:, :, 2] = np.clip(a[:, :, 2] * (1.0 - 0.10 * w), 0, 255)
     return Image.fromarray(a.astype(np.uint8), "RGB")
+
+
+def _white_balance(img: Image.Image, temp: float, tint: float) -> Image.Image:
+    """Two-axis balance: temp warms/cools (R/B), tint shifts green/magenta.
+
+    Normalized UI deltas, NOT Kelvin. temp reuses the warm gain so stacks
+    combining warm + white_balance stay predictable.
+    """
+    a = np.asarray(img.convert("RGB")).astype(np.float32)
+    a[:, :, 0] = np.clip(a[:, :, 0] * (1.0 + 0.10 * temp), 0, 255)
+    a[:, :, 2] = np.clip(a[:, :, 2] * (1.0 - 0.10 * temp), 0, 255)
+    a[:, :, 1] = np.clip(a[:, :, 1] * (1.0 + 0.10 * tint), 0, 255)
+    return Image.fromarray(a.astype(np.uint8), "RGB")
+
+
+def _hsl(img: Image.Image, hue_deg: float, saturation: float,
+         lightness: float) -> Image.Image:
+    """Hue rotate (degrees) + saturation scale + lightness lift, via HSV.
+
+    Pillow HSV hue spans 0..255 (= 0..360 deg); S/V span 0..255.
+    """
+    hsv = img.convert("RGB").convert("HSV")
+    h, s, v = hsv.split()
+    ha = (np.asarray(h, dtype=np.int16)
+          + round(hue_deg / 360.0 * 255)) % 256
+    sa = np.clip(np.asarray(s, dtype=np.float32) * saturation, 0, 255)
+    va = np.clip(np.asarray(v, dtype=np.float32)
+                 + lightness * 255.0, 0, 255)
+    out = Image.merge("HSV", (Image.fromarray(ha.astype(np.uint8), "L"),
+                              Image.fromarray(sa.astype(np.uint8), "L"),
+                              Image.fromarray(va.astype(np.uint8), "L")))
+    rgb = out.convert("RGB")
+    if img.mode == "RGBA":
+        rgb = rgb.convert("RGBA")
+        rgb.putalpha(img.getchannel("A"))
+    return rgb
+
+
+def _levels(img: Image.Image, black: float, white: float,
+            gamma: float) -> Image.Image:
+    """Black/white point + gamma via an interpolated LUT (all channels)."""
+    xs = np.array([black, white]) * 255.0
+    lut = np.interp(np.arange(256), xs, [0.0, 255.0]) / 255.0
+    lut = np.clip(lut, 0.0, 1.0) ** (1.0 / max(0.1, gamma)) * 255.0
+    lut = lut.astype(np.uint8)
+    a = np.array(img.convert("RGB"))  # writable copy (asarray may be read-only)
+    for ch in range(3):
+        a[:, :, ch] = lut[a[:, :, ch]]
+    rgb = Image.fromarray(a, "RGB")
+    if img.mode == "RGBA":
+        out = rgb.convert("RGBA")
+        out.putalpha(img.getchannel("A"))
+        return out
+    return rgb
 
 
 def _apply_curves(img: Image.Image, channel: str, points: list) -> Image.Image:

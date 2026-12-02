@@ -1,0 +1,8 @@
+name: vidcraft-motion-design
+description: >-
+  Motion design in VIDCraft - keyframes, transitions, kinetic typography, overlays, nested sequences.
+compatibility:
+  - claude-code
+  - codex
+  - cursor
+  - opencode

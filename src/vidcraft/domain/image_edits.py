@@ -18,6 +18,11 @@ IMAGE_OPS: dict[str, dict] = {
     "saturation": {"params": {"value": (0.0, 3.0)}},
     "warm": {"params": {"value": (-1.0, 1.0)}},
     "grayscale": {"params": {}},
+    "white_balance": {"params": {"temp": (-1.0, 1.0), "tint": (-1.0, 1.0)}},
+    "hsl": {"params": {"hue_deg": (-180.0, 180.0),
+                       "saturation": (0.0, 3.0), "lightness": (-1.0, 1.0)}},
+    "levels": {"params": {"black": (0.0, 0.95), "white": (0.05, 1.0),
+                          "gamma": (0.1, 4.0)}},
     "rotate": {"params": {"degrees": (-45.0, 45.0)}},
     "flip": {"params": {}},
     "crop_rect": {"params": {}},
@@ -89,6 +94,13 @@ def validate_image_ops(operations: list[dict]) -> list[dict]:
             params["points"] = _validate_curve_points(pts, i)
         if name == "masked_tone":
             params.update(_validate_mask((item.get("params", {}) or {}), i))
+        if name == "levels":
+            black = float(params["black"])
+            white = float(params["white"])
+            if black >= white:
+                raise err("SCHEMA",
+                          f"operations[{i}].levels needs black < white",
+                          location={"index": i, "op": name})
         clean.append({"op": name, "params": params})
     return normalize_stack(clean)
 

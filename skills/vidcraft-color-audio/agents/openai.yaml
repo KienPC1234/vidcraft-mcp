@@ -1,0 +1,8 @@
+name: vidcraft-color-audio
+description: >-
+  Color grading and audio finishing in VIDCraft - correction, matching, EQ, ducking, loudness.
+compatibility:
+  - claude-code
+  - codex
+  - cursor
+  - opencode

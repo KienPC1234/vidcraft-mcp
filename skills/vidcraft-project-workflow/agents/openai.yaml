@@ -1,0 +1,8 @@
+name: vidcraft-project-workflow
+description: >-
+  End-to-end VIDCraft production workflows - from brief to validated export, repeatable and portable.
+compatibility:
+  - claude-code
+  - codex
+  - cursor
+  - opencode

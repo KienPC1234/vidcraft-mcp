@@ -1,0 +1,8 @@
+name: vidcraft-code-video
+description: >-
+  Code-generated video with VIDCraft VCM packages - build, validate, trust, and render HTML/TSX compositions.
+compatibility:
+  - claude-code
+  - codex
+  - cursor
+  - opencode
