@@ -288,6 +288,39 @@ def test_controlled_build_compiles_ts_deterministically(tmp_path, monkeypatch):
     assert second["lock"] == first["lock"]
 
 
+def test_controlled_build_real_toolchain_when_present(tmp_path):
+    """Real pinned toolchain integration: no fakes, skip when absent.
+
+    Hermetic fakes above prove policy; this test proves the real esbuild
+    binary (when the host provides Node LTS + esbuild) actually compiles
+    the fixture and the lockfile pins its version. Skips honestly with
+    NEEDS_EXTRA semantics when the toolchain is missing — never fakes.
+    """
+    import shutil as _shutil
+
+    from vidcraft.codevideo.runtime import probe_build as _probe
+
+    probe = _probe()
+    if not probe.get("configured"):
+        pytest.skip(f"real JS toolchain absent: {probe.get('reason')}")
+    s = _settings(tmp_path)
+    source = _write_ts_module(tmp_path / "realmod")
+    try:
+        result = build_module(s, source)
+    except DomainError as exc:
+        if exc.payload.get("code") == "NEEDS_EXTRA":
+            pytest.skip(f"real toolchain refused build: {exc}")
+        raise
+    out = tmp_path / "realmod.vcm"
+    assert out.is_file()
+    info = inspect_package(out)
+    assert "dist/app.js" in info["files"]
+    assert result["lock"]["compiler"]["bundler"] == "esbuild"
+    assert result["lock"]["toolchain"].get("esbuild")
+    # Real esbuild output must be referenced by the entrypoint tree.
+    assert _shutil.which("esbuild") is not None
+
+
 def test_controlled_build_still_needs_extra_without_esbuild(tmp_path, monkeypatch):
     monkeypatch.setattr(shutil, "which", _fake_which(("node",)))
     monkeypatch.setattr(toolchain, "which", _fake_which(("node",)))

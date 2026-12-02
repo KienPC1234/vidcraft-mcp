@@ -81,7 +81,21 @@ def _run(cmd: list[str], timeout: int = 600, cwd: Path | None = None,
 
     on_proc(proc|None) registers the child so cancel kills the process tree
     instead of waiting for ffmpeg to finish. is_cancelled() is polled.
+    Set VIDCRAFT_DUMP_ARGV=1 to log every compiled argv to stderr (CI
+    diagnostics for hangs: the last dumped argv before a timeout is the
+    hanging filtergraph).
     """
+    import os as _os
+
+    if _os.environ.get("VIDCRAFT_DUMP_ARGV") == "1":
+        import sys as _sys
+
+        try:
+            printable = " ".join(cmd)
+        except Exception:  # noqa: BLE001
+            printable = repr(cmd)[:2000]
+        print(f"vidcraft ffmpeg argv ({len(cmd)} args): {printable[:4000]}",
+              file=_sys.stderr)
     try:
         proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                 shell=False, cwd=str(cwd) if cwd else None)
@@ -1978,6 +1992,15 @@ def _mix_audio_bed(s: Settings, plan, assets: dict[str, Path],
                                  base_shift_sec=_ashift(a.start_frame))
         fi = int(a.params.get("fade_in_frames", 0) or 0) / fps
         fo = int(a.params.get("fade_out_frames", 0) or 0) / fps
+        # ffmpeg>=9 alimiter workaround (see _edge_fade_for_limiter): a
+        # delayed bed with no fades spins forever on 9.1. The 50 ms edges
+        # sit before the timeline delay like user fades and are far inside
+        # every RMS/onset/duration tolerance; older ffmpeg is untouched.
+        edge = _edge_fade_for_limiter(
+            fi, fo, a.duration_frames / fps, _ffmpeg_major(s))
+        if edge is not None:
+            au = au.filter("afade", t="in", st=0, d=f"{edge[0]:.3f}")
+            au = au.filter("afade", t="out", st=f"{edge[1]:.3f}", d=f"{edge[0]:.3f}")
         if fi > 0:
             au = au.filter("afade", t="in", st=0, d=f"{fi:.3f}")
         if fo > 0:
@@ -2028,6 +2051,18 @@ def _mix_audio_bed(s: Settings, plan, assets: dict[str, Path],
         mixed = _apply_loudness(s, plan, assets, fps, mixed, loudness, duck,
                                 cast(Path, tmp), cast(Path, cache),
                                 on_proc=on_proc, is_cancelled=is_cancelled)
+    # Deterministic bed length: pad silence to the joint output duration.
+    # Without this, a bed shorter than the picture relies on muxer padding,
+    # which differs across ffmpeg builds (Linux pads, some Windows builds
+    # stop the audio stream early, yielding a short decode). Explicit apad +
+    # atrim makes the audio stream exactly out_dur everywhere.
+    try:
+        _dur = float(out_dur)
+    except (TypeError, ValueError):
+        _dur = 0.0
+    if _dur > 0:
+        mixed = mixed.filter("apad").filter("atrim", duration=f"{_dur:.3f}")
+        mixed = mixed.filter("asetpts", "PTS-STARTPTS")
     return mixed
 
 
@@ -2073,6 +2108,56 @@ def _apply_loudness(s: Settings, plan, assets: dict[str, Path], fps: float,
 
 def db_to_gain(db: float) -> float:
     return 10.0 ** (db / 20.0)
+
+
+#: Edge-fade length for the ffmpeg>=9 alimiter workaround below (50 ms).
+#: Verified on ffmpeg 9.1: 5 ms and 10 ms still hang, 50 ms renders.
+_FF9_EDGE_FADE_SEC = 0.05
+
+_FFMPEG_MAJOR_CACHE: dict[str, int] = {}
+
+
+def _ffmpeg_major(s: Settings) -> int:
+    """Major version of the pinned ffmpeg binary (0 = unknown).
+
+    Unknown means legacy behavior (no workarounds). Cached per binary path.
+    """
+    key = str(s.ffmpeg_bin)
+    if key not in _FFMPEG_MAJOR_CACHE:
+        major = 0
+        try:
+            import re as _re
+            import subprocess as _sp
+
+            r = _sp.run([s.ffmpeg_bin, "-version"], capture_output=True,
+                        text=True, timeout=15, shell=False)
+            m = _re.search(r"ffmpeg version (?:n?)(\d+)", r.stdout or "")
+            if m:
+                major = int(m.group(1))
+        except Exception:  # noqa: BLE001 — unknown version = legacy path
+            major = 0
+        _FFMPEG_MAJOR_CACHE[key] = major
+    return _FFMPEG_MAJOR_CACHE[key]
+
+
+def _edge_fade_for_limiter(fi_sec: float, fo_sec: float, clip_dur_sec: float,
+                           ffmpeg_major: int) -> tuple[float, float] | None:
+    """50 ms edge fades working around an ffmpeg>=9 alimiter hang.
+
+    Reproduced on ffmpeg 9.1 (BtbN static + gyan Windows CI build): a
+    delayed plain audio bed (``adelay`` + ``alimiter`` + ``apad``/``atrim``,
+    no fades) spins forever at 100% CPU with ``Non-monotonic DTS`` at the
+    aac encoder, while ffmpeg 8 completes the identical graph in seconds.
+    A genuine gain ramp anywhere before ``alimiter`` avoids it (verified:
+    5 ms and 10 ms still hang, 50 ms renders; clips that already carry
+    fades or gain envelopes never hung). Returns ``(d, out_start)`` for
+    ``afade in st=0 d`` + ``afade out st=out_start d``, or None when no
+    workaround is needed (older ffmpeg, user fades present, tiny clip).
+    """
+    if ffmpeg_major < 9 or clip_dur_sec <= 0.02 or fi_sec > 0 or fo_sec > 0:
+        return None
+    d = min(_FF9_EDGE_FADE_SEC, clip_dur_sec / 4)
+    return (d, max(0.0, clip_dur_sec - d))
 
 
 def _canonical(obj: Any) -> str:

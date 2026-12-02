@@ -38,6 +38,7 @@ import re
 import shutil
 import stat
 import tempfile
+import unicodedata
 import zipfile
 import zlib
 from pathlib import Path, PurePosixPath
@@ -255,6 +256,17 @@ def _validate_extension(name: str, *, source_file: str) -> None:
         )
 
 
+def _canonical_entry(raw: str) -> str:
+    """Canonical form for duplicate/collision tracking (not for reporting).
+
+    Backslashes become ``/`` (Windows separators must not smuggle a second
+    name for the same path), then NFC + casefold so ``A.js``/``a.js`` and
+    canonically-equivalent Unicode names collide portably. Reporting still
+    uses the raw ``info.filename`` so error envelopes are stable.
+    """
+    return unicodedata.normalize("NFC", raw.replace("\\", "/").casefold())
+
+
 def _entry_mode(info: zipfile.ZipInfo) -> int:
     return (info.external_attr >> 16) & 0xFFFF
 
@@ -274,6 +286,7 @@ def _inspect_zip(
 
     for info in archive.infolist():
         name = info.filename
+        # Exact-byte duplicates are always rejected with the raw name.
         if name in seen:
             raise _policy(
                 "duplicate entry name in .vcm archive",
@@ -281,7 +294,9 @@ def _inspect_zip(
                 entry=name,
             )
         seen.add(name)
-        folded = name.casefold()
+        # Canonical collision: backslash-normalized, NFC, casefolded. Catches
+        # A.js/a.js and Unicode equivalents portably; reports the raw name.
+        folded = _canonical_entry(name)
         if folded in seen_folded:
             raise _policy(
                 "entry names collide case-insensitively",
@@ -530,7 +545,9 @@ def extract_package(
             for info in archive.infolist():
                 if info.is_dir() or info.filename.endswith("/"):
                     continue
-                parts = PurePosixPath(info.filename).parts
+                # Normalize Windows separators before path ops: a backslash
+                # must never become a live filename component on extraction.
+                parts = PurePosixPath(info.filename.replace("\\", "/")).parts
                 target = resolved_root.joinpath(*parts)
                 resolved_target = target.resolve()
                 if resolved_target == resolved_root or not resolved_target.is_relative_to(resolved_root):
@@ -645,7 +662,7 @@ def build_package(
                 is_dir=False,
                 source_file=source_file,
             )
-            folded = rel_posix.casefold()
+            folded = _canonical_entry(rel_posix)
             if folded in seen_folded:
                 raise _policy(
                     "package paths collide case-insensitively",

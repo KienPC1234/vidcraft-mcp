@@ -19,8 +19,8 @@ Pinned toolchain (master plan v3.6 §30, §43):
 
 from __future__ import annotations
 
+import shutil
 from dataclasses import dataclass
-from shutil import which
 from typing import Any
 
 from vidcraft.domain.errors import DomainError, err
@@ -33,6 +33,13 @@ ESBUILD_MIN = (0, 21, 0)
 #: Exact subcommands the worker may run. Anything else (``npm run``,
 #: lifecycle scripts, plugin hooks) is refused — see ``compiler.py``.
 ALLOWED_BINARIES = ("esbuild", "tailwindcss")
+
+#: Back-compat patch point: tests historically patched ``toolchain.which``
+#: alongside ``shutil.which``. This wrapper delegates to ``shutil.which`` at
+#: call time, so patching *either* ``shutil.which`` or ``toolchain.which``
+#: makes hermetic fakes work; production still resolves via ``shutil``.
+def which(name: str) -> str | None:
+    return shutil.which(name)
 
 
 @dataclass(frozen=True)

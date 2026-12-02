@@ -664,9 +664,102 @@ def test_xfade_audio_bed_starts_on_shrunk_clock(tmp_path):
 
 
 @needs_ffmpeg
+def test_bed_combinations_render_bounded(tmp_path):
+    """Bisect guard for the Windows joint-render hang: every bed combination
+    (V1 / +overlay / +adjustment / +audio / full joint) must finish inside a
+    60s cancel bound (normal render takes seconds). A hanging combination is
+    reported by name instead of burning the whole ffmpeg timeout, so the CI
+    log pinpoints the deadlocking filtergraph (see VIDCRAFT_DUMP_ARGV)."""
+    import time as _time
+
+    from vidcraft.storage.jobs import Cancelled as _Cancelled
+
+    s = _settings(tmp_path)
+    _png(tmp_path / "a.png", color=(200, 60, 60))
+    _png(tmp_path / "b.png", color=(60, 120, 200))
+    wav = _sine_wav(s, tmp_path / "s.wav", dur=1.0)
+    assets = {"img_a": tmp_path / "a.png", "img_b": tmp_path / "b.png", "aud": wav}
+
+    base_v1 = [
+        Track(id="V1", type="video", clips=[
+            _clip("c1", "V1", start=0, duration=30),
+            _clip("c2", "V1", start=30, duration=30, asset="img_b"),
+        ]),
+    ]
+    overlay = [Track(id="V2", type="overlay", clips=[
+        _clip("ov1", "V2", start=0, duration=60, asset="img_a")])]
+    adjust = [Track(id="G1", type="adjustment", clips=[
+        Clip(id="g1", asset_id="", track_id="G1", start_frame=15,
+             duration_frames=30, effects=[EffectInstance(
+                 id="look.brightness_contrast",
+                 params={"brightness": -0.5, "contrast": 1.0})])])]
+    audio = [Track(id="A1", type="audio", clips=[
+        _clip("a1", "A1", start=30, duration=30, asset="aud")])]
+
+    variants = {
+        "v1-only": _project(base_v1),
+        "v1+overlay": _project(base_v1 + overlay),
+        "v1+overlay+adjust": _project(base_v1 + overlay + adjust),
+        "v1+audio": _project(base_v1 + audio),
+        "full-joint": _two_clip_project(with_audio=True),
+    }
+    problems: list[str] = []
+    for name, project in variants.items():
+        out = tmp_path / f"bisect_{name.replace('+', '_')}.mp4"
+        deadline = _time.monotonic() + 60
+        try:
+            _be.render_project(
+                s, project, assets, out, crf=30, preset="ultrafast",
+                asset_meta={}, cancel=lambda: _time.monotonic() > deadline)
+        except _Cancelled:
+            problems.append(f"{name}: HANG (>60s, cancelled)")
+            continue
+        except Exception as exc:  # noqa: BLE001 — report, keep bisecting
+            problems.append(f"{name}: ERROR {exc!r}"[:300])
+            continue
+        try:
+            dur = _probe_duration(s, out)
+        except Exception as exc:  # noqa: BLE001
+            problems.append(f"{name}: UNPROBABLE {exc!r}"[:200])
+            continue
+        if abs(dur - 2.0) > 0.3:
+            problems.append(f"{name}: BAD DURATION {dur:.2f}s")
+    assert problems == [], problems
+
+
+def test_edge_fade_for_limiter_only_on_ff9_without_fades():
+    from vidcraft.render.ffmpeg_backend import _edge_fade_for_limiter as _edge
+
+    # Older ffmpeg: never touch the graph (byte-identical legacy output).
+    assert _edge(0.0, 0.0, 2.0, 8) is None
+    assert _edge(0.0, 0.0, 2.0, 0) is None
+    assert _edge(0.0, 0.0, 2.0, 7) is None
+    # User fades present: production fades already rescue 9.1, don't stack.
+    assert _edge(0.1, 0.0, 2.0, 9) is None
+    assert _edge(0.0, 0.1, 2.0, 9) is None
+    # Tiny clip: a 50 ms fade would eat the whole clip; skip (no hang
+    # observed on sub-20 ms beds; assembly -t still bounds the render).
+    assert _edge(0.0, 0.0, 0.01, 9) is None
+    # Plain delayed bed on ffmpeg 9: 50 ms edges, out starts at dur - d.
+    d, out_st = _edge(0.0, 0.0, 2.0, 9)
+    assert abs(d - 0.05) < 1e-9 and abs(out_st - 1.95) < 1e-9
+    d2, out2 = _edge(0.0, 0.0, 9.1, 10)  # future majors keep the workaround
+    assert abs(d2 - 0.05) < 1e-9
+    _ = out2
+
+
+@needs_ffmpeg
 def test_zero_transition_joint_render_duration(tmp_path):
     """Overlay + adjustment + audio bed, no transitions: exact 2.0 s joint
-    output (locks the byte-identical fallback against regressions)."""
+    output (locks the byte-identical fallback against regressions).
+
+    Bounded by a 240s cancel watchdog (normal render takes <60s): on the
+    Windows hang this fails fast with Cancelled instead of burning the full
+    600s ffmpeg timeout, and VIDCRAFT_DUMP_ARGV=1 in CI leaves the hanging
+    filtergraph as the last dumped argv in the log.
+    """
+    import time as _time
+
     s = _settings(tmp_path)
     _png(tmp_path / "a.png", color=(200, 60, 60))
     _png(tmp_path / "b.png", color=(60, 120, 200))
@@ -674,8 +767,10 @@ def test_zero_transition_joint_render_duration(tmp_path):
     assets = {"img_a": tmp_path / "a.png", "img_b": tmp_path / "b.png", "aud": wav}
     project = _two_clip_project(with_audio=True)
     out = tmp_path / "w2zero.mp4"
+    deadline = _time.monotonic() + 240
     _be.render_project(
-        s, project, assets, out, crf=30, preset="ultrafast", asset_meta={}
+        s, project, assets, out, crf=30, preset="ultrafast", asset_meta={},
+        cancel=lambda: _time.monotonic() > deadline,
     )
     assert out.exists() and out.stat().st_size > 1000
     assert abs(_probe_duration(s, out) - 2.0) < 0.2

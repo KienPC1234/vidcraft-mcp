@@ -64,10 +64,22 @@ def test_audio_clip_windowing(tmp_path):
     ffmpeg_backend.render_project(s, nxt, asset_paths(s, p.project_id), out,
                                   crf=30, preset="veryfast",
                                   asset_meta=get_assets_manifest(s, p.project_id))
+    # Diagnose duration first: a short decode is a renderer bug, not a test
+    # slicing bug. Probe the container, then the decoded samples.
+    import json as _json
+    import subprocess as _sp
+
+    probe = _sp.run([s.ffprobe, "-v", "error", "-show_entries",
+                     "format=duration", "-of", "json", str(out)],
+                    capture_output=True, text=True, timeout=30, check=True)
+    dur = float(_json.loads(probe.stdout)["format"]["duration"])
+    assert abs(dur - 4.0) < 0.5, f"joint output must be ~4s (V1 120f), got {dur}"
     data, sr = _dsp.decode_mono(s, out)
+    assert len(data) > 3 * sr, f"decoded audio {len(data)/sr:.2f}s < 3s (dur {dur})"
     first = data[:2 * sr]
     assert abs(_dom_freq(first, sr) - 880.0) < 30.0  # src_in honored (was 440 before)
     tail = data[2 * sr:4 * sr]
+    assert len(tail) > sr, f"tail too short: {len(tail)} samples"
     assert float(np.sqrt(np.mean(tail.astype(np.float64) ** 2))) < 0.05  # trimmed, no leak
 
 
