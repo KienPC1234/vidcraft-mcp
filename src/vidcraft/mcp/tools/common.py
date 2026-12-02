@@ -226,9 +226,40 @@ def queue_render(settings, trust_store, project_id: str, p, assets: dict, meta: 
                     _json.dumps({"key": key}, ensure_ascii=False), encoding="utf-8")
         except Exception:  # noqa: BLE001
             pass
+        # Post-render delivery verification against the requested profile.
+        # A decodable file with the wrong codec/size/fps is a failed export,
+        # not a success: blocks fail the job; warns ride along.
+        from vidcraft.render import qa as _qa
+
+        expected = {
+            "vcodec": plan["codec"], "width": plan["width"],
+            "height": plan["height"], "fps": f"{plan['fps_num']}/{plan['fps_den']}",
+            "duration_sec": p.duration_frames() / (p.timebase.fps_num
+                                                    / max(p.timebase.fps_den, 1)),
+            "duration_tolerance": 2.0 / (p.timebase.fps_num
+                                         / max(p.timebase.fps_den, 1)) + 0.1,
+        }
+        if plan.get("pix_fmt"):
+            expected["pix_fmt"] = plan["pix_fmt"]
+        try:
+            delivery_qa = _qa.post_export(settings, out_path, "final",
+                                          expected=expected)
+        except Exception as exc:  # noqa: BLE001 — QA must not hide the artifact
+            delivery_qa = {"ok": False, "blocks": [f"DELIVERY_QA_ERROR: {exc}"[:200]],
+                           "warns": [], "checks": [], "issues": []}
+        if delivery_qa.get("blocks"):
+            from vidcraft.domain.errors import err as _err
+
+            raise _err("PREFLIGHT",
+                       "delivery verification failed: "
+                       + "; ".join(delivery_qa["blocks"])[:600],
+                       location={"artifact": out.name},
+                       details={"checks": delivery_qa.get("checks", [])[:10]},
+                       suggestions=[{"action": "render_export",
+                                     "hint": "fix the delivery mismatch, then retry"}])
         return {"preview" if kind == "preview" else "export": str(out_path),
                 "revision": p.revision, "delivery": delivery_meta,
-                "codevideo": cv_report}
+                "codevideo": cv_report, "delivery_qa": delivery_qa}
 
     rec = submit(settings, project_id, f"render.{kind}", p.revision, key,
                  estimate_render(total_sec * float(plan["estimate_factor"]),

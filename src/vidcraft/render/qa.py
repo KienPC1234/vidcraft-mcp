@@ -745,6 +745,23 @@ def _delivery_checks(actual: dict, expected: dict) -> tuple[list[dict], list[str
     return checks, blocks, warns
 
 
+def _probe_stream_types(s, path: Path) -> set[str]:
+    """Return the stream codec_types present ({"video","audio"}). Best effort."""
+    import subprocess
+
+    try:
+        out = subprocess.run(
+            [s.ffprobe, "-v", "error", "-show_entries", "stream=codec_type",
+             "-of", "csv=p=0", str(path)],
+            capture_output=True, text=True, timeout=30, shell=False,
+        )
+    except Exception:  # noqa: BLE001
+        return set()
+    if out.returncode != 0:
+        return set()
+    return {line.strip() for line in (out.stdout or "").splitlines() if line.strip()}
+
+
 def post_export(s, path, profile: str = "final", expected: dict | None = None) -> dict:
     """Post-render verification of the actual file: black/frozen ranges and
     audio clipping. Warn-only; gates stay in preflight where fixes are cheap.
@@ -785,16 +802,21 @@ def post_export(s, path, profile: str = "final", expected: dict | None = None) -
             issues.append({"kind": "frozen_range", **r})
     except Exception as e:  # noqa: BLE001
         issues.append({"kind": "freeze_unchecked", "detail": str(e)[:200]})
-    if dur <= _dsp.MAX_ANALYZE_SEC:
+    streams = _probe_stream_types(s, p)
+    if dur <= _dsp.MAX_ANALYZE_SEC and "audio" in streams:
         try:
             data, _sr = _dsp.decode_mono(s, p)
             if bool((abs(data) >= 1.0).any()):
                 issues.append({"kind": "audio_clipped", "detail": "samples at/above 0 dBFS"})
         except Exception as e:  # noqa: BLE001
             issues.append({"kind": "audio_unchecked", "detail": str(e)[:200]})
-    else:
+    elif dur > _dsp.MAX_ANALYZE_SEC:
         issues.append({"kind": "audio_skipped",
                        "detail": f"file longer than {_dsp.MAX_ANALYZE_SEC:.0f}s; spot-check manually"})
+    elif "video" in streams and "audio" not in streams:
+        # A silent file is not a QA failure; saying so is honest, not noise.
+        issues.append({"kind": "audio_absent",
+                       "detail": "no audio stream in the delivery (expected for silent projects)"})
     if expected:
         try:
             actual = _probe_delivery(s, p)
