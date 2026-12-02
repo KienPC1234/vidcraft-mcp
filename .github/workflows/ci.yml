@@ -45,6 +45,7 @@ jobs:
         run: uv run pytest -q
         env:
           UV_OFFLINE: "1"
+          VIDCRAFT_DUMP_ARGV: "1"
       - name: Wheel smoke install
         run: |
           uv build --wheel

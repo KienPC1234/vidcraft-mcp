@@ -666,7 +666,15 @@ def test_xfade_audio_bed_starts_on_shrunk_clock(tmp_path):
 @needs_ffmpeg
 def test_zero_transition_joint_render_duration(tmp_path):
     """Overlay + adjustment + audio bed, no transitions: exact 2.0 s joint
-    output (locks the byte-identical fallback against regressions)."""
+    output (locks the byte-identical fallback against regressions).
+
+    Bounded by a 240s cancel watchdog (normal render takes <60s): on the
+    Windows hang this fails fast with Cancelled instead of burning the full
+    600s ffmpeg timeout, and VIDCRAFT_DUMP_ARGV=1 in CI leaves the hanging
+    filtergraph as the last dumped argv in the log.
+    """
+    import time as _time
+
     s = _settings(tmp_path)
     _png(tmp_path / "a.png", color=(200, 60, 60))
     _png(tmp_path / "b.png", color=(60, 120, 200))
@@ -674,8 +682,10 @@ def test_zero_transition_joint_render_duration(tmp_path):
     assets = {"img_a": tmp_path / "a.png", "img_b": tmp_path / "b.png", "aud": wav}
     project = _two_clip_project(with_audio=True)
     out = tmp_path / "w2zero.mp4"
+    deadline = _time.monotonic() + 240
     _be.render_project(
-        s, project, assets, out, crf=30, preset="ultrafast", asset_meta={}
+        s, project, assets, out, crf=30, preset="ultrafast", asset_meta={},
+        cancel=lambda: _time.monotonic() > deadline,
     )
     assert out.exists() and out.stat().st_size > 1000
     assert abs(_probe_duration(s, out) - 2.0) < 0.2

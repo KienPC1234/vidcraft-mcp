@@ -81,7 +81,21 @@ def _run(cmd: list[str], timeout: int = 600, cwd: Path | None = None,
 
     on_proc(proc|None) registers the child so cancel kills the process tree
     instead of waiting for ffmpeg to finish. is_cancelled() is polled.
+    Set VIDCRAFT_DUMP_ARGV=1 to log every compiled argv to stderr (CI
+    diagnostics for hangs: the last dumped argv before a timeout is the
+    hanging filtergraph).
     """
+    import os as _os
+
+    if _os.environ.get("VIDCRAFT_DUMP_ARGV") == "1":
+        import sys as _sys
+
+        try:
+            printable = " ".join(cmd)
+        except Exception:  # noqa: BLE001
+            printable = repr(cmd)[:2000]
+        print(f"vidcraft ffmpeg argv ({len(cmd)} args): {printable[:4000]}",
+              file=_sys.stderr)
     try:
         proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                 shell=False, cwd=str(cwd) if cwd else None)
