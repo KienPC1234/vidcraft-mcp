@@ -355,6 +355,34 @@ class SandboxProfile(BaseModel):
 
 
 _SANDBOX_NOBODY = 65534
+_SANDBOX_USER = "vidcraft-sbx"  # dedicated unprivileged account when present
+
+
+def resolve_sandbox_uid() -> int:
+    """Pick the sandbox uid: ``VIDCRAFT_SANDBOX_USER`` wins (uid or name).
+
+    Falls back to the dedicated ``vidcraft-sbx`` account when it exists,
+    else 65534 (``nobody``). Never raises: worst case is the least
+    privileged generic id.
+    """
+    import os as _os
+
+    raw = _os.environ.get("VIDCRAFT_SANDBOX_USER", "").strip()
+    if raw:
+        if raw.isdigit():
+            return int(raw)
+        try:
+            import pwd as _pwd
+
+            return _pwd.getpwnam(raw).pw_uid
+        except (KeyError, ImportError, AttributeError):  # noqa: BLE001 — fall through
+            pass
+    try:
+        import pwd as _pwd
+
+        return _pwd.getpwnam(_SANDBOX_USER).pw_uid
+    except (KeyError, ImportError, AttributeError):  # noqa: BLE001
+        return _SANDBOX_NOBODY
 
 _SANDBOX_HELPERS: dict[str, tuple[str, ...]] = {
     "linux": ("bwrap",),
@@ -472,7 +500,7 @@ def sandbox_prefix(
             details={"reason": "sandbox_dir_not_absolute"},
             suggestions=[{"action": "pass_absolute_sandbox_dirs"}],
         )
-    uid = profile.user if profile.user is not None else _SANDBOX_NOBODY
+    uid = profile.user if profile.user is not None else resolve_sandbox_uid()
     gid = uid
     prefix: list[str] = []
     if which("prlimit"):
