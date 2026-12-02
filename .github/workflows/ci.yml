@@ -49,6 +49,9 @@ jobs:
           UV_OFFLINE: "1"
           VIDCRAFT_DUMP_ARGV: "1"
       - name: Wheel smoke install
+        # pwsh does not expand globs for native commands (uv got the literal
+        # "./dist/*.whl"); Git Bash is present on windows-latest and expands.
+        shell: bash
         run: |
           uv build --wheel
           uv run --isolated --with ./dist/*.whl python -c "from vidcraft.resources import packaged_yaml; p1 = packaged_yaml('formats.yaml'); p2 = packaged_yaml('effects.yaml'); assert p1 and p1.exists() and p1.read_bytes(); assert p2 and p2.exists() and p2.read_bytes(); print('resources ok')"
