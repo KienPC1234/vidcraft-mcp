@@ -15,7 +15,13 @@ from vidcraft.storage.store import load_project, read_manifest, write_manifest
 
 def relink_project(s: Settings, project_id: str,
                    search_roots: list[str] | None = None) -> dict:
-    """Find moved link-mode (or missing copy-mode) footage by filename+size."""
+    """Find moved footage and verify it before trusting it.
+
+    Filename+size is only a hint: when the manifest carries ``sha256`` the
+    candidate must match it byte-for-byte, otherwise it is rejected and the
+    search continues. Copy-mode relinks re-hash the copied file before the
+    manifest is updated, so a truncated copy never becomes "current".
+    """
     try:
         load_project(s, project_id)
     except FileNotFoundError:
@@ -23,19 +29,35 @@ def relink_project(s: Settings, project_id: str,
     manifest = get_assets_manifest(s, project_id)
     roots = [Path(r).expanduser() for r in (search_roots or [])]
     roots += [p for p in s.allowed_roots]
-    relinked, still_missing = [], []
+    relinked, still_missing, hash_mismatch = [], [], []
     for aid, info in manifest.items():
         if _resolve_asset(s, project_id, info).exists():
             continue
         target = Path(info.get("source_path", "")).name or Path(info.get("path", "")).name
         size = int(info.get("size", 0))
-        found = _search_file(roots, target, size)
+        want = str(info.get("sha256", "") or "")
+        found, mismatched = _search_file_verified(roots, target, size, want)
         if found is None:
+            if mismatched:
+                hash_mismatch.append(aid)
             still_missing.append(aid)
             continue
         if info.get("media_mode") == "copy":
             dest = s.project_dir(project_id) / "source" / f"{aid}{Path(target).suffix.lower()}"
             shutil.copyfile(found, dest)
+            if want:
+                from vidcraft.storage.store import sha256_file
+
+                got = sha256_file(dest)
+                if got != want:
+                    try:
+                        dest.unlink()
+                    except OSError:
+                        pass
+                    hash_mismatch.append(aid)
+                    still_missing.append(aid)
+                    continue
+                info["sha256"] = got
             info["path"] = str(dest)
             info["rel"] = f"source/{dest.name}"
         else:
@@ -44,13 +66,24 @@ def relink_project(s: Settings, project_id: str,
         relinked.append(aid)
     if relinked:
         save_assets_manifest(s, project_id, manifest)
-    return {"relinked": relinked, "still_missing": still_missing}
+    report = {"relinked": relinked, "still_missing": still_missing}
+    if hash_mismatch:
+        report["hash_mismatch"] = sorted(set(hash_mismatch))
+        report["note"] = ("candidates matched name/size but not sha256; "
+                          "refusing them is deliberate (never trust a "
+                          "same-name file)")
+    return report
 
 
-def _search_file(roots: list[Path], filename: str, size: int) -> Path | None:
+def _search_file_verified(roots: list[Path], filename: str, size: int,
+                          want_sha256: str) -> tuple[Path | None, bool]:
+    """Return (verified_path | None, saw_size_match_with_bad_hash)."""
     if not filename:
-        return None
-    seen = set()
+        return None, False
+    from vidcraft.storage.store import sha256_file
+
+    seen: set[Path] = set()
+    saw_bad_hash = False
     for root in roots:
         try:
             rp = root.resolve()
@@ -62,13 +95,29 @@ def _search_file(roots: list[Path], filename: str, size: int) -> Path | None:
         try:
             for cand in rp.rglob(filename):
                 try:
-                    if cand.is_file() and (size <= 0 or cand.stat().st_size == size):
-                        return cand
+                    if not cand.is_file():
+                        continue
+                    if size > 0 and cand.stat().st_size != size:
+                        continue
                 except OSError:
                     continue
+                if not want_sha256:
+                    return cand, saw_bad_hash
+                try:
+                    if sha256_file(cand) == want_sha256:
+                        return cand, saw_bad_hash
+                except OSError:
+                    pass
+                saw_bad_hash = True
         except (OSError, PermissionError):
             continue
-    return None
+    return None, saw_bad_hash
+
+
+def _search_file(roots: list[Path], filename: str, size: int) -> Path | None:
+    """Legacy name+size search (kept for callers that have no hash)."""
+    found, _bad = _search_file_verified(roots, filename, size, "")
+    return found
 
 
 def package_project(s: Settings, project_id: str, dest: str = "") -> dict:
