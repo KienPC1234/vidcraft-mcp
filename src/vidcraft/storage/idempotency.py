@@ -49,18 +49,88 @@ def _journal_dir(s: Settings, project_id: str) -> Path:
     return d
 
 
+def _quarantine_corrupt(p: Path) -> None:
+    """Move an undecodable journal entry aside (bytes preserved, never deleted).
+
+    The ``.corrupt-*`` suffix keeps it out of future lookups, which probe
+    only the canonical ``<hash>.json`` name.
+    """
+    import os as _os
+    import uuid as _uuid
+
+    target = p.with_name(f"{p.name}.corrupt-{_os.getpid()}-{_uuid.uuid4().hex[:8]}.json")
+    try:
+        _os.replace(p, target)
+    except OSError:
+        pass
+    try:
+        from vidcraft.storage.store import _fsync_dir
+
+        _fsync_dir(p.parent)
+    except Exception:  # noqa: BLE001 — best effort
+        pass
+
+
 def lookup(s: Settings, project_id: str, request_id: str) -> dict[str, Any] | None:
+    """Return the stored result for ``request_id``, or None on first use.
+
+    A corrupt journal entry is NEVER treated as a miss (that would allow a
+    double-commit on retry). It is quarantined aside and surfaced as an
+    explicit ``IDEMPOTENCY_CONFLICT`` error so the caller retries with a
+    fresh ``request_id`` instead of silently committing twice.
+    """
+    from vidcraft.domain.errors import err as _err
+
     if not request_id:
         return None
     p = _journal_dir(s, project_id) / f"{_safe_request_id(request_id)}.json"
     if not p.exists():
         return None
     try:
-        rec = json.loads(p.read_text(encoding="utf-8"))
-    except Exception:  # noqa: BLE001 — corrupt journal entry: treat as miss
+        raw = p.read_text(encoding="utf-8")
+    except OSError:
         return None
-    if rec.get("request_id") != request_id:
+    try:
+        rec = json.loads(raw)
+    except Exception:  # noqa: BLE001 — corrupt JSON: quarantine, never miss
+        _quarantine_corrupt(p)
+        raise _err(
+            "IDEMPOTENCY_CONFLICT",
+            f"idempotency journal entry for request_id {request_id!r} is corrupt "
+            "(quarantined); retry with a fresh request_id",
+            location={"project_id": project_id},
+            suggestions=[{"action": "use a fresh request_id for new ops"}],
+        ) from None
+    if not isinstance(rec, dict) or rec.get("request_id") != request_id:
+        if isinstance(rec, dict) and "request_id" in rec:
+            # Hash collision with a different id stored under this name:
+            # safest is an explicit conflict, never a silent overwrite.
+            raise _err(
+                "IDEMPOTENCY_CONFLICT",
+                "idempotency journal collision for request_id "
+                f"{request_id!r}; retry with a fresh request_id",
+                location={"project_id": project_id},
+                suggestions=[{"action": "use a fresh request_id for new ops"}],
+            )
+        # Entry for another id (or empty file): not ours — treat as miss.
+        # An empty/foreign file under our hash name is quarantined so a
+        # later record starts clean instead of stacking on garbage.
+        if p.exists():
+            try:
+                if not p.read_bytes().strip():
+                    _quarantine_corrupt(p)
+            except OSError:
+                pass
         return None
+    if not isinstance(rec.get("ops_hash"), str) or not isinstance(rec.get("result"), dict):
+        _quarantine_corrupt(p)
+        raise _err(
+            "IDEMPOTENCY_CONFLICT",
+            f"idempotency journal entry for request_id {request_id!r} has an "
+            "unrecognized shape (quarantined); retry with a fresh request_id",
+            location={"project_id": project_id},
+            suggestions=[{"action": "use a fresh request_id for new ops"}],
+        )
     return rec
 
 
@@ -72,18 +142,22 @@ def record(
     base_revision: int,
     result: dict[str, Any],
 ) -> None:
-    """Persist a committed result. Failures here must not fail the commit."""
+    """Persist a committed result. Failures PROPAGATE to the caller.
+
+    A swallowed journal failure is a double-commit hazard: the client
+    retries the same ``request_id`` after a timeout, the lookup misses,
+    and the ops commit a second time as a new revision. Callers
+    (``timeline_patch``) must catch this and surface a warning while
+    keeping the already-durable commit.
+    """
     if not request_id:
         return
-    try:
-        from vidcraft.storage.store import write_json
+    from vidcraft.storage.store import write_json
 
-        p = _journal_dir(s, project_id) / f"{_safe_request_id(request_id)}.json"
-        write_json(p, {
-            "request_id": request_id,
-            "ops_hash": ops_hash,
-            "base_revision": base_revision,
-            "result": result,
-        })
-    except Exception:  # noqa: BLE001
-        pass
+    p = _journal_dir(s, project_id) / f"{_safe_request_id(request_id)}.json"
+    write_json(p, {
+        "request_id": request_id,
+        "ops_hash": ops_hash,
+        "base_revision": base_revision,
+        "result": result,
+    })

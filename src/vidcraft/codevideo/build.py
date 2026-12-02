@@ -408,23 +408,34 @@ def _controlled_eligible(reasons: list[str]) -> bool:
     return True
 
 
-def _stage_controlled(source_dir: Path, staged: Path) -> dict[str, Any]:
+def _stage_controlled(
+    source_dir: Path,
+    staged: Path,
+    reasons: list[str],
+) -> dict[str, Any]:
     """Stage a controlled worker build; return files plus ``__worker__`` record.
 
     Plain files are copied (``.ts``/``.tsx``/``.jsx`` sources excluded: the
     ``.vcm`` allow-list rejects them, so only the compiled ``dist/`` outputs
     ship). Lifecycle scripts are refused before any child process starts.
-    """
-    from shutil import which as _which
 
+    ``reasons`` are the :func:`requires_toolchain` findings for this source
+    tree, reused verbatim when the toolchain turns out to be missing so the
+    ``NEEDS_EXTRA`` envelope keeps pointing at the real cause (``src/app.ts``)
+    instead of a bare tool name.  The esbuild binary is resolved through
+    :func:`vidcraft.codevideo.runtime.probe_build` — the same probe the
+    :func:`build_module` gate reports — so a mocked or absent toolchain
+    behaves identically in both places.
+    """
     from vidcraft.codevideo.worker import compiler as _compiler
 
     _compiler.refuse_lifecycle_scripts(source_dir)
     files = _stage(source_dir, staged, skip_suffixes=_WORKER_SOURCE_EXTENSIONS)
-    esbuild_bin = _which("esbuild")
-    tailwind_bin = _which("tailwindcss")
+    probe = probe_build()
+    esbuild_bin = probe.get("esbuild")
+    tailwind_bin = shutil.which("tailwindcss")
     if not esbuild_bin:
-        raise _needs_extra(["esbuild"], probe_build())
+        raise _needs_extra(list(reasons), probe)
     worker = _compiler.compile_tree(
         source_dir,
         staged,
@@ -517,7 +528,7 @@ def build_module(
     with tempfile.TemporaryDirectory(prefix="vidcraft-vcm-build-") as temp_dir:
         staged = Path(temp_dir)
         if controlled:
-            files = _stage_controlled(source, staged)
+            files = _stage_controlled(source, staged, reasons)
             worker = files.pop("__worker__")
             assert isinstance(worker, dict)
             tree_hash, hashes = source_tree_hash(staged)

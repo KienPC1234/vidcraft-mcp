@@ -7,25 +7,101 @@ layered on top by callers — this package only exposes the built-in defaults.
 
 from __future__ import annotations
 
+import hashlib
+import os
+import tempfile
 from importlib import resources
 from pathlib import Path
 
 
+def _cache_dir() -> Path:
+    """Persistent per-version directory for zip-backed resource copies.
+
+    ``importlib.resources.as_file`` extracts zip-backed resources into a
+    temporary directory that is deleted when its context manager exits, so a
+    path materialised that way dangles as soon as this function returns. The
+    cache directory below is never deleted on return: entries are keyed by
+    content hash, so extraction is deterministic across calls and processes.
+    """
+    try:
+        from vidcraft import __version__ as _version
+    except Exception:  # noqa: BLE001
+        _version = "unknown"
+    safe = "".join(
+        char if (char.isalnum() or char in ("-", ".", "_")) else "_"
+        for char in str(_version)
+    ).strip("._-") or "unknown"
+    cache = Path(tempfile.gettempdir()) / f"vidcraft-resources-{safe}"
+    cache.mkdir(parents=True, exist_ok=True)
+    return cache
+
+
+def _extract_to_cache(ref: object, name: str) -> Path | None:
+    """Materialise a zip-backed traversable into the persistent cache."""
+    read_bytes = getattr(ref, "read_bytes", None)
+    if not callable(read_bytes):
+        return None
+    try:
+        data = read_bytes()
+    except (OSError, ValueError):
+        return None
+    if not isinstance(data, bytes) or not data:
+        return None
+    digest = hashlib.sha256(data).hexdigest()[:16]
+    target = _cache_dir() / f"{digest}-{name}"
+    try:
+        if target.is_file() and target.read_bytes() == data:
+            return target
+    except OSError:
+        pass
+    try:
+        target.write_bytes(data)
+    except OSError:
+        return None
+    return target
+
+
 def packaged_yaml(name: str) -> Path | None:
-    """Return the packaged ``resources/<name>`` path when available."""
+    """Return the packaged ``resources/<name>`` path when available.
+
+    Unpacked installs return the real filesystem path directly. Zip-backed
+    imports (installed wheels/zipapps) extract the resource bytes into a
+    persistent per-version cache directory so the returned path stays valid
+    after return. Returns ``None`` when the resource does not exist.
+    """
+    if (
+        not isinstance(name, str)
+        or not name
+        or name in (".", "..")
+        or "/" in name
+        or "\\" in name
+    ):
+        return None
     try:
         ref = resources.files(__package__).joinpath(name)
-        if ref.is_file():
-            # Unpacked installs (pip wheels, editable): materialise to a
-            # real path. The context manager is only a temp copy for
-            # zip-backed imports; for regular installs it yields the file
-            # itself, which stays valid after the block exits.
-            with resources.as_file(ref) as p:
-                candidate = Path(p)
-                if candidate.exists():
-                    return candidate
-    except Exception:  # noqa: BLE001
-        pass
+    except (TypeError, ValueError):
+        ref = None
+    if ref is not None:
+        try:
+            found = ref.is_file()
+        except (OSError, ValueError):
+            found = False
+        if found:
+            if isinstance(ref, Path):
+                # Unpacked install (pip wheel, editable checkout): a real
+                # filesystem path, still valid after this function returns.
+                return ref
+            try:
+                candidate = Path(os.fspath(ref))
+            except TypeError:
+                candidate = None
+            if candidate is not None and candidate.is_file():
+                return candidate
+            # Zip-backed import: never hand out a path materialised inside a
+            # closing ``as_file`` context (its temp dir is deleted on exit).
+            cached = _extract_to_cache(ref, name)
+            if cached is not None:
+                return cached
     # Fallback: source-tree layout (editable installs / repo checkout).
     here = Path(__file__).resolve()
     for parent in (here.parent, *here.parents):

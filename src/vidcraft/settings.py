@@ -52,16 +52,34 @@ def _allowed_roots() -> tuple:
                     roots.append(Path(part).expanduser().resolve())
                 except Exception:  # noqa: BLE001
                     continue
-    # always allow cwd + data dir + system temp (tests, upload staging).
-    # multi-platform, no hardcoded C:\ or /tmp.
-    candidates = [Path.cwd().resolve(), _data_dir()]
+    # Always allow the workspace/data dir itself (projects live here).
+    data = _data_dir()
+    if data not in roots:
+        roots.append(data)
+    # System temp stays allowed by default: the test-suite stages all of its
+    # workspaces/footage under tmp_path (which lives inside the system temp
+    # dir), and upload staging also lands there. Scoped deployments should
+    # still set VIDCRAFT_ALLOWED_ROOTS explicitly to the minimal set.
     try:
-        candidates.append(Path(tempfile.gettempdir()).resolve())
+        tmp = Path(tempfile.gettempdir()).resolve()
+        if tmp not in roots:
+            roots.append(tmp)
     except Exception:  # noqa: BLE001
         pass
-    for p in candidates:
-        if p not in roots:
-            roots.append(p)
+    # CWD is NOT auto-trusted: the server's launch directory is attacker-
+    # controllable in hosted deployments and silently widening the roots to
+    # it dilutes the boundary (Wave 1 B4). Opt back in with
+    # VIDCRAFT_ALLOW_CWD_TMP=1, or run with cwd inside the workspace
+    # (dev convenience: `cd ~/VIDCraft && vidcraft ...`).
+    cwd_opt_in = os.environ.get("VIDCRAFT_ALLOW_CWD_TMP", "").strip().lower() in (
+        "1", "true", "yes", "on")
+    try:
+        cwd = Path.cwd().resolve()
+    except Exception:  # noqa: BLE001
+        cwd = None
+    if cwd is not None and cwd not in roots:
+        if cwd_opt_in or cwd == data or data in cwd.parents:
+            roots.append(cwd)
     return tuple(roots)
 
 
@@ -98,7 +116,9 @@ class Settings:
     max_file_mb: int = int(os.environ.get("VIDCRAFT_MAX_FILE_MB", "500"))
     max_duration_sec: float = float(os.environ.get("VIDCRAFT_MAX_DURATION_SEC", "7200"))
     max_pixels: int = int(os.environ.get("VIDCRAFT_MAX_PIXELS", "33177600"))
-    # approved roots for local ingest (master §17.1, AGENTS §4). Empty = cwd + data_dir.
+    # approved roots for local ingest (master §17.1, AGENTS §4).
+    # Default = data dir + system temp; cwd only via VIDCRAFT_ALLOW_CWD_TMP=1
+    # (or when cwd is inside the data dir).
     allowed_roots: tuple = field(default_factory=lambda: _allowed_roots())
 
     @property

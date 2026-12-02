@@ -9,7 +9,8 @@ from vidcraft.app.assets import _resolve_asset, get_assets_manifest, save_assets
 from vidcraft.app.codevideo import list_codevideo_modules
 from vidcraft.domain.errors import DomainError, err
 from vidcraft.domain.models import Project
-from vidcraft.settings import Settings
+from vidcraft.settings import Settings, is_path_allowed
+from vidcraft.storage.locks import project_lock
 from vidcraft.storage.store import load_project, read_manifest, write_manifest
 
 
@@ -26,9 +27,23 @@ def relink_project(s: Settings, project_id: str,
         load_project(s, project_id)
     except FileNotFoundError:
         raise err("NOT_FOUND", f"Project {project_id} not found", location={"project_id": project_id})
-    manifest = get_assets_manifest(s, project_id)
-    roots = [Path(r).expanduser() for r in (search_roots or [])]
+    # Every caller-supplied search root is vetted: an arbitrary rglob root
+    # (e.g. "/etc") must never be walked, and link-mode must never store a
+    # resolved path outside the roots (Wave 1 B5).
+    roots: list[Path] = []
+    for r in (search_roots or []):
+        try:
+            rp = Path(r).expanduser().resolve()
+        except Exception:  # noqa: BLE001
+            raise err("POLICY", f"Search root is not a valid path: {r}",
+                       location={"search_roots": r})
+        if not is_path_allowed(s, rp):
+            raise err("POLICY", f"Search root outside approved roots: {r}",
+                       location={"search_roots": r},
+                       suggestions=[{"hint": "search inside the workspace or set VIDCRAFT_ALLOWED_ROOTS"}])
+        roots.append(rp)
     roots += [p for p in s.allowed_roots]
+    manifest = get_assets_manifest(s, project_id)
     relinked, still_missing, hash_mismatch = [], [], []
     for aid, info in manifest.items():
         if _resolve_asset(s, project_id, info).exists():
@@ -40,6 +55,11 @@ def relink_project(s: Settings, project_id: str,
         if found is None:
             if mismatched:
                 hash_mismatch.append(aid)
+            still_missing.append(aid)
+            continue
+        # A candidate under an allowed root may still be a symlink pointing
+        # outside the roots — never store such a path in link mode (B5).
+        if not is_path_allowed(s, found):
             still_missing.append(aid)
             continue
         if info.get("media_mode") == "copy":
@@ -65,7 +85,8 @@ def relink_project(s: Settings, project_id: str,
             info["source_path"] = str(found.resolve())
         relinked.append(aid)
     if relinked:
-        save_assets_manifest(s, project_id, manifest)
+        with project_lock(s, project_id):
+            save_assets_manifest(s, project_id, manifest)
     report = {"relinked": relinked, "still_missing": still_missing}
     if hash_mismatch:
         report["hash_mismatch"] = sorted(set(hash_mismatch))
@@ -121,11 +142,29 @@ def _search_file(roots: list[Path], filename: str, size: int) -> Path | None:
 
 
 def package_project(s: Settings, project_id: str, dest: str = "") -> dict:
-    """Zip a portable project (excludes rebuildable caches)."""
+    """Zip a portable project (excludes rebuildable caches).
+
+    An explicit ``dest`` is resolved and must sit inside the approved
+    roots (Wave 1 B1) — otherwise ``../evil.zip`` or an absolute path
+    outside the workspace would let an agent write an arbitrary zip.
+    The default stays ``<workspace>/<id>.zip`` next to the project dir.
+    """
     root = s.project_dir(project_id)
     if not root.exists():
         raise err("NOT_FOUND", f"Project {project_id} not found", location={"project_id": project_id})
-    out = Path(dest).expanduser() if dest else root.parent / f"{project_id}.zip"
+    if dest:
+        try:
+            out = Path(dest).expanduser().resolve()
+        except Exception:  # noqa: BLE001
+            raise err("POLICY", f"Package dest is not a valid path: {dest!r}",
+                       location={"dest": dest})
+        if not is_path_allowed(s, out):
+            raise err("POLICY", f"Package dest outside approved roots: {dest}",
+                       location={"dest": dest},
+                       suggestions=[{"hint": "package inside the workspace or set VIDCRAFT_ALLOWED_ROOTS"}])
+        out.parent.mkdir(parents=True, exist_ok=True)
+    else:
+        out = root.parent / f"{project_id}.zip"
     skipped = 0
     with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as z:
         for p in sorted(root.rglob("*")):
@@ -347,11 +386,12 @@ def retarget_project(s: Settings, project_id: str, profile: str) -> dict:
     p.canvas = Canvas(width=int(f.get("width", 1080)), height=int(f.get("height", 1080)))
     p.profile_id = profile
     p.revision += 1
-    save_revision(s, p)
-    m = read_manifest(s, project_id)
-    write_manifest(s, project_id, {**m, "profile_id": profile,
-        "canvas": {"width": p.canvas.width, "height": p.canvas.height},
-        "current_revision": p.revision})
+    with project_lock(s, project_id):
+        save_revision(s, p)
+        m = read_manifest(s, project_id)
+        write_manifest(s, project_id, {**m, "profile_id": profile,
+            "canvas": {"width": p.canvas.width, "height": p.canvas.height},
+            "current_revision": p.revision})
     _reg.upsert(s, project_id, m.get("name", project_id),
                 m.get("media_mode", "copy"), profile, p.revision)
     return {"project_id": project_id, "revision": p.revision,

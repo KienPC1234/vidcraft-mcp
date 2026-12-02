@@ -18,16 +18,35 @@ jobs:
       - uses: astral-sh/setup-uv@v4
         with:
           enable-cache: true
+      - name: Install FFmpeg (Ubuntu)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ffmpeg
+          # Ubuntu's ffmpeg build bundles libass, required for ASS subtitle burn-in.
+          ffmpeg -version
+      - name: Install FFmpeg (Windows)
+        if: runner.os == 'Windows'
+        run: |
+          choco install ffmpeg --no-progress -y
+          # Chocolatey's ffmpeg package is a full build with libass enabled.
+          ffmpeg -version
+      - name: Check lockfile freshness
+        run: uv lock --check
       - name: Sync dev dependencies
-        run: uv sync --extra dev
+        run: uv sync --frozen --extra dev
       - name: Lint
         run: uv run ruff check src tests
+      - name: FFmpeg + doctor preflight
+        run: |
+          ffmpeg -version
+          uv run vidcraft-doctor
       - name: Unit tests (offline)
         run: uv run pytest -q
         env:
-          UV_OFFLINE: "0"
+          UV_OFFLINE: "1"
       - name: Wheel smoke install
         run: |
           uv build --wheel
-          uv run --isolated --with ./dist/*.whl python -c "from vidcraft.resources import packaged_yaml; assert packaged_yaml('formats.yaml'); assert packaged_yaml('effects.yaml'); print('resources ok')"
+          uv run --isolated --with ./dist/*.whl python -c "from vidcraft.resources import packaged_yaml; p1 = packaged_yaml('formats.yaml'); p2 = packaged_yaml('effects.yaml'); assert p1 and p1.exists() and p1.read_bytes(); assert p2 and p2.exists() and p2.read_bytes(); print('resources ok')"
           uv run --isolated --with ./dist/*.whl python -c "import os, tempfile; os.chdir(tempfile.gettempdir()); from vidcraft.app.projects import create_project; from vidcraft.settings import Settings; s=Settings(data_dir='smoke_ws'); p=create_project(s,'smoke','square_social'); print('smoke project', p.project_id)"

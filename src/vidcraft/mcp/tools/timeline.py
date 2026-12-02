@@ -163,18 +163,86 @@ def timeline_patch_impl(settings, trust_store, inp) -> dict:
             if inp.dry_run:
                 return ok({"dry_run": True, "impact": impact, "would_be_revision": p.revision + 1}, p.revision,
                            next_actions=["timeline_patch(commit)", "render_storyboard"])
-            manifest_touched = apply_asset_edits(settings, inp.project_id, impact.get("asset_edits", []))
-            nxt.revision = p.revision + 1
-            save_revision(settings, nxt)
+            manifest_touched: list[str] = []
+            # A2: the commit touches TWO durable files (live assets.json via
+            # apply_asset_edits, then timeline snapshots via save_revision).
+            # A crash between them leaves the manifest ahead of the
+            # timeline, and revert would then restore the wrong era.
+            # Snapshot pre-patch state first; if save_revision fails, roll
+            # the manifest back so timeline + manifest stay jointly at the
+            # pre-patch revision (all-or-nothing across both files).
+            import copy as _copy
+
+            from vidcraft.app.service import get_assets_manifest, save_assets_manifest
+            from vidcraft.storage.store import dot_dir as _dot_dir
+
+            live_assets = _dot_dir(settings, inp.project_id) / "assets.json"
+            manifest_backup = _copy.deepcopy(
+                get_assets_manifest(settings, inp.project_id))
+            manifest_had_file = live_assets.exists()
+            live_timeline = _dot_dir(settings, inp.project_id) / "timeline.json"
+            try:
+                timeline_backup = live_timeline.read_bytes()
+            except OSError:
+                timeline_backup = None
+            try:
+                manifest_touched = apply_asset_edits(
+                    settings, inp.project_id, impact.get("asset_edits", []))
+                nxt.revision = p.revision + 1
+                save_revision(settings, nxt)
+            except Exception:
+                try:
+                    if manifest_had_file or manifest_backup:
+                        save_assets_manifest(settings, inp.project_id,
+                                             manifest_backup)
+                    else:
+                        try:
+                            live_assets.unlink()
+                        except OSError:
+                            pass
+                except Exception:  # noqa: BLE001 — rollback best effort
+                    pass
+                # A successfully published timeline is left alone; a torn
+                # live file (undecodable) is restored to pre-patch bytes.
+                try:
+                    load_project(settings, inp.project_id)
+                except Exception:  # noqa: BLE001
+                    if timeline_backup is not None:
+                        try:
+                            from vidcraft.storage.store import (
+                                _atomic_write_text as _awt,
+                            )
+
+                            _awt(live_timeline,
+                                 timeline_backup.decode("utf-8"))
+                        except Exception:  # noqa: BLE001
+                            try:
+                                live_timeline.write_bytes(timeline_backup)
+                            except OSError:
+                                pass
+                raise
             if manifest_touched:
                 impact["asset_stacks_updated"] = manifest_touched
             result = {"new_revision": nxt.revision, "impact": impact}
+            journal_warning = ""
             if inp.request_id:
-                _idem.record(settings, inp.project_id, inp.request_id,
-                             ops_hash or _idem.canonical_ops_hash(inp.ops),
-                             inp.base_revision, result)
+                try:
+                    _idem.record(settings, inp.project_id, inp.request_id,
+                                 ops_hash or _idem.canonical_ops_hash(inp.ops),
+                                 inp.base_revision, result)
+                except Exception as exc:  # noqa: BLE001 — commit is durable; surface, don't fail it
+                    journal_warning = (
+                        "idempotency journal not recorded "
+                        f"({exc}); retrying this request_id may commit again "
+                        "— use a fresh request_id")[:300]
+                    import sys as _sys
+
+                    print(f"warn: {journal_warning}", file=_sys.stderr)
+            if journal_warning:
+                return ok(result, nxt.revision, warnings=[journal_warning],
+                          next_actions=["render_storyboard", "render_preview"])
             return ok(result, nxt.revision,
-                       next_actions=["render_storyboard", "render_preview"])
+                      next_actions=["render_storyboard", "render_preview"])
     except Exception as e:  # noqa: BLE001
         return fail(e)
 
@@ -182,6 +250,12 @@ def timeline_patch_impl(settings, trust_store, inp) -> dict:
 def timeline_history_impl(settings, inp) -> dict:
     from vidcraft.storage.store import branch_project, list_revisions, load_project, revert_project
 
+    # NOTE (A4): branch/revert hold the cross-process project_lock inside
+    # store.branch_project / store.revert_project for the whole
+    # read-modify-commit, so concurrent patches cannot interleave a new
+    # revision mid-revert (lost update / duplicate revision ids). Do NOT
+    # add another project_lock here — nested flock acquisition from the
+    # same process would self-deadlock on timeout.
     try:
         if inp.action == "list":
             revs = list_revisions(settings, inp.project_id)

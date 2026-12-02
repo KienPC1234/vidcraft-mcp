@@ -117,6 +117,7 @@ def save_revision(s: Settings, project: Project) -> Path:
     dot.mkdir(parents=True, exist_ok=True)
     payload = project.model_dump_json(indent=2)
     snap = dot / f"timeline.v{project.revision}.json"
+    _guard_orphan_snapshot(snap, payload)
     _atomic_write_text(snap, payload)
     cur = dot / "timeline.json"
     _atomic_write_text(cur, payload)
@@ -195,16 +196,24 @@ def _snapshot_source(s: Settings, project_id: str, revision: int) -> Path | None
 
 
 def branch_project(s: Settings, project_id: str, name: str) -> Path:
-    """Snapshot current revision as a named branch (M1: file copy, no merge)."""
-    cur = timeline_path(s, project_id)
-    if not cur.exists():
-        raise FileNotFoundError(project_id)
-    safe = "".join(c if c.isalnum() or c in ("-", "_") else "_" for c in name)[:40] or "branch"
-    dest = dot_dir(s, project_id) / "branches"
-    dest.mkdir(parents=True, exist_ok=True)
-    out = dest / f"{safe}.json"
-    shutil.copyfile(cur, out)
-    return out
+    """Snapshot current revision as a named branch (M1: file copy, no merge).
+
+    Holds ``project_lock`` so a concurrent patch/revert cannot publish a
+    new ``timeline.json`` between our read and copy (lost-update / torn
+    branch snapshot).
+    """
+    from vidcraft.storage.locks import project_lock
+
+    with project_lock(s, project_id):
+        cur = timeline_path(s, project_id)
+        if not cur.exists():
+            raise FileNotFoundError(project_id)
+        safe = "".join(c if c.isalnum() or c in ("-", "_") else "_" for c in name)[:40] or "branch"
+        dest = dot_dir(s, project_id) / "branches"
+        dest.mkdir(parents=True, exist_ok=True)
+        out = dest / f"{safe}.json"
+        shutil.copyfile(cur, out)
+        return out
 
 
 def revert_project(s: Settings, project_id: str, revision: int) -> tuple[Project, dict]:
@@ -216,10 +225,21 @@ def revert_project(s: Settings, project_id: str, revision: int) -> tuple[Project
     reused or overwritten). Returns ``(project, report)`` where report
     carries ``restored_from``/``new_revision`` plus the legacy
     ``manifest_restored`` flag. Footage files are never touched.
+
+    Holds ``project_lock`` for the whole read-modify-commit so a
+    concurrent ``timeline_patch`` cannot interleave a new revision between
+    our ``load_project`` and ``save_revision`` (lost update / duplicate
+    revision ids).
     """
+    from vidcraft.storage.locks import project_lock
     from vidcraft.storage.project_id import validate_project_id
 
     validate_project_id(project_id)
+    with project_lock(s, project_id):
+        return _revert_project_locked(s, project_id, revision)
+
+
+def _revert_project_locked(s: Settings, project_id: str, revision: int) -> tuple[Project, dict]:
     snap = _snapshot_source(s, project_id, revision)
     if snap is None:
         from vidcraft.domain.errors import err as _err
@@ -259,6 +279,39 @@ def revert_project(s: Settings, project_id: str, revision: int) -> tuple[Project
     except Exception:  # noqa: BLE001 — provenance is advisory only
         pass
     return load_project(s, project_id), report
+
+
+def _guard_orphan_snapshot(snap: Path, payload: str) -> None:
+    """Never silently clobber a pre-existing snapshot id (A8a).
+
+    A crash between the snapshot write and the live ``timeline.json``
+    publish leaves ``timeline.vN`` ahead of live ``r(N-1)``. The next
+    commit for revision N would then overwrite that orphan and destroy
+    evidence. If the existing bytes are identical this is a harmless
+    retry and we proceed; otherwise the orphan is quarantined aside
+    (bytes preserved, ``.orphan-*`` suffix so ``list_revisions`` ignores
+    it) with a stderr warning, and the fresh snapshot is written.
+    """
+    if not snap.exists():
+        return
+    try:
+        existing = snap.read_bytes()
+    except OSError:
+        return
+    if existing == payload.encode("utf-8"):
+        return
+    import os as _os
+    import uuid as _uuid
+
+    quarantine = snap.with_name(f"{snap.name}.orphan-{_os.getpid()}-{_uuid.uuid4().hex[:8]}.json")
+    try:
+        _atomic_copy(snap, quarantine)
+    except Exception:  # noqa: BLE001 — quarantining is best effort; still must not clobber
+        pass
+    import sys as _sys
+
+    print(f"warn: orphan snapshot {snap.name} differs from the new commit; "
+          f"quarantined aside, writing fresh snapshot", file=_sys.stderr)
 
 
 def _fsync_dir(d: Path) -> None:
@@ -343,16 +396,11 @@ def sha256_file(p: Path) -> str:
 
 
 def write_json(p: Path, obj: dict[str, Any]) -> None:
-    import os as _os
+    """Atomically publish a JSON dict: unique tmp + fsync + os.replace.
 
-    p.parent.mkdir(parents=True, exist_ok=True)
-    tmp = p.with_suffix(p.suffix + ".tmp")
-    tmp.write_text(json.dumps(obj, indent=2, ensure_ascii=False), encoding="utf-8")
-    with tmp.open("r+b") as fh:
-        fh.flush()
-        try:
-            _os.fsync(fh.fileno())
-        except Exception:  # noqa: BLE001
-            pass
-    tmp.replace(p)  # atomic on same fs
-    _fsync_dir(p.parent)
+    Uses a pid+uuid tmp name (never a fixed ``.tmp`` sibling) so
+    concurrent writers to the same path cannot clobber each other's
+    staging file and readers never see torn JSON.
+    """
+    text = json.dumps(obj, indent=2, ensure_ascii=False)
+    _atomic_write_text(p, text)

@@ -129,6 +129,50 @@ def apply_asset_edits(s: Settings, project_id: str, asset_edits: list[dict]) -> 
     return touched
 
 
+def _sanitize_deliverable_name(raw: str, default: str, kind: str) -> str:
+    """Basename-only output file name for renders/photos (Wave 1 B2).
+
+    Rejects path separators, ``..``, absolute paths, and empty stems with
+    POLICY (a ``../../x.jpg`` out_name must never escape ``renders/``),
+    and forces a safe image suffix since both callers always encode JPEG/PNG.
+    """
+    name = (raw or "").strip() or default
+    p = Path(name)
+    if p.is_absolute() or "/" in name or "\\" in name or ".." in p.parts:
+        raise err("POLICY", f"Output name escapes renders/: {raw!r}",
+                   location={"out_name": raw},
+                   suggestions=[{"hint": "pass a plain file name like 'collage.jpg'"}])
+    stem = p.stem.strip()
+    if not stem or stem in (".", "..") or len(name) > 128:
+        raise err("SCHEMA", f"Invalid output name: {raw!r}",
+                   location={"out_name": raw})
+    suffix = p.suffix.lower()
+    if suffix not in (".jpg", ".jpeg", ".png"):
+        suffix = ".jpg"
+    return f"{stem}{suffix}"
+
+
+def _resolve_out_dir(s: Settings, project_id: str, out_dir: str) -> Path:
+    """Gate an explicit export directory (Wave 1 B2): resolve once, then
+    require containment in the approved roots. Defaults to the project."""
+    root = s.project_dir(project_id)
+    if not out_dir:
+        return root / "exports" / "photos"
+    try:
+        dest = Path(out_dir).expanduser().resolve()
+    except Exception:  # noqa: BLE001
+        raise err("POLICY", f"Export dir is not a valid path: {out_dir!r}",
+                   location={"out_dir": out_dir})
+    if not is_path_allowed(s, dest):
+        raise err("POLICY", f"Export dir outside approved roots: {out_dir}",
+                   location={"out_dir": out_dir},
+                   suggestions=[{"hint": "export inside the workspace or set VIDCRAFT_ALLOWED_ROOTS"}])
+    return dest
+
+
+_EXPORT_FORMATS = {"JPEG": "jpg", "JPG": "jpg", "PNG": "png", "WEBP": "webp"}
+
+
 def export_edited_images(s: Settings, project_id: str, asset_ids: list[str],
                          fmt: str = "JPEG", quality: int = 85,
                          out_dir: str = "") -> dict:
@@ -139,8 +183,11 @@ def export_edited_images(s: Settings, project_id: str, asset_ids: list[str],
     from vidcraft.render.image_dsp import apply_stack, export_image
 
     manifest = get_assets_manifest(s, project_id)
-    root = s.project_dir(project_id)
-    dest_dir = Path(out_dir).expanduser() if out_dir else root / "exports" / "photos"
+    fmt_key = (fmt or "").strip().upper()
+    if fmt_key not in _EXPORT_FORMATS:
+        raise err("SCHEMA", f"Unsupported photo format: {fmt!r} (jpeg|png|webp)",
+                   location={"format": fmt})
+    dest_dir = _resolve_out_dir(s, project_id, out_dir)
     done, skipped = [], []
     for aid in asset_ids:
         info = manifest.get(aid)
@@ -154,8 +201,8 @@ def export_edited_images(s: Settings, project_id: str, asset_ids: list[str],
         try:
             with Image.open(src) as im:
                 edited = apply_stack(im.convert("RGB"), info.get("edit_stack", []) or [])
-            out = export_image(edited, dest_dir / f"{aid}.{fmt.lower().replace('jpeg', 'jpg')}",
-                               fmt, quality)
+            out = export_image(edited, dest_dir / f"{aid}.{_EXPORT_FORMATS[fmt_key]}",
+                               fmt_key, quality)
             done.append({"asset_id": aid, "file": str(out)})
         except Exception as e:  # noqa: BLE001
             skipped.append({"asset_id": aid, "reason": str(e)[:200]})
@@ -190,10 +237,35 @@ def expand_import_srt(s: Settings, project_id: str, op: dict) -> tuple[list[dict
 
 
 def _resolve_asset(s: Settings, project_id: str, info: dict) -> Path:
-    """Portable relative ref first, legacy absolute path as fallback."""
+    """Portable relative ref first, legacy absolute path as fallback.
+
+    The manifest is integrity-checked here, never trusted blindly: a
+    hand-edited ``rel`` containing ``..``, an absolute path, or anything
+    resolving outside the project directory raises POLICY instead of
+    silently escaping the workspace (Wave 1 B3). The legacy absolute
+    ``path`` fallback (link mode) is returned as-is so legit in-roots
+    footage keeps working after a portable move; missing files simply
+    report as offline via ``.exists()`` checks at call sites.
+    """
     rel = info.get("rel", "")
     if rel:
-        return s.project_dir(project_id) / rel
+        raw = str(rel)
+        p = Path(raw)
+        if p.is_absolute() or ".." in p.parts:
+            raise err("POLICY", f"Asset manifest rel escapes project: {raw!r}",
+                       location={"rel": raw},
+                       suggestions=[{"hint": "re-ingest the asset; rel must be source/<id>"}])
+        try:
+            root = s.project_dir(project_id).resolve()
+            full = (s.project_dir(project_id) / p).resolve()
+        except Exception:  # noqa: BLE001 — NUL bytes, bad encodings, etc.
+            raise err("POLICY", f"Asset manifest rel is not a valid path: {raw!r}",
+                       location={"rel": raw})
+        if full != root and root not in full.parents:
+            raise err("POLICY", f"Asset manifest rel escapes project: {raw!r}",
+                       location={"rel": raw},
+                       suggestions=[{"hint": "re-ingest the asset; rel must be source/<id>"}])
+        return full
     return Path(info.get("path", ""))
 
 
@@ -241,7 +313,8 @@ def collage_grids(s: Settings, project_id: str, asset_ids: list[str],
         x = gutter + c * (cw + gutter) + (cw - im.width) // 2
         y = gutter + r * (ch + gutter) + (ch - im.height) // 2
         sheet.paste(im, (x, y))
-    out = s.project_dir(project_id) / "renders" / (out_name or "collage.jpg")
+    out = s.project_dir(project_id) / "renders" / _sanitize_deliverable_name(
+        out_name, "collage.jpg", "collage")
     out.parent.mkdir(parents=True, exist_ok=True)
     sheet.save(out, "JPEG", quality=90)
     return {"collage": str(out), "images": len(cells), "cols": cols}
@@ -260,7 +333,17 @@ def ingest_local(s: Settings, project_id: str, src: Path,
         mode = default_mode
     if mode not in ("copy", "link"):
         raise err("SCHEMA", f"mode must be copy|link, got {mode}", location={"mode": mode})
-    rp = src.expanduser()
+    rp = Path(src).expanduser()
+    try:
+        # Resolve ONCE up front (symlinks included) so the POLICY check and
+        # the copy below operate on the same target: a pre-existing symlink
+        # pointing outside the roots is rejected instead of trusted (B7).
+        # A true swap between check and copy remains best-effort — callers
+        # needing atomicity should copy with O_NOFOLLOW/O_TMPFILE themselves.
+        rp = rp.resolve()
+    except Exception:  # noqa: BLE001 — NUL bytes, bad encodings, etc.
+        raise err("POLICY", f"Path is not valid: {src}",
+                  location={"path": str(src)})
     if not is_path_allowed(s, rp):
         raise err(
             "POLICY",
