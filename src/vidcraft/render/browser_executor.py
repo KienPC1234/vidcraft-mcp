@@ -969,12 +969,19 @@ class BrowserExecutor:
         page.evaluate(_IMAGES_JS)
         self._flush_raf()
 
-    def render(self, frame: int, props: dict[str, Any] | None = None) -> FrameResult:
+    def render(self, frame: int, props: dict[str, Any] | None = None,
+               media: dict[str, str] | None = None) -> FrameResult:
         """Seek to ``frame`` and capture one straight-RGBA screenshot.
 
         ``props`` is exposed to the page as ``window.__VCM_PROPS__`` (and is kept
         on the :class:`FrameRequest`); the required seek contract itself takes
         the integer frame, matching master plan v3.6 §3.1/§25.
+
+        ``media`` maps a manifest slot port to a ``data:`` URI for this frame.
+        It is exposed as ``window.__VCM_MEDIA__`` and auto-applied to
+        ``<img data-vc-slot="port">`` elements, which is the host-composite
+        contract for ``video_slot``/``image_slot`` bindings: FFmpeg owns
+        decoding, the page owns layout, and no raw video bytes cross into JS.
         """
         if isinstance(frame, bool) or not isinstance(frame, int):
             raise _browser_error(
@@ -1006,16 +1013,26 @@ class BrowserExecutor:
         try:
             page.evaluate(
                 """
-                ([frame, props]) => {
+                ([frame, props, media]) => {
                     window.__VCM_PROPS__ = props;
+                    window.__VCM_MEDIA__ = media || {};
                     window.__VCM_FRAME__ = frame;
+                    for (const el of document.querySelectorAll('[data-vc-slot]')) {
+                        const port = el.getAttribute('data-vc-slot');
+                        const uri = (media || {})[port];
+                        if (typeof uri === 'string' && uri.length > 0) {
+                            if (el.tagName === 'IMG') { el.src = uri; }
+                            else { el.style.backgroundImage = "url('" + uri + "')"; }
+                            el.setAttribute('data-vc-bound', '1');
+                        }
+                    }
                     if (typeof window.__vcmSetFrame !== "function") {
                         throw new Error("deterministic frame shim is missing");
                     }
                     window.__vcmSetFrame(frame);
                 }
                 """,
-                [request.frame, request.props],
+                [request.frame, request.props, media or {}],
             )
             page.evaluate("(frame) => window.VidCraft.seek(frame)", request.frame)
             self._settle()

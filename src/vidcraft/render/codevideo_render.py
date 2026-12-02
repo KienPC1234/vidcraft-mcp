@@ -401,9 +401,11 @@ def _local_frame(index: int, src_in: int, comp_fps: Fraction,
 
 def _cache_key(module_hash: str, entry: str, entrypoint: str, props: dict,
                frames: list[int], width: int, height: int,
-               comp_fps: Fraction, project_fps: Fraction) -> str:
+               comp_fps: Fraction, project_fps: Fraction,
+               media: dict | None = None) -> str:
     # The exact local frame list (not just min/max) is hashed so two different
-    # sampling windows can never share an alpha movie.
+    # sampling windows can never share an alpha movie. Bound media digests are
+    # part of the key: rebinding or re-ingesting an asset invalidates frames.
     return hash_key(
         "vcm_alpha_overlay",
         RENDERER_VERSION,
@@ -416,6 +418,7 @@ def _cache_key(module_hash: str, entry: str, entrypoint: str, props: dict,
         height,
         f"{comp_fps.numerator}/{comp_fps.denominator}",
         f"{project_fps.numerator}/{project_fps.denominator}",
+        media or {},
     )
 
 
@@ -581,6 +584,55 @@ def _composition_dir(s: Settings, package: Path, package_sha: str) -> Path:
     return target
 
 
+def _data_uri(path: Path) -> str:
+    import base64
+    import mimetypes
+
+    mime = mimetypes.guess_type(str(path))[0] or "image/png"
+    return f"data:{mime};base64," + base64.b64encode(path.read_bytes()).decode("ascii")
+
+
+def _extract_slot_frames(s: Settings, asset: Path, duration: int,
+                         project_fps: Fraction, out_dir: Path) -> list[Path]:
+    """Decode one frame per project frame for a bound video slot (FFmpeg).
+
+    Decoding stays on the host: JavaScript only receives PNG data URIs.
+    One batched ``fps`` filter run, never one process per frame.
+    """
+    out_dir.mkdir(parents=True, exist_ok=True)
+    pattern = out_dir / "slot_%06d.png"
+    rate = f"{project_fps.numerator}/{project_fps.denominator}"
+    cmd = [
+        s.ffmpeg_bin, "-y", "-v", "error",
+        "-i", str(asset),
+        "-vf", f"fps={rate}",
+        "-frames:v", str(duration),
+        "-start_number", "1",
+        str(pattern),
+    ]
+    import subprocess
+
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True,
+                              timeout=max(120, duration), shell=False)
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise err("MEDIA", f"could not decode bound footage: {exc.__class__.__name__}",
+                  location={"asset": asset.name}) from None
+    if proc.returncode != 0:
+        raise err("MEDIA", "bound footage decode failed: "
+                  + (proc.stderr or "").strip().splitlines()[-1][:200],
+                  location={"asset": asset.name})
+    frames = sorted(out_dir.glob("slot_*.png"))
+    if not frames:
+        raise err("MEDIA", "bound footage produced no frames",
+                  location={"asset": asset.name})
+    # Clamp/loop the tail rather than inventing frames: short footage holds
+    # its last decoded frame for the rest of the clip.
+    while len(frames) < duration:
+        frames.append(frames[-1])
+    return frames[:duration]
+
+
 def _render_alpha_overlay(
     s: Settings,
     composition: Path,
@@ -592,8 +644,14 @@ def _render_alpha_overlay(
     frames: list[int],
     props: dict,
     out_dir: Path,
+    media_frames: dict[str, list[Path]] | None = None,
 ) -> Path:
-    """Render local frames sequentially and encode them to QTRLE alpha."""
+    """Render local frames sequentially and encode them to QTRLE alpha.
+
+    ``media_frames`` maps a slot port to one image path per rendered frame
+    (same order as ``frames``); each is inlined as a data URI and injected
+    as ``window.__VCM_MEDIA__`` / ``<img data-vc-slot="port">``.
+    """
     frame_dir = out_dir / "frames"
     frame_dir.mkdir(parents=True, exist_ok=True)
     executor = BrowserExecutor(
@@ -607,7 +665,12 @@ def _render_alpha_overlay(
     try:
         executor.start()
         for index, local_frame in enumerate(frames):
-            result = executor.render(local_frame, props=props)
+            media = {}
+            if media_frames:
+                for port, paths in media_frames.items():
+                    if paths:
+                        media[port] = _data_uri(paths[min(index, len(paths) - 1)])
+            result = executor.render(local_frame, props=props, media=media or None)
             if result.png is None:
                 raise err(
                     "BROWSER_RENDER_FAILED",
@@ -677,9 +740,6 @@ def prepare_codevideo_project(
         ref = original.vcm
         if ref is None:
             continue
-        if ref.bindings:
-            raise _unsupported_bindings(original.id, sorted(ref.bindings))
-
         module_hash = _hash_hex(ref.module_hash)
         if not module_hash:
             raise _module_missing(ref.module_id, ref.module_hash)
@@ -700,14 +760,22 @@ def prepare_codevideo_project(
             if entrypoint is None:
                 raise _entrypoint_missing(
                     ref.module_id, ref.entrypoint, sorted(entrypoints))
-            if manifest.media_bindings:
-                raise _unsupported_bindings(
-                    original.id, sorted(binding.name
-                                        for binding in manifest.media_bindings))
             validate_entrypoint_contract(
                 manifest, entrypoint, clip_id=original.id)
             check_required_props(
                 entrypoint, dict(ref.props or {}), clip_id=original.id)
+
+            # Typed media bindings (H2): validate ports/kinds, then decode on
+            # the host. Frame data reaches the page as data URIs only.
+            from vidcraft.render.videoslot import bind_slots
+
+            slot_bindings = bind_slots(
+                manifest.media_bindings,
+                dict(ref.bindings or {}),
+                {aid: str((meta.get(aid) or {}).get("kind", ""))
+                 for aid in (ref.bindings or {}).values()},
+                clip_id=original.id,
+            )
 
             entry = entrypoint.entry
             comp_fps = Fraction(manifest.canvas.fps.num, max(manifest.canvas.fps.den, 1))
@@ -737,6 +805,33 @@ def prepare_codevideo_project(
                 raise _frame_range_outside(
                     original.id, local_frames[0], local_frames[-1],
                     module_duration, ref.module_id)
+
+            # Resolve bound media once: digest for the cache key, path for
+            # per-frame host decoding.
+            from vidcraft.storage.store import sha256_file as _sha_file
+
+            media_digest: dict[str, str] = {}
+            bound_media: dict[str, tuple[Path, str]] = {}
+            for slot in slot_bindings:
+                asset_path = assets.get(slot.asset_id)
+                if asset_path is None or not Path(asset_path).exists():
+                    raise err(
+                        "MEDIA",
+                        f"VCM clip {original.id!r} binds media slot "
+                        f"{slot.name!r} to a missing asset {slot.asset_id!r} "
+                        "(ingest or relink it first)",
+                        location={"clip_id": original.id, "port": slot.name,
+                                  "asset_id": slot.asset_id},
+                        suggestions=[{"action": "project_maintain",
+                                      "hint": "action=relink"}],
+                    )
+                info = meta.get(slot.asset_id) or {}
+                digest = str(info.get("sha256", "") or "") or _sha_file(
+                    Path(asset_path))
+                media_digest[slot.name] = digest
+                bound_media[slot.name] = (Path(asset_path),
+                                          str(info.get("kind", "")))
+
             key = _cache_key(
                 package_sha,
                 entry,
@@ -747,6 +842,7 @@ def prepare_codevideo_project(
                 int(project.canvas.height),
                 comp_fps,
                 project_fps_frac,
+                media_digest,
             )
             cache_dir = _cache_root(s) / key
             cached = _cached_overlay(cache_dir, key)
@@ -759,6 +855,14 @@ def prepare_codevideo_project(
                 cache_dir.parent.mkdir(parents=True, exist_ok=True)
                 staging = Path(tempfile.mkdtemp(prefix=".overlay-", dir=cache_dir.parent))
                 try:
+                    media_frames: dict[str, list[Path]] = {}
+                    for port, (asset_path, kind) in bound_media.items():
+                        if kind == "image":
+                            media_frames[port] = [asset_path] * duration
+                        else:
+                            media_frames[port] = _extract_slot_frames(
+                                s, asset_path, duration, project_fps_frac,
+                                staging / "slots" / port)
                     overlay = _render_alpha_overlay(
                         s,
                         composition,
@@ -769,6 +873,7 @@ def prepare_codevideo_project(
                         frames=local_frames,
                         props=dict(ref.props or {}),
                         out_dir=staging,
+                        media_frames=media_frames or None,
                     )
                     _write_meta(
                         staging / _META_FILE,
@@ -787,6 +892,7 @@ def prepare_codevideo_project(
                         project_fps=project_fps_frac,
                     )
                     shutil.rmtree(staging / "frames", ignore_errors=True)
+                    shutil.rmtree(staging / "slots", ignore_errors=True)
                     if cache_dir.exists():
                         shutil.rmtree(cache_dir, ignore_errors=True)
                     staging.replace(cache_dir)

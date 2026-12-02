@@ -349,13 +349,18 @@ def test_missing_module_blocks(tmp_path):
     assert MODULE_ID in exc.value.payload["message"]
 
 
-def test_bindings_are_unsupported(tmp_path):
+def test_unknown_binding_port_is_a_port_mismatch(tmp_path, monkeypatch):
     s = Settings(data_dir=tmp_path / "workspace")
-    project = _project("sha256:" + "0" * 64,
+    sha, store = _install_module(s, "prj_hybrid", tmp_path)
+    _prepared_gate(monkeypatch)
+    project = _project(f"sha256:{sha}",
                        bindings={"product_video": "base"})
     with pytest.raises(DomainError) as exc:
-        codevideo_render.prepare_codevideo_project(s, project, {}, {})
-    assert exc.value.payload["code"] == "UNSUPPORTED"
+        codevideo_render.prepare_codevideo_project(
+            s, project, {}, {}, trust_store=store)
+    # The manifest declares no media slots, so binding one is a precise
+    # PORT_MISMATCH — never a silent ignore.
+    assert exc.value.payload["code"] == "PORT_MISMATCH"
     assert "product_video" in exc.value.payload["message"]
 
 
@@ -394,18 +399,18 @@ def test_missing_entrypoint_blocks_before_browser(tmp_path, monkeypatch):
     assert "not_there" in exc.value.payload["message"]
 
 
-def test_manifest_media_bindings_block_even_without_ref_bindings(
+def test_required_manifest_slot_without_binding_blocks(
         tmp_path, monkeypatch):
     s = Settings(data_dir=tmp_path / "workspace")
     manifest = _manifest()
     manifest["media_bindings"] = [
-        {"name": "product_video", "type": "video_slot"}]
+        {"name": "product_video", "type": "video_slot", "required": True}]
     sha, store = _install_variant(s, "prj_hybrid", tmp_path, manifest, "media")
     _prepared_gate(monkeypatch)
     with pytest.raises(DomainError) as exc:
         codevideo_render.prepare_codevideo_project(
             s, _project(f"sha256:{sha}"), {}, {}, trust_store=store)
-    assert exc.value.payload["code"] == "UNSUPPORTED"
+    assert exc.value.payload["code"] == "MISSING_BINDING"
     assert "product_video" in exc.value.payload["message"]
 
 
