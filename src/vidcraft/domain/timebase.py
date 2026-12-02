@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from decimal import Decimal, InvalidOperation
 from fractions import Fraction
 
 
@@ -41,6 +42,18 @@ COMMON_RATES: dict[str, RationalRate] = {
     "60": RationalRate(60, 1),
 }
 
+# Decimal labels that name an NTSC-style rational, not the literal decimal.
+# "59.94" is the broadcast label for 60000/1001 — the exact decimal 5994/100
+# would drift against real 59.94 fps footage, so the label wins (same rule as
+# timemap.parse_rate_text; AGENTS.md §0.3: round once at the boundary).
+_NTSC_DECIMALS: dict[str, RationalRate] = {
+    "23.976": RationalRate(24000, 1001),
+    "29.97": RationalRate(30000, 1001),
+    "47.952": RationalRate(48000, 1001),
+    "59.94": RationalRate(60000, 1001),
+    "119.88": RationalRate(120000, 1001),
+}
+
 
 def parse_rate(raw: str | dict | RationalRate) -> RationalRate:
     if isinstance(raw, RationalRate):
@@ -53,4 +66,12 @@ def parse_rate(raw: str | dict | RationalRate) -> RationalRate:
     if "/" in s:  # "30000/1001"
         n, d = s.split("/", 1)
         return RationalRate(int(n), int(d))
-    return RationalRate(int(float(s)), 1)
+    if s in _NTSC_DECIMALS:  # broadcast label -> exact rational, never truncated
+        return _NTSC_DECIMALS[s]
+    try:
+        frac = Fraction(Decimal(s))  # exact: "25.5" -> 51/2, never int() truncation
+    except (InvalidOperation, ValueError, ArithmeticError) as e:
+        raise ValueError(f"unknown frame rate {raw!r}") from e
+    if frac <= 0:
+        raise ValueError(f"frame rate must be > 0, got {raw!r}")
+    return RationalRate(frac.numerator, frac.denominator)

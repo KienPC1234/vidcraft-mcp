@@ -7,8 +7,10 @@ from __future__ import annotations
 
 import uuid
 from dataclasses import dataclass, field
+from fractions import Fraction
 
 from vidcraft.domain import errors as E
+from vidcraft.domain import timemap as _tm
 from vidcraft.domain.models import Clip, Project, Track
 
 
@@ -77,16 +79,56 @@ def clip_at(track: Track, frame: int) -> Clip | None:
     return None
 
 
-def split_clip(track: Track, c: Clip, at: int) -> Clip:
-    """Split `c` at absolute frame `at`; return the new right-hand clip."""
+def _coerce_proj_rate(proj_rate) -> Fraction | None:
+    """Caller-supplied project rate -> Fraction; None when unknown.
+
+    Accepts a Fraction, a (num, den) pair, or an object carrying a timebase
+    (Project) / fps_num+fps_den (Timebase) so handlers can pass ``ctx.nxt``
+    directly. Anything unparseable means "no project rate known".
+    """
+    if proj_rate is None:
+        return None
+    if isinstance(proj_rate, Fraction):
+        return proj_rate if proj_rate > 0 else None
+    if isinstance(proj_rate, (tuple, list)) and len(proj_rate) == 2:
+        try:
+            r = Fraction(int(proj_rate[0]), int(proj_rate[1]))
+            return r if r > 0 else None
+        except (TypeError, ValueError, ZeroDivisionError):
+            return None
+    try:
+        tb = getattr(proj_rate, "timebase", proj_rate)
+        r = Fraction(int(getattr(tb, "fps_num")), int(getattr(tb, "fps_den", 1)))
+        return r if r > 0 else None
+    except (TypeError, ValueError, ZeroDivisionError, AttributeError):
+        return None
+
+
+def split_clip(track: Track, c: Clip, at: int,
+               proj_rate=None) -> Clip:
+    """Split `c` at absolute frame `at`; return the new right-hand clip.
+
+    Rate-aware: the right half's ``src_in`` advances by what the left half
+    CONSUMED (``timemap.split_right_src_in`` — speed/curve scaled, floored
+    once), not by the raw timeline offset. ``proj_rate`` is the project
+    timebase (Fraction, (num, den), Timebase or Project); when omitted — or
+    when the clip carries no usable source rate — the split falls back to the
+    legacy 1:1 advance, byte-identical to before. Speed 1 with matching
+    source/project rates is exactly the legacy value by construction.
+    """
     offset = at - c.start_frame
     right = c.model_copy(deep=True)
     right.id = new_id("clip")
     right.start_frame = at
     right.duration_frames = c.duration_frames - offset
-    right.src_in = c.src_in + offset
+    proj = _coerce_proj_rate(proj_rate)
+    src_rate = _tm.clip_src_rate(c)
+    if proj is not None and src_rate is not None:
+        right.src_in = _tm.split_right_src_in(c, offset, proj, src_rate)
+    else:
+        right.src_in = c.src_in + offset
     c.duration_frames = offset
-    c.src_out = c.src_in + offset
+    c.src_out = right.src_in
     track.clips.append(right)
     return right
 

@@ -6,10 +6,13 @@ subprocess because ffmpeg-python cannot set timeouts or custom binaries.
 """
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import os
 import re
 import subprocess
+import uuid
+from fractions import Fraction
 from pathlib import Path
 from typing import Any
 
@@ -198,6 +201,138 @@ def _seg_hash(asset_key: str, src_in: int, dur: int, W: int, H: int,
     h = hashlib.sha1()
     h.update(f"{asset_key}|{src_in}|{dur}|{W}x{H}|{fps_n}/{fps_d}|{extra}".encode())
     return h.hexdigest()[:16]
+
+
+def _stamped_src_rate(params: dict, fps_n: int, fps_d: int) -> tuple[int, int]:
+    """Source rate for seek math: stamped ``src_rate_num/den`` when usable.
+
+    The compiler stamps V1 nodes rationally (``timemap.seek_for_node``);
+    overlay/audio nodes predate the stamp and carry no rate. Missing or
+    invalid stamps fall back to the PROJECT rate — byte-identical to the
+    legacy ``src_in / project_fps`` seek (AGENTS.md §0.3 fallback rule).
+    """
+    try:
+        n = int(params.get("src_rate_num") or 0)
+        d = int(params.get("src_rate_den") or 0)
+    except (TypeError, ValueError):
+        n, d = 0, 0
+    if n > 0 and d > 0:
+        return n, d
+    return int(fps_n), int(fps_d)
+
+
+def _seek_sec(src_in: int, rate_num: int, rate_den: int) -> Fraction:
+    """Exact source seconds for ``src_in`` source frames (rational ``ss``).
+
+    ``ss = src_in * src_den / src_num`` — one rounding at the formatting
+    boundary, never float division as the source of truth.
+    """
+    return Fraction(int(src_in), 1) * Fraction(int(rate_den), int(rate_num))
+
+
+def _seg_extra(params: dict, transform: dict, info: dict, rate: float) -> dict:
+    """Cache-key extras for one V1 segment (pure, unit-testable).
+
+    Covers effects/transform/motion/speed/curve/interp/edit-stack, plus the
+    stamped source rate WHEN present: re-stamping a clip's rate re-keys its
+    segments (no false hit), while unstamped (legacy) plans omit the field
+    and keep their existing cache keys (no mass invalidation).
+    """
+    extra: dict = {"effects": params.get("effects", []),
+                   "transform": transform,
+                   "motion": params.get("motion", {}),
+                   "speed": rate,
+                   "speed_curve": params.get("speed_curve", []) or [],
+                   "speed_interp": params.get("speed_interp", "linear") or "linear",
+                   "stack": info.get("edit_stack", [])}
+    node_masks = params.get("masks", []) or []
+    if node_masks:  # conditional: maskless clips keep their old cache keys
+        extra["masks"] = node_masks
+    if transform.get("tonemap"):
+        extra["tonemap_linearize"] = bool(
+            str(info.get("color_transfer", "unknown")).lower() not in ("unknown", ""))
+    try:
+        rn, rd = int(params.get("src_rate_num") or 0), int(params.get("src_rate_den") or 0)
+    except (TypeError, ValueError):
+        rn, rd = 0, 0
+    if rn > 0 and rd > 0:
+        extra["src_rate"] = [rn, rd]
+    return extra
+
+
+@contextlib.contextmanager
+def _atomic_path(final: Path):
+    """Yield a unique tmp sibling; ``os.replace`` onto `final` on success.
+
+    Kills (cancel/timeout/OOM) never leave a partial at the cache name, so a
+    later ``exists()`` hit cannot serve a truncated segment as done.
+    """
+    tmp = final.with_name(
+        f"{final.stem}.tmp-{os.getpid()}-{uuid.uuid4().hex[:8]}{final.suffix}")
+    try:
+        yield tmp
+        os.replace(tmp, final)
+    finally:
+        try:
+            if tmp.exists():
+                tmp.unlink()
+        except OSError:
+            pass
+
+
+def _seg_usable(s: Settings, path: Path) -> bool:
+    """Cache-hit validation: name hit + non-empty + ffprobe-decodable.
+
+    A truncated kill-leftover (size 0, missing moov) probes as unusable and
+    re-renders instead of poisoning the concat. Never raises: doubt means
+    re-render (a false miss, never a false hit).
+    """
+    try:
+        if not path.is_file() or path.stat().st_size <= 0:
+            return False
+    except OSError:
+        return False
+    try:
+        from vidcraft.media import probe as _probe
+
+        if float(_probe.probe(s, path).get("duration", 0) or 0) <= 0:
+            return False
+    except Exception:  # noqa: BLE001 — unprobable file re-renders
+        return False
+    return True
+
+
+def _vfr_remap_guard(info: dict | None, *, where: str, src_in: int = 0,
+                     speed: float = 1.0, curve=None, effects=None) -> None:
+    """Honest refusal: VFR + rate remap needs the Wave-2 PTS-table path.
+
+    Plain VFR playback (any ``src_in`` at speed 1, no ramp/reverse) still
+    renders via the rational average seek — the VFR E2E contract. But speed,
+    ramps, reverse or freeze-last re-map source time through a single average
+    rate, which is silently wrong on irregular PTS. Detect (``vfr_suspect``
+    from probe: avg != r_frame) and refuse loudly instead of average-seeking.
+    """
+    if not bool((info or {}).get("vfr_suspect")):
+        return
+    eids: set[str] = set()
+    last_hold = False
+    for e in effects or []:
+        if not isinstance(e, dict):
+            continue
+        eid = str(e.get("id", ""))
+        eids.add(eid)
+        if eid == "time.freeze" and str(
+                (e.get("params", {}) or {}).get("hold_frame", "first")) == "last":
+            last_hold = True
+    remap = (float(speed or 1.0) != 1.0 or bool(curve)
+             or "time.reverse" in eids or last_hold)
+    if not remap:
+        return
+    raise RuntimeError(
+        f"VFR_REMAP_UNSUPPORTED: {where} is VFR-suspect (avg_frame_rate != "
+        "r_frame_rate); speed/ramp/reverse/freeze-last remap needs the "
+        "Wave-2 PTS-table path — transcode to CFR or render at speed 1 "
+        "without a ramp")
 
 
 def _apply_tonemap(v: Any, algo: str, linearize: bool) -> Any:
@@ -1241,12 +1376,13 @@ def render_project(s: Settings, project: Project, assets: dict[str, Path], out: 
         if n.kind == "gap":
             gap_dur = n.duration_frames / fps
             gap = cache / f"gap_{n.duration_frames}_{W}x{H}{'_10' if ten_bit else ''}.mp4"
-            if not gap.exists():
+            if not _seg_usable(s, gap):
                 color = ffmpeg.input(
                     f"color=c=black:s={W}x{H}:r={plan_fps}:d={gap_dur:.3f}", f="lavfi")
-                _run_graph(ffmpeg.output(color, str(gap),
-                                         vcodec="libx264", pix_fmt=pix_fmt), s,
-                           on_proc=on_proc, is_cancelled=cancel)
+                with _atomic_path(gap) as _gap_tmp:
+                    _run_graph(ffmpeg.output(color, str(_gap_tmp),
+                                             vcodec="libx264", pix_fmt=pix_fmt), s,
+                               on_proc=on_proc, is_cancelled=cancel)
             seg_files.append(gap)
             seg_durs.append(gap_dur)
             seg_kinds.append("gap")
@@ -1271,19 +1407,16 @@ def render_project(s: Settings, project: Project, assets: dict[str, Path], out: 
         auto_di = should_deinterlace(base_tf, info)
         if auto_di:
             base_tf = {**base_tf, "deinterlace": True}
-        key_extra: dict = {"effects": n.params["effects"],
-                           "transform": base_tf,
-                           "motion": n.params.get("motion", {}),
-                           "speed": rate,
-                           "speed_curve": n.params.get("speed_curve", []) or [],
-                           "speed_interp": n.params.get("speed_interp", "linear") or "linear",
-                           "stack": info.get("edit_stack", [])}
-        node_masks = n.params.get("masks", []) or []
-        if node_masks:  # conditional: maskless clips keep their old cache keys
-            key_extra["masks"] = node_masks
-        if base_tf.get("tonemap"):
-            key_extra["tonemap_linearize"] = bool(
-                str(info.get("color_transfer", "unknown")).lower() not in ("unknown", ""))
+        # Rational source clock: stamped src_rate when the compiler knows it,
+        # project rate otherwise (legacy, byte-identical). ss is exact source
+        # seconds — never src_in / project_fps on mixed-rate timelines.
+        srn, srd = _stamped_src_rate(n.params, plan.fps_num, plan.fps_den)
+        seg_src_in = int(n.params.get("src_in", 0) or 0)
+        seek_base = _seek_sec(seg_src_in, srn, srd)
+        _vfr_remap_guard(info, where=f"clip {n.id}", src_in=seg_src_in,
+                         speed=rate, curve=curve,
+                         effects=n.params.get("effects", []) or [])
+        key_extra = _seg_extra(n.params, base_tf, info, rate)
         key = _seg_hash(
             f"{src}|{st.st_mtime_ns}|{st.st_size}",
             n.params["src_in"], n.duration_frames, W, H,
@@ -1291,7 +1424,7 @@ def render_project(s: Settings, project: Project, assets: dict[str, Path], out: 
             _canonical(key_extra),
         )
         seg = cache / f"seg_{key}.mp4"
-        if not seg.exists():
+        if not _seg_usable(s, seg):
             stack = info.get("edit_stack", [])
             src_w = int(info.get("width", 0) or 0)
             src_h = int(info.get("height", 0) or 0)
@@ -1336,7 +1469,10 @@ def render_project(s: Settings, project: Project, assets: dict[str, Path], out: 
                     pieces = _ramp.ramp_pieces(curve, interp, n.duration_frames, fps)
                     parts, in_off = [], 0.0
                     for pc in pieces:
-                        ss = n.params["src_in"] / fps + in_off
+                        # Source clock: exact stamped base + source-second
+                        # offsets (read_sec is source time at speed 1, any
+                        # rates) — never src_in / project_fps on mixed rates.
+                        ss = float(seek_base) + in_off
                         po: dict[str, Any] = {"t": f"{pc['read_sec']:.3f}"}
                         if ss > 0:
                             po["ss"] = f"{ss:.3f}"
@@ -1355,8 +1491,8 @@ def render_project(s: Settings, project: Project, assets: dict[str, Path], out: 
                     v = _apply_tracked_masks(v, masks, W, H, fps)
                 else:
                     opts: dict[str, Any] = {}
-                    if n.params["src_in"] > 0:
-                        opts["ss"] = f"{n.params['src_in'] / fps:.3f}"
+                    if seg_src_in > 0:
+                        opts["ss"] = f"{float(seek_base):.3f}"
                     opts["t"] = f"{read_len:.3f}"
                     inp = ffmpeg.input(str(src), **opts).video
                     eids = {e.get("id") for e in n.params["effects"]}
@@ -1390,20 +1526,32 @@ def render_project(s: Settings, project: Project, assets: dict[str, Path], out: 
                     if "time.reverse" in eids:
                         v = v.filter("reverse").filter("setpts", "PTS-STARTPTS")
             # cwd=tmp: relative filter inputs (LUT files) stay valid on Windows,
-            # whose drive-letter colon breaks absolute filter paths
-            _run_graph(ffmpeg.output(v, str(seg), t=f"{dur:.3f}",
-                                     vcodec="libx264", pix_fmt=pix_fmt), s, cwd=tmp,
-                       on_proc=on_proc, is_cancelled=cancel)
+            # whose drive-letter colon breaks absolute filter paths.
+            # Atomic publish: a killed render never leaves a partial at the
+            # cache name (a later name-hit re-renders instead of false-hit).
+            with _atomic_path(seg) as _seg_tmp:
+                _run_graph(ffmpeg.output(v, str(_seg_tmp), t=f"{dur:.3f}",
+                                         vcodec="libx264", pix_fmt=pix_fmt), s, cwd=tmp,
+                           on_proc=on_proc, is_cancelled=cancel)
         seg_files.append(seg)
         seg_durs.append(dur)
         seg_kinds.append(f"clip:{n.id}")
 
     _check()
     _report("transitions", len(segments), total_units)
-    seg_files, seg_durs, xfade_applied = _apply_transitions(
+    seg_files, seg_durs, xfade_applied, xfade_spans = _apply_transitions(
         s, cache, plan_fps, seg_files, seg_durs, seg_kinds,
         project.transitions, fps, pix_fmt=pix_fmt,
         on_proc=on_proc, is_cancelled=cancel)
+    # Post-xfade output clock: each applied transition shrinks the timeline
+    # by its duration, so overlay windows authored on the pre-shrink timeline
+    # shift left by the transitions folded before them. Zero spans (the
+    # common case) shift nothing — byte-identical filter graphs.
+    _node_end = {nd.id: nd.start_frame + nd.duration_frames for nd in plan.nodes}
+
+    def _xshift(frame: int) -> float:
+        return sum(d for (lid, _rid, d) in xfade_spans
+                   if _node_end.get(lid, frame + 1) <= frame)
 
     list_file = tmp / "concat.txt"
     list_file.write_text("\n".join(f"file '{p.resolve().as_posix()}'" for p in seg_files),
@@ -1438,13 +1586,25 @@ def render_project(s: Settings, project: Project, assets: dict[str, Path], out: 
         alpha = bool(info.get("alpha"))
         full_frame_vcm = bool(info.get("vcm"))
         overlay_pix = "rgba" if alpha else "yuv420p"
-        start = ov.start_frame / fps
-        end = (ov.start_frame + ov.duration_frames) / fps
+        # Post-shrink window: content after a folded xfade sits earlier in
+        # the output than on the authored timeline (see _xshift above).
+        start = ov.start_frame / fps - _xshift(ov.start_frame)
+        end = ((ov.start_frame + ov.duration_frames) / fps
+               - _xshift(ov.start_frame + ov.duration_frames))
         om = ov.params.get("motion", {}) or {}
         tf = ov.params.get("transform", {}) or {}
         blend = str(tf.get("blend", "normal") or "normal")
         if blend not in ("normal", "screen", "multiply", "add", "darken", "lighten"):
             blend = "normal"
+        # Overlay source clock: stamped rate when present, project rate
+        # otherwise (legacy, byte-identical — overlay nodes predate stamps).
+        orn, ord_ = _stamped_src_rate(ov.params, plan.fps_num, plan.fps_den)
+        ov_src_in = int(ov.params.get("src_in", 0) or 0)
+        ov_seek_base = _seek_sec(ov_src_in, orn, ord_)
+        ov_rate = float(ov.params.get("speed", 1.0) or 1.0)
+        ov_curve = ov.params.get("speed_curve", []) or []
+        _vfr_remap_guard(info, where=f"overlay {ov.id}", src_in=ov_src_in,
+                         speed=ov_rate, curve=ov_curve, effects=[])
         if _is_image(osrc):
             pip = ffmpeg.input(str(osrc)).video
         else:
@@ -1458,7 +1618,7 @@ def render_project(s: Settings, project: Project, assets: dict[str, Path], out: 
 
                 parts, in_off = [], 0.0
                 for pc in _ramp.ramp_pieces(curve, interp, ov.duration_frames, fps):
-                    ss = int(ov.params.get("src_in", 0) or 0) / fps + in_off
+                    ss = float(ov_seek_base) + in_off
                     po: dict[str, Any] = {"t": f"{pc['read_sec']:.3f}"}
                     if ss > 0:
                         po["ss"] = f"{ss:.3f}"
@@ -1470,11 +1630,11 @@ def render_project(s: Settings, project: Project, assets: dict[str, Path], out: 
                     in_off += pc["read_sec"]
                 pip = ffmpeg.concat(*parts) if len(parts) > 1 else parts[0]
             else:
-                rate = float(ov.params.get("speed", 1.0) or 1.0)
+                rate = ov_rate
                 read_len = dur * rate
                 opts: dict[str, Any] = {}
-                if int(ov.params.get("src_in", 0) or 0) > 0:
-                    opts["ss"] = f"{int(ov.params['src_in']) / fps:.3f}"
+                if ov_src_in > 0:
+                    opts["ss"] = f"{float(ov_seek_base):.3f}"
                 opts["t"] = f"{read_len:.3f}"
                 pip = ffmpeg.input(str(osrc), **opts).video
                 if rate != 1.0:
@@ -1553,7 +1713,8 @@ def render_project(s: Settings, project: Project, assets: dict[str, Path], out: 
                            duck=getattr(project, "audio_duck", None) or None,
                            loudness=getattr(project, "audio_loudness", None) or None,
                            tmp=tmp, cache=cache,
-                           on_proc=on_proc, is_cancelled=cancel)
+                           on_proc=on_proc, is_cancelled=cancel,
+                           asset_meta=meta)
     graph_kwargs: dict[str, Any] = {"cwd": tmp, "on_proc": on_proc, "is_cancelled": cancel}
     if hdr is not None:
         # Stock ffmpeg drops -color_trc/-color_primaries on some builds
@@ -1715,11 +1876,13 @@ def _bus_mix(streams: list):
 def _mix_audio_bed(s: Settings, plan, assets: dict[str, Path],
                    fps: float, out_dur: float, duck: dict | None = None,
                    loudness: dict | None = None, tmp: Path | None = None,
-                   cache: Path | None = None, on_proc=None, is_cancelled=None):
+                   cache: Path | None = None, on_proc=None, is_cancelled=None,
+                   asset_meta: dict | None = None):
     """Mix enabled audio clips: atempo -> EQ -> gain -> per-clip fades ->
     timeline delay -> (optional sidechain duck) -> amix -> limiter ->
     (optional single-pass loudnorm). Returns None when no usable audio
-    (caller renders silent)."""
+    (caller renders silent). `asset_meta` enables the VFR remap guard;
+    omitted (e.g. audio-only export) skips that check."""
     groups: dict[str, list] = {"voice": [], "music": [], "all": []}
     voice_track = (duck or {}).get("voice_track")
     music_tracks = set((duck or {}).get("music_tracks", []))
@@ -1728,8 +1891,17 @@ def _mix_audio_bed(s: Settings, plan, assets: dict[str, Path],
         asrc = assets.get(a.params["asset_id"])
         if asrc is None or not Path(asrc).exists():
             return None
+        ameta = (asset_meta or {}).get(a.params.get("asset_id", ""), {}) or {}
         curve = a.params.get("speed_curve", []) or []
         interp = a.params.get("speed_interp", "linear") or "linear"
+        arate = float(a.params.get("speed", 1.0) or 1.0)
+        # Audio source clock: stamped rate when present, project rate
+        # otherwise (legacy, byte-identical — audio nodes predate stamps).
+        arn, ard = _stamped_src_rate(a.params, plan.fps_num, plan.fps_den)
+        a_src_in = int(a.params.get("src_in", 0) or 0)
+        a_seek_base = float(_seek_sec(a_src_in, arn, ard))
+        _vfr_remap_guard(ameta, where=f"audio {a.id}", src_in=a_src_in,
+                         speed=arate, curve=curve, effects=[])
         if curve:
             # Ramp: windowed decode per interval (src_in honored here, unlike
             # the constant path which keeps its legacy full-decode behavior),
@@ -1738,7 +1910,7 @@ def _mix_audio_bed(s: Settings, plan, assets: dict[str, Path],
 
             pieces = _ramp.ramp_pieces(curve, interp, a.duration_frames, fps)
             parts, in_off = [], 0.0
-            src_base = float(a.params.get("src_in", 0) or 0) / fps
+            src_base = a_seek_base
             for pc in pieces:
                 po: dict[str, Any] = {"t": f"{pc['read_sec']:.3f}"}
                 if src_base + in_off > 0:
@@ -1752,10 +1924,10 @@ def _mix_audio_bed(s: Settings, plan, assets: dict[str, Path],
             # Constant rate: the decode is windowed to the clip (src_in honored,
             # timeline duration enforced). Previously the full source played
             # from the clip start and leaked past the clip end — fixed here.
-            rate = float(a.params.get("speed", 1.0) or 1.0)
+            rate = arate
             au = ffmpeg.input(str(asrc)).audio
             au = _atempo_chain(au, rate)
-            start = float(a.params.get("src_in", 0) or 0) / fps / max(rate, 1e-6)
+            start = a_seek_base / max(rate, 1e-6)
             au = au.filter("atrim", start=round(start, 4),
                            duration=round(a.duration_frames / fps, 4))
             au = au.filter("asetpts", "PTS-STARTPTS")
@@ -1836,9 +2008,10 @@ def _apply_loudness(s: Settings, plan, assets: dict[str, Path], fps: float,
 
     key = _hl.sha1(_audio_key(plan, duck, loudness).encode()).hexdigest()[:16]
     bed = cache / f"bed_{key}.wav"
-    if not bed.exists():
-        _run_graph(ffmpeg.output(mixed, str(bed), ar=48000, acodec="pcm_s16le"),
-                    s, cwd=tmp, on_proc=on_proc, is_cancelled=is_cancelled)
+    if not _seg_usable(s, bed):
+        with _atomic_path(bed) as _bed_tmp:
+            _run_graph(ffmpeg.output(mixed, str(_bed_tmp), ar=48000, acodec="pcm_s16le"),
+                        s, cwd=tmp, on_proc=on_proc, is_cancelled=is_cancelled)
     from vidcraft.render import scan as _scan
 
     measured = _scan.scan_loudness(s, bed)
@@ -1885,11 +2058,18 @@ def _apply_transitions(s: Settings, cache: Path, plan_fps: str,
     Overlap model: out = A[0:da-d] + xfade(A_tail, B_head) + B[d:].
     Output shrinks by d per applied transition. Non-adjacent pairs (gap in
     between), insufficient handles, or unknown kinds keep a hard cut
-    (qa.preflight warns). Returns (files, durs, applied_seconds).
+    (qa.preflight warns). Returns (files, durs, applied_seconds, spans)
+    where spans is [(left_id, right_id, d_sec)] per APPLIED transition —
+    the overlay clock uses it to place windows on the post-shrink timeline.
+
+    The xfade key is content-addressed: segment file NAMES (already
+    content hashes) + exact transition frame counts + kind. No absolute
+    paths (cache-dir moves keep keys) and no ``:.3f`` rounding (frame-exact).
     """
     items = [{"kind": k, "file": f, "dur": d}
              for f, d, k in zip(files, durs, kinds)]
     applied = 0.0
+    spans: list[tuple[str, str, float]] = []
 
     def find_clip(cid: str) -> int:
         for i, it in enumerate(items):
@@ -1911,10 +2091,12 @@ def _apply_transitions(s: Settings, cache: Path, plan_fps: str,
         da, db = A["dur"], B["dur"]
         if da <= d or db <= d:
             continue  # insufficient handles -> hard cut, qa warns
-        key = _seg_hash(f"xfade|{A['file']}|{B['file']}|{d:.3f}|{tr.id}|{pix_fmt}",
-                        0, tr.duration_frames, 0, 0, 0, 1)
+        key = _seg_hash(
+            f"xfade|{Path(A['file']).name}|{Path(B['file']).name}|"
+            f"{int(tr.duration_frames)}|{tr.id}|{pix_fmt}",
+            0, tr.duration_frames, 0, 0, 0, 1)
         X = cache / f"x_{key}.mp4"
-        if not X.exists():
+        if not _seg_usable(s, X):
             a_full = ffmpeg.input(str(A["file"])).video
             b_full = ffmpeg.input(str(B["file"])).video
             # trim resets timestamps but not the frame rate; xfade demands CFR
@@ -1930,13 +2112,15 @@ def _apply_transitions(s: Settings, cache: Path, plan_fps: str,
             x = ffmpeg.filter([ta, tb], "xfade", transition=kind,
                               duration=f"{d:.3f}", offset=f"{da - d:.3f}")
             v = ffmpeg.concat(ahead, x, brest)
-            _run_graph(ffmpeg.output(v, str(X), vcodec="libx264",
-                                     pix_fmt=pix_fmt), s,
-                       on_proc=on_proc, is_cancelled=is_cancelled)
+            with _atomic_path(X) as _x_tmp:
+                _run_graph(ffmpeg.output(v, str(_x_tmp), vcodec="libx264",
+                                         pix_fmt=pix_fmt), s,
+                           on_proc=on_proc, is_cancelled=is_cancelled)
         items[li:ri + 1] = [{"kind": f"xfade:{tr.left_clip_id}>{tr.right_clip_id}",
                              "file": X, "dur": da + db - d}]
         applied += d
-    return [it["file"] for it in items], [it["dur"] for it in items], applied
+        spans.append((tr.left_clip_id, tr.right_clip_id, d))
+    return [it["file"] for it in items], [it["dur"] for it in items], applied, spans
 
 
 def storyboard(s: Settings, video: Path, out: Path, n: int = 6) -> Path:
