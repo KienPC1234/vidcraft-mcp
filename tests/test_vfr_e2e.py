@@ -10,6 +10,7 @@ import json
 import shutil
 import subprocess
 from fractions import Fraction
+from pathlib import Path
 
 import pytest
 
@@ -21,7 +22,43 @@ needs_ffmpeg = pytest.mark.skipif(
 
 
 def _run(cmd: list[str], timeout: int = 120) -> None:
-    subprocess.run(cmd, capture_output=True, check=True, timeout=timeout)
+    proc = subprocess.run(cmd, capture_output=True, timeout=timeout)
+    if proc.returncode != 0:
+        # Surface the real ffmpeg stderr in CI logs: the previous
+        # CalledProcessError showed only the exit code, which hid whether
+        # the Chocolatey shim, the filter, or the output flag failed.
+        tail = (proc.stderr or b"").decode(errors="replace")[-1500:]
+        raise RuntimeError(
+            f"VFR fixture ffmpeg failed (rc={proc.returncode}): "
+            + " ".join(cmd) + f"\nstderr: {tail}")
+
+
+def _make_vfr(out: Path) -> None:
+    """Build an irregular-PTS fixture without filter-expression quoting.
+
+    Three testsrc parts (30fps/1s + 6fps/2s + 30fps/1s) concatenated with
+    ``-fps_mode vfr``. No ``select`` expression, so no single quotes and no
+    backslash escapes — both spellings failed on the Windows Chocolatey
+    shim with the same opaque exit code, while plain concat-list lines
+    (the exact format the renderer itself writes) parse everywhere.
+    Yields ~71 frames over 4s with sparse-region gaps >> dense gaps.
+    """
+    parts = []
+    for i, (rate, dur) in enumerate(((30, 1.0), (6, 2.0), (30, 1.0))):
+        seg = out.parent / f"{out.stem}_p{i}.mp4"
+        _run([ffmpeg, "-y", "-v", "error", "-f", "lavfi",
+              "-i", f"testsrc=rate={rate}:size=160x120:duration={dur}",
+              "-c:v", "libx264", "-preset", "ultrafast",
+              "-pix_fmt", "yuv420p", str(seg)])
+        parts.append(seg)
+    lst = out.parent / f"{out.stem}_list.txt"
+    lst.write_text("\n".join(f"file '{p.as_posix()}'" for p in parts),
+                   encoding="utf-8")
+    _run([ffmpeg, "-y", "-v", "error", "-f", "concat", "-safe", "0",
+          "-i", str(lst), "-fps_mode", "vfr",
+          "-c:v", "libx264", "-preset", "ultrafast",
+          "-pix_fmt", "yuv420p", str(out)])
+    assert out.exists()
 
 
 @needs_ffmpeg
@@ -36,16 +73,7 @@ def test_vfr_probe_flags_and_rate_stamping(tmp_path, monkeypatch):
     monkeypatch.setattr(server, "SETTINGS", settings)
 
     src = tmp_path / "vfr_in.mp4"
-    # Portable select: commas escaped, no single quotes. Quoted
-    # select='...' relies on shell-style quoting inside the filter parser
-    # and fails on Windows (Chocolatey ffmpeg); the escaped form parses
-    # identically on Linux and Windows and still yields irregular PTS.
-    _run([ffmpeg, "-y", "-v", "error", "-f", "lavfi",
-          "-i", "testsrc=rate=30:size=160x120:duration=4",
-          "-vf", r"select=lt(n\,30)+gte(n\,90)+eq(mod(n\,5)\,0)",
-          "-vsync", "vfr", "-c:v", "libx264", "-preset", "ultrafast",
-          "-pix_fmt", "yuv420p", str(src)])
-    assert src.exists()
+    _make_vfr(src)
 
     p = create_project(settings, "vfr", "square_social")
     meta = ingest_local(settings, p.project_id, src, mode="copy")
@@ -69,11 +97,7 @@ def test_vfr_pts_table_round_trip(tmp_path):
     from vidcraft.domain.timemap import vfr_index_at, vfr_pts_at
 
     src = tmp_path / "vfr_pts.mp4"
-    _run([ffmpeg, "-y", "-v", "error", "-f", "lavfi",
-          "-i", "testsrc=rate=30:size=160x120:duration=4",
-          "-vf", r"select=lt(n\,30)+gte(n\,90)+eq(mod(n\,5)\,0)",
-          "-vsync", "vfr", "-c:v", "libx264", "-preset", "ultrafast",
-          "-pix_fmt", "yuv420p", str(src)])
+    _make_vfr(src)
     out = subprocess.run(
         [ffprobe, "-v", "error", "-select_streams", "v:0",
          "-show_entries", "frame=pts_time", "-of", "json", str(src)],
@@ -104,11 +128,7 @@ def test_vfr_compile_seek_and_short_render(tmp_path, monkeypatch):
     monkeypatch.setattr(server, "SETTINGS", settings)
 
     src = tmp_path / "vfr_cut.mp4"
-    _run([ffmpeg, "-y", "-v", "error", "-f", "lavfi",
-          "-i", "testsrc=rate=30:size=160x120:duration=4",
-          "-vf", r"select=lt(n\,30)+gte(n\,90)+eq(mod(n\,5)\,0)",
-          "-vsync", "vfr", "-c:v", "libx264", "-preset", "ultrafast",
-          "-pix_fmt", "yuv420p", str(src)])
+    _make_vfr(src)
     p = create_project(settings, "vfrcut", "square_social")
     meta = ingest_local(settings, p.project_id, src, mode="copy")
     got = server.timeline_patch(server.PatchIn(
