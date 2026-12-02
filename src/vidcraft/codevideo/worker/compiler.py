@@ -138,13 +138,35 @@ def _needs_extra(reason: str, *, missing: list[str]) -> DomainError:
 # ------------------------------------------------------------------ env
 
 
-def scrubbed_env(base: dict[str, str] | None = None) -> dict[str, str]:
+def module_root_for(binary: str | Path) -> str | None:
+    """Locate the ``node_modules`` directory that owns ``binary``.
+
+    Global npm CLIs are symlinks into ``<prefix>/lib/node_modules/...``; a
+    Tailwind v4 CLI resolves its core package relative to NODE_PATH, so the
+    worker passes the owning ``node_modules`` explicitly instead of relying
+    on the host's shell configuration. Returns ``None`` when the binary is
+    not inside a node_modules tree (nothing to add).
+    """
+    try:
+        real = Path(binary).resolve()
+    except OSError:
+        return None
+    for parent in real.parents:
+        if parent.name == "node_modules":
+            return str(parent)
+    return None
+
+
+def scrubbed_env(base: dict[str, str] | None = None, *,
+                 binary: str | Path | None = None) -> dict[str, str]:
     """Return a child env with proxies and credentials removed.
 
     ``PATH`` (needed to resolve nothing — binaries are passed by absolute
     path) is kept, but every proxy variable and every ``*_KEY``/``*_TOKEN``/
     ``*_SECRET``/``*_PASSWORD`` entry is dropped so a compromised build child
     cannot exfiltrate credentials or reach the network through a proxy.
+    ``NODE_PATH`` is set from ``binary``'s owning node_modules (a path, not
+    a secret) so global CLIs resolve their core packages deterministically.
     """
     source = dict(os.environ) if base is None else dict(base)
     cleaned: dict[str, str] = {}
@@ -157,6 +179,10 @@ def scrubbed_env(base: dict[str, str] | None = None) -> dict[str, str]:
         if any(upper.startswith(prefix) for prefix in _SCRUB_PREFIXES):
             continue
         cleaned[key] = value
+    if binary is not None:
+        root = module_root_for(binary)
+        if root:
+            cleaned["NODE_PATH"] = root
     return cleaned
 
 
@@ -289,7 +315,7 @@ def run_version(binary: str, path: str) -> str:
             text=True,
             timeout=30,
             shell=False,
-            env=scrubbed_env(),
+            env=scrubbed_env(binary=path),
         )
     except (OSError, subprocess.SubprocessError) as exc:
         raise _needs_extra(f"cannot probe {binary}: {exc.__class__.__name__}",
@@ -316,7 +342,7 @@ def _run_child(argv: list[str], *, cwd: Path) -> None:
             timeout=_RUN_TIMEOUT_SEC,
             shell=False,
             cwd=str(cwd),
-            env=scrubbed_env(),
+            env=scrubbed_env(binary=argv[0]),
         )
     except subprocess.TimeoutExpired:
         raise _policy(
@@ -415,7 +441,10 @@ def compile_tree(
     tools: dict[str, str] = {"esbuild": esbuild_bin_version(esbuild_bin)}
     if tailwind_bin:
         try:
-            tools["tailwindcss"] = run_version("tailwindcss", tailwind_bin).strip()
+            from .toolchain import parse_tailwind_version
+
+            tools["tailwindcss"] = parse_tailwind_version(
+                run_version("tailwindcss", tailwind_bin))
         except DomainError:
             tools["tailwindcss"] = "unknown"
     from .toolchain import NODE_MIN_MAJOR

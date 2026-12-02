@@ -55,6 +55,55 @@ def doctor_cmd() -> None:
         click.echo(f"registry: FAIL {e}")
     if not ok:
         raise SystemExit(1)
+    # Optional capability lines: report honestly, never fail the doctor.
+    try:
+        from vidcraft.codevideo.runtime import probe_codevideo
+
+        cv = probe_codevideo()
+        click.echo("codevideo: validate={} build={} render={}".format(
+            "yes" if cv["validate"]["configured"] else "no",
+            "yes" if cv["build"]["configured"] else "no",
+            "yes" if cv["render"]["configured"] else "no"))
+        for stage in ("build", "render"):
+            if not cv[stage]["configured"]:
+                click.echo(f"  {stage}: {str(cv[stage].get('reason', ''))[:140]}")
+    except Exception as e:  # noqa: BLE001
+        click.echo(f"codevideo: probe failed ({type(e).__name__})")
+    try:
+        from vidcraft.codevideo.worker import toolchain
+
+        tc = toolchain.probe_toolchain()
+        versions = tc.get("versions", {})
+        click.echo("build tools: " + " ".join(
+            f"{k}={v}" for k, v in versions.items())
+            + f" tailwind={'yes' if tc.get('tailwind_available') else 'no'}")
+    except Exception as e:  # noqa: BLE001
+        reason = getattr(e, "payload", {}).get("details", {}).get("missing")
+        click.echo("build tools: missing "
+                   + (",".join(reason) if reason else type(e).__name__))
+    try:
+        from vidcraft.render.browser_executor import (
+            SandboxProfile,
+            resolve_sandbox_uid,
+            sandbox_status,
+        )
+
+        sb = sandbox_status(SandboxProfile())
+        click.echo(f"os sandbox: available={'yes' if sb.get('available') else 'no'} "
+                   f"helper={sb.get('helper')} uid={resolve_sandbox_uid()} "
+                   f"limits={sb.get('limits')}")
+    except Exception as e:  # noqa: BLE001
+        click.echo(f"os sandbox: probe failed ({type(e).__name__})")
+    try:
+        import importlib.util as _ilu
+
+        gui = _ilu.find_spec("dearpygui") is not None
+        click.echo(f"settings gui: dearpygui={'yes' if gui else 'no'}"
+                   + ("" if gui else " (optional: uv sync --extra gui)"))
+    except Exception:  # noqa: BLE001
+        click.echo("settings gui: dearpygui=unknown")
+    click.echo(f"fonts: {len(SETTINGS.caption_fonts)} configured "
+               f"({', '.join(SETTINGS.caption_fonts[:3])})")
     click.echo("doctor: GREEN")
 
 

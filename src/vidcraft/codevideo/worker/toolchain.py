@@ -96,6 +96,20 @@ def _needs_extra(reason: str, *, missing: list[str]) -> DomainError:
     )
 
 
+def parse_tailwind_version(raw: str) -> str:
+    """Extract a short version from Tailwind v4 output.
+
+    v4 ``--version`` prints the version banner *and* a CSS bundle on stdout
+    depending on the build; never store the bundle in a lockfile. Returns
+    ``"x.y.z"`` or ``"unknown"``.
+    """
+    import re as _re
+
+    text = raw or ""
+    match = _re.search(r"v?(\d+\.\d+(?:\.\d+)?)", text)
+    return match.group(1) if match else "unknown"
+
+
 def probe_toolchain(
     probe_version: Any | None = None,
 ) -> dict[str, Any]:
@@ -125,12 +139,14 @@ def probe_toolchain(
         versions["node"] = _check_node_version(_run_version("node", node))
         versions["esbuild"] = _check_esbuild_version(_run_version("esbuild", esbuild))
         if tailwind:
-            versions["tailwindcss"] = _run_version("tailwindcss", tailwind).strip()
+            versions["tailwindcss"] = parse_tailwind_version(
+                _run_version("tailwindcss", tailwind))
     else:
         versions["node"] = _check_node_version(probe_version("node", node))
         versions["esbuild"] = _check_esbuild_version(probe_version("esbuild", esbuild))
         if tailwind:
-            versions["tailwindcss"] = str(probe_version("tailwindcss", tailwind)).strip()
+            versions["tailwindcss"] = parse_tailwind_version(
+                str(probe_version("tailwindcss", tailwind)))
     return {
         "configured": True,
         "binaries": sorted(ALLOWED_BINARIES),

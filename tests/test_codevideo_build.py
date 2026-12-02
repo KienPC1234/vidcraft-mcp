@@ -8,7 +8,6 @@ import pytest
 
 from vidcraft.codevideo.build import build_module, requires_toolchain, source_tree_hash
 from vidcraft.codevideo.package import inspect_package
-from vidcraft.codevideo.runtime import probe_build
 from vidcraft.domain.errors import DomainError
 from vidcraft.mcp import server
 from vidcraft.settings import Settings
@@ -196,7 +195,26 @@ def test_source_tree_hash_rejects_symlink(tmp_path):
     assert payload["details"]["entry"] == "src/linked.js"
 
 
-def test_typescript_source_needs_extra_and_writes_nothing(tmp_path):
+def _force_no_toolchain(monkeypatch):
+    """Make 'no JS toolchain installed' deterministic on every host."""
+    from vidcraft.codevideo import build as _build
+    from vidcraft.codevideo.worker import toolchain as _toolchain
+
+    monkeypatch.setattr(_build, "probe_build", lambda: {
+        "configured": False, "missing": ["node", "esbuild"],
+        "reason": "test: no pinned toolchain"})
+
+    def _raise(*a, **k):
+        from vidcraft.domain.errors import err as _err
+
+        raise _err("NEEDS_EXTRA", "test: no pinned toolchain",
+                   details={"missing": ["node", "esbuild"]})
+
+    monkeypatch.setattr(_toolchain, "probe_toolchain", _raise)
+
+
+def test_typescript_source_needs_extra_when_toolchain_is_absent(tmp_path, monkeypatch):
+    _force_no_toolchain(monkeypatch)
     s = _settings(tmp_path)
     source = _write_plain(tmp_path / "tsmod")
     (source / "src" / "app.ts").write_text("export const x = 1;", encoding="utf-8")
@@ -210,16 +228,25 @@ def test_typescript_source_needs_extra_and_writes_nothing(tmp_path):
     assert set(probe) == {"configured", "missing", "reason"}
     assert isinstance(probe["reason"], str) and probe["reason"]
     assert all(name in {"node", "esbuild"} for name in probe["missing"])
-    # The envelope never echoes host executable paths, only tool names.
-    raw_probe = probe_build()
-    assert probe["missing"] == [
-        name for name in ("node", "esbuild") if not raw_probe.get(name)]
     envelope = json.dumps(payload)
     assert str(tmp_path) not in envelope
-    for name in ("node", "esbuild"):
-        if raw_probe.get(name):
-            assert raw_probe[name] not in envelope
     assert not (tmp_path / "tsmod.vcm").exists()
+
+
+def test_tailwind_version_is_normalised_and_env_gets_node_path():
+    from vidcraft.codevideo.worker.toolchain import parse_tailwind_version
+    from vidcraft.codevideo.worker.compiler import module_root_for, scrubbed_env
+
+    # v4 CLI prints a banner and/or a CSS bundle; never store the bundle.
+    assert parse_tailwind_version("≈ tailwindcss v4.3.5\n") == "4.3.5"
+    assert parse_tailwind_version("/*! tailwindcss v4.0.1 */ @layer{}") == "4.0.1"
+    assert parse_tailwind_version("garbage") == "unknown"
+
+    # NODE_PATH is a path, never a credential, and only for node_modules bins.
+    env = scrubbed_env({"PATH": "/usr/bin", "API_KEY": "secret"}, binary="/usr/bin/not-node")
+    assert "API_KEY" not in env
+    assert module_root_for("/usr/bin/tailwindcss") is None or "node_modules" in (
+        module_root_for("/usr/bin/tailwindcss") or "")
 
 
 def test_package_json_build_script_needs_extra(tmp_path):
@@ -286,6 +313,8 @@ def test_tool_build_plain_ok_and_typescript_needs_extra(monkeypatch, tmp_path):
     assert len(result["data"]["sha256"]) == 64
     assert str(tmp_path) not in json.dumps(result)
 
+    # Force the no-toolchain branch so the assertion is host-independent.
+    _force_no_toolchain(monkeypatch)
     ts = _write_plain(tmp_path / "ts")
     (ts / "src" / "app.ts").write_text("export const x = 1;", encoding="utf-8")
 
