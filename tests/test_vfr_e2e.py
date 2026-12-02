@@ -42,6 +42,9 @@ def _make_vfr(out: Path) -> None:
     shim with the same opaque exit code, while plain concat-list lines
     (the exact format the renderer itself writes) parse everywhere.
     Yields ~71 frames over 4s with sparse-region gaps >> dense gaps.
+
+    Every step is tightly bounded (45s; normal time is ~3s) so a Windows
+    regression fails fast instead of burning the 600s ffmpeg timeout.
     """
     parts = []
     for i, (rate, dur) in enumerate(((30, 1.0), (6, 2.0), (30, 1.0))):
@@ -49,7 +52,7 @@ def _make_vfr(out: Path) -> None:
         _run([ffmpeg, "-y", "-v", "error", "-f", "lavfi",
               "-i", f"testsrc=rate={rate}:size=160x120:duration={dur}",
               "-c:v", "libx264", "-preset", "ultrafast",
-              "-pix_fmt", "yuv420p", str(seg)])
+              "-pix_fmt", "yuv420p", str(seg)], timeout=45)
         parts.append(seg)
     lst = out.parent / f"{out.stem}_list.txt"
     lst.write_text("\n".join(f"file '{p.as_posix()}'" for p in parts),
@@ -57,7 +60,7 @@ def _make_vfr(out: Path) -> None:
     _run([ffmpeg, "-y", "-v", "error", "-f", "concat", "-safe", "0",
           "-i", str(lst), "-fps_mode", "vfr",
           "-c:v", "libx264", "-preset", "ultrafast",
-          "-pix_fmt", "yuv420p", str(out)])
+          "-pix_fmt", "yuv420p", str(out)], timeout=45)
     assert out.exists()
 
 
@@ -148,10 +151,14 @@ def test_vfr_compile_seek_and_short_render(tmp_path, monkeypatch):
     assert Fraction(seek) == Fraction(30, 1) / Fraction(num, den)
 
     out = settings.project_dir(p.project_id) / "renders" / "vfr_cut.mp4"
+    import time as _time
+
+    vfr_deadline = _time.monotonic() + 180
     ffmpeg_backend.render_project(
         settings, cur, asset_paths(settings, p.project_id), out,
         crf=30, preset="ultrafast",
-        asset_meta=get_assets_manifest(settings, p.project_id))
+        asset_meta=get_assets_manifest(settings, p.project_id),
+        cancel=lambda: _time.monotonic() > vfr_deadline)
     assert out.exists()
     probe = subprocess.run(
         [ffprobe, "-v", "error", "-show_entries", "format=duration",
