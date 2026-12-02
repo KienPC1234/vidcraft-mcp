@@ -1,0 +1,21 @@
+#!/bin/sh
+# pre-commit: hard gate on the local machine (Layer 2).
+# Runs fast checks only (ruff + mypy). Full pytest is enforced by CI
+# (Layer 3); set VIDCRAFT_HOOK_PYTEST=1 to also run it locally.
+# This hook CAN be bypassed with --no-verify locally — GitHub branch
+# protection is the unbypassable gate. AI agents must never bypass.
+set -u
+
+fail() { echo "pre-commit: $*" >&2; exit 1; }
+
+command -v uv >/dev/null 2>&1 || fail "uv not found on PATH"
+
+uv run ruff check src tests >&2 || fail "ruff check failed — fix lint first"
+uv run mypy src >&2 || fail "mypy src failed — fix typing first"
+
+if [ "${VIDCRAFT_HOOK_PYTEST:-0}" = "1" ]; then
+  uv run pytest -q >&2 || fail "pytest failed — fix tests first"
+else
+  echo "pre-commit: ruff+mypy OK (pytest enforced by CI; VIDCRAFT_HOOK_PYTEST=1 to run locally)" >&2
+fi
+exit 0

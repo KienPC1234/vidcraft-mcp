@@ -27,6 +27,12 @@ Read `VIDCraft-MCP_MASTER_PLAN_v3.3_Effect_Packs.md` §12–§18, §28 before ch
 - Commit hygiene (docs/COMMIT_POLICY.md): gom đủ lớn mới commit, cấm commit
   rác (`wip/tmp/debug/typo`), sửa review bằng amend/rebase-squash, merge về
   master bằng `git merge --squash` (1 commit/1 PR), gate pytest+ruff xanh.
+- AI git discipline (binding, see docs/COMMIT_POLICY.md §AI): never commit to
+  `master`/`main`, never `git push`, never `--no-verify`/`-n` — no exceptions.
+  Local commits only on scoped branches, only when the task protocol requires
+  a checkpoint or the user ordered it; every commit passes the hooks
+  (`.githooks/`) and carries a Conventional-Commits message. Report diffs,
+  let the user merge.
 - Do not add a new MCP tool to fix one use-case. Prefer new typed `op` or new `effect_id`. Tool count is a cost (target ≤12 P0 in M1).
 - No network in unit tests. Golden fixtures live in `tests/fixtures/`, small (<2 MB). Provider tests are mocked.
 
