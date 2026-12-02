@@ -37,10 +37,10 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import sys
 from importlib.util import find_spec
 from pathlib import Path
-from shutil import which
 
 #: OS sandbox helpers per platform.  ``win32`` is deliberately empty until a
 #: helper with AppContainer + Job Object exists.
@@ -51,6 +51,15 @@ SANDBOX_CANDIDATES: dict[str, tuple[str, ...]] = {
 }
 
 _VALIDATE_REASON = "read-only package validation needs no runtime"
+
+
+def which(name: str) -> str | None:
+    """Patchable ``shutil.which`` indirection (tests fake the toolchain).
+
+    Delegates at call time so patching either ``shutil.which`` or
+    ``vidcraft.codevideo.runtime.which`` takes effect.
+    """
+    return shutil.which(name)
 
 
 def _first_on_path(names: tuple[str, ...]) -> str | None:

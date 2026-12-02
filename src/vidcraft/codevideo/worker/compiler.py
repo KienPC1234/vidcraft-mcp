@@ -29,6 +29,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import shutil
 import subprocess
 from pathlib import Path, PurePosixPath
 from typing import Any, Callable
@@ -397,8 +398,6 @@ def compile_tree(
 
     Returns ``{"compiled": {rel: sha256}, "tools": {...}}`` for the lockfile.
     """
-    from shutil import which as _which
-
     root = Path(source_dir)
     out = Path(staged)
     refuse_lifecycle_scripts(root)
@@ -449,7 +448,7 @@ def compile_tree(
             tools["tailwindcss"] = "unknown"
     from .toolchain import NODE_MIN_MAJOR
 
-    node = _which("node")
+    node = shutil.which("node")
     if node:
         try:
             tools["node"] = _check_node_version(run_version("node", node))
