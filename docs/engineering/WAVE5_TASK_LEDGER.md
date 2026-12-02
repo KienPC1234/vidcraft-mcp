@@ -30,7 +30,7 @@ Local gates on HEAD: `ruff` pass, `mypy` pass (130 files), `pytest` exit 0 /
 |---|---|---|---|---|---|---|---|---|
 | W5-00 | 0 | lead | `feat/wave5-phase0-ci-green` | `bench/bench_expansion.py` (`_rss_mb` portable), `render/design_tokens.py` (`_font_search_dirs`), `test_expansion_design_tokens.py` (x-platform stack) | bench + tokens tests green local; CI re-run pending (no push per policy) | — | IMPLEMENTED | CI re-run needs push authorization |
 | W5-01 | 1 | lead | `feat/wave5-phase0-ci-green` (same slice) | `render/browser_thumbnail.py` (new), `tests/test_wave5_thumbnail_browser.py` (new) | 4 passed real Chromium: PNG/JPEG/WebP, frame selection, headline isolation, device_scale, byte-identical re-render | — | VERIFIED (local Linux) | CI re-run needs push authorization |
-| W5-02 | 2 | — | — | `codevideo/composition.py` + scene runtime | — | — | NOT_VERIFIED | W5-01 (browser path proof first) |
+| W5-02 | 2 | lead | `feat/wave5-phase0-ci-green` (same slice) | `render/scene_runtime.py` (new), `tests/test_wave5_scene_runtime.py` (new) | 5 passed real Chromium: 3-scene O(1) random access, frame-driven motion, slot footage, cache+invalidation, SCHEMA/UNSUPPORTED | — | VERIFIED (local Linux) | CI re-run needs push authorization |
 | W5-03 | 3 | — | — | project/timeline path, no standalone mux | — | — | NOT_VERIFIED | W5-02 |
 | W5-04 | 4 | — | — | frame-input effect/transition runtime | — | — | NOT_VERIFIED | W5-01 (frame ports + browser path) |
 | W5-05 | 5 | — | — | `render/executor_v2.py` video extension | — | — | NOT_VERIFIED | W5-02 (frame scheduling contract) |
@@ -47,4 +47,5 @@ exclusive ownership; sequential execution reported per mission protocol.
 2. Re-run FULL `pytest -q` (browser tests now execute, slower).
 3. Commit checkpoint on this branch only when W5-01 gate is green.
 4. NO push / NO merge without explicit user order (mission §Phase 7 + policy).
-5. Next session: W5-02 scene runtime on a new scoped branch.
+5. Next session: W5-03 hybrid production path on a new scoped branch
+   (W5-00/01/02 committed as `0f86282` + pending W5-02 checkpoint).
