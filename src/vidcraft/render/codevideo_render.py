@@ -593,17 +593,23 @@ def _data_uri(path: Path) -> str:
 
 
 def _extract_slot_frames(s: Settings, asset: Path, duration: int,
-                         project_fps: Fraction, out_dir: Path) -> list[Path]:
+                         project_fps: Fraction, out_dir: Path,
+                         start_sec: Fraction | None = None) -> list[Path]:
     """Decode one frame per project frame for a bound video slot (FFmpeg).
 
     Decoding stays on the host: JavaScript only receives PNG data URIs.
-    One batched ``fps`` filter run, never one process per frame.
+    One batched ``fps`` filter run, never one process per frame. ``start_sec``
+    is the clip's source offset in seconds (``src_in / project fps``), so a
+    trimmed module clip starts the bound footage at the same moment.
     """
     out_dir.mkdir(parents=True, exist_ok=True)
     pattern = out_dir / "slot_%06d.png"
     rate = f"{project_fps.numerator}/{project_fps.denominator}"
-    cmd = [
-        s.ffmpeg_bin, "-y", "-v", "error",
+    cmd = [s.ffmpeg_bin, "-y", "-v", "error"]
+    if start_sec is not None and start_sec > 0:
+        # ffmpeg wants decimal seconds, not a fraction: convert once here.
+        cmd += ["-ss", f"{float(start_sec):.9f}"]
+    cmd += [
         "-i", str(asset),
         "-vf", f"fps={rate}",
         "-frames:v", str(duration),
@@ -862,7 +868,8 @@ def prepare_codevideo_project(
                         else:
                             media_frames[port] = _extract_slot_frames(
                                 s, asset_path, duration, project_fps_frac,
-                                staging / "slots" / port)
+                                staging / "slots" / port,
+                                start_sec=Fraction(src_in, 1) / project_fps_frac)
                     overlay = _render_alpha_overlay(
                         s,
                         composition,

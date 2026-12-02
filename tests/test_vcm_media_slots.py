@@ -203,6 +203,34 @@ def test_bound_video_frames_reach_the_page(tmp_path):
 
 
 @needs_render
+def test_slot_honours_clip_src_in_offset(tmp_path):
+    """A clip trimmed into the source starts the slot at that moment."""
+    s = Settings(data_dir=tmp_path / "ws3")
+    sha, store = _install(s, "prj_slots", tmp_path, "slots3")
+    video = tmp_path / "red_blue.mp4"
+    _red_then_blue_video(video)  # red 0-1s, blue 1-2s
+    project = _project(f"sha256:{sha}", {"video_slot": "vid"})
+    # Start the module 1s into its own source and keep 1s: the slot is blue.
+    clip = project.track("V2").clips[0]
+    clip.src_in = 30
+    clip.duration_frames = 30
+    clip.src_out = 60
+    prepared, out_assets, _meta, report = \
+        codevideo_render.prepare_codevideo_project(
+            s, project, {"vid": video},
+            {"vid": {"kind": "video", "fps_num": 30, "fps_den": 1}},
+            trust_store=store)
+    overlay = out_assets[prepared.track("V2").clips[0].asset_id]
+    cap = cv2.VideoCapture(str(overlay))
+    assert cap.isOpened()
+    ok, first = cap.read()
+    cap.release()
+    assert ok
+    b, g, r = (int(v) for v in first[10, 10][:3])
+    assert b > 150 and r < 100, (r, g, b)
+
+
+@needs_render
 def test_rebinding_invalidates_the_overlay_cache(tmp_path):
     s = Settings(data_dir=tmp_path / "ws2")
     sha, store = _install(s, "prj_slots", tmp_path, "slots2")
