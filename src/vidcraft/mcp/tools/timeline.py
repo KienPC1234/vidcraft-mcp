@@ -95,14 +95,83 @@ def timeline_patch_impl(settings, trust_store, inp) -> dict:
                 prior = _idem.lookup(settings, inp.project_id, inp.request_id)
                 if prior is not None:
                     if prior.get("ops_hash") == ops_hash:
-                        replayed = dict(prior.get("result") or {})
-                        replayed["idempotent_replay"] = True
-                        rev = int(replayed.get("new_revision", prior.get("base_revision", 0)))
-                        return ok(replayed, rev,
-                                   next_actions=["render_storyboard", "render_preview"])
-                    return fail_code("IDEMPOTENCY_CONFLICT",
-                        "request_id already used with different ops",
-                        suggestions=[{"action": "use a fresh request_id for new ops"}])
+                        status = str(prior.get("status") or "committed")
+                        if status == "pending":
+                            # Crash between intent-publish and finalize:
+                            # same id+ops. If the live timeline already
+                            # reached the intended revision, the commit
+                            # happened — finalize now and replay without a
+                            # second commit. Else the crash hit before any
+                            # publish — restore the durable manifest backup
+                            # (if any), discard the stale pending entry,
+                            # and fall through to a fresh commit.
+                            try:
+                                live = load_project(settings, inp.project_id)
+                                live_rev = int(live.revision)
+                            except Exception:  # noqa: BLE001
+                                live_rev = -1
+                            want = int((prior.get("result") or {})
+                                       .get("new_revision", -1))
+                            if want >= 0 and live_rev >= want:
+                                try:
+                                    _idem.finalize(settings, inp.project_id,
+                                                   inp.request_id)
+                                except Exception:  # noqa: BLE001 — replay stands
+                                    pass
+                                _idem.clear_staging(settings, inp.project_id,
+                                                    inp.request_id)
+                                replayed = dict(prior.get("result") or {})
+                                replayed["idempotent_replay"] = True
+                                rev = int(replayed.get(
+                                    "new_revision",
+                                    prior.get("base_revision", 0)))
+                                return ok(replayed, rev,
+                                          next_actions=["render_storyboard", "render_preview"])
+                            # Pre-publish crash: roll the live manifest back
+                            # to the durable pre-patch bytes, then retry.
+                            try:
+                                from vidcraft.app.service import (
+                                    save_assets_manifest as _save_manifest,
+                                )
+                                from vidcraft.storage.store import (
+                                    dot_dir as _dot,
+                                )
+
+                                staged = _idem.load_manifest_backup(
+                                    settings, inp.project_id, inp.request_id)
+                                if staged is not None:
+                                    raw, had = staged
+                                    live_assets = (
+                                        _dot(settings, inp.project_id)
+                                        / "assets.json"
+                                    )
+                                    if had and raw is not None:
+                                        import json as _json
+
+                                        _save_manifest(
+                                            settings, inp.project_id,
+                                            _json.loads(raw.decode("utf-8")))
+                                    elif not had:
+                                        try:
+                                            live_assets.unlink()
+                                        except OSError:
+                                            pass
+                            except Exception:  # noqa: BLE001 — best effort
+                                pass
+                            _idem.clear_staging(settings, inp.project_id,
+                                                inp.request_id)
+                            _idem.discard_journal(settings, inp.project_id,
+                                                  inp.request_id)
+                        else:
+                            replayed = dict(prior.get("result") or {})
+                            replayed["idempotent_replay"] = True
+                            rev = int(replayed.get("new_revision", prior.get("base_revision", 0)))
+                            return ok(replayed, rev,
+                                      next_actions=["render_storyboard", "render_preview"])
+                    else:
+                        return fail_code("IDEMPOTENCY_CONFLICT",
+                            "request_id already used with different ops",
+                            suggestions=[{"action": "use a fresh request_id for new ops"}])
 
             p = load_project(settings, inp.project_id)
             if inp.base_revision != p.revision:
@@ -182,11 +251,43 @@ def timeline_patch_impl(settings, trust_store, inp) -> dict:
             except OSError:
                 timeline_backup = None
             try:
+                manifest_raw: bytes | None = None
+                if manifest_had_file:
+                    try:
+                        manifest_raw = live_assets.read_bytes()
+                    except OSError:
+                        manifest_raw = None
+            except Exception:  # noqa: BLE001
+                manifest_raw = None
+            # Crash-safe intent: durably record the would-be result AND the
+            # pre-patch manifest BEFORE mutating either file. A kill between
+            # the live publish and the journal finalize replays instead of
+            # double-committing; a kill between the manifest edit and the
+            # timeline publish restores the manifest from staging on retry.
+            pending_result = {"new_revision": p.revision + 1, "impact": impact}
+            if inp.request_id and not inp.dry_run:
+                try:
+                    _idem.record_pending(
+                        settings, inp.project_id, inp.request_id,
+                        ops_hash or _idem.canonical_ops_hash(inp.ops),
+                        inp.base_revision, pending_result)
+                    _idem.stage_manifest_backup(
+                        settings, inp.project_id, inp.request_id,
+                        manifest_raw, manifest_had_file)
+                except Exception as exc:
+                    return fail_code("INTERNAL",
+                        f"idempotency intent not recorded ({exc}); "
+                        "retry with a fresh request_id",
+                        suggestions=[{"action": "retry with a fresh request_id"}])
+            try:
                 manifest_touched = apply_asset_edits(
                     settings, inp.project_id, impact.get("asset_edits", []))
                 nxt.revision = p.revision + 1
                 save_revision(settings, nxt)
             except Exception:
+                if inp.request_id and not inp.dry_run:
+                    _idem.clear_staging(settings, inp.project_id, inp.request_id)
+                    _idem.discard_journal(settings, inp.project_id, inp.request_id)
                 try:
                     if manifest_had_file or manifest_backup:
                         save_assets_manifest(settings, inp.project_id,
@@ -226,6 +327,7 @@ def timeline_patch_impl(settings, trust_store, inp) -> dict:
                     _idem.record(settings, inp.project_id, inp.request_id,
                                  ops_hash or _idem.canonical_ops_hash(inp.ops),
                                  inp.base_revision, result)
+                    _idem.clear_staging(settings, inp.project_id, inp.request_id)
                 except Exception as exc:  # noqa: BLE001 — commit is durable; surface, don't fail it
                     journal_warning = (
                         "idempotency journal not recorded "

@@ -93,6 +93,24 @@ HOST: Linux kien-srvai, Python 3.14.6 (venv 3.11/3.12 via uv), ffmpeg 8.0.1, ffp
   bounded bed-bisect stays as the permanent regression guard.
 
 ## Test evidence (Linux, this worktree)
+
+## Wave B1 commit durability (branch fix/wave-b-commit)
+- Intent journal: `record_pending` before any mutation, `finalize` after
+  publish. Retry after kill-before-finalize replays the stored result
+  (no second revision); conflicting payload stays IDEMPOTENCY_CONFLICT.
+- Durable manifest staging: pre-patch `assets.json` bytes staged under
+  `.vidcraft/staging/<req>.manifest-backup.json`; crash between manifest
+  edit and timeline publish restores staging on retry, then commits once.
+- Failure (not crash) path discards pending + staging and keeps the
+  in-memory rollback; journal-record failure still warns with the commit kept.
+- Tests: `tests/test_wave1_commit.py` (3 passed; crash-after-publish test
+  FAILS on pre-patch code as required). `mypy src` clean, `ruff` clean,
+  `test_wave1_persist.py` 8 passed.
+- Commit: cherry-picked onto master-post-wave-A as this branch (was `030aa90`).
+- NOT yet done: cross-process contention stress on the new path, Windows CI,
+  full `pytest -q`.
+
+## Test evidence (Linux, Wave A worktree)
 - `uv run ruff check src tests` → All checks passed.
 - `uv run mypy src` → (to be re-run before push; was clean at baseline).
 - `uv run pytest tests/test_vcm_build.py tests/test_vcm_package.py tests/test_sandbox.py tests/test_batch_f.py tests/test_wave1_persist.py tests/test_audio_bed.py tests/test_vfr_e2e.py -q`

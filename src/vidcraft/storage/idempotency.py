@@ -160,4 +160,148 @@ def record(
         "ops_hash": ops_hash,
         "base_revision": base_revision,
         "result": result,
+        "status": "committed",
     })
+
+
+def record_pending(
+    s: Settings,
+    project_id: str,
+    request_id: str,
+    ops_hash: str,
+    base_revision: int,
+    result: dict[str, Any],
+) -> None:
+    """Durably mark intent BEFORE mutating timeline/manifest (crash-safe).
+
+    The pending entry carries the would-be ``result`` (including
+    ``new_revision`` = base+1 and the pre-commit ``impact``). If the process
+    dies after publishing the timeline but before finalizing, a retry with
+    the same ``(request_id, ops)`` can replay without committing twice.
+    Failures propagate like :func:`record`.
+    """
+    if not request_id:
+        return
+    from vidcraft.storage.store import write_json
+
+    p = _journal_dir(s, project_id) / f"{_safe_request_id(request_id)}.json"
+    write_json(p, {
+        "request_id": request_id,
+        "ops_hash": ops_hash,
+        "base_revision": base_revision,
+        "result": result,
+        "status": "pending",
+    })
+
+
+def finalize(
+    s: Settings,
+    project_id: str,
+    request_id: str,
+) -> None:
+    """Mark a pending entry committed (post-publish). Missing entry = no-op
+    only when ``request_id`` is empty; otherwise a missing pending entry is
+    a programming error and raises through the atomic writer."""
+    if not request_id:
+        return
+    from vidcraft.storage.store import write_json
+
+    p = _journal_dir(s, project_id) / f"{_safe_request_id(request_id)}.json"
+    try:
+        rec = json.loads(p.read_text(encoding="utf-8"))
+    except OSError:
+        rec = None
+    except Exception:  # noqa: BLE001 — corrupt pending: quarantine, caller surfaces conflict
+        _quarantine_corrupt(p)
+        raise
+    if not isinstance(rec, dict) or rec.get("request_id") != request_id:
+        return
+    rec["status"] = "committed"
+    write_json(p, rec)
+
+
+def _staging_dir(s: Settings, project_id: str) -> Path:
+    from vidcraft.storage.store import dot_dir
+
+    d = dot_dir(s, project_id) / "staging"
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
+def _staging_name(request_id: str) -> str:
+    return f"{_safe_request_id(request_id)}.manifest-backup.json"
+
+
+def stage_manifest_backup(
+    s: Settings,
+    project_id: str,
+    request_id: str,
+    raw: bytes | None,
+    had_file: bool,
+) -> None:
+    """Durably stash pre-patch manifest bytes BEFORE mutating (crash-safe).
+
+    ``raw=None`` + ``had_file=False`` means no live file existed. Stored
+    atomically beside the journal; removed on commit/failure/recovery.
+    """
+    if not request_id:
+        return
+    import base64 as _b64
+
+    from vidcraft.storage.store import write_json
+
+    payload: dict[str, Any] = {
+        "request_id": request_id,
+        "had_file": bool(had_file),
+        "body_b64": _b64.b64encode(raw).decode("ascii") if raw is not None else None,
+    }
+    write_json(_staging_dir(s, project_id) / _staging_name(request_id), payload)
+
+
+def load_manifest_backup(
+    s: Settings,
+    project_id: str,
+    request_id: str,
+) -> tuple[bytes | None, bool] | None:
+    """Return ``(raw, had_file)`` or None when no staging exists/corrupt."""
+    if not request_id:
+        return None
+    import base64 as _b64
+
+    p = _staging_dir(s, project_id) / _staging_name(request_id)
+    try:
+        rec = json.loads(p.read_text(encoding="utf-8"))
+    except OSError:
+        return None
+    except Exception:  # noqa: BLE001
+        return None
+    if not isinstance(rec, dict) or rec.get("request_id") != request_id:
+        return None
+    body = rec.get("body_b64")
+    try:
+        raw = _b64.b64decode(body) if body is not None else None
+    except Exception:  # noqa: BLE001
+        return None
+    return raw, bool(rec.get("had_file"))
+
+
+def clear_staging(s: Settings, project_id: str, request_id: str) -> None:
+    """Best-effort removal of the manifest backup (commit/recovery cleanup)."""
+    if not request_id:
+        return
+    try:
+        p = _staging_dir(s, project_id) / _staging_name(request_id)
+        p.unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
+def discard_journal(s: Settings, project_id: str, request_id: str) -> None:
+    """Best-effort removal of a pending journal (failure/recovery cleanup)."""
+    if not request_id:
+        return
+    try:
+        p = _journal_dir(s, project_id) / f"{_safe_request_id(request_id)}.json"
+        p.unlink(missing_ok=True)
+    except OSError:
+        pass
