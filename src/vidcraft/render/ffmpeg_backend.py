@@ -608,6 +608,22 @@ def _apply_stack_tone(v: Any, stack: list[dict], W: int, H: int) -> Any:
             w = p["value"]  # normalized UI delta, NOT Kelvin
             v = v.filter("colorbalance", rs=round(0.12 * w, 4),
                          bs=round(-0.12 * w, 4))
+        elif name == "white_balance":
+            t = float(p["temp"])  # normalized UI delta, NOT Kelvin
+            v = v.filter("colorbalance", rs=round(0.12 * t, 4),
+                         bs=round(-0.12 * t, 4),
+                         gm=round(0.10 * float(p.get("tint", 0.0)), 4))
+        elif name == "hsl":
+            v = v.filter("hue", h=round(float(p["hue_deg"]), 4),
+                         s=max(0.0, float(p["saturation"])))
+            light = float(p["lightness"])
+            if light != 0.0:
+                v = _eq(v, brightness=max(-1.0, min(1.0, light)))
+        elif name == "levels":
+            v = v.filter("levels",
+                         in_black=round(float(p["black"]) * 255.0, 2),
+                         in_white=round(float(p["white"]) * 255.0, 2),
+                         in_gamma=round(float(p["gamma"]), 4))
         elif name == "curves":
             pts = " ".join(f"{x:.4f}/{y:.4f}" for x, y in p["points"])
             ch = p.get("channel", "rgb")

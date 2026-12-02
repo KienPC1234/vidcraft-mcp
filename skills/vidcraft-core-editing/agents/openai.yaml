@@ -1,0 +1,8 @@
+name: vidcraft-core-editing
+description: >-
+  Basic VIDCraft timeline editing - create projects, ingest media, patch timelines, manage revisions.
+compatibility:
+  - claude-code
+  - codex
+  - cursor
+  - opencode

@@ -44,6 +44,7 @@ from .motion import (
     handle_motion_add,
     handle_motion_clear,
     handle_set_fade,
+    handle_set_layout,
     handle_set_speed,
     handle_set_speed_curve,
     handle_set_transform,
@@ -114,6 +115,8 @@ def apply_ops(project: Project, ops: list) -> tuple[Project, dict]:
                 handle_set_fade(ctx, op)
             elif kind == "set_transform":
                 handle_set_transform(ctx, op)
+            elif kind == "set_layout":
+                handle_set_layout(ctx, op)
             elif kind == "set_lock":
                 handle_set_lock(ctx, op)
             elif kind == "add_track":

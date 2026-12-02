@@ -151,6 +151,19 @@ class SetTransform(BaseModel):
     transform: dict  # {mode, x, y, scale, scale_x, scale_y, rotation_deg, flip}
 
 
+class SetLayout(BaseModel):
+    """One-tap overlay placement preset (PiP corners, halves, center).
+
+    Overlay-track clips only. The handler resolves the preset to numeric
+    x/y/scale in project-canvas pixels (the values v1 already renders),
+    assuming 16:9 overlay content — verify non-16:9 content in preview.
+    """
+    op: Literal["set_layout"] = "set_layout"
+    clip_id: str
+    preset: str  # pip_bottom_right | pip_bottom_left | pip_top_right |
+    # pip_top_left | pip_small_bottom_right | split_left | split_right | center
+
+
 class SetLock(BaseModel):
     """Lock/unlock a track against edits."""
     op: Literal["set_lock"] = "set_lock"
@@ -461,7 +474,7 @@ class SetCaptionFont(BaseModel):
 Op = Annotated[
     InsertClip | RemoveClip | SplitAt | TrimClip | MoveClip | SetGain | SetEffect | RemoveEffect | SetTransition | AddText
     | ReplaceClip | DuplicateClip | AddMarker | SetSpeed | SetFade | SetTransform | SetLock | ImageAdjust | ImportSrt
-    | RippleDelete | RemoveSilence | Slip | Slide | Roll | SetEq | SetDucking | SetLoudness | MotionAdd | MotionClear | AddTrack | SetChannels | CaptionWords | JCut | MountSequence | MulticamGroup | MulticamCut | MaskTrackAdd | MaskTrackClear | SetCaptionFont | SetAudioSpace | SetSpeedCurve
+    | RippleDelete | RemoveSilence | Slip | Slide | Roll | SetEq | SetDucking | SetLoudness | MotionAdd | MotionClear | AddTrack | SetChannels | CaptionWords | JCut | MountSequence | MulticamGroup | MulticamCut | MaskTrackAdd | MaskTrackClear | SetCaptionFont | SetAudioSpace | SetSpeedCurve | SetLayout
     | AddVcmClip | SetVcmProps | SetVcmBinding | SetVcmModule,
     Field(discriminator="op"),
 ]
