@@ -213,6 +213,18 @@ def handle_set_vcm_binding(ctx: OpCtx, op) -> None:
         raise E.err("SCHEMA", "set_vcm_binding asset_id must be a string",
                     location={"clip_id": c.id, "port": port},
                     suggestions=[{"asset_id": ""}])
+    # Typed gate: the pair must form a valid MediaBinding (extra=forbid).
+    from pydantic import ValidationError as _VE
+
+    from vidcraft.domain.models import MediaBinding as _MB
+    try:
+        _MB.model_validate({"port": port, "asset_id": aid})
+    except _VE as ve:
+        raise E.err("SCHEMA",
+                    f"set_vcm_binding invalid: {ve.errors(include_url=False)[0]['msg']}",
+                    location={"clip_id": c.id, "port": port,
+                              "field": "bindings.<port>"},
+                    details={"violations": ve.errors(include_url=False)[:3]})
     bindings = dict(vcm.bindings or {})
     if aid == "":
         bindings.pop(port, None)

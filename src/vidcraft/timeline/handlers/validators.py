@@ -178,8 +178,24 @@ def validate_keyframes(raw: list, prop: str, clip_id: str) -> list[dict]:
     if not raw:
         raise E.err("SCHEMA", "motion needs at least one keyframe",
                     location={"clip_id": clip_id, "property": prop})
+    from pydantic import ValidationError as _VE
+
+    from vidcraft.domain.models import MotionKeyframe as _MK
     clean = []
     for i, k in enumerate(raw):
+        # Typed shape gate first: unknown keys and non-integer frames are
+        # rejected with a field path instead of silently coerced.
+        if isinstance(k, dict):
+            try:
+                _MK.model_validate(k)
+            except _VE as ve:
+                raise E.err("SCHEMA",
+                            f"keyframe {i} invalid: {ve.errors(include_url=False)[0]['msg']}",
+                            location={"clip_id": clip_id, "property": prop,
+                                      "field": f"keyframes[{i}]"},
+                            details={"violations": ve.errors(include_url=False)[:3]},
+                            suggestions=[{"hint": "keyframes are "
+                                          "{frame:int>=0, value:number, interp:linear|hold|smooth}"}])
         if isinstance(k, dict):
             fr, val, interp = k.get("frame"), k.get("value"), k.get("interp", "linear")
         else:
@@ -214,6 +230,51 @@ def validate_keyframes(raw: list, prop: str, clip_id: str) -> list[dict]:
         raise E.err("SCHEMA", f"duplicate keyframe frames on {prop}",
                     location={"clip_id": clip_id})
     return clean
+
+
+def validate_effect_params(effect_id: str, params: dict, clip_id: str) -> None:
+    """Effect params must match the catalog spec (unknown keys rejected).
+
+    Unknown spec shapes are never a reason to reject: only ``int``/``float``/
+    ``str`` entries with explicit bounds are value-checked. Anything else
+    falls through to the backend, which owns its own coercion.
+    """
+    from vidcraft.effects.registry import inspect_effect
+    try:
+        spec = inspect_effect(effect_id).params or {}
+    except Exception:  # noqa: BLE001 — unknown ids are rejected upstream
+        return
+    params = params or {}
+    unknown = [k for k in params if k not in spec]
+    if unknown:
+        raise E.err("SCHEMA", f"Unknown params for {effect_id}: {sorted(unknown)}",
+                    location={"clip_id": clip_id, "effect_id": effect_id,
+                              "field": f"params.{sorted(unknown)[0]}"},
+                    details={"unknown": sorted(unknown)},
+                    suggestions=[{"params": sorted(spec)}])
+    for key, rule in spec.items():
+        if key not in params or not isinstance(rule, dict):
+            continue
+        want, val = rule.get("type", ""), params[key]
+        if want == "int" and not (isinstance(val, int) and not isinstance(val, bool)):
+            raise E.err("SCHEMA", f"params.{key} must be int",
+                        location={"clip_id": clip_id, "effect_id": effect_id,
+                                  "field": f"params.{key}"})
+        if want == "float" and not isinstance(val, (int, float)):
+            raise E.err("SCHEMA", f"params.{key} must be a number",
+                        location={"clip_id": clip_id, "effect_id": effect_id,
+                                  "field": f"params.{key}"})
+        if want == "str" and not isinstance(val, str):
+            raise E.err("SCHEMA", f"params.{key} must be a string",
+                        location={"clip_id": clip_id, "effect_id": effect_id,
+                                  "field": f"params.{key}"})
+        if want in ("int", "float") and isinstance(val, (int, float)):
+            lo, hi = rule.get("min"), rule.get("max")
+            if (lo is not None and val < lo) or (hi is not None and val > hi):
+                raise E.err("SCHEMA",
+                            f"params.{key}={val} out of range [{lo},{hi}]",
+                            location={"clip_id": clip_id, "effect_id": effect_id,
+                                      "field": f"params.{key}"})
 
 
 def validate_transform(t: dict, clip_id: str) -> None:

@@ -41,6 +41,40 @@ def timeline_get_impl(settings, project_id: str, summary: bool = True) -> dict:
         return fail(e)
 
 
+def _stamp_src_rates(settings, project_id, nxt, touched) -> int:
+    """Stamp asset probe rates onto touched clips (P1-01 source timebase).
+
+    The transaction stays pure by design, so rate enrichment happens here
+    at the commit boundary: only clips touched by this patch are stamped,
+    and only when the asset manifest carries a probed rate. Untouched
+    legacy clips keep their stored values (no snapshot churn on upgrade).
+    VFR sources stamp their container average — the best single rate;
+    exact per-frame mapping uses explicit PTS tables in timemap.
+    Returns the number of clips stamped.
+    """
+    from vidcraft.app.service import get_assets_manifest
+
+    try:
+        meta = get_assets_manifest(settings, project_id)
+    except Exception:  # noqa: BLE001 — unstamped clips keep legacy fallback
+        return 0
+    ids = set(touched or [])
+    stamped = 0
+    for t in nxt.tracks:
+        for c in t.clips:
+            if c.id not in ids or not c.asset_id:
+                continue
+            info = meta.get(c.asset_id) or {}
+            try:
+                num, den = int(info.get("fps_num") or 0), int(info.get("fps_den") or 0)
+            except (TypeError, ValueError):
+                continue
+            if num > 0 and den > 0 and (c.src_rate_num, c.src_rate_den) != (num, den):
+                c.src_rate_num, c.src_rate_den = num, den
+                stamped += 1
+    return stamped
+
+
 def timeline_patch_impl(settings, trust_store, inp) -> dict:
     from vidcraft.app.service import apply_asset_edits, expand_import_srt
     from vidcraft.domain.errors import err
@@ -115,6 +149,10 @@ def timeline_patch_impl(settings, trust_store, inp) -> dict:
                             ],
                         ))
             nxt, impact = apply_ops(p, ops)
+            stamped = _stamp_src_rates(settings, inp.project_id, nxt,
+                                       impact.get("touched", []))
+            if stamped:
+                impact["src_rates_stamped"] = stamped
             if srt_cues:
                 impact["srt_cues_imported"] = srt_cues
             from vidcraft.app import sequences as _seq

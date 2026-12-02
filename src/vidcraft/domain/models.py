@@ -203,7 +203,7 @@ class MotionKeyframe(BaseModel):
 
     frame: int = Field(ge=0)
     value: float | int | str | bool
-    interp: str = Field(default="linear")  # linear | hold | smooth
+    interp: Literal["linear", "hold", "smooth"] = Field(default="linear")
 
 
 class MotionCurve(BaseModel):

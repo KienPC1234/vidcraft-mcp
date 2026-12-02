@@ -5,7 +5,7 @@ from vidcraft.domain import errors as E
 from vidcraft.domain.models import Transition
 
 from .context import OpCtx, cid, must_find_unlocked, op_get
-from .validators import validate_mask_track
+from .validators import validate_effect_params, validate_mask_track
 
 
 def handle_set_effect(ctx: OpCtx, op, kind: str) -> None:
@@ -16,6 +16,7 @@ def handle_set_effect(ctx: OpCtx, op, kind: str) -> None:
         raise E.err("SCHEMA", f"{eid} cannot combine with speed_curve",
                     location={"clip_id": c.id}, recoverable=True)
     params = op_get(op, "params", {})
+    validate_effect_params(eid, dict(params or {}), c.id)
     c.effects = [e for e in c.effects if e.id != eid]
     from vidcraft.domain.models import EffectInstance
 
