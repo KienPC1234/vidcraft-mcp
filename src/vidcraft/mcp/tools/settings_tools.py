@@ -1,7 +1,7 @@
 """Settings/GUI status tools (secrets never leave the store)."""
 from __future__ import annotations
 
-from .common import fail, ok
+from .common import fail, fail_code, ok
 
 
 def settings_open_impl(tab: str = "providers") -> dict:
@@ -9,14 +9,13 @@ def settings_open_impl(tab: str = "providers") -> dict:
         from vidcraft.gui.settings_app import TABS, HeadlessError, launch
 
         if tab not in TABS:
-            return {"ok": False, "error": {"code": "SCHEMA",
-                    "message": f"tab must be one of {list(TABS)}"}}
+            return fail_code("SCHEMA", f"tab must be one of {list(TABS)}",
+                suggestions=[{"action": "pass a valid settings tab"}])
         try:
             pid = launch(tab)
         except HeadlessError as e:
-            return {"ok": False, "error": {"code": "HEADLESS_NO_DISPLAY",
-                    "message": str(e), "recoverable": True,
-                    "suggestions": [{"action": "use CLI: vidcraft settings-status"}]}}
+            return fail_code("HEADLESS_NO_DISPLAY", str(e),
+                suggestions=[{"action": "use CLI: vidcraft settings-status"}])
         return ok({"launched": True, "pid": pid, "tab": tab},
                    next_actions=["settings_status"])
     except Exception as e:  # noqa: BLE001
@@ -46,8 +45,9 @@ def settings_provider_test_impl(inp) -> dict:
         from vidcraft.config.secrets import SecretsStore
 
         if inp.provider not in PROVIDER_IDS:
-            return {"ok": False, "error": {"code": "SCHEMA",
-                    "message": f"unknown provider {inp.provider}"}}
+            return fail_code("SCHEMA", f"unknown provider {inp.provider}",
+                location={"provider": inp.provider},
+                suggestions=[{"action": "pass a supported provider id"}])
         store = SecretsStore()
         key = store.get(inp.provider)
         if not key:

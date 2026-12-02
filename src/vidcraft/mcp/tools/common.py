@@ -13,6 +13,21 @@ def ok(data: dict, revision: int = 0, warnings: list | None = None,
             "warnings": warnings or [], "next_actions": next_actions or []}
 
 
+def fail_code(code: str, message: str, location: dict | None = None,
+              details: dict | None = None, suggestions: list | None = None,
+              recoverable: bool = True, message_vi: str = "") -> dict:
+    """Canonical early-return envelope (same shape as DomainError.envelope).
+
+    Replaces inline ``{"ok": False, "error": {...}}`` literals so every tool
+    error carries code/message/location/details/recoverable/suggestions.
+    """
+    from vidcraft.domain.errors import err
+
+    return fail(err(code, message, message_vi=message_vi, location=location,
+                    details=details, recoverable=recoverable,
+                    suggestions=suggestions))
+
+
 def fail(e: Exception) -> dict:
     import sys
     import uuid

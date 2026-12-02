@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from .common import fail, ok
+from .common import fail, fail_code, ok
 
 
 def media_scan_impl(settings, inp) -> dict:
@@ -14,13 +14,15 @@ def media_scan_impl(settings, inp) -> dict:
         allowed = {"silence", "black", "freeze", "loudness", "beats"}
         kinds = [k for k in inp.kinds if k in allowed]
         if not kinds:
-            return {"ok": False, "error": {"code": "SCHEMA",
-                    "message": "kinds must be a non-empty subset of silence|black|freeze|loudness|beats"}}
+            return fail_code("SCHEMA",
+                "kinds must be a non-empty subset of silence|black|freeze|loudness|beats",
+                suggestions=[{"action": "pass kinds=[silence|black|freeze|loudness|beats]"}])
         paths = asset_paths(settings, inp.project_id)
         src = paths.get(inp.asset_id)
         if src is None or not Path(src).exists():
-            return {"ok": False, "error": {"code": "NOT_FOUND",
-                    "message": f"Asset {inp.asset_id} missing (relink first)"}}
+            return fail_code("NOT_FOUND", f"Asset {inp.asset_id} missing (relink first)",
+                location={"asset_id": inp.asset_id},
+                suggestions=[{"action": "project_maintain relink"}])
         return ok(_scan.scan_media(settings, src, kinds))
     except Exception as e:  # noqa: BLE001
         return fail(e)
@@ -104,8 +106,8 @@ def footage_search_impl(settings, inp) -> dict:
                                    device=inp.device or None,
                                    arch=inp.arch or None))
         if inp.mode != "keyword":
-            return {"ok": False, "error": {"code": "SCHEMA",
-                     "message": "mode must be keyword|semantic"}}
+            return fail_code("SCHEMA", "mode must be keyword|semantic",
+                suggestions=[{"action": "pass mode=keyword (or semantic with the vision extra)"}])
         from vidcraft.media import transcripts as _tr
 
         return ok(_tr.search(settings, inp.project_id, inp.query, inp.limit))
@@ -175,13 +177,14 @@ def ai_model_impl(inp) -> dict:
         if action == "inspect":
             preset = _ai.models.get_preset(inp.name)
             if preset is None:
-                return {"ok": False, "error": {"code": "NOT_FOUND",
-                        "message": f"model preset '{inp.name}' not found"}}
+                return fail_code("NOT_FOUND", f"model preset '{inp.name}' not found",
+                    location={"preset": inp.name},
+                    suggestions=[{"action": "vidcraft models presets"}])
             return ok(_ai.models.status(preset))
         if action == "register":
             if not inp.name or not inp.kind:
-                return {"ok": False, "error": {"code": "SCHEMA",
-                        "message": "register needs name and kind=stt|embedding"}}
+                return fail_code("SCHEMA", "register needs name and kind=stt|embedding",
+                    suggestions=[{"action": "pass name and kind=stt|embedding|detect"}])
             item = _ai.models.ModelPreset(
                 name=inp.name, kind=inp.kind, backend=inp.backend or "auto",
                 path=inp.path, repo=inp.repo,
@@ -194,10 +197,11 @@ def ai_model_impl(inp) -> dict:
         if action == "remove":
             removed = _ai.models.delete_preset(inp.name)
             if not removed:
-                return {"ok": False, "error": {"code": "NOT_FOUND",
-                        "message": f"model preset '{inp.name}' not found"}}
+                return fail_code("NOT_FOUND", f"model preset '{inp.name}' not found",
+                    location={"preset": inp.name},
+                    suggestions=[{"action": "vidcraft models presets"}])
             return ok({"removed": inp.name})
-        return {"ok": False, "error": {"code": "SCHEMA",
-                "message": "action must be status|backends|inspect|register|remove"}}
+        return fail_code("SCHEMA", "action must be status|backends|inspect|register|remove",
+            suggestions=[{"action": "pass a valid ai_model action"}])
     except Exception as e:  # noqa: BLE001
         return fail(e)

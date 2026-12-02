@@ -9,6 +9,7 @@ from .common import (
     artifact_scopes,
     delivery_request,
     fail,
+    fail_code,
     ok,
     queue_audio_export,
     queue_render,
@@ -83,7 +84,9 @@ def render_storyboard_impl(settings, trust_store, project_id: str, n: int = 6) -
         pre = qa.preflight(p, {k: str(v) for k, v in assets.items()}, meta, settings,
                            seq=seq or None, trust_store=trust_store)
         if not pre["ok"]:
-            return {"ok": False, "error": {"code": "PREFLIGHT", "message": "; ".join(pre["blocks"])}}
+            return fail_code("PREFLIGHT", "; ".join(pre["blocks"]),
+                location={"project_id": project_id},
+                suggestions=[{"action": "fix the preflight blocks, then retry"}])
         preview = settings.project_dir(project_id) / "renders" / f"preview_r{p.revision}.mp4"
         if not preview.exists():
             queued = queue_render(settings, trust_store, project_id, p, assets, meta,
@@ -114,7 +117,9 @@ def render_preview_impl(settings, trust_store, project_id: str, **delivery_kwarg
         pre = qa.preflight(p, {k: str(v) for k, v in assets.items()}, meta, settings,
                            seq=seq or None, trust_store=trust_store)
         if not pre["ok"]:
-            return {"ok": False, "error": {"code": "PREFLIGHT", "message": "; ".join(pre["blocks"])}}
+            return fail_code("PREFLIGHT", "; ".join(pre["blocks"]),
+                location={"project_id": project_id},
+                suggestions=[{"action": "fix the preflight blocks, then retry"}])
         out = settings.project_dir(project_id) / "renders" / f"preview_r{p.revision}.mp4"
         rec = queue_render(settings, trust_store, project_id, p, assets, meta, out,
                             crf=30, preset="veryfast", kind="preview",
@@ -143,7 +148,9 @@ def render_export_impl(settings, trust_store, project_id: str, audio_only: bool 
         pre = qa.preflight(p, {k: str(v) for k, v in assets.items()}, meta, settings,
                            seq=seq or None, trust_store=trust_store)
         if not pre["ok"]:
-            return {"ok": False, "error": {"code": "PREFLIGHT", "message": "; ".join(pre["blocks"])}}
+            return fail_code("PREFLIGHT", "; ".join(pre["blocks"]),
+                location={"project_id": project_id},
+                suggestions=[{"action": "fix the preflight blocks, then retry"}])
         exports = settings.project_dir(project_id) / "exports"
         srt_path = None
         if subtitles:
@@ -190,8 +197,9 @@ def qa_inspect_impl(settings, trust_store, inp) -> dict:
         if inp.artifact:
             art = _Path(inp.artifact).expanduser()
             if not art.exists():
-                return {"ok": False, "error": {"code": "NOT_FOUND",
-                        "message": f"Artifact not found: {inp.artifact}"}}
+                return fail_code("NOT_FOUND", f"Artifact not found: {inp.artifact}",
+                    location={"artifact": inp.artifact},
+                    suggestions=[{"action": "render an export first, then inspect it"}])
             post = _qa.post_export(settings, art, inp.profile)
             out["post_export"] = post
             if inp.scopes:

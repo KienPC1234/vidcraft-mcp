@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from .common import fail, ok
+from .common import fail, fail_code, ok
 
 
 def project_create_impl(settings, inp) -> dict:
@@ -75,8 +75,8 @@ def project_maintain_impl(settings, inp) -> dict:
             from vidcraft.media import transcripts as _tr
 
             if not inp.asset_ids:
-                return {"ok": False, "error": {"code": "SCHEMA",
-                        "message": "transcript_attach needs asset_ids=[one asset]"}}
+                return fail_code("SCHEMA", "transcript_attach needs asset_ids=[one asset]",
+                    suggestions=[{"action": "pass asset_ids with one audio/video asset"}])
             return ok(_tr.attach_transcript(settings, inp.project_id,
                                              inp.asset_ids[0], text=inp.text,
                                              path=inp.dest, lang=inp.lang))
@@ -84,12 +84,14 @@ def project_maintain_impl(settings, inp) -> dict:
             from vidcraft.app import assets as _assets
 
             if not inp.asset_ids or not inp.family.strip():
-                return {"ok": False, "error": {"code": "SCHEMA",
-                        "message": "font_attach needs asset_ids=[font assets] and family='Name'"}}
+                return fail_code("SCHEMA",
+                    "font_attach needs asset_ids=[font assets] and family='Name'",
+                    suggestions=[{"action": "ingest a .ttf/.otf, then pass its asset id and family"}])
             return ok(_assets.register_font_family(settings, inp.project_id,
                                                      inp.asset_ids, inp.family))
-        return {"ok": False, "error": {"code": "SCHEMA",
-                "message": "unknown action (relink|package|cleanup|health|retarget|export_images|collage|transcript_attach|font_attach)"}}
+        return fail_code("SCHEMA",
+            "unknown action (relink|package|cleanup|health|retarget|export_images|collage|transcript_attach|font_attach)",
+            suggestions=[{"action": "pass a valid project_maintain action"}])
     except Exception as e:  # noqa: BLE001
         return fail(e)
 

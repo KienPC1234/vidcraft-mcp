@@ -190,10 +190,10 @@ def test_server_tools_contain_no_tool_logic() -> None:
 
 def test_tool_impls_share_one_envelope_shape() -> None:
     """Every ``*_impl`` in ``mcp/tools/*`` (except shared ``common.py``)
-    returns either ``ok(...)`` / ``fail(...)`` or a dict carrying ``ok``.
-    (Known minor drift, kept visible: a few early SCHEMA/PREFLIGHT returns
-    spell the ``{"ok": False, "error": {...}}`` dict inline instead of
-    calling ``fail()`` — same keys, minus correlation_id/suggestions.)"""
+    returns either ``ok(...)`` / ``fail(...)`` / ``fail_code(...)`` or a dict
+    carrying ``ok``. Early SCHEMA/PREFLIGHT errors go through ``fail_code``
+    so they carry the full canonical envelope (code/message/location/
+    details/recoverable/suggestions)."""
     tools_dir = SRC / "mcp" / "tools"
     checked = 0
     for path in sorted(tools_dir.glob("*.py")):
@@ -211,7 +211,7 @@ def test_tool_impls_share_one_envelope_shape() -> None:
                         and isinstance(node.targets[0], ast.Name)):
                     value = node.value
                     if (isinstance(value, ast.Call) and isinstance(value.func, ast.Name)
-                            and value.func.id in {"ok", "fail", "queue_render",
+                            and value.func.id in {"ok", "fail", "fail_code", "queue_render",
                                                   "queue_audio_export"}):
                         bound.add(node.targets[0].id)
                     elif (isinstance(value, ast.Dict)
@@ -222,9 +222,9 @@ def test_tool_impls_share_one_envelope_shape() -> None:
                 value = node.value
                 assert value is not None, f"{path.name}:{func.name} has a bare return"
                 if isinstance(value, ast.Call) and isinstance(value.func, ast.Name):
-                    assert value.func.id in {"ok", "fail"}, (
+                    assert value.func.id in {"ok", "fail", "fail_code"}, (
                         f"{path.name}:{func.name} returns {value.func.id}(...) — "
-                        "expected ok()/fail()"
+                        "expected ok()/fail()/fail_code()"
                     )
                 elif isinstance(value, ast.Name):
                     assert value.id in bound, (

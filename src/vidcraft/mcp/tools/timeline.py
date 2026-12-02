@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from pydantic import TypeAdapter, ValidationError
 
-from .common import fail, ok
+from .common import fail, fail_code, ok
 
 
 def timeline_get_impl(settings, project_id: str, summary: bool = True) -> dict:
@@ -100,17 +100,15 @@ def timeline_patch_impl(settings, trust_store, inp) -> dict:
                         rev = int(replayed.get("new_revision", prior.get("base_revision", 0)))
                         return ok(replayed, rev,
                                    next_actions=["render_storyboard", "render_preview"])
-                    return {"ok": False, "error": {"code": "IDEMPOTENCY_CONFLICT",
-                            "message": "request_id already used with different ops",
-                            "recoverable": True,
-                            "suggestions": [{"action": "use a fresh request_id for new ops"}]}}
+                    return fail_code("IDEMPOTENCY_CONFLICT",
+                        "request_id already used with different ops",
+                        suggestions=[{"action": "use a fresh request_id for new ops"}])
 
             p = load_project(settings, inp.project_id)
             if inp.base_revision != p.revision:
-                return {"ok": False, "error": {"code": "CONFLICT", "message": "Stale base_revision",
-                        "details": {"current_revision": p.revision, "base_revision": inp.base_revision},
-                        "recoverable": True,
-                        "suggestions": [{"action": "timeline_get then retry with fresh base_revision"}]}}
+                return fail_code("CONFLICT", "Stale base_revision",
+                    details={"current_revision": p.revision, "base_revision": inp.base_revision},
+                    suggestions=[{"action": "timeline_get then retry with fresh base_revision"}])
             raw_ops: list[dict] = []
             srt_cues = 0
             for op in inp.ops:
@@ -121,17 +119,15 @@ def timeline_patch_impl(settings, trust_store, inp) -> dict:
                 else:
                     raw_ops.append(op)
             if len(raw_ops) > 200:
-                return {"ok": False, "error": {"code": "SCHEMA",
-                        "message": f"Patch too large ({len(raw_ops)} ops > 200); split into smaller patches",
-                        "recoverable": True,
-                        "suggestions": [{"action": "send at most 200 ops per timeline_patch"}]}}
+                return fail_code("SCHEMA",
+                    f"Patch too large ({len(raw_ops)} ops > 200); split into smaller patches",
+                    suggestions=[{"action": "send at most 200 ops per timeline_patch"}])
             try:
                 ops: list[Op] = TypeAdapter(list[Op]).validate_python(raw_ops)
             except ValidationError as ve:
-                return {"ok": False, "error": {"code": "SCHEMA",
-                        "message": f"Invalid ops: {ve.errors(include_url=False)[:3]}",
-                        "recoverable": True,
-                        "suggestions": [{"action": "fix op fields per timeline_patch schema"}]}}
+                return fail_code("SCHEMA",
+                    f"Invalid ops: {ve.errors(include_url=False)[:3]}",
+                    suggestions=[{"action": "fix op fields per timeline_patch schema"}])
             for op in ops:
                 if op.op == "set_effect":
                     require_tested(op.effect_id)
@@ -263,13 +259,15 @@ def timeline_history_impl(settings, inp) -> dict:
             return ok({"revisions": revs, "current": cur}, cur)
         if inp.action == "branch":
             if not inp.name:
-                return {"ok": False, "error": {"code": "SCHEMA", "message": "branch needs a name"}}
+                return fail_code("SCHEMA", "branch needs a name",
+                    suggestions=[{"action": "pass a branch name"}])
             out = branch_project(settings, inp.project_id, inp.name)
             cur = load_project(settings, inp.project_id).revision
             return ok({"branch": inp.name, "snapshot": str(out)}, cur)
         if inp.action == "revert":
             if not inp.revision:
-                return {"ok": False, "error": {"code": "SCHEMA", "message": "revert needs a revision"}}
+                return fail_code("SCHEMA", "revert needs a revision",
+                    suggestions=[{"action": "pass a revision number"}])
             p, report = revert_project(settings, inp.project_id, inp.revision)
             return ok({"reverted_to": p.revision,
                         "new_revision": report.get("new_revision", p.revision),
@@ -278,7 +276,8 @@ def timeline_history_impl(settings, inp) -> dict:
                         "duration_frames": p.duration_frames(),
                         "manifest_restored": report["manifest_restored"],
                         "note": report["note"]}, p.revision)
-        return {"ok": False, "error": {"code": "SCHEMA", "message": f"unknown action {inp.action}"}}
+        return fail_code("SCHEMA", f"unknown action {inp.action}",
+            suggestions=[{"action": "use action list|branch|revert"}])
     except Exception as e:  # noqa: BLE001
         return fail(e)
 
