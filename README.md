@@ -21,7 +21,7 @@ Master design documents: `VIDCraft-MCP_MASTER_PLAN_v3.3_Effect_Packs.md` (implem
 * Manual captions plus SRT import with skip reporting; no speech recognition in the core
 * Real crossfade and dip transitions with handle validation; honest cut fallback with reasons
 * Storyboard and low-res preview in seconds, full export on demand
-* Code-video: `.vcm` validation, plain copy-build with lockfile, trusted VCM timeline clips, managed-Chromium `codevideo preview`, automatic trusted-overlay pre-render (QTRLE alpha) composited over raw footage, range-sliced dry-run RenderIR v2, content-addressed cache/segment planner, VideoSlot mattes, and `compose_slot()`; H2 video slots, the esbuild build compiler, TTS and 3D adapters remain gated
+* Code-video: `.vcm` validation, plain copy-build with lockfile, **controlled offline TS/TSX+Tailwind builds** (pinned esbuild/node, deterministic hashes), trusted VCM timeline clips, managed-Chromium `codevideo preview`, automatic trusted-overlay pre-render (QTRLE alpha) composited over raw footage, **VCM media slots (`video_slot`/`image_slot`) decoded by FFmpeg into the page** (`docs/VCM_MEDIA_SLOTS.md`), range-sliced dry-run RenderIR v2, content-addressed cache/segment planner, VideoSlot mattes, and `compose_slot()`; v2 execution, VCM effect/transition roles, TTS and 3D adapters remain gated (`docs/STATUS.md`)
 * Workspace model: source code stays in the repo, projects live in a user folder with a portable manifest, copy or link ingest modes, relink, packaging, and cache cleanup
 * Settings GUI (Dear PyGui, dark theme, separate process) plus a secrets store backed by the OS credential locker, with a restricted file fallback
 * Agent-safe MCP surface: status booleans only, keys never cross the process boundary
@@ -57,7 +57,16 @@ uv sync --extra codevideo-render
 uv run playwright install chromium   # explicit opt-in; managed, version-pinned
 ```
 
-The executor uses **Playwright's managed Chromium only**, never the host `chromium`/`chrome` on PATH. `codevideo preview` requires the package hash to be approved first (`vidcraft codevideo trust <sha256>`); an agent can request trust but cannot approve it. Chromium's own sandbox is active; an OS sandbox helper (bubblewrap/nsjail/sandbox-exec) is reported separately as a hardening step, and only approved package hashes may execute.
+The executor uses **Playwright's managed Chromium only**, never the host `chromium`/`chrome` on PATH. `codevideo preview` requires the package hash to be approved first (`vidcraft codevideo trust <sha256>`); an agent can request trust but cannot approve it. Chromium's own sandbox is active; an OS sandbox helper (bubblewrap/nsjail/sandbox-exec) is reported separately as a hardening step, and only approved package hashes may execute. On Linux, `VIDCRAFT_SANDBOX_USER` (uid or name, default the `vidcraft-sbx` account, else `nobody`) selects the unprivileged identity used for composition runs.
+
+### VCM media slots (real footage inside HTML)
+
+A composition can declare `media_bindings` (`video_slot`/`image_slot`) and the
+timeline binds project assets to those ports. FFmpeg decodes one frame per
+project frame on the host; the page receives it as `window.__VCM_MEDIA__` and
+as `<img data-vc-slot="port">` src. No raw video bytes cross into JavaScript.
+See `docs/VCM_MEDIA_SLOTS.md` for the manifest/page contract and the honest
+refusals.
 
 ### Named models and custom engines
 
