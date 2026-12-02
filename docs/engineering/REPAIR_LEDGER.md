@@ -71,6 +71,27 @@ HOST: Linux kien-srvai, Python 3.14.6 (venv 3.11/3.12 via uv), ffmpeg 8.0.1, ffp
 - Files: src/vidcraft/media/stt.py (test only), src/vidcraft/render/ffmpeg_backend.py,
   tests/test_batch_f.py, tests/test_audio_bed.py, tests/test_vfr_e2e.py
 
+## Wave A follow-up: Windows joint-render hang ROOT-CAUSED (ffmpeg 9.x)
+
+- Symptom: `test_zero_transition_joint_render_duration` + audio-bed variants
+  hang forever (600s timeout) on Windows CI only; Linux (ffmpeg 8.0.1) fine.
+- CI ffmpeg is 9.1 (gyan essentials, logged in preflight); local is 8.0.1.
+- Reproduced LOCALLY with BtbN ffmpeg 9.1 static Linux build (no CI needed):
+  the exact assembly graph spins at 100% CPU; 8.0.1 completes in seconds.
+- Bisected to one triad on 9.1: delayed plain audio (``adelay`` nonzero, no
+  fades) + ``alimiter`` + muxed joint output. Removing ANY leg passes.
+  Verbose log shows ``aac: Queue input is backward in time`` then stall.
+  A genuine gain ramp before ``alimiter`` avoids it (5/10 ms still hang,
+  50 ms renders — matches alimiter release default 50 ms).
+- Fix: version-gated 50 ms edge micro-fades for fadeless clips on
+  ffmpeg>=9 only (``_edge_fade_for_limiter`` + ``_ffmpeg_major`` cache).
+  ffmpeg 8 output is byte-identical by construction (gate inactive).
+- Evidence: renderer zero test + full bed-bisect PASS on real 9.1 engine
+  (``VIDCRAFT_FFMPEG`` override); same tests CANCEL (hang) on 9.1 without
+  the fix (negative control); Wave-2/audio/VFR subset green on 8.0.1;
+  ``ruff``+``mypy`` clean. Temp exact-argv diagnostic removed after use;
+  bounded bed-bisect stays as the permanent regression guard.
+
 ## Test evidence (Linux, this worktree)
 - `uv run ruff check src tests` → All checks passed.
 - `uv run mypy src` → (to be re-run before push; was clean at baseline).
