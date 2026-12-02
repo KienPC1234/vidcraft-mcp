@@ -36,9 +36,13 @@ def test_vfr_probe_flags_and_rate_stamping(tmp_path, monkeypatch):
     monkeypatch.setattr(server, "SETTINGS", settings)
 
     src = tmp_path / "vfr_in.mp4"
+    # Portable select: commas escaped, no single quotes. Quoted
+    # select='...' relies on shell-style quoting inside the filter parser
+    # and fails on Windows (Chocolatey ffmpeg); the escaped form parses
+    # identically on Linux and Windows and still yields irregular PTS.
     _run([ffmpeg, "-y", "-v", "error", "-f", "lavfi",
           "-i", "testsrc=rate=30:size=160x120:duration=4",
-          "-vf", "select='lt(n,30)+gte(n,90)+eq(mod(n,5),0)'",
+          "-vf", r"select=lt(n\,30)+gte(n\,90)+eq(mod(n\,5)\,0)",
           "-vsync", "vfr", "-c:v", "libx264", "-preset", "ultrafast",
           "-pix_fmt", "yuv420p", str(src)])
     assert src.exists()
@@ -67,7 +71,7 @@ def test_vfr_pts_table_round_trip(tmp_path):
     src = tmp_path / "vfr_pts.mp4"
     _run([ffmpeg, "-y", "-v", "error", "-f", "lavfi",
           "-i", "testsrc=rate=30:size=160x120:duration=4",
-          "-vf", "select='lt(n,30)+gte(n,90)+eq(mod(n,5),0)'",
+          "-vf", r"select=lt(n\,30)+gte(n\,90)+eq(mod(n\,5)\,0)",
           "-vsync", "vfr", "-c:v", "libx264", "-preset", "ultrafast",
           "-pix_fmt", "yuv420p", str(src)])
     out = subprocess.run(
@@ -102,7 +106,7 @@ def test_vfr_compile_seek_and_short_render(tmp_path, monkeypatch):
     src = tmp_path / "vfr_cut.mp4"
     _run([ffmpeg, "-y", "-v", "error", "-f", "lavfi",
           "-i", "testsrc=rate=30:size=160x120:duration=4",
-          "-vf", "select='lt(n,30)+gte(n,90)+eq(mod(n,5),0)'",
+          "-vf", r"select=lt(n\,30)+gte(n\,90)+eq(mod(n\,5)\,0)",
           "-vsync", "vfr", "-c:v", "libx264", "-preset", "ultrafast",
           "-pix_fmt", "yuv420p", str(src)])
     p = create_project(settings, "vfrcut", "square_social")

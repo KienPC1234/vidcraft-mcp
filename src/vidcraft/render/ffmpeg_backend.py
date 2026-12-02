@@ -2028,6 +2028,18 @@ def _mix_audio_bed(s: Settings, plan, assets: dict[str, Path],
         mixed = _apply_loudness(s, plan, assets, fps, mixed, loudness, duck,
                                 cast(Path, tmp), cast(Path, cache),
                                 on_proc=on_proc, is_cancelled=is_cancelled)
+    # Deterministic bed length: pad silence to the joint output duration.
+    # Without this, a bed shorter than the picture relies on muxer padding,
+    # which differs across ffmpeg builds (Linux pads, some Windows builds
+    # stop the audio stream early, yielding a short decode). Explicit apad +
+    # atrim makes the audio stream exactly out_dur everywhere.
+    try:
+        _dur = float(out_dur)
+    except (TypeError, ValueError):
+        _dur = 0.0
+    if _dur > 0:
+        mixed = mixed.filter("apad").filter("atrim", duration=f"{_dur:.3f}")
+        mixed = mixed.filter("asetpts", "PTS-STARTPTS")
     return mixed
 
 
