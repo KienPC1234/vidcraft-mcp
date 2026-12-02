@@ -287,10 +287,14 @@ def _guard_orphan_snapshot(snap: Path, payload: str) -> None:
     A crash between the snapshot write and the live ``timeline.json``
     publish leaves ``timeline.vN`` ahead of live ``r(N-1)``. The next
     commit for revision N would then overwrite that orphan and destroy
-    evidence. If the existing bytes are identical this is a harmless
-    retry and we proceed; otherwise the orphan is quarantined aside
+    evidence. If the existing content is semantically identical this is a
+    harmless retry and we proceed; otherwise the orphan is quarantined aside
     (bytes preserved, ``.orphan-*`` suffix so ``list_revisions`` ignores
     it) with a stderr warning, and the fresh snapshot is written.
+
+    Comparison is canonical JSON first (parsed dicts), falling back to raw
+    bytes: whitespace or key-order differences from an older writer must not
+    be misclassified as corruption (Windows false-orphan fix).
     """
     if not snap.exists():
         return
@@ -300,6 +304,11 @@ def _guard_orphan_snapshot(snap: Path, payload: str) -> None:
         return
     if existing == payload.encode("utf-8"):
         return
+    try:
+        if json.loads(existing.decode("utf-8")) == json.loads(payload):
+            return
+    except Exception:  # noqa: BLE001 — non-JSON existing stays byte-compared
+        pass
     import os as _os
     import uuid as _uuid
 
@@ -327,6 +336,36 @@ def _fsync_dir(d: Path) -> None:
         pass
 
 
+def _replace_atomic(tmp: Path, dest: Path, *, tries: int = 20) -> None:
+    """``os.replace`` with bounded retry for Windows sharing violations.
+
+    On Windows a concurrent reader holding the destination open makes
+    ``os.replace`` raise ``PermissionError`` (WinError 5). Readers use plain
+    ``read_bytes`` (no lock), so a writer must not fail the commit on a
+    transient share — but it must never retry forever or swallow real
+    corruption. Only ``PermissionError``/``EACCES`` is retried, with a short
+    backoff; anything else raises immediately.
+    """
+    import errno as _errno
+    import os as _os
+    import time as _time
+
+    last: OSError | None = None
+    for attempt in range(tries):
+        try:
+            _os.replace(tmp, dest)
+            return
+        except PermissionError as exc:
+            last = exc
+        except OSError as exc:
+            if exc.errno not in (_errno.EACCES,):
+                raise
+            last = exc
+        _time.sleep(0.005 * (attempt + 1))
+    assert last is not None
+    raise last
+
+
 def _atomic_write_text(p: Path, text: str) -> Path:
     """Atomically publish text: tmp-write + fsync + os.replace + dir fsync."""
     import os as _os
@@ -334,14 +373,21 @@ def _atomic_write_text(p: Path, text: str) -> Path:
 
     p.parent.mkdir(parents=True, exist_ok=True)
     tmp = p.with_name(f".{p.name}.{_os.getpid()}.{_uuid.uuid4().hex[:8]}.tmp")
-    tmp.write_text(text, encoding="utf-8")
-    with tmp.open("r+b") as fh:
-        fh.flush()
+    try:
+        tmp.write_text(text, encoding="utf-8")
+        with tmp.open("r+b") as fh:
+            fh.flush()
+            try:
+                _os.fsync(fh.fileno())
+            except Exception:  # noqa: BLE001
+                pass
+        _replace_atomic(tmp, p)
+    except BaseException:
         try:
-            _os.fsync(fh.fileno())
-        except Exception:  # noqa: BLE001
+            tmp.unlink(missing_ok=True)
+        except OSError:
             pass
-    _os.replace(tmp, p)
+        raise
     _fsync_dir(p.parent)
     return p
 
@@ -353,14 +399,21 @@ def _atomic_copy(src: Path, dst: Path) -> Path:
 
     dst.parent.mkdir(parents=True, exist_ok=True)
     tmp = dst.with_name(f".{dst.name}.{_os.getpid()}.{_uuid.uuid4().hex[:8]}.tmp")
-    shutil.copyfile(src, tmp)
-    with tmp.open("r+b") as fh:
-        fh.flush()
+    try:
+        shutil.copyfile(src, tmp)
+        with tmp.open("r+b") as fh:
+            fh.flush()
+            try:
+                _os.fsync(fh.fileno())
+            except Exception:  # noqa: BLE001
+                pass
+        _replace_atomic(tmp, dst)
+    except BaseException:
         try:
-            _os.fsync(fh.fileno())
-        except Exception:  # noqa: BLE001
+            tmp.unlink(missing_ok=True)
+        except OSError:
             pass
-    _os.replace(tmp, dst)
+        raise
     _fsync_dir(dst.parent)
     return dst
 
