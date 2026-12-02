@@ -375,13 +375,13 @@ def run_faster_whisper(s: Settings, wav: str, opts: Any) -> dict:
     segments, info = model_obj.transcribe(
         audio, language=opts.language or None, **gen)
     detected = str(getattr(info, "language", "") or "")
-    cues = []
+    cues: list[dict[str, Any]] = []
     for sg in segments:
         text = (sg.text or "").strip()
         st, en = int(round(sg.start * 1000.0)), int(round(sg.end * 1000.0))
         if not text or en <= st:
             continue
-        words = []
+        words: list[dict[str, Any]] = []
         for w in (getattr(sg, "words", None) or []):
             try:
                 ws, we = int(round(w.start * 1000.0)), int(round(w.end * 1000.0))

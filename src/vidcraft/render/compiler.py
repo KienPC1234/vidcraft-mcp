@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import math
 from fractions import Fraction
+from typing import cast
 
 from vidcraft.domain.models import Clip, Project
 from vidcraft.domain.sequences import (
@@ -19,7 +20,7 @@ from vidcraft.domain.sequences import (
     nested_to_parent,
     parent_span_of_nested,
 )
-from vidcraft.render.ir import IRNode, RenderPlan
+from vidcraft.render.ir import IRNode, NodeKind, RenderPlan
 
 
 def _fps(p: Project) -> Fraction:
@@ -308,7 +309,11 @@ def _inline_tracks(nested: Project, kind: str, mount: Clip,
                     start_frame=ps, duration_frames=pe - ps,
                 ))
             else:
-                kind_out = "overlay" if kind == "overlay" else kind
+                # Callers only inline "overlay"/"adjustment"/"audio" tracks,
+                # so kind_out is always a valid NodeKind at runtime; the cast
+                # only guides the type checker (mypy cannot see the callers).
+                kind_out = cast(NodeKind,
+                                "overlay" if kind == "overlay" else kind)
                 params_out: dict = {"asset_id": c.asset_id,
                             "src_in": c.src_in + (a - c.start_frame), "speed": c.speed,
                             "speed_curve": _remap_curve(

@@ -5,6 +5,7 @@ import shutil
 import subprocess
 import sys
 from pathlib import Path
+from typing import Literal, cast
 
 import click
 
@@ -503,7 +504,7 @@ def models_register_cmd(name: str, kind: str, backend: str, path: str,
 
     from vidcraft.ai import models as _models
 
-    item = _models.ModelPreset(name=name, kind=kind, backend=backend or "auto",
+    item = _models.ModelPreset(name=name, kind=cast("Literal['stt', 'embedding', 'detect']", kind), backend=backend or "auto",
                                path=path, repo=repo, arch=arch,
                                pretrained=pretrained, device=device,
                                language=language, license=license_)

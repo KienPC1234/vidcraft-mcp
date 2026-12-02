@@ -15,6 +15,7 @@ import shutil
 import subprocess
 import tempfile
 from pathlib import Path
+from typing import Any, cast
 
 from vidcraft.settings import Settings
 
@@ -91,7 +92,7 @@ def _ts_to_ms(ts: str) -> int | None:
 def parse_output(doc: dict) -> list[dict]:
     """whisper.cpp -oj JSON -> cues. Accepts offset-ms and timestamp-string
     segment shapes; skips malformed segments instead of failing the batch."""
-    cues = []
+    cues: list[dict[str, Any]] = []
     segs = doc.get("transcription", []) if isinstance(doc, dict) else []
     if not isinstance(segs, list):
         return []
@@ -106,7 +107,7 @@ def parse_output(doc: dict) -> list[dict]:
             start = _ts_to_ms(ts.get("from", ""))
             end = _ts_to_ms(ts.get("to", ""))
         try:
-            st, en = int(start), int(end)
+            st, en = int(cast(Any, start)), int(cast(Any, end))
         except (TypeError, ValueError):
             continue
         txt = str(sg.get("text", "") or "").strip()

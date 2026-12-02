@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 from pathlib import Path
+from typing import Any, cast
 
 from vidcraft.codevideo.runtime import probe_render
 from vidcraft.codevideo.trust import TrustStore
@@ -16,7 +17,9 @@ def _effect_renders(effect_id: str) -> bool:
         from vidcraft.effects.registry import load_catalog
 
         ef = load_catalog().get(effect_id)
-        return bool(ef) and any(i.status == "tested" for i in ef.implementations)
+        if ef is None:
+            return False
+        return any(i.status == "tested" for i in ef.implementations)
     except Exception:  # noqa: BLE001 — QA never blocks on registry errors
         return True
 
@@ -346,6 +349,7 @@ def _check_vcm(project: Project, seq: dict | None, blocks: list[str],
                     continue
                 seen.add(key)
                 ref = c.vcm
+                assert ref is not None  # typing: line 342 skips clips with vcm None
                 blocks.append(
                     f"VCM_NESTED_UNSUPPORTED: nested:{pid}/{c.id} on {t.id} "
                     f"({ref.module_id}#{ref.entrypoint}) — code-video modules "
@@ -357,7 +361,7 @@ def _check_vcm(project: Project, seq: dict | None, blocks: list[str],
 def _check_multicam(project: Project, blocks: list[str], warns: list[str]) -> None:
     """Multicam structural gates. Ambiguity warns (render picks the enabled
     angle); dangling refs block (the group no longer describes real clips)."""
-    by_id: dict[str, object] = {}
+    by_id: dict[str, Any] = {}
     for t in project.tracks:
         for c in t.clips:
             by_id[c.id] = (t, c)
@@ -647,10 +651,10 @@ def _probe_delivery(s, path, timeout: int = 30) -> dict:
         raise RuntimeError((out.stderr or "ffprobe failed").strip()[:300])
     data = json.loads(out.stdout or "{}")
     streams = data.get("streams") or []
-    video = next((x for x in streams if x.get("codec_type") == "video"), {})
-    audio = next((x for x in streams if x.get("codec_type") == "audio"), {})
+    video: dict[str, Any] = next((x for x in streams if x.get("codec_type") == "video"), {})
+    audio: dict[str, Any] = next((x for x in streams if x.get("codec_type") == "audio"), {})
     try:
-        bitrate_kbps = round(int(audio.get("bit_rate")) / 1000, 1) if audio.get("bit_rate") else None
+        bitrate_kbps = round(int(cast(Any, audio.get("bit_rate"))) / 1000, 1) if audio.get("bit_rate") else None
     except (TypeError, ValueError):
         bitrate_kbps = None
     return {

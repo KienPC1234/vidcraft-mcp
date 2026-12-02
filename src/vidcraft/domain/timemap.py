@@ -29,7 +29,7 @@ from __future__ import annotations
 
 from bisect import bisect_right
 from fractions import Fraction
-from typing import Any, Mapping
+from typing import Any, Mapping, cast
 
 __all__ = [
     "fraction_rate",
@@ -246,20 +246,17 @@ def source_position(clip: Any, rel_frame: int,
     rel = max(0, int(rel_frame))
     effects = getattr(clip, "effects", None) if not isinstance(clip, Mapping) else clip.get("effects")
     eids = _effect_ids(effects)
-    src_in = int(getattr(clip, "src_in", None)
-                 if not isinstance(clip, Mapping) else clip.get("src_in", 0) or 0)
+    src_in = _int_field(clip, "src_in")
     if "time.freeze" in eids:
         if _hold_frame(effects) == "last":
-            dur = int(getattr(clip, "duration_frames", None)
-                      if not isinstance(clip, Mapping) else clip.get("duration_frames", 0) or 0)
+            dur = _int_field(clip, "duration_frames")
             total = consumed_src_frames(
                 dur, _speed_of(clip), proj_rate, src_rate,
                 _curve_of(clip), _interp_of(clip))
             return Fraction(src_in, 1) + total - Fraction(1, 1)
         return Fraction(src_in, 1)
     if "time.reverse" in eids:
-        dur = int(getattr(clip, "duration_frames", None)
-                  if not isinstance(clip, Mapping) else clip.get("duration_frames", 0) or 0)
+        dur = _int_field(clip, "duration_frames")
         total = consumed_src_frames(
             dur, _speed_of(clip), proj_rate, src_rate,
             _curve_of(clip), _interp_of(clip))
@@ -271,6 +268,18 @@ def source_position(clip: Any, rel_frame: int,
         rel, _speed_of(clip), proj_rate, src_rate,
         _curve_of(clip), _interp_of(clip))
     return Fraction(src_in, 1) + consumed
+
+
+def _int_field(clip: Any, name: str) -> int:
+    """Integer clip field for Mapping or attribute clips.
+
+    Runtime-identical to the inline expressions it replaces (the Mapping
+    branch keeps ``or 0``; the attribute branch keeps raising on a missing
+    field); the ``cast`` only guides the type checker.
+    """
+    if isinstance(clip, Mapping):
+        return int(clip.get(name, 0) or 0)
+    return int(cast(Any, getattr(clip, name, None)))
 
 
 def _speed_of(clip: Any) -> float:
@@ -295,8 +304,7 @@ def source_index(clip: Any, rel_frame: int,
                  proj_rate: Fraction, src_rate: Fraction) -> int:
     """Frame identity: ``floor`` of :func:`source_position` — the single
     rounding at the boundary. Clamped at ``src_in`` (never negative)."""
-    src_in = int(getattr(clip, "src_in", None)
-                 if not isinstance(clip, Mapping) else clip.get("src_in", 0) or 0)
+    src_in = _int_field(clip, "src_in")
     pos = source_position(clip, rel_frame, proj_rate, src_rate)
     idx = int(pos // 1)  # floor for positive values
     return max(src_in, idx)
@@ -304,12 +312,10 @@ def source_index(clip: Any, rel_frame: int,
 
 def freeze_index(clip: Any, proj_rate: Fraction, src_rate: Fraction) -> int:
     """Held frame for a ``time.freeze`` clip (first or last of its window)."""
-    src_in = int(getattr(clip, "src_in", None)
-                 if not isinstance(clip, Mapping) else clip.get("src_in", 0) or 0)
+    src_in = _int_field(clip, "src_in")
     effects = getattr(clip, "effects", None) if not isinstance(clip, Mapping) else clip.get("effects")
     if _hold_frame(effects) == "last":
-        dur = int(getattr(clip, "duration_frames", None)
-                  if not isinstance(clip, Mapping) else clip.get("duration_frames", 0) or 0)
+        dur = _int_field(clip, "duration_frames")
         total = consumed_src_frames(
             dur, _speed_of(clip), proj_rate, src_rate,
             _curve_of(clip), _interp_of(clip))
@@ -362,8 +368,7 @@ def split_right_src_in(clip: Any, offset_out_frames: int,
     identity. Trim/slip need no helper beyond this: trim-left is a split that
     drops the left half, slip is ``src_in + delta`` clamped ``>= 0``.
     """
-    src_in = int(getattr(clip, "src_in", None)
-                 if not isinstance(clip, Mapping) else clip.get("src_in", 0) or 0)
+    src_in = _int_field(clip, "src_in")
     consumed = consumed_src_frames(
         max(0, int(offset_out_frames)), _speed_of(clip), proj_rate, src_rate,
         _curve_of(clip), _interp_of(clip))
@@ -375,8 +380,7 @@ def slip_src_in(clip: Any, delta_src_frames: int) -> int:
 
     Timeline placement and duration are untouched (pure slip semantics).
     """
-    src_in = int(getattr(clip, "src_in", None)
-                 if not isinstance(clip, Mapping) else clip.get("src_in", 0) or 0)
+    src_in = _int_field(clip, "src_in")
     return max(0, src_in + int(delta_src_frames))
 
 
@@ -391,8 +395,7 @@ def seek_for_node(clip: Any, proj_rate: Fraction) -> dict:
     src_rate = clip_src_rate(clip)
     if src_rate is None:
         return {}
-    src_in = int(getattr(clip, "src_in", None)
-                 if not isinstance(clip, Mapping) else clip.get("src_in", 0) or 0)
+    src_in = _int_field(clip, "src_in")
     sec = src_seconds(src_in, src_rate)
     n, d = _num_den(clip, "src_rate_num", "src_rate_den")
     return {

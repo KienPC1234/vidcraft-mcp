@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import re
 from pathlib import Path
+from typing import Any
 
 from vidcraft.settings import Settings, is_path_allowed
 
@@ -154,7 +155,7 @@ def _validate_words(raw: object, st: float, en: float, index: int) -> list[dict]
 
         raise _err("SCHEMA", f"cues[{index}] has too many words ({len(raw)} > 500)",
                    location={})
-    clean = []
+    clean: list[dict[str, Any]] = []
     for w in raw:
         if not isinstance(w, dict):
             continue

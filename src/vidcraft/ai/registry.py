@@ -12,6 +12,7 @@ never a silent fallback to a different model.
 """
 from __future__ import annotations
 
+import builtins
 import importlib.util
 import os
 from dataclasses import dataclass, replace
@@ -192,7 +193,7 @@ class Registry:
                 self._source = prev
 
     # -- introspection ------------------------------------------------
-    def describe(self, kind: str | None = None) -> list[dict]:
+    def describe(self, kind: str | None = None) -> builtins.list[dict]:
         return [{
             "kind": b.kind,
             "name": b.name,

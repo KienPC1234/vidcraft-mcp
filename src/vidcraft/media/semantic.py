@@ -51,7 +51,7 @@ def _load_model(s: Settings, model: str | None, device: str | None = None):
 
     opts, _preset = _embed_opts(model=model, device=device)
     backend = _reg.resolve("embedding", opts.backend)
-    return _reg.get("embedding", backend.name).handler.load(s, opts)
+    return backend.handler.load(s, opts)
 
 
 def _model_key(s: Settings, model: str | None, backend_name: str = "open-clip",
@@ -429,7 +429,8 @@ def search(s: Settings, project_id: str, query: str,
                     dtype=_np.float64).ravel()
     manifest = get_assets_manifest(s, project_id)
     ref = str(bundle[4]) if isinstance(bundle, tuple) and len(bundle) > 4 else model_key
-    hits, indexed_now, not_indexed = [], [], []
+    hits, not_indexed = [], []
+    indexed_now: list[str] = []
     for aid, info in manifest.items():
         if info.get("kind") not in ("image", "video"):
             continue

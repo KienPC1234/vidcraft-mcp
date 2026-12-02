@@ -1,6 +1,8 @@
 """Validators for keyframes, curves, masks, transforms (pure, no I/O)."""
 from __future__ import annotations
 
+from typing import Any, cast
+
 from vidcraft.domain import errors as E
 
 TRANSFORM_RANGES = {
@@ -52,7 +54,7 @@ def validate_mask_track(raw: list, shape: str, params: dict, clip_id: str) -> li
         raise _E.err("SCHEMA", "mask_track needs at least 2 keyframes",
                      location={"clip_id": clip_id},
                      suggestions=[{"hint": "first + last position is enough for a straight move"}])
-    clean = []
+    clean: list[dict[str, Any]] = []
     for i, k in enumerate(raw):
         if not isinstance(k, dict):
             raise _E.err("SCHEMA", f"mask keyframe {i} must be an object",
@@ -105,7 +107,7 @@ def validate_speed_curve(raw: list, clip_id: str, dur_frames: int) -> list[dict]
         raise E.err("SCHEMA", "speed_curve needs at least 2 keyframes",
                     location={"clip_id": clip_id},
                     suggestions=[{"hint": "first + last rate is enough for a straight ramp"}])
-    clean = []
+    clean: list[dict[str, Any]] = []
     for i, k in enumerate(raw):
         if not isinstance(k, dict):
             raise E.err("SCHEMA", f"speed keyframe {i} must be an object",
@@ -181,7 +183,7 @@ def validate_keyframes(raw: list, prop: str, clip_id: str) -> list[dict]:
     from pydantic import ValidationError as _VE
 
     from vidcraft.domain.models import MotionKeyframe as _MK
-    clean = []
+    clean: list[dict[str, Any]] = []
     for i, k in enumerate(raw):
         # Typed shape gate first: unknown keys and non-integer frames are
         # rejected with a field path instead of silently coerced.
@@ -201,8 +203,8 @@ def validate_keyframes(raw: list, prop: str, clip_id: str) -> list[dict]:
         else:
             fr, val, interp = k.frame, k.value, k.interp
         try:
-            fr = int(fr)
-            val = float(val)
+            fr = int(cast(Any, fr))
+            val = float(cast(Any, val))
         except (TypeError, ValueError):
             raise E.err("SCHEMA", f"keyframe {i} needs numeric frame/value",
                         location={"clip_id": clip_id, "property": prop})
@@ -338,7 +340,7 @@ def validate_words(raw: list, clip_id: str) -> list[dict]:
     if not isinstance(raw, list) or not raw:
         raise E.err("SCHEMA", "caption_words needs a non-empty words list",
                     location={"clip_id": clip_id})
-    clean = []
+    clean: list[dict[str, Any]] = []
     for i, w in enumerate(raw):
         if not isinstance(w, dict):
             raise E.err("SCHEMA", "words[%d] must be {text, start_ms, end_ms}" % i,

@@ -66,7 +66,7 @@ def load_catalog(path: str | Path | None = None) -> dict[str, EffectDef]:
 
 
 def catalog_list(family: str | None = None, tested_only: bool = True) -> list[EffectDef]:
-    defs = load_catalog().values()
+    defs: list[EffectDef] = list(load_catalog().values())
     if family:
         defs = [d for d in defs if d.family == family]
     if tested_only:

@@ -11,7 +11,7 @@ from __future__ import annotations
 import time
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Iterator
+from typing import Any, Iterator
 
 from vidcraft.settings import Settings
 
@@ -61,12 +61,16 @@ def project_lock(s: Settings, project_id: str, timeout_s: float = 15.0) -> Itera
     try:
         import msvcrt  # type: ignore[import-not-found]
 
+        # Typeshed has no msvcrt stubs on this platform; bind once to Any so
+        # attribute access below type-checks. Runtime behavior is unchanged.
+        _win: Any = msvcrt
+
         fh = path.open("a+b")
         deadline = time.monotonic() + timeout_s
         while True:
             try:
                 fh.seek(0)
-                msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+                _win.locking(fh.fileno(), _win.LK_NBLCK, 1)
                 break
             except OSError:
                 if time.monotonic() >= deadline:
@@ -78,7 +82,7 @@ def project_lock(s: Settings, project_id: str, timeout_s: float = 15.0) -> Itera
         finally:
             try:
                 fh.seek(0)
-                msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
+                _win.locking(fh.fileno(), _win.LK_UNLCK, 1)
             finally:
                 fh.close()
         return

@@ -4,6 +4,7 @@ from __future__ import annotations
 import shutil
 import zipfile
 from pathlib import Path
+from typing import Any, cast
 
 from vidcraft.app.assets import _resolve_asset, get_assets_manifest, save_assets_manifest
 from vidcraft.app.codevideo import list_codevideo_modules
@@ -87,7 +88,7 @@ def relink_project(s: Settings, project_id: str,
     if relinked:
         with project_lock(s, project_id):
             save_assets_manifest(s, project_id, manifest)
-    report = {"relinked": relinked, "still_missing": still_missing}
+    report: dict[str, Any] = {"relinked": relinked, "still_missing": still_missing}
     if hash_mismatch:
         report["hash_mismatch"] = sorted(set(hash_mismatch))
         report["note"] = ("candidates matched name/size but not sha256; "
@@ -265,7 +266,11 @@ def _vcm_health(s: Settings, project: Project,
                 ok_by_id.setdefault(module_id, set()).add(digest)
             continue
         invalid_modules += 1
-        error = entry.get("error") if isinstance(entry.get("error"), dict) else {}
+        error: dict[str, Any]
+        if isinstance(entry.get("error"), dict):
+            error = cast(dict[str, Any], entry.get("error"))
+        else:
+            error = {}
         code = str(error.get("code", "ERROR"))
         broken_by_id.setdefault(name, []).append(code)
         broken_entries.append({"name": name, "code": code,

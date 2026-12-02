@@ -793,7 +793,7 @@ def _lower_audio(project: Project, diagnostics: list[Diagnostic], *,
                  range_end: int,
                  extra: list[Clip] | None = None,
                  beds: list[tuple[tuple[int, int, str], Clip]] | None = None,
-                 ) -> tuple[list[IRNodeV2], IRNodeV2 | None,
+                 ) -> tuple[list[IRNodeV2], list[IRNodeV2],
                             dict[str, str], dict[str, str]]:
     """Lower audio clips plus overlay beds; return (nodes, tail, clip->node).
 

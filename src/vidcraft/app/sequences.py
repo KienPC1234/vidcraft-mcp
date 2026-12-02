@@ -7,6 +7,8 @@ identical content renders identically whatever the revision number.
 """
 from __future__ import annotations
 
+from typing import Any
+
 from vidcraft.domain.errors import err as _err
 from vidcraft.domain.sequences import collect_refs, validate_closure
 from vidcraft.settings import Settings
@@ -62,7 +64,7 @@ def build_render_context(s: Settings, project) -> dict:
     from vidcraft.app.assets import _resolve_asset, get_assets_manifest
 
     refs = collect_refs(project)
-    empty = {"projects": {}, "assets": {}, "meta": {}}
+    empty: dict[str, dict[Any, Any]] = {"projects": {}, "assets": {}, "meta": {}}
     if not refs:
         return empty
     projects = check_project(s, project)

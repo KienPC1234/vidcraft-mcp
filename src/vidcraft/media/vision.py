@@ -101,7 +101,7 @@ def dhash(frame: np.ndarray) -> str:
     import PIL.Image
 
     gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
-    small = np.asarray(PIL.Image.fromarray(gray).resize((9, 8), PIL.Image.LANCZOS))
+    small = np.asarray(PIL.Image.fromarray(gray).resize((9, 8), PIL.Image.Resampling.LANCZOS))
     bits = (small[:, 1:] > small[:, :-1]).flatten()
     val = 0
     for b in bits:

@@ -298,11 +298,11 @@ def collage_grids(s: Settings, project_id: str, asset_ids: list[str],
     cols = max(1, min(4, int(cols)))
     gutter = max(0, min(128, int(gutter)))
     cw = max(64, (min(max_w, 1920) - gutter * (cols + 1)) // cols)
-    cells = []
+    cells: list[Image.Image] = []
     for p in paths:
-        with Image.open(p) as im:
-            im = im.convert("RGB")
-            im.thumbnail((cw, cw * 4), Image.LANCZOS)
+        with Image.open(p) as _fh:
+            im = _fh.convert("RGB")
+            im.thumbnail((cw, cw * 4), Image.Resampling.LANCZOS)
             cells.append(im.copy())
     ch = max(im.height for im in cells)
     rows = (len(cells) + cols - 1) // cols

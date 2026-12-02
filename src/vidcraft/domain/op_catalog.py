@@ -10,12 +10,14 @@ from __future__ import annotations
 
 from typing import Any
 
+from pydantic import BaseModel
+
 from vidcraft.domain import operations as _ops
 
 _EXCLUDE = {"Op", "PatchRequest", "Keyframe"}
 
 
-def _models() -> list[type]:
+def _models() -> list[type[BaseModel]]:
     out = []
     for name in dir(_ops):
         if name in _EXCLUDE or name.startswith("_"):
@@ -33,7 +35,7 @@ def _models() -> list[type]:
     return sorted(out, key=lambda m: str(m.model_fields["op"].default))
 
 
-def _summary(model: type) -> str:
+def _summary(model: type[BaseModel]) -> str:
     doc = (model.__doc__ or "").strip().splitlines()
     return doc[0].strip() if doc else ""
 

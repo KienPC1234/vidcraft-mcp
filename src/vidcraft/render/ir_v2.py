@@ -148,8 +148,8 @@ def _sink() -> dict[str, IRPort]:
     return {}
 
 
-_VF = "video_frame"
-_AS = "audio_samples"
+_VF: PortType = "video_frame"
+_AS: PortType = "audio_samples"
 
 #: kind -> {"inputs": {port: IRPort}, "outputs": {port: IRPort}}
 NODE_PORTS: dict[str, dict[str, dict[str, IRPort]]] = {

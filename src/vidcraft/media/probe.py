@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import subprocess
 from pathlib import Path
+from typing import Any
 
 from vidcraft.settings import Settings
 
@@ -45,8 +46,8 @@ def probe(s: Settings, path: Path, timeout: int = 30) -> dict:
     data = json.loads(out.stdout or "{}")
     fmt = data.get("format", {})
     streams = data.get("streams", [])
-    video = next((x for x in streams if x.get("codec_type") == "video"), {})
-    audio = next((x for x in streams if x.get("codec_type") == "audio"), {})
+    video: dict[str, Any] = next((x for x in streams if x.get("codec_type") == "video"), {})
+    audio: dict[str, Any] = next((x for x in streams if x.get("codec_type") == "audio"), {})
     field_order = str(video.get("field_order", "progressive") or "progressive").lower()
     interlaced = field_order in ("tt", "bb", "tb", "bt", "interlaced")
     avg_txt = str(video.get("avg_frame_rate") or video.get("r_frame_rate") or "30/1")

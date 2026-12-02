@@ -162,7 +162,7 @@ def beats(data: np.ndarray, sr: int, min_bpm: float = 60.0,
             np.maximum(d, 0, out=d)
             flux[c0 + 1:c1] = d.sum(axis=1)
         prev = mag[-1]
-    mx = float(flux.max())
+    mx = float(np.max(flux))
     # Absolute floor BEFORE normalizing by max. A steady tone only wobbles by
     # spectral leakage (max flux ~0.1 on a 440 Hz sine at full scale), yet
     # dividing by that tiny max would turn the wobble into "onsets". Real
@@ -177,7 +177,7 @@ def beats(data: np.ndarray, sr: int, min_bpm: float = 60.0,
     # (kills spectral-leakage wobble on steady tones), min spacing 0.2 s
     min_gap = max(1, int(0.2 * sr / hop))
     thr = max(0.12, float(np.median(flux)) + 0.35 * float(flux.std()))
-    peaks = []
+    peaks: list[int] = []
     for i in range(1, n_frames - 1):
         if flux[i] > thr and flux[i] >= flux[i - 1] and flux[i] >= flux[i + 1]:
             if not peaks or i - peaks[-1] >= min_gap:

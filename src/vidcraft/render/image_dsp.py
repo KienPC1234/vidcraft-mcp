@@ -43,9 +43,9 @@ def apply_stack(img: Image.Image, stack: list[dict]) -> Image.Image:
         elif name == "flip":
             d = p.get("direction", "h")
             if d in ("h", "hv"):
-                img = img.transpose(Image.FLIP_LEFT_RIGHT)
+                img = img.transpose(Image.Transpose.FLIP_LEFT_RIGHT)
             if d in ("v", "hv"):
-                img = img.transpose(Image.FLIP_TOP_BOTTOM)
+                img = img.transpose(Image.Transpose.FLIP_TOP_BOTTOM)
         elif name == "exposure":
             img = ImageEnhance.Brightness(img).enhance(1.0 + p["ev"] / 3.0)
         elif name == "brightness":
@@ -88,7 +88,7 @@ def apply_stack(img: Image.Image, stack: list[dict]) -> Image.Image:
 def _straighten(img: Image.Image, degrees: float, auto_crop: bool) -> Image.Image:
     """Rotate (Pillow is CCW-positive, so negate to match ffmpeg's CW sense)
     and optionally crop away the empty corners (straighten)."""
-    out = img.rotate(-degrees, expand=True, resample=Image.BICUBIC, fillcolor=(0, 0, 0))
+    out = img.rotate(-degrees, expand=True, resample=Image.Resampling.BICUBIC, fillcolor=(0, 0, 0))
     if not auto_crop or abs(degrees) < 1e-9:
         return out
     from vidcraft.domain.image_edits import inscribed_scale
@@ -269,7 +269,7 @@ def before_after(src: Image.Image, edited: Image.Image) -> Image.Image:
 
 def _fit_height(img: Image.Image, h: int) -> Image.Image:
     w = max(1, int(img.width * h / max(1, img.height)))
-    return img.resize((w, h), Image.LANCZOS)
+    return img.resize((w, h), Image.Resampling.LANCZOS)
 
 
 def export_image(img: Image.Image, dest: Path, fmt: str = "JPEG",
@@ -283,7 +283,7 @@ def export_image(img: Image.Image, dest: Path, fmt: str = "JPEG",
         exif = rgb.getexif()
         for tag in ("GPSInfo",):
             tid = {v: k for k, v in Image.ExifTags.TAGS.items()}.get(tag)
-            if tid in exif:
+            if tid is not None and tid in exif:
                 del exif[tid]
         rgb.save(dest, "JPEG", quality=max(1, min(100, quality)), exif=exif)
     elif fmt == "PNG":

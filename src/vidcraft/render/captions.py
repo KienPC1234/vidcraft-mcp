@@ -17,7 +17,7 @@ def _to_ms(h: str, m: str, s: str, ms: str) -> int:
     return (int(h) * 3600 + int(m) * 60 + int(s)) * 1000 + int(ms.ljust(3, "0")[:3])
 
 
-def parse_srt(text: str) -> list[dict]:
+def parse_srt(text: str) -> tuple[list[dict], int]:
     """Parse SubRip into [{start_ms, end_ms, text}]. Strict-ish, junk-tolerant.
 
     Malformed blocks are skipped (reported), never crash the patch path.
