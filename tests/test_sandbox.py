@@ -21,6 +21,13 @@ def test_resolve_uid_env_numeric(monkeypatch):
 
 
 def test_resolve_uid_env_name(monkeypatch):
+    if sys.platform == "win32":
+        # Windows has no pwd/Unix users: a name cannot resolve, so the
+        # resolver must fall back to the least-privileged generic id
+        # (never root, never a Windows account lookup).
+        monkeypatch.setenv("VIDCRAFT_SANDBOX_USER", "vidcraft-sbx")
+        assert resolve_sandbox_uid() == 65534
+        return
     import pwd
 
     try:
@@ -29,6 +36,16 @@ def test_resolve_uid_env_name(monkeypatch):
         pytest.skip("vidcraft-sbx account not present")
     monkeypatch.setenv("VIDCRAFT_SANDBOX_USER", "vidcraft-sbx")
     assert resolve_sandbox_uid() == want
+
+
+def test_resolve_uid_env_name_rejects_non_numeric_on_windows(monkeypatch):
+    """Windows sandbox identity is numeric-or-fallback; documents the gap."""
+    if sys.platform != "win32":
+        pytest.skip("Windows-only numeric-identity contract")
+    monkeypatch.setenv("VIDCRAFT_SANDBOX_USER", "not-a-user")
+    uid = resolve_sandbox_uid()
+    assert uid == 65534
+    assert uid != 0
 
 
 def test_resolve_uid_fallback_no_env(monkeypatch):

@@ -155,7 +155,11 @@ def test_unsafe_entry_paths_are_rejected(tmp_path, name):
     with pytest.raises(DomainError) as caught:
         inspect_package(package)
     assert caught.value.payload["code"] == "POLICY"
-    assert caught.value.payload["details"]["entry"] == name
+    # Windows ZIP readers may normalize "\" to "/" before we see the name;
+    # the security invariant is rejection + stable reporting, not the raw
+    # separator. Compare separator-normalized forms.
+    got = str(caught.value.payload["details"]["entry"]).replace("\\", "/")
+    assert got == name.replace("\\", "/")
 
 
 @pytest.mark.parametrize("name", ["src/bad\x01.js", "src/bad\x7f.js"])
@@ -400,11 +404,50 @@ def test_extract_never_writes_outside_destination(tmp_path):
 
 def test_build_rejects_case_insensitive_duplicate_files(tmp_path):
     source = _write_tree(tmp_path / "source")
+    # On case-insensitive filesystems (Windows/macOS default) the second
+    # write collapses onto the first — there is no second file to reject,
+    # and the output stays a valid single-entry package. The ZIP-level
+    # test above (test_case_insensitive_duplicate_entries_are_rejected)
+    # proves the strict invariant where two entries can coexist.
+    probe_a = source / "src" / "probe_case_a.tmp"
+    probe_b = source / "src" / "PROBE_CASE_A.tmp"
+    try:
+        probe_a.write_text("a", encoding="utf-8")
+        probe_b.write_text("b", encoding="utf-8")
+        case_sensitive = (
+            probe_a.exists() and probe_b.exists()
+            and probe_a.read_text(encoding="utf-8") == "a"
+        )
+    finally:
+        for p in (probe_a, probe_b):
+            try:
+                p.unlink()
+            except OSError:
+                pass
+    if not case_sensitive:
+        pytest.skip("case-insensitive filesystem: second write collapses")
     (source / "src" / "SCENE.js").write_text("duplicate", encoding="utf-8")
     with pytest.raises(DomainError) as caught:
         build_package(source, tmp_path / "package.vcm")
     assert caught.value.payload["code"] == "POLICY"
     assert caught.value.payload["details"]["entry"] == "src/scene.js"
+    assert "case-insensitively" in caught.value.payload["message"]
+
+
+def test_case_insensitive_unicode_collision_rejected(tmp_path):
+    """NFC vs NFD for the same visual name must collide (portable .vcm)."""
+    import unicodedata
+
+    nfc = unicodedata.normalize("NFC", "src/café.js")
+    nfd = unicodedata.normalize("NFD", "src/café.js")
+    assert nfc != nfd  # sanity: two byte-forms, one visual name
+    package = _raw_zip(
+        tmp_path / "unicode.vcm",
+        [(nfc, b"a"), (nfd, b"b")],
+    )
+    with pytest.raises(DomainError) as caught:
+        inspect_package(package)
+    assert caught.value.payload["code"] == "POLICY"
     assert "case-insensitively" in caught.value.payload["message"]
 
 

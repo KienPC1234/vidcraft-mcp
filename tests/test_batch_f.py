@@ -28,9 +28,12 @@ def test_pick_engine_validation_and_auto():
     if STT._has_faster_whisper():
         assert STT._pick_engine("auto") == "faster-whisper"
         return
-    import shutil
+    from vidcraft.media import stt_cpp as _CPP
 
-    if any(shutil.which(n) for n in ("whisper-cli", "whisper-cpp", "whisper", "main")):
+    # NOTE: raw shutil.which("main") matches C:\Windows\System32\main.CPL on
+    # Windows (a Control Panel applet, not an executable). Auto-selection must
+    # use the real binary probe, which rejects non-executable suffixes.
+    if _CPP.find_binary(None) is not None:
         assert STT._pick_engine("auto") == "whisper.cpp"
         return
     with pytest.raises(DomainError) as e:
