@@ -42,6 +42,8 @@ jobs:
           ffmpeg -version
           uv run vidcraft-doctor
       - name: Unit tests (offline)
+        timeout-minutes: 45  # cap runaway minutes: suite is ~15 min even with
+        # bounded hang diagnostics; without this a stuck job burns 6h default
         run: uv run pytest -q
         env:
           UV_OFFLINE: "1"
