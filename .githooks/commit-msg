@@ -1,0 +1,24 @@
+#!/bin/sh
+# commit-msg: enforce Conventional Commits + minimum length (Layer 2).
+# Allowed: feat|fix|refactor|test|chore|docs|perf|revert|ci|build, optional
+# (scope), subject required. Bans lazy messages (wip/update/fix bug/...).
+# Bypassable locally with --no-verify — AI agents must never do that.
+set -u
+
+MSG_FILE="${1:?commit-msg: no message file given}"
+first_line="$(sed -n '1p' "$MSG_FILE")"
+
+echo "$first_line" | grep -Eq '^(feat|fix|refactor|test|chore|docs|perf|revert|ci|build)(\([A-Za-z0-9_./-]+\))?: .+' \
+  || { echo "commit-msg: rejected '$first_line'" >&2
+       echo "commit-msg: expected '<type>(<scope>): <subject>' with type in feat|fix|refactor|test|chore|docs|perf|revert|ci|build" >&2
+       exit 1; }
+
+len="$(printf '%s' "$first_line" | wc -c | tr -d ' ')"
+[ "$len" -ge 15 ] || { echo "commit-msg: too short (${len} chars, need >= 15): '$first_line'" >&2; exit 1; }
+
+lower="$(printf '%s' "$first_line" | tr '[:upper:]' '[:lower:]')"
+case "$lower" in
+  wip*|tmp*|debug*|typo*|update|fix|fix\ bug|checkpoint*|sync|misc|test)
+    echo "commit-msg: banned lazy message: '$first_line'" >&2; exit 1;;
+esac
+exit 0
