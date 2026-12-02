@@ -664,6 +664,70 @@ def test_xfade_audio_bed_starts_on_shrunk_clock(tmp_path):
 
 
 @needs_ffmpeg
+def test_bed_combinations_render_bounded(tmp_path):
+    """Bisect guard for the Windows joint-render hang: every bed combination
+    (V1 / +overlay / +adjustment / +audio / full joint) must finish inside a
+    60s cancel bound (normal render takes seconds). A hanging combination is
+    reported by name instead of burning the whole ffmpeg timeout, so the CI
+    log pinpoints the deadlocking filtergraph (see VIDCRAFT_DUMP_ARGV)."""
+    import time as _time
+
+    from vidcraft.storage.jobs import Cancelled as _Cancelled
+
+    s = _settings(tmp_path)
+    _png(tmp_path / "a.png", color=(200, 60, 60))
+    _png(tmp_path / "b.png", color=(60, 120, 200))
+    wav = _sine_wav(s, tmp_path / "s.wav", dur=1.0)
+    assets = {"img_a": tmp_path / "a.png", "img_b": tmp_path / "b.png", "aud": wav}
+
+    base_v1 = [
+        Track(id="V1", type="video", clips=[
+            _clip("c1", "V1", start=0, duration=30),
+            _clip("c2", "V1", start=30, duration=30, asset="img_b"),
+        ]),
+    ]
+    overlay = [Track(id="V2", type="overlay", clips=[
+        _clip("ov1", "V2", start=0, duration=60, asset="img_a")])]
+    adjust = [Track(id="G1", type="adjustment", clips=[
+        Clip(id="g1", asset_id="", track_id="G1", start_frame=15,
+             duration_frames=30, effects=[EffectInstance(
+                 id="look.brightness_contrast",
+                 params={"brightness": -0.5, "contrast": 1.0})])])]
+    audio = [Track(id="A1", type="audio", clips=[
+        _clip("a1", "A1", start=30, duration=30, asset="aud")])]
+
+    variants = {
+        "v1-only": _project(base_v1),
+        "v1+overlay": _project(base_v1 + overlay),
+        "v1+overlay+adjust": _project(base_v1 + overlay + adjust),
+        "v1+audio": _project(base_v1 + audio),
+        "full-joint": _two_clip_project(with_audio=True),
+    }
+    problems: list[str] = []
+    for name, project in variants.items():
+        out = tmp_path / f"bisect_{name.replace('+', '_')}.mp4"
+        deadline = _time.monotonic() + 60
+        try:
+            _be.render_project(
+                s, project, assets, out, crf=30, preset="ultrafast",
+                asset_meta={}, cancel=lambda: _time.monotonic() > deadline)
+        except _Cancelled:
+            problems.append(f"{name}: HANG (>60s, cancelled)")
+            continue
+        except Exception as exc:  # noqa: BLE001 — report, keep bisecting
+            problems.append(f"{name}: ERROR {exc!r}"[:300])
+            continue
+        try:
+            dur = _probe_duration(s, out)
+        except Exception as exc:  # noqa: BLE001
+            problems.append(f"{name}: UNPROBABLE {exc!r}"[:200])
+            continue
+        if abs(dur - 2.0) > 0.3:
+            problems.append(f"{name}: BAD DURATION {dur:.2f}s")
+    assert problems == [], problems
+
+
+@needs_ffmpeg
 def test_zero_transition_joint_render_duration(tmp_path):
     """Overlay + adjustment + audio bed, no transitions: exact 2.0 s joint
     output (locks the byte-identical fallback against regressions).
