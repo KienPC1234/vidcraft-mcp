@@ -212,3 +212,64 @@ def test_mcp_vcm_flow_build_trust_preview_place(tmp_path, monkeypatch):
     assert queued["ok"], queued
     job = _poll_export(s, pid, queued["data"]["job_id"])
     assert job["status"] == "completed", job.get("error")
+
+
+def test_mcp_export_with_transition_passes_delivery(tmp_path, monkeypatch):
+    """F1 regression (found by W6-05 evals): a transition timeline exported
+    through MCP failed delivery verification — the backend folds the xfade
+    overlap (78f) while the check expected the authored duration (90f).
+
+    The backend now reports the exact applied fold via the render record.
+    """
+    s = _settings(tmp_path)
+    monkeypatch.setattr(mcp_server, "SETTINGS", s)
+    created = mcp_server.project_create(
+        mcp_server.ProjectCreateIn(name="mcp_xfade", profile="square_social"))
+    assert created["ok"], created
+    pid = created["data"]["project_id"]
+
+    a_png = tmp_path / "a.png"
+    Image.new("RGB", (320, 180), (200, 40, 40)).save(a_png)
+    b_png = tmp_path / "b.png"
+    Image.new("RGB", (320, 180), (40, 40, 200)).save(b_png)
+    a_id = mcp_server.asset_ingest(mcp_server.AssetIngestIn(
+        project_id=pid, path=str(a_png)))["data"]["asset"]["asset_id"]
+    b_id = mcp_server.asset_ingest(mcp_server.AssetIngestIn(
+        project_id=pid, path=str(b_png)))["data"]["asset"]["asset_id"]
+
+    patched = mcp_server.timeline_patch(mcp_server.PatchIn(
+        project_id=pid, base_revision=1,
+        ops=[{"op": "insert_clip", "track_id": "V1", "asset_id": a_id,
+              "duration_frames": 45},
+             {"op": "insert_clip", "track_id": "V1", "asset_id": b_id,
+              "duration_frames": 45}]))
+    assert patched["ok"], patched
+    v1 = mcp_server.timeline_get(pid, summary=False)["data"]["tracks"][0]["clips"]
+    cliff, cright = v1[0]["id"], v1[1]["id"]
+    patched2 = mcp_server.timeline_patch(mcp_server.PatchIn(
+        project_id=pid, base_revision=patched["revision"],
+        ops=[{"op": "set_transition", "left_clip_id": cliff,
+              "right_clip_id": cright, "effect_id": "transition.crossfade",
+              "duration_frames": 12}]))
+    assert patched2["ok"], patched2
+
+    queued = mcp_server.render_export(pid, crf=30, preset="ultrafast")
+    assert queued["ok"], queued
+    job = _poll_export(s, pid, queued["data"]["job_id"])
+    assert job["status"] == "completed", job.get("error")
+    artifacts = job["artifacts"]
+    video_path = artifacts.get("video") or artifacts.get("export") or ""
+    if isinstance(video_path, dict):
+        video_path = video_path.get("path", "")
+    assert video_path and Path(video_path).is_file(), artifacts
+    cap = cv2.VideoCapture(str(video_path))
+    try:
+        count = 0
+        while True:
+            ok, _ = cap.read()
+            if not ok:
+                break
+            count += 1
+    finally:
+        cap.release()
+    assert count == 78  # 45 + 45 - 12 overlap folded by the backend

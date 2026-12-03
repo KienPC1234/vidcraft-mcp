@@ -259,25 +259,25 @@ def _overlay_manifest(**kwargs) -> SimpleNamespace:
     return SimpleNamespace(canvas=canvas, **kwargs)
 
 
-def test_effect_and_transition_roles_stay_unsupported() -> None:
-    """Pixel-input roles need the frame-input/GPU backend (P2 UC7) that does
-    not exist: they are never advertised and the contract rejects them as
-    UNSUPPORTED — never rendered wrong. (STATUS.md documents the gap.)"""
+def test_effect_and_transition_roles_use_frame_fx() -> None:
+    """Pixel-input roles render through the H3 frame-input pipeline: they
+    are advertised with the frame-fx executor, and the contract accepts
+    exact port counts while rejecting wrong ones as UNSUPPORTED."""
     from vidcraft.render.codevideo_render import (
         role_capability,
         supported_roles,
         validate_entrypoint_contract,
     )
 
-    assert "effect" not in supported_roles() and "transition" not in supported_roles()
+    assert "effect" in supported_roles() and "transition" in supported_roles()
     for role in ("effect", "transition"):
         capability = role_capability(role)
-        assert capability == {"role": role, "advertised": False,
-                              "executor": None, "reason": capability["reason"]}
-        with pytest.raises(DomainError) as exc:
-            validate_entrypoint_contract(
-                _overlay_manifest(), _overlay_entrypoint(role), clip_id="c1")
-        assert exc.value.payload.get("code") == "UNSUPPORTED"
+        assert capability["advertised"] is True
+        assert capability["executor"] == "frame-fx"
+    with pytest.raises(DomainError) as exc:
+        validate_entrypoint_contract(
+            _overlay_manifest(), _overlay_entrypoint("effect"), clip_id="c1")
+    assert exc.value.payload.get("code") == "UNSUPPORTED"
 
 
 def test_frame_inputs_premultiplied_and_non_srgb_are_unsupported() -> None:
@@ -310,15 +310,17 @@ def test_frame_inputs_premultiplied_and_non_srgb_are_unsupported() -> None:
 
 def test_no_tts_or_3d_backend_is_advertised() -> None:
     """There are no TTS/3D adapters: resolving one is an honest
-    NEEDS_EXTRA/UNSUPPORTED (never a fake success), and only the real
-    overlay-capable roles are advertised."""
+    NEEDS_EXTRA/UNSUPPORTED (never a fake success). Effect/transition roles
+    are advertised with the real frame-fx executor; nothing else pixel-like
+    is advertised."""
     from vidcraft.ai import registry as _registry
     from vidcraft.render.codevideo_render import ROLE_EXECUTORS, supported_roles
 
-    assert ROLE_EXECUTORS["effect"] is None and ROLE_EXECUTORS["transition"] is None
+    assert ROLE_EXECUTORS["effect"] == "frame-fx"
+    assert ROLE_EXECUTORS["transition"] == "frame-fx"
     assert set(supported_roles()) <= {
         "scene", "video_source", "overlay", "title", "generator",
-        "composition", "audio_visualizer",
+        "composition", "audio_visualizer", "effect", "transition",
     }
     for kind in ("tts", "3d"):
         with pytest.raises(DomainError) as exc:

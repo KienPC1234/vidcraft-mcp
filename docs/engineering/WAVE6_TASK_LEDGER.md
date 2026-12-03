@@ -33,5 +33,17 @@ branch unprotected, CLA proves nothing without a signatures flow).
 | W6-04 | Creative motion features | — | additive only, no heavy ML | NOT_VERIFIED |
 | W6-05 | Agent evals vs MCP | — | workflow evaluations | NOT_VERIFIED |
 
-Subagents: NOT used for Phase 0 (diagnostic + 3 small fixes, shared files).
-Spawn ≤4 workers with non-overlapping ownership only after Phase 0 gates pass.
+Subagents (4 worktrees, exclusive ownership, HEAD 4e00d4d):
+
+| Worker | Phase | Worktree / branch | Owns (exclusive) | Status |
+|---|---|---|---|---|
+| A | W6-02 fx roles | `/tmp/opencode/wt-02-fx-roles` / `feat/w6-02-fx-roles` → merged to `feat/wave6-integration` | `codevideo_render.py` (H3 integration), `vcm_frame_fx.py` (additive props), `tests/test_wave6_fx_roles.py` (26 tests) | 43 passed in worktree (real Chromium); architect + independent reviewer re-ran green in integration; 5 old-contract tests updated to the new advertised behavior | COMMITTED `043d6d3`, merged | VERIFIED (independent review, no findings) |
+| B | W6-03 v2 parity | `/tmp/opencode/wt-03-v2-parity` / `feat/w6-03-v2-parity` → merged to `feat/wave6-integration` | `executor_v2_video.py`, `tests/test_wave6_v2parity.py` | 39 passed 1 skipped in worktree; architect + independent reviewer re-ran green in integration (0 skipped, browser tests real) | COMMITTED `bb02a58`, merged | VERIFIED (independent review, no findings) |
+| F1 | W6-05 finding (D) → architect fix | `render/ffmpeg_backend.py` (`record` kwarg + applied fold), `mcp/tools/common.py` (expected duration), `tests/test_wave6_mcp_proof.py` (+regression test) | MCP transition export failed delivery (authored 90f vs folded 78f); fix passes exact applied fold via render record — no re-derivation | `test_mcp_export_with_transition_passes_delivery` green (78 frames exact); `test_eval_04_motion_design` updated to assert the fixed behavior | VERIFIED (local; CI on merge) |
+| W6-02 | fx roles wired (worker-A) → architect integrated | `codevideo_render.py` (H3 branch, ROLE_EXECUTORS → frame-fx), `vcm_frame_fx.py` (props), `tests/test_wave6_fx_roles.py` (26 tests) | 5 old-contract assertions updated to the new advertised behavior; skill docs updated (vcm-contract.md + SKILL.md rules 1/2/7) | architect re-ran suites green; old tests corrected not weakened | VERIFIED (local; CI on merge) |
+| C | W6-04 creative | `/tmp/opencode/wt-04-creative` / `feat/w6-04-creative` → merged to `feat/wave6-integration` | `render/motion_graphics.py` + `tests/test_wave6_creative.py` (new only) | 31 passed in worktree; browser test re-ran GREEN in main checkout + independent review (0 skipped) | COMMITTED `89c1443`, merged | VERIFIED (independent review, no findings) |
+| D | W6-05 evals | `/tmp/opencode/wt-05-evals` / `feat/w6-05-evals` → merged to `feat/wave6-integration` | `docs/engineering/WAVE6_EVALS.md`, `tests/test_wave6_evals.py` (9 tests) | 9 passed in worktree; F1 finding fixed by architect (record dict), eval test + doc updated; independent reviewer re-ran green | COMMITTED `01aea64`, merged | VERIFIED (independent review, no findings) |
+
+Integration (architect, after workers report): merge worktree branches →
+review + full gates → PR → squash-merge to master. Independent reviewer
+spawned after integration lands.

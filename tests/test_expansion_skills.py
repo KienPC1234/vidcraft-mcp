@@ -76,8 +76,9 @@ def test_code_video_contract_matches_code():
         supported_roles,
     )
     advertised = set(supported_roles())
-    assert "effect" not in advertised and "transition" not in advertised
-    assert role_capability(Role.EFFECT)["advertised"] is False
+    assert "effect" in advertised and "transition" in advertised
+    assert role_capability(Role.EFFECT)["advertised"] is True
+    assert role_capability(Role.EFFECT)["executor"] == "frame-fx"
     contract = (SKILLS_DIR / "vidcraft-code-video" / "references"
                 / "vcm-contract.md").read_text(encoding="utf-8")
-    assert "`effect`" in contract and "UNSUPPORTED" in contract
+    assert "`effect`" in contract and "frame-fx" in contract

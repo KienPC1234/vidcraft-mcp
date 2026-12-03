@@ -1,8 +1,8 @@
 """Typed VCM ports, bindings and roles: only executor-backed roles advertised.
 
-Pure unit tests (no browser, no ffmpeg, no network): the H1 overlay path
-still refuses media bindings/effect/transition as UNSUPPORTED, but the
-refusal is now driven by a typed role table and typed port validators.
+Pure unit tests (no browser, no ffmpeg, no network): overlay roles use the
+H1 path; `effect`/`transition` roles use the H3 frame-fx pipeline (one/two
+bound video_frame inputs). Wrong port counts stay UNSUPPORTED.
 """
 from __future__ import annotations
 
@@ -87,22 +87,25 @@ def _entrypoint(role: str, *, inputs=None, outputs=None) -> Entrypoint:
 
 
 def test_only_executor_backed_roles_are_advertised():
-    assert "effect" not in supported_roles()
-    assert "transition" not in supported_roles()
+    assert "effect" in supported_roles()
+    assert "transition" in supported_roles()
     assert set(supported_roles()) == {
-        "audio_visualizer", "composition", "generator", "overlay",
-        "scene", "title", "video_source",
+        "audio_visualizer", "composition", "effect", "generator", "overlay",
+        "scene", "title", "transition", "video_source",
     }
 
 
-def test_role_capability_marks_pixel_input_roles_unavailable():
+def test_role_capability_marks_pixel_input_roles_available():
     assert role_capability("overlay") == {
         "role": "overlay", "advertised": True, "executor": "browser",
         "reason": "role 'overlay' renders through the browser overlay path",
     }
     effect = role_capability(Role.EFFECT)
-    assert effect["advertised"] is False and effect["executor"] is None
-    assert "frame" in effect["reason"]
+    assert effect["advertised"] is True and effect["executor"] == "frame-fx"
+    assert "video_frame" in effect["reason"]
+    transition = role_capability(Role.TRANSITION)
+    assert transition["advertised"] is True
+    assert transition["executor"] == "frame-fx"
     unknown = role_capability("hologram")
     assert unknown["advertised"] is False and unknown["executor"] is None
 
@@ -115,12 +118,28 @@ def test_good_overlay_passes_contract():
     validate_entrypoint_contract(manifest, manifest.entrypoints[0], clip_id="c1")
 
 
-def test_effect_and_transition_are_unsupported_not_advertised():
-    for role in ("effect", "transition"):
-        manifest = _manifest()
-        entrypoint = _entrypoint(role)
+def test_effect_and_transition_require_exact_frame_ports():
+    manifest = _manifest()
+    # effect: exactly one required video_frame input passes the contract.
+    good_fx = _entrypoint("effect", inputs=[
+        {"name": "src", "type": "video_frame", "required": True}])
+    validate_entrypoint_contract(manifest, good_fx, clip_id="c1")
+    # transition: exactly two required video_frame inputs pass.
+    good_tx = _entrypoint("transition", inputs=[
+        {"name": "a_frame", "type": "video_frame", "required": True},
+        {"name": "b_frame", "type": "video_frame", "required": True}])
+    validate_entrypoint_contract(manifest, good_tx, clip_id="c1")
+    # Wrong counts stay UNSUPPORTED (never rendered wrong).
+    for role, inputs in (
+            ("effect", []),
+            ("effect", [{"name": f"p{i}", "type": "video_frame",
+                         "required": True} for i in range(2)]),
+            ("transition", [{"name": "only", "type": "video_frame",
+                             "required": True}])
+    ):
         with pytest.raises(DomainError) as exc:
-            validate_entrypoint_contract(manifest, entrypoint, clip_id="c1")
+            validate_entrypoint_contract(
+                manifest, _entrypoint(role, inputs=inputs), clip_id="c1")
         assert exc.value.payload["code"] == "UNSUPPORTED"
         assert role in exc.value.payload["message"]
 

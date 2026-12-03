@@ -1322,8 +1322,18 @@ def render_project(s: Settings, project: Project, assets: dict[str, Path], out: 
                    asset_meta: dict | None = None,
                    progress=None, cancel=None, on_proc=None,
                    sequences: dict[str, Project] | None = None,
-                   delivery: dict | None = None) -> Path:
+                   delivery: dict | None = None,
+                   record: dict | None = None) -> Path:
     """M1 renderer. Renders EXACTLY what compiler.compile_project emits.
+
+    ``record`` (optional, caller-owned dict) receives render facts the
+    backend alone knows — currently ``xfade_applied_sec`` (overlap seconds
+    folded by applied transitions, so the output is shorter than the
+    authored timeline). Callers performing delivery verification must
+    subtract it from the authored duration instead of re-deriving the
+    fold (re-derivation drifts from the handle/adjacency rule in
+    ``_apply_transitions``). Nothing is written on failure: the exception
+    propagates before any caller reads the record.
 
     Two stages: (1) per-segment cached mp4s (speed/transform/stack aware),
     (2) ONE assembly graph (xfade transitions + ASS burn + PiP overlay +
@@ -1593,6 +1603,9 @@ def render_project(s: Settings, project: Project, assets: dict[str, Path], out: 
         s, cache, plan_fps, seg_files, seg_durs, seg_kinds,
         project.transitions, fps, pix_fmt=pix_fmt,
         on_proc=on_proc, is_cancelled=cancel)
+    if record is not None:
+        # Exact applied fold for delivery verification (see docstring).
+        record["xfade_applied_sec"] = float(xfade_applied)
     # Post-xfade output clock: each applied transition shrinks the timeline
     # by its duration, so overlay windows authored on the pre-shrink timeline
     # shift left by the transitions folded before them. Zero spans (the
