@@ -28,10 +28,33 @@ Parity matrix (v1 ``compiler`` + ``ffmpeg_backend`` vs this slice)
 * ``still-grade`` — per-frame ``color_correct`` (numeric
   brightness/contrast/saturation) delegated to ``executor_v2.execute_still``.
 * ``overlay-full-plan`` — Pillow straight-alpha ``normal``-mode overlay over
-  the full plan window (V1 parity: full-plan picture-only overlays).
+  the full plan window (v1 parity: full-plan picture-only overlays).
+* ``partial-windows`` — sub-canvas overlays at ``(dx, dy)`` with
+  ``0..1`` opacity; Pillow clips out-of-bounds windows, the base outside the
+  window is untouched (v1 parity: explicit ``transform`` x/y/scale).
 * ``cut`` — sequential concatenation (no overlap blending).
+* ``transition-crossfade`` — overlap blend through the existing CPU
+  ``tx.crossfade`` with the registry endpoint contract (progress 0 = all A,
+  1 = all B). Each crossfade needs an explicit positive
+  ``transition_durations`` entry; output shrinks by that many frames per
+  boundary (the v1 ``_apply_transitions`` overlap model). Any other
+  transition id stays ``complex-transitions``/UNSUPPORTED.
+* ``constant-speed`` — exact rational ``speed_num``/``speed_den`` on video
+  sources (``src_in``-relative floor mapping, one rounding at the boundary).
+  Float ``speed``, ``speed_curve``, ``time.reverse``/``time.freeze`` stay
+  ``speed-curves``/UNSUPPORTED (floats are never the source of truth here);
+  any speed on stills (color/image) is refused — stills have no time axis in
+  either path (v1 loops one still).
+* ``audio-gain-mute`` — per-clip linear ``gain_db`` ([-60, 24] like v1
+  ``set_gain``) applied before the timeline delay; ``muted`` beds are
+  skipped (all-muted renders silent). Ducking/loudnorm have no slice
+  representation and raise explicitly when passed.
 * ``vcm-ingest`` — caller-supplied PNG bytes per output frame (produced e.g.
   by ``scene_runtime``); composited as full-frame overlays.
+* ``vcm-placement`` — per-source ``vcm_fit: none`` pastes a smaller-than-
+  canvas VCM frame at ``(vcm_dx, vcm_dy)`` instead of stretching it
+  (``cover`` keeps the legacy full-frame resize); frames may span source
+  boundaries (keyed by output frame, later sources win ties).
 * ``audio-passthrough`` — per-clip audio extracted, delayed onto the timeline,
   mixed with ``amix``, padded/trimmed to the exact video duration, muxed with
   ``-c:v copy`` (sync exact by construction; asserted with ffprobe stream
@@ -43,14 +66,17 @@ Parity matrix (v1 ``compiler`` + ``ffmpeg_backend`` vs this slice)
 
 ``UNSUPPORTED`` (typed ``DomainError``, never silently rendered wrong):
 
-* ``speed-curves`` — ``speed != 1.0``, ``speed_curve``, ``time.reverse``,
-  ``time.freeze`` (VFR + remap needs the Wave-2 PTS-table path).
-* ``audio-duck`` / ``audio-loudness`` — sidechain + loudnorm stay in v1.
-* ``complex-transitions`` — every overlap transition (``transition.*``,
-  ``tx.*``); only cuts concatenate.
-* ``blend-modes`` — overlay ``blend`` other than ``normal``.
-* ``partial-windows`` — overlays/VCM frames covering less than the full plan
-  (no slice/composite pass yet; base frames outside the window would drop).
+* ``speed-curves`` — float ``speed != 1.0``, ``speed_curve``,
+  ``time.reverse``, ``time.freeze``, any speed on stills (v1 renders
+  still-speed as a no-op; refusing is louder than ignoring).
+* ``audio-duck`` / ``audio-loudness`` — sidechain + loudnorm stay in v1
+  (passing ``audio_duck``/``audio_loudness`` raises explicitly).
+* ``complex-transitions`` — every non-crossfade overlap transition
+  (``transition.*``, ``tx.*`` wipes/dips/slides), crossfade ids without a
+  positive ``transition_durations`` entry, and crossfades whose overlap
+  exceeds either side's handles (v1 would silently fall back to a cut).
+* ``blend-modes`` — overlay ``blend`` other than ``normal`` (the slice has
+  no blend field; out-of-range opacity is also reported here).
 * ``motion-masks-fx`` — motion keyframes, tracked masks, clip effects outside
   the still-stage ``color_correct`` numerics, HDR tonemap/passthrough,
   deinterlace, Ken Burns zoompan.
@@ -73,7 +99,7 @@ from typing import Any, Callable
 from PIL import Image
 from pydantic import BaseModel, Field
 
-from vidcraft.domain.errors import err
+from vidcraft.domain.errors import DomainError, err
 from vidcraft.domain.models import Timebase
 from vidcraft.render import executor_v2, ir_v2
 from vidcraft.settings import Settings
@@ -92,6 +118,7 @@ __all__ = [
     "ensure_supported",
     "frame_timestamp",
     "map_source_frame",
+    "map_source_frame_at_speed",
     "map_vfr_stamps",
     "probe_streams",
     "render_slice",
@@ -101,7 +128,7 @@ __all__ = [
 ]
 
 #: Bump when scheduling/decode/compose/encode semantics change.
-RENDERER_VERSION = "vidcraft-v2video/1"
+RENDERER_VERSION = "vidcraft-v2video/2"
 
 #: Feature -> "supported" | "unsupported". ``check_support`` + the parity test
 #: assert this table against real specs; nothing is marked supported without
@@ -113,8 +140,13 @@ PARITY_V2VIDEO: dict[str, str] = {
     "color-source": "supported",
     "still-grade": "supported",
     "overlay-full-plan": "supported",
+    "partial-windows": "supported",
     "cut": "supported",
+    "transition-crossfade": "supported",
+    "constant-speed": "supported",
+    "audio-gain-mute": "supported",
     "vcm-ingest": "supported",
+    "vcm-placement": "supported",
     "audio-passthrough": "supported",
     "cache": "supported",
     "cancel-cleanup": "supported",
@@ -123,7 +155,6 @@ PARITY_V2VIDEO: dict[str, str] = {
     "audio-loudness": "unsupported",
     "complex-transitions": "unsupported",
     "blend-modes": "unsupported",
-    "partial-windows": "unsupported",
     "motion-masks-fx": "unsupported",
     "vcm-render": "unsupported",
 }
@@ -135,7 +166,15 @@ PARITY_V2VIDEO: dict[str, str] = {
 
 
 class SliceSource(BaseModel):
-    """One base timeline segment (concatenated in list order)."""
+    """One base timeline segment (concatenated in list order).
+
+    Constant-speed sources carry ``speed_num``/``speed_den`` inside
+    ``params`` (exact rational rate, default 1/1; video only — stills play
+    at speed 1). Optional ``src_rate_num``/``src_rate_den`` stamps the
+    source rate for mixed-rate timelines (default: the project rate, i.e.
+    identity). Float ``speed``/``speed_curve``/``time.*`` effects stay
+    unsupported (see ``PARITY_V2VIDEO``).
+    """
 
     model_config = {"arbitrary_types_allowed": True}
 
@@ -146,8 +185,13 @@ class SliceSource(BaseModel):
     params: dict[str, Any] = Field(default_factory=dict)
     # Still-stage grade: numeric brightness/contrast/saturation only.
     grade: dict[str, float] = Field(default_factory=dict)
-    # VCM ingest: {output_frame: PNG bytes} composited full-frame.
+    # VCM ingest: {output_frame: PNG bytes} composited over the finished base.
     vcm_frames: dict[int, bytes] = Field(default_factory=dict)
+    # VCM placement: "cover" (default) resizes to the full canvas (legacy);
+    # "none" pastes the PNG at native size at (vcm_dx, vcm_dy), clipped.
+    vcm_dx: int = 0
+    vcm_dy: int = 0
+    vcm_fit: str = "cover"
 
 
 class SliceOverlay(BaseModel):
@@ -162,12 +206,20 @@ class SliceOverlay(BaseModel):
 
 
 class SliceAudio(BaseModel):
-    """One audio bed clip placed on the output timeline."""
+    """One audio bed clip placed on the output timeline.
+
+    ``gain_db`` ([-60, 24], like v1 ``set_gain``) applies as a linear
+    volume stage before the timeline delay; ``muted`` beds are skipped
+    (all-muted renders silent). No ducking/loudnorm representation exists
+    here — those stay v1-only (see ``VideoSliceSpec.audio_duck``).
+    """
 
     asset: Path
     start_frame: int = Field(ge=0)
     duration_frames: int = Field(gt=0)
     src_in_sec: float = 0.0
+    gain_db: float = 0.0
+    muted: bool = False
 
 
 class VideoSliceSpec(BaseModel):
@@ -182,8 +234,17 @@ class VideoSliceSpec(BaseModel):
     sources: list[SliceSource] = Field(min_length=1)
     overlays: list[SliceOverlay] = Field(default_factory=list)
     audio: list[SliceAudio] = Field(default_factory=list)
-    # Transition between consecutive sources: only "cut" is supported.
+    # Transition between consecutive sources: "cut" concatenates; the
+    # crossfade family ("crossfade" | "transition.crossfade" |
+    # "tx.crossfade") blends an overlap of transition_durations[i] frames
+    # through CPU tx.crossfade (output shrinks accordingly). Any other id
+    # — or a crossfade with a missing/zero duration — is UNSUPPORTED.
     transitions: list[str] = Field(default_factory=list)
+    transition_durations: list[int] = Field(default_factory=list)
+    # v1-only audio policies: no slice representation. Non-empty values
+    # raise UNSUPPORTED explicitly instead of rendering un-ducked/unlimited.
+    audio_duck: dict[str, Any] = Field(default_factory=dict)
+    audio_loudness: dict[str, Any] = Field(default_factory=dict)
 
 
 class VideoSliceResult(BaseModel):
@@ -213,9 +274,93 @@ def _unsup(code: str, message: str, **location: Any) -> Any:
                                     "consumes this feature"}])
 
 
+#: Transition ids the slice executes honestly (see module docstring).
+_CROSSFADE_IDS = frozenset({"crossfade", "transition.crossfade", "tx.crossfade"})
+_CUT_IDS = frozenset({"cut"})
+
+
+def _parse_speed(params: dict[str, Any]) -> tuple[int, int]:
+    """Exact rational constant speed from params (default 1/1).
+
+    Raises ``SCHEMA`` on non-integer or non-positive entries (bools
+    rejected: they are not frame counts). Float ``speed`` is handled
+    separately by the support gate — it is never the source of truth.
+    """
+    raw_num = params.get("speed_num", 1)
+    raw_den = params.get("speed_den", 1)
+    if isinstance(raw_num, bool) or isinstance(raw_den, bool):
+        raise err("SCHEMA", "speed_num/speed_den must be positive integers",
+                  location={"speed_num": raw_num, "speed_den": raw_den},
+                  suggestions=[{"hint": "use e.g. speed_num=2, speed_den=1"}])
+    try:
+        num, den = int(raw_num), int(raw_den)
+    except (TypeError, ValueError):
+        raise err("SCHEMA", "speed_num/speed_den must be positive integers",
+                  location={"speed_num": raw_num, "speed_den": raw_den},
+                  suggestions=[{"hint": "use e.g. speed_num=2, speed_den=1"}]
+                  ) from None
+    if (isinstance(raw_num, float) and not float(raw_num).is_integer()
+            or isinstance(raw_den, float) and not float(raw_den).is_integer()):
+        raise err("SCHEMA", "speed_num/speed_den must be whole numbers",
+                  location={"speed_num": raw_num, "speed_den": raw_den},
+                  suggestions=[{"hint": "rational rates only, e.g. 1/2 not 0.5"}])
+    if num <= 0 or den <= 0:
+        raise err("SCHEMA", "speed_num/speed_den must be > 0",
+                  location={"speed_num": raw_num, "speed_den": raw_den},
+                  suggestions=[{"hint": "reverse playback is not supported"}])
+    return num, den
+
+
+def _parse_src_rate(params: dict[str, Any],
+                    fps_num: int, fps_den: int) -> tuple[int, int]:
+    """Stamped source rate from params (default: the project rate)."""
+    raw_num = params.get("src_rate_num", fps_num)
+    raw_den = params.get("src_rate_den", fps_den)
+    if isinstance(raw_num, bool) or isinstance(raw_den, bool):
+        raise err("SCHEMA", "src_rate_num/src_rate_den must be positive integers",
+                  location={"src_rate_num": raw_num,
+                            "src_rate_den": raw_den},
+                  suggestions=[{"hint": "omit them for project-rate sources"}])
+    try:
+        num, den = int(raw_num), int(raw_den)
+    except (TypeError, ValueError):
+        raise err("SCHEMA", "src_rate_num/src_rate_den must be positive integers",
+                  location={"src_rate_num": raw_num,
+                            "src_rate_den": raw_den},
+                  suggestions=[{"hint": "omit them for project-rate sources"}]
+                  ) from None
+    if num <= 0 or den <= 0:
+        raise err("SCHEMA", "src_rate_num/src_rate_den must be > 0",
+                  location={"src_rate_num": raw_num,
+                            "src_rate_den": raw_den},
+                  suggestions=[{"hint": "omit them for project-rate sources"}])
+    return num, den
+
+
+def _boundary_windows(spec: VideoSliceSpec) -> list[tuple[str, int]]:
+    """Normalized ``(transition_id, overlap_frames)`` per source boundary.
+
+    Best-effort ints (missing entries default to ``"cut"``/``0``); input
+    validation lives in ``ensure_supported`` — this helper never raises.
+    """
+    n = max(0, len(spec.sources) - 1)
+    out: list[tuple[str, int]] = []
+    for i in range(n):
+        tid = spec.transitions[i] if i < len(spec.transitions) else "cut"
+        raw = spec.transition_durations[i] \
+            if i < len(spec.transition_durations) else 0
+        try:
+            duration = int(raw) if not isinstance(raw, bool) else -1
+        except (TypeError, ValueError):
+            duration = -1
+        out.append((str(tid), duration))
+    return out
+
+
 def check_support(spec: VideoSliceSpec) -> dict[str, Any]:
     """Report which slice features this path can execute (no I/O)."""
     unsupported: list[dict[str, Any]] = []
+    windows = _boundary_windows(spec)
     for i, src in enumerate(spec.sources):
         loc: dict[str, Any] = {"source": i, "kind": src.kind}
         if src.kind not in ("color", "image", "video"):
@@ -225,10 +370,27 @@ def check_support(spec: VideoSliceSpec) -> dict[str, Any]:
         if float(params.get("speed", 1.0) or 1.0) != 1.0 \
                 or params.get("speed_curve"):
             unsupported.append({"feature": "speed-curves", **loc})
+        else:
+            try:
+                speed = _parse_speed(params)
+            except DomainError:
+                unsupported.append({"feature": "constant-speed",
+                                    "reason": "speed_num/speed_den must be "
+                                              "positive integers",
+                                    **loc})
+                speed = (1, 1)
+            if speed != (1, 1) and src.kind in ("color", "image"):
+                unsupported.append({"feature": "speed-curves",
+                                    "reason": "stills play at speed 1",
+                                    **loc})
         if params.get("motion") or params.get("masks"):
             unsupported.append({"feature": "motion-masks-fx", **loc})
         effects = params.get("effects") or []
-        if effects:
+        if [e for e in effects if isinstance(e, dict)
+                and str(e.get("id", "")).startswith("time.")]:
+            unsupported.append({"feature": "speed-curves", **loc})
+        if [e for e in effects if not (isinstance(e, dict)
+                and str(e.get("id", "")).startswith("time."))]:
             unsupported.append({"feature": "motion-masks-fx", **loc})
         for key in ("tonemap", "deinterlace", "hdr"):
             if params.get(key):
@@ -240,15 +402,40 @@ def check_support(spec: VideoSliceSpec) -> dict[str, Any]:
             unsupported.append({"feature": "unknown-source", **loc})
         if src.kind == "image" and not str(params.get("path", "")):
             unsupported.append({"feature": "unknown-source", **loc})
-    for tid in spec.transitions:
-        if tid != "cut":
-            unsupported.append({"feature": "complex-transitions",
-                                "transition_id": tid})
+        if str(src.vcm_fit) not in ("cover", "none"):
+            unsupported.append({"feature": "vcm-placement",
+                                "reason": "vcm_fit must be cover|none", **loc})
+    for i, (tid, duration) in enumerate(windows):
+        if tid in _CUT_IDS:
+            continue
+        if tid in _CROSSFADE_IDS:
+            if duration <= 0:
+                unsupported.append({"feature": "complex-transitions",
+                                    "transition_id": tid, "boundary": i,
+                                    "reason": "crossfade needs a positive "
+                                              "transition_durations entry"})
+            continue
+        unsupported.append({"feature": "complex-transitions",
+                            "transition_id": tid, "boundary": i})
     for i, ov in enumerate(spec.overlays):
         if not 0.0 <= float(ov.opacity) <= 1.0:
             unsupported.append({"feature": "blend-modes",
                                 "overlay": i, "opacity": ov.opacity})
-    total = sum(s.duration_frames for s in spec.sources)
+    for clip in spec.audio:
+        try:
+            gain = float(clip.gain_db)
+        except (TypeError, ValueError):
+            gain = float("nan")
+        if not -60.0 <= gain <= 24.0:
+            unsupported.append({"feature": "audio-gain-mute",
+                                "reason": "gain_db out of [-60, 24]"})
+    if dict(spec.audio_duck or {}):
+        unsupported.append({"feature": "audio-duck"})
+    if dict(spec.audio_loudness or {}):
+        unsupported.append({"feature": "audio-loudness"})
+    total = sum(s.duration_frames for s in spec.sources) \
+        - sum(d for tid, d in windows
+              if tid in _CROSSFADE_IDS and d > 0)
     supported = [f for f, s in PARITY_V2VIDEO.items() if s == "supported"]
     return {"supported": supported, "unsupported": unsupported,
             "executable": not unsupported, "total_frames": total}
@@ -268,17 +455,57 @@ def ensure_supported(spec: VideoSliceSpec) -> int:
                   "slice cap of 3840x2160",
                   location={"width": spec.width, "height": spec.height},
                   suggestions=[{"hint": "render 4K through the v1 path"}])
-    if len(spec.transitions) > max(0, len(spec.sources) - 1):
+    n_bounds = max(0, len(spec.sources) - 1)
+    if len(spec.transitions) > n_bounds:
         raise err("SCHEMA", "more transitions than source boundaries",
                   location={"transitions": len(spec.transitions),
                             "sources": len(spec.sources)},
                   suggestions=[{"hint": "pass <= len(sources)-1 ids"}])
+    if len(spec.transition_durations) > n_bounds:
+        raise err("SCHEMA", "more transition_durations than source boundaries",
+                  location={"transition_durations":
+                            len(spec.transition_durations),
+                            "sources": len(spec.sources)},
+                  suggestions=[{"hint": "pass <= len(sources)-1 durations"}])
+    for i, raw in enumerate(list(spec.transition_durations)):
+        if isinstance(raw, bool) or not isinstance(raw, int) or raw < 0:
+            raise err("SCHEMA", "transition_durations must be whole frames >= 0",
+                      location={"boundary": i, "duration": raw},
+                      suggestions=[{"hint": "use 0 for cuts, > 0 for crossfades"}])
+    for i, (tid, duration) in enumerate(_boundary_windows(spec)):
+        if tid in _CUT_IDS and duration > 0:
+            raise err("SCHEMA", f"cut boundary {i} carries duration "
+                                f"{duration}: cuts do not overlap",
+                      location={"boundary": i},
+                      suggestions=[{"hint": "use a crossfade id or duration 0"}])
+    for i, src in enumerate(spec.sources):
+        if str(src.vcm_fit) not in ("cover", "none"):
+            raise err("SCHEMA", f"vcm_fit must be cover|none, got {src.vcm_fit!r}",
+                      location={"source": i},
+                      suggestions=[{"hint": "none pastes native-size at "
+                                            "(vcm_dx, vcm_dy)"}])
+        _parse_speed(dict(src.params or {}))
+        _parse_src_rate(dict(src.params or {}), spec.fps_num, spec.fps_den)
     report = check_support(spec)
     if report["unsupported"]:
         first = report["unsupported"][0]
         _unsup(str(first.get("feature", "unknown")),
                f"v2 video slice does not implement {first}",
                **{k: v for k, v in first.items() if k != "feature"})
+    for i, (tid, duration) in enumerate(_boundary_windows(spec)):
+        if tid in _CROSSFADE_IDS and duration > 0:
+            left = spec.sources[i].duration_frames
+            right = spec.sources[i + 1].duration_frames
+            if left <= duration or right <= duration:
+                raise err("SCHEMA",
+                          f"crossfade boundary {i} overlaps {duration} frames "
+                          f"but the sides hold {left}/{right} (v1 would "
+                          "silently fall back to a cut)",
+                          location={"boundary": i, "duration": duration,
+                                    "left_frames": left,
+                                    "right_frames": right},
+                          suggestions=[{"hint": "shorten the overlap or "
+                                                "lengthen the sides"}])
     total = int(report["total_frames"])
     # In-RAM compose (see canvas cap above): refuse slices whose decoded
     # frames would exhaust memory instead of OOMing mid-render.
@@ -343,6 +570,34 @@ def map_source_frame(out_frame: int, src_num: int, src_den: int,
                   suggestions=[{"hint": "use whole project frames"}])
     return int(Fraction(out_frame * dst_den, dst_num)
                * Fraction(src_num, src_den))
+
+
+def map_source_frame_at_speed(out_frame: int, src_num: int, src_den: int,
+                              dst_num: int, dst_den: int,
+                              speed_num: int = 1,
+                              speed_den: int = 1) -> int:
+    """Floor-map an output frame onto a constant-speed source (exact).
+
+    ``out_frame`` sits at ``t = out_frame * dst_den / dst_num``; the source
+    advances ``speed_num/speed_den`` times faster, so the source frame is
+    ``floor(t * speed * src_num/src_den)`` — one rounding at the boundary,
+    never float division as the source of truth. Speed 1/1 with matched
+    rates is the identity (``map_source_frame`` parity).
+    """
+    for name, value in (("src_num", src_num), ("src_den", src_den),
+                        ("dst_num", dst_num), ("dst_den", dst_den),
+                        ("speed_num", speed_num), ("speed_den", speed_den)):
+        _positive(name, value)
+    if isinstance(out_frame, bool) or not isinstance(out_frame, int):
+        raise err("SCHEMA", "out_frame must be a whole frame",
+                  location={"out_frame": out_frame},
+                  suggestions=[{"hint": "use whole project frames"}])
+    if out_frame < 0:
+        raise err("SCHEMA", "out_frame must be >= 0",
+                  location={"out_frame": out_frame},
+                  suggestions=[{"hint": "use whole project frames"}])
+    return ((out_frame * dst_den * speed_num * src_num)
+            // (dst_num * speed_den * src_den))
 
 
 def map_vfr_stamps(stamps: list[Fraction], out_time: Fraction) -> int:
@@ -476,8 +731,12 @@ def _composite_overlays(base: Image.Image,
 
 
 def _ingest_vcm_png(raw: bytes, width: int, height: int,
-                    frame: int) -> Image.Image:
-    """Decode caller-supplied VCM PNG bytes (browser pixels stay outside)."""
+                    frame: int, fit: str = "cover") -> Image.Image:
+    """Decode caller-supplied VCM PNG bytes (browser pixels stay outside).
+
+    ``cover`` (default) resizes to the full canvas — the legacy ingest.
+    ``none`` keeps the native size for placed ingest (see ``_finish_frame``).
+    """
     try:
         img = Image.open(io.BytesIO(raw)).convert("RGBA")
     except OSError as exc:
@@ -485,24 +744,104 @@ def _ingest_vcm_png(raw: bytes, width: int, height: int,
                   location={"frame": frame},
                   suggestions=[{"hint": "pass PNG bytes from scene_runtime"}]
                   ) from exc
+    if fit == "none":
+        return img
     if img.size != (width, height):
         img = img.resize((width, height), Image.Resampling.LANCZOS)
     return img
 
 
-def compose_frame(base: Image.Image, spec: VideoSliceSpec,
-                  out_frame: int, grade: dict[str, float]) -> Image.Image:
-    """Grade one base frame, then overlays, then the VCM ingest (if any)."""
-    graded = _grade_frame(base, grade, spec.width, spec.height)
-    composed = _composite_overlays(graded, list(spec.overlays))
-    vcm_hits = [src.vcm_frames.get(out_frame)
-                for src in spec.sources if src.vcm_frames]
-    for raw in vcm_hits:
+def _db_to_gain(db: float) -> float:
+    """Linear amplitude for a dB gain (same formula as the v1 backend)."""
+    return 10.0 ** (float(db) / 20.0)
+
+
+def _frame_plan(spec: VideoSliceSpec) -> list[tuple[Any, ...]]:
+    """One entry per output frame: singles or crossfade overlap blends.
+
+    Singles are ``("single", seg, local)``; overlaps are
+    ``("xfade", segA, segB, localA, k, d)`` where ``localA`` is the
+    A-side source-local frame and ``k``/``d`` the blend position
+    (progress ``(k + 1) / (d + 1)`` — pure endpoints live outside the
+    window, matching the v1 xfade overlap model). Assumes ``ensure_supported``
+    passed (handles validated there).
+    """
+    windows = _boundary_windows(spec)
+    is_xfade = [tid in _CROSSFADE_IDS and d > 0
+                for tid, d in windows]
+    head = [0] * len(spec.sources)  # frames consumed by the previous overlap
+    for i in range(1, len(spec.sources)):
+        head[i] = windows[i - 1][1] if is_xfade[i - 1] else 0
+    plan: list[tuple[Any, ...]] = []
+    for i, src in enumerate(spec.sources):
+        tail = windows[i][1] if i < len(windows) and is_xfade[i] else 0
+        for local in range(head[i], src.duration_frames - tail):
+            plan.append(("single", i, local))
+        if tail:
+            for k in range(tail):
+                plan.append(("xfade", i, i + 1,
+                             src.duration_frames - tail + k, k, tail))
+    return plan
+
+
+def _finish_frame(base: Image.Image, spec: VideoSliceSpec,
+                  out_frame: int) -> Image.Image:
+    """Apply the global overlays, then every source's VCM ingest for the frame.
+
+    VCM hits are keyed by *output* frame so spans survive crossfade shrinks;
+    later sources win ties. ``vcm_fit: none`` pastes native-size at
+    ``(vcm_dx, vcm_dy)`` (Pillow clips); ``cover`` keeps the legacy stretch.
+    """
+    composed = _composite_overlays(base, list(spec.overlays))
+    for src in spec.sources:
+        raw = src.vcm_frames.get(out_frame)
         if raw is None:
             continue
-        vcm = _ingest_vcm_png(raw, spec.width, spec.height, out_frame)
-        composed = Image.alpha_composite(composed, vcm)
+        vcm = _ingest_vcm_png(raw, spec.width, spec.height, out_frame,
+                              fit=src.vcm_fit)
+        if str(src.vcm_fit) == "none" and vcm.size != (spec.width,
+                                                      spec.height):
+            layer = Image.new("RGBA", (spec.width, spec.height),
+                              (0, 0, 0, 0))
+            layer.alpha_composite(vcm, (int(src.vcm_dx), int(src.vcm_dy)))
+            vcm = layer
+        composed = Image.alpha_composite(composed, vcm.convert("RGBA"))
     return composed
+
+
+def _compose_output_frame(spec: VideoSliceSpec, out_frame: int,
+                          entry: tuple[Any, ...]) -> Image.Image:
+    """Grade (per side) and blend one planned output frame, then finish it."""
+    from vidcraft.render import code_effects as _fx
+
+    if entry[0] == "xfade":
+        _, seg_a, seg_b, local_a, k, d = entry
+        # localA rides the A-side tail; localB is head-relative (the overlap
+        # consumes the first d frames of side B, so localB == k).
+        base_a, grade_a = _decode_base(spec, spec.sources[seg_a],
+                                       seg_a, int(local_a))
+        base_b, grade_b = _decode_base(spec, spec.sources[seg_b],
+                                       seg_b, int(k))
+        graded_a = _grade_frame(base_a, grade_a, spec.width, spec.height)
+        graded_b = _grade_frame(base_b, grade_b, spec.width, spec.height)
+        blended = _fx.apply_transition("tx.crossfade", graded_a, graded_b,
+                                       (int(k) + 1) / (int(d) + 1), {})
+        return _finish_frame(blended, spec, out_frame)
+    _, seg, local = entry
+    base, grade = _decode_base(spec, spec.sources[seg], seg, int(local))
+    return _finish_frame(_grade_frame(base, grade, spec.width,
+                                      spec.height), spec, out_frame)
+
+
+def compose_frame(base: Image.Image, spec: VideoSliceSpec,
+                  out_frame: int, grade: dict[str, float]) -> Image.Image:
+    """Grade one base frame, then overlays, then the VCM ingest (if any).
+
+    Single-frame entry point (no crossfade blending — use the render loop
+    for overlap windows). Placement-aware: honors per-source ``vcm_fit``.
+    """
+    graded = _grade_frame(base, grade, spec.width, spec.height)
+    return _finish_frame(graded, spec, out_frame)
 
 
 # ---------------------------------------------------------------------------
@@ -618,11 +957,12 @@ def _mux_audio_bed(s: Settings, silent: Path, spec: VideoSliceSpec,
                    out_dur: float, tmp: Path,
                    cancel: Callable[[], bool] | None) -> Path | None:
     """Extract/mix audio beds to exactly ``out_dur`` and mux with copy video."""
-    if not spec.audio:
+    audible = [clip for clip in spec.audio if not clip.muted]
+    if not audible:
         return None
     fps = spec.fps_num / max(spec.fps_den, 1)
     beds: list[Path] = []
-    for i, clip in enumerate(spec.audio):
+    for i, clip in enumerate(audible):
         if cancel is not None and cancel():
             raise Cancelled("cancel requested during v2 audio extract")
         if not clip.asset.exists():
@@ -631,10 +971,16 @@ def _mux_audio_bed(s: Settings, silent: Path, spec: VideoSliceSpec,
                       suggestions=[{"hint": "ingest the audio asset first"}])
         bed = tmp / f"bed_{i}.wav"
         delay_ms = int(max(0.0, clip.start_frame / fps) * 1000)
-        _run([s.ffmpeg_bin, "-y", "-v", "error",
-              "-ss", f"{max(clip.src_in_sec, 0.0):.3f}", "-i", str(clip.asset),
-              "-t", f"{clip.duration_frames / fps:.3f}",
-              "-ar", "48000", "-ac", "2", "-c:a", "pcm_s16le", str(bed)])
+        extract: list[str] = [s.ffmpeg_bin, "-y", "-v", "error",
+                              "-ss", f"{max(clip.src_in_sec, 0.0):.3f}",
+                              "-i", str(clip.asset),
+                              "-t", f"{clip.duration_frames / fps:.3f}"]
+        if abs(float(clip.gain_db)) > 1e-9:
+            # Per-clip static gain before the timeline delay (v1 applies its
+            # gain stage in the same position: after EQ/space, before delay).
+            extract += ["-af", f"volume={_db_to_gain(clip.gain_db):.6f}"]
+        extract += ["-ar", "48000", "-ac", "2", "-c:a", "pcm_s16le", str(bed)]
+        _run(extract)
         if delay_ms > 0:
             delayed = tmp / f"bed_{i}_d.wav"
             _run([s.ffmpeg_bin, "-y", "-v", "error", "-i", str(bed),
@@ -682,6 +1028,11 @@ def _source_fingerprint(spec: VideoSliceSpec) -> str:
             parts.append(f"color:{(src.params or {}).get('color', '#000000')}")
         else:
             parts.append(f"{src.kind}:{path}")
+        # Full params (speed/src_in/src_rate/...) are part of the identity:
+        # two specs over the same file with different windows must never
+        # share a cache key (a false hit would serve the wrong mp4).
+        parts.append("params:" + json.dumps(dict(src.params or {}),
+                                            sort_keys=True, default=str))
         grade = dict(src.grade or {})
         if grade:
             parts.append("grade:" + json.dumps(grade, sort_keys=True))
@@ -691,12 +1042,13 @@ def _source_fingerprint(spec: VideoSliceSpec) -> str:
                 digest.update(str(key).encode())
                 digest.update(src.vcm_frames[key])
             parts.append("vcm:" + digest.hexdigest())
+        parts.append(f"vcmfit:{src.vcm_fit}|{src.vcm_dx}|{src.vcm_dy}")
     for clip in spec.audio:
         if clip.asset.exists():
             st = clip.asset.stat()
             parts.append(f"audio:{clip.asset}|{st.st_mtime_ns}|{st.st_size}"
                          f"|{clip.start_frame}|{clip.duration_frames}"
-                         f"|{clip.src_in_sec}")
+                         f"|{clip.src_in_sec}|{clip.gain_db}|{clip.muted}")
         else:
             parts.append(f"audio:{clip.asset}")
     for ov in spec.overlays:
@@ -723,8 +1075,9 @@ def composition_cache_key(spec: VideoSliceSpec) -> str:
         "durations": [s.duration_frames for s in spec.sources],
         "kinds": [s.kind for s in spec.sources],
         "transitions": list(spec.transitions),
+        "transition_durations": list(spec.transition_durations),
         "audio": [(str(c.asset), c.start_frame, c.duration_frames,
-                   c.src_in_sec) for c in spec.audio],
+                   c.src_in_sec, c.gain_db, c.muted) for c in spec.audio],
         "sources": _source_fingerprint(spec),
     }, sort_keys=True, ensure_ascii=False)
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
@@ -777,9 +1130,16 @@ def _decode_base(spec: VideoSliceSpec, src: SliceSource, index: int,
         return decode_image(str(params.get("path", "")),
                             spec.width, spec.height), dict(src.grade or {})
     if src.kind == "video":
+        params = dict(src.params or {})
         src_in = int(params.get("src_in", 0) or 0)
+        speed_num, speed_den = _parse_speed(params)
+        rate_num, rate_den = _parse_src_rate(params, spec.fps_num,
+                                             spec.fps_den)
+        mapped = map_source_frame_at_speed(
+            local, rate_num, rate_den, spec.fps_num, spec.fps_den,
+            speed_num, speed_den)
         return decode_video_frame(str(params.get("path", "")),
-                                  src_in + local,
+                                  src_in + mapped,
                                   spec.width, spec.height), dict(src.grade or {})
     _unsup("unknown-source", f"unknown source kind {src.kind!r}", source=index)
     raise AssertionError("unreachable")
@@ -800,29 +1160,20 @@ def render_slice(spec: VideoSliceSpec, out: Path, *,
     if cancel is not None and cancel():
         raise Cancelled("cancel requested before v2 video render")
 
-    # Cut assembly: segment boundaries in output frames.
-    bounds: list[tuple[int, int]] = []
-    cursor = 0
-    for src in spec.sources:
-        bounds.append((cursor, cursor + src.duration_frames))
-        cursor += src.duration_frames
-
-    def _owner(out_frame: int) -> tuple[int, int]:
-        for i, (a, b) in enumerate(bounds):
-            if a <= out_frame < b:
-                return i, out_frame - a
-        raise err("SCHEMA", f"frame {out_frame} outside {total}",
-                  location={"frame": out_frame},
-                  suggestions=[{"hint": "seek within the slice duration"}])
+    # Cut + crossfade assembly: one plan entry per output frame. Overlap
+    # boundaries shrink the output (the v1 xfade model); pure cuts keep
+    # every source frame 1:1.
+    plan = _frame_plan(spec)
+    if len(plan) != total:
+        raise RuntimeError(
+            f"v2 frame plan covers {len(plan)} frames, expected {total}")
 
     frames: list[Image.Image] = []
     try:
-        for out_frame in range(total):
+        for out_frame, entry in enumerate(plan):
             if cancel is not None and cancel():
                 raise Cancelled("cancel requested during v2 frame compose")
-            seg, local = _owner(out_frame)
-            base, grade = _decode_base(spec, spec.sources[seg], seg, local)
-            frames.append(compose_frame(base, spec, out_frame, grade))
+            frames.append(_compose_output_frame(spec, out_frame, entry))
             if on_frame is not None:
                 on_frame(len(frames), total)
 
