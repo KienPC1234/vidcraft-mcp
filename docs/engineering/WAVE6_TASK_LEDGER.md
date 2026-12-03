@@ -8,14 +8,20 @@ Working branch: `feat/wave6-phase0-release-blockers` (scoped, no push without or
 | ID | Issue | Evidence | Fix | Test | Status |
 |---|---|---|---|---|---|
 | W6-00a | Windows `GetProcessMemoryInfo failed` (`test_expansion_bench`) | CI log `3_test (windows-latest, 3.12).txt`: bare untyped ctypes call returned 0; only Windows FAILED test on `75fdbf3` | `bench_expansion._peak_rss_mb()`: psapi → K32 alias with explicit argtypes/restype → `tasklist` current-RSS fallback, honestly labeled via new `rss_source` field | `test_expansion_bench` asserts source ∈ {resource, psapi, k32, tasklist-current}; full Windows CI re-run pending push | IMPLEMENTED, CI re-run pending |
-| W6-00b | Windows concurrent JSON-write WinError 5 warnings | CI log: 8× `store.py:356 _replace_atomic` PermissionError; writer threads died silently (traceback to stderr), test tolerated lost writes | retry budget 20→100 tries, capped backoff (~5 s worst case); test now collects writer exceptions and asserts none | `test_concurrent_write_json_never_torn` strengthened (fails on silent writer death); Windows CI re-run pending push | IMPLEMENTED, CI re-run pending |
-| W6-00c | CLA workflow fails on every push (0 jobs) | 22/22 runs event=push/conclusion=failure/zero jobs; 0 `pull_request_target` runs despite PRs #4/#5; no check-runs produced; branch unprotected → zero merge impact; YAML valid; action ref `v2.5.2` exists | repo-side: `pull_request` trigger (safe: single maintainer, no forks), `signatures/cla.json` created (`[]`), doc URL `main`→`master`; scheduler mystery documented in-file | NOT verifiable locally — empirical test is the branch push itself (phantom push-runs must stop; PR run must execute) | IMPLEMENTED, verification = push + PR observation |
+| W6-00b | Windows concurrent JSON-write WinError 5 warnings | CI log: 8× `store.py:356 _replace_atomic` PermissionError; writer threads died silently (traceback to stderr), test tolerated lost writes | retry budget 20→200 tries, capped backoff (~19 s worst case; multi-second AV/indexer holds observed: 11/200 writes exceeded the 5 s budget on 75fdbf3 follow-up run); test now collects writer exceptions and asserts none | `test_concurrent_write_json_never_torn` strengthened (fails on silent writer death); Windows CI re-run pending push | IMPLEMENTED, CI re-run pending |
+| W6-00c | CLA workflow fails on every push (0 jobs) | 24/24 runs event=push/conclusion=failure/zero jobs (incl. run 24 evaluating the rewritten trigger); 0 correct-trigger runs despite PRs #4/#5; no check-runs produced; branch unprotected → zero merge impact; YAML valid; action ref `v2.5.2` exists | broken workflow file REMOVED (`CLA.md` + `signatures/cla.json` kept); trigger rewrite was empirically refuted as the cause | push-observation: phantom runs must stop when the file is gone; persistence proves stuck server-side registration (admin UI) | IMPLEMENTED, verification = this push |
 
-Phantom-run mechanism (best available evidence): the `pull_request_target`
-form never fired correctly in this repo; cause is scheduler-side (no
-check-runs, no jobs, valid YAML). If phantom failures persist after the
-rewrite, the remaining lever is repo Settings → Actions (admin UI) —
-recorded here, not guessed further.
+Phantom-run mechanism (decisive experiment): the trigger rewrite did NOT
+stop them — run 24 evaluated the rewritten `pull_request` file on a push
+event and failed identically with zero jobs. Trigger content is therefore
+irrelevant: this is a scheduler-side rejection of this workflow
+registration, which never produced a single successful run or check-run.
+Fix applied: the broken workflow file is REMOVED (`CLA.md` and
+`signatures/cla.json` kept for clean re-adding later). Push-observation
+decides: if phantom runs appear for a file that no longer exists, only the
+admin UI (Settings → Actions) can clear the stuck registration. No
+functional loss — the gate never enforced anything (zero PR runs ever,
+branch unprotected, CLA proves nothing without a signatures flow).
 
 ## Later phases (Wave 6 mission §Phase 1–5)
 
