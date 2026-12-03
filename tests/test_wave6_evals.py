@@ -573,31 +573,12 @@ def test_eval_04_motion_design(tmp_path, monkeypatch):
     queued = calls.must("render_preview", mcp_server.render_preview, pid,
                         crf=30, preset="ultrafast")
     job = _poll(calls, s, pid, queued["data"]["job_id"])
-    # Surface block (filed in WAVE6_EVALS.md): the worker verifies the
-    # render against the *timeline* duration (90f = 3.0s), but the xfade
-    # overlap consumes 12 frames, so the 78-frame render fails the
-    # delivery gate. The skill promises transitions + preview
-    # verification; the surface cannot do both at once today.
-    assert job["status"] == "failed", job
-    assert "DELIVERY_MISMATCH" in json.dumps(job.get("error", {}))
-
-    # Recovery per the skill (redesign, do not fake): cut the transition
-    # (duration 0) and verify the motion render end to end instead.
-    cut = calls.must("timeline_patch", mcp_server.timeline_patch,
-                     mcp_server.PatchIn(
-                         project_id=pid, base_revision=3,
-                         ops=[{"op": "set_transition",
-                               "left_clip_id": left,
-                               "right_clip_id": right,
-                               "effect_id": "transition.crossfade",
-                               "duration_frames": 0}],
-                         request_id="motion-cut"))
-    assert cut["revision"] == 4
-    requeued = calls.must("render_preview", mcp_server.render_preview,
-                          pid, crf=30, preset="ultrafast")
-    fixed = _poll(calls, s, pid, requeued["data"]["job_id"])
-    assert fixed["status"] == "completed", fixed.get("error")
-    _assert_decodable(_video_path(fixed), expect_frames=90)
+    # F1 was fixed after the evals ran (render record carries the exact
+    # applied xfade fold to the delivery check): the 78-frame render now
+    # completes instead of failing DELIVERY_MISMATCH. Assert the fixed
+    # behavior end to end.
+    assert job["status"] == "completed", job.get("error")
+    _assert_decodable(_video_path(job), expect_frames=78)
     calls.finish()
     assert set(calls.seq) >= {"project_create", "asset_ingest",
                               "timeline_get", "timeline_patch",

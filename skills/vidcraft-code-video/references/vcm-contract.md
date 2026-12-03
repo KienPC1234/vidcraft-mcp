@@ -15,14 +15,13 @@ Source of truth: `src/vidcraft/codevideo/manifest.py` (`Role` enum) and
 | `generator` | browser | renders |
 | `composition` | browser | renders |
 | `audio_visualizer` | browser | renders |
-| `effect` | none | `UNSUPPORTED` — needs frame-input backend (not wired) |
-| `transition` | none | `UNSUPPORTED` — needs A/B frame backend (not wired) |
+| `effect` | frame-fx | renders — exactly one bound `video_frame` input; straight-alpha sRGB in, opaque H.264 out (H3 path) |
+| `transition` | frame-fx | renders — exactly two bound `video_frame` inputs in manifest order (A/B mix 0→1 across the clip); cross-clip transitions stay `UNSUPPORTED` (follow-up) |
 
-`effect`/`transition` stay `UNSUPPORTED` even though a standalone frame
-backend exists (`render/vcm_frame_fx.py`: `render_frame_effect` /
-`render_frame_transition` over RGBA bytes with an explicit `cpu_fallback`
-escape hatch). `ROLE_EXECUTORS` still maps both roles to `None` by design —
-see `references/frame-fx.md`. Never advertise them.
+`effect`/`transition` render through the H3 frame-input pipeline
+(`render/vcm_frame_fx.py` + `prepare_codevideo_project`). Binding, port
+count, canvas, trust, and sandbox rules are enforced with typed errors —
+see `references/frame-fx.md`. Advertise them only with these requirements.
 
 ## Composition example (multi-entry shape, single package)
 

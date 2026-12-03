@@ -97,27 +97,22 @@ intervals); everything else is deterministic per the test code.
   (covered by `test_mcp_vcm_flow_build_trust_preview_place` when
   Chromium exists).
 
-### 4. vidcraft-motion-design — PASS with surface block filed
+### 4. vidcraft-motion-design — PASS (F1 fixed after the eval ran)
 
 - Task: two 45f clips, integer-frame `motion_add` (x + opacity),
   12f `transition.crossfade`, compile → preview → frame-count check.
 - Failures encountered: non-integer keyframe rejected (SCHEMA,
-  recovered); **preview of the transition timeline FAILED with
-  DELIVERY_MISMATCH** (`duration_sec` expected 3.0, got 2.6) — the
-  worker verifies against the *timeline* duration (90f) while the
-  backend correctly consumes the 12f overlap (renders 78f). Recovery
-  taken: `set_transition` duration 0 (cut) → preview completes →
-  decodable, exactly 90 frames.
+  recovered). The preview of the transition timeline initially FAILED
+  with DELIVERY_MISMATCH (expected 3.0, got 2.6) — filed as F1 below;
+  after the architect's fix (render record carries the applied fold)
+  the same eval completes: decodable, exactly 78 frames.
 - Correctness: timeline keeps 90f with the transition recorded
   (`left_clip_id`/`right_clip_id`/`duration_frames: 12`); overlap math
-  confirmed at the render boundary (90 − 12 = 78 attempted, 90 after
-  cut). `effect_catalog`/`effect_inspect` gate holds (tested only).
-- Output quality: post-cut preview decodable via cv2, nonzero pixels,
-  exact frame count.
-- Verdict: PASS for keyframes + verification workflow; the skill's
-  transition promise (SKILL.md:16,20,34–35) is **blocked by the surface**
-  — filed below as finding F1. The VCM-effect/transition UNSUPPORTED
-  guards were not tripped (no VCM in this eval).
+  confirmed at the render boundary (90 − 12 = 78).
+- Output quality: preview decodable via cv2, nonzero pixels, exact frame
+  count.
+- Verdict: PASS. The VCM-effect/transition UNSUPPORTED guards were not
+  tripped (no VCM in this eval).
 
 ### 5. vidcraft-image-editing — PASS
 
@@ -180,20 +175,14 @@ intervals); everything else is deterministic per the test code.
 
 ## Findings filed (report only — no skill/src edits per W6-05 rules)
 
-**F1 — transition timelines fail MCP delivery verification (blocks
-`vidcraft-motion-design` SKILL.md:16,20,34).**
-`queue_render` (`src/vidcraft/mcp/tools/common.py:252`) sets the
-post-render gate `duration_sec = p.duration_frames() / fps`, but
-`Project.duration_frames` (`src/vidcraft/domain/models.py:162`) sums
-clip extents and ignores transition overlap, while the backend consumes
-it (90f timeline → 78f render). `qa._delivery_checks`
-(`src/vidcraft/render/qa.py:744`) then blocks with DELIVERY_MISMATCH →
-RENDER_FAILED. Reproduced deterministically in
-`test_eval_04_motion_design`. Any agent following the skill's "animate
-→ transition → render_preview → check timing" loop hits this on every
-transition render. Fix direction (owner's call): make the expectation
-transition-aware (subtract overlap) or teach `duration_frames` about
-transitions — not done here.
+**F1 — transition timelines failed MCP delivery verification (FIXED).**
+`queue_render` set the post-render gate from the authored duration while
+the backend folds the xfade overlap (90f timeline → 78f render), so every
+transition render failed DELIVERY_MISMATCH. Fixed after the evals ran:
+`render_project` reports the exact applied fold via a `record` dict and
+`common.py` subtracts it from the expectation (`test_mcp_export_with_
+transition_passes_delivery` proves 78 frames through the MCP surface).
+`test_eval_04_motion_design` now asserts the fixed behavior.
 
 **F2 — `render_storyboard` cache misses suffixed previews
 (observation, not a skill bug).** `render_storyboard_impl`
