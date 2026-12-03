@@ -22,3 +22,5 @@ def test_bench_report_schema_and_sanity(tmp_path):
         assert block["ms_min"] <= block["ms_median"] <= block["ms_max"]
     assert 0 < report["thumbnail_cold_ms"] < 60_000
     assert 0 < report["peak_rss_mb"] < 8192
+    assert report["rss_source"] in (
+        "resource", "psapi", "k32", "tasklist-current")

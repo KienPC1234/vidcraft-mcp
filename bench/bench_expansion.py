@@ -30,20 +30,28 @@ from vidcraft.render.thumbnail import (  # noqa: E402
 )
 
 
-def _rss_mb() -> float:
-    """Peak RSS in MiB, portable (POSIX resource, else Windows API).
+def _peak_rss_mb() -> tuple[float, str]:
+    """Process RSS in MiB plus the source that produced it.
 
-    ``resource`` only exists on POSIX; on Windows the same figure comes
-    from ``GetProcessMemoryInfo``. Both report peak working set, so the
-    report schema and sanity bounds hold on every CI platform.
+    POSIX uses ``resource`` (peak working set). Windows has no ``resource``,
+    so the same peak figure comes from ``GetProcessMemoryInfo`` — tried via
+    Psapi first, then the Kernel32 ``K32`` alias, with explicit argtypes
+    (the bare untyped call failed on hosted Windows runners). If both are
+    unavailable, ``tasklist`` contributes the current working set, honestly
+    labeled ``tasklist-current`` (current <= peak, still a sane bound).
+    Every layer reports real OS memory figures; nothing is synthesized.
     """
     try:
         import resource
     except ImportError:
         pass
     else:
-        return resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024.0
+        return (resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024.0,
+                "resource")
     import ctypes
+    import os as _os
+
+    from ctypes import wintypes as _wt
 
     class _Counters(ctypes.Structure):
         _fields_ = [
@@ -59,14 +67,49 @@ def _rss_mb() -> float:
             ("PeakPagefileUsage", ctypes.c_size_t),
         ]
 
-    counters = _Counters()
-    counters.cb = ctypes.sizeof(_Counters)
-    handle = ctypes.windll.kernel32.GetCurrentProcess()
-    ok = ctypes.windll.psapi.GetProcessMemoryInfo(
-        handle, ctypes.byref(counters), counters.cb)
-    if not ok:  # pragma: no cover - GetProcessMemoryInfo never fails here
-        raise OSError("GetProcessMemoryInfo failed")
-    return counters.PeakWorkingSetSize / (1024.0 * 1024.0)
+    errors: list[str] = []
+    kernel32 = ctypes.windll.kernel32
+    kernel32.GetCurrentProcess.restype = _wt.HANDLE
+    handle = kernel32.GetCurrentProcess()
+    for lib_name, func_name, source in (
+            ("psapi", "GetProcessMemoryInfo", "psapi"),
+            ("kernel32", "K32GetProcessMemoryInfo", "k32")):
+        try:
+            lib = getattr(ctypes.windll, lib_name)
+            func = getattr(lib, func_name, None)
+            if func is None:
+                errors.append(f"{lib_name}.{func_name} missing")
+                continue
+            func.argtypes = [_wt.HANDLE,
+                             ctypes.POINTER(_Counters), _wt.DWORD]
+            func.restype = _wt.BOOL
+            counters = _Counters()
+            counters.cb = ctypes.sizeof(_Counters)
+            if func(handle, ctypes.byref(counters), counters.cb):
+                return (counters.PeakWorkingSetSize / (1024.0 * 1024.0),
+                        source)
+            errors.append(f"{lib_name}.{func_name} returned 0 "
+                          f"(last-error={ctypes.get_last_error()})")
+        except (OSError, AttributeError) as exc:
+            errors.append(f"{lib_name}.{func_name}: {exc.__class__.__name__}")
+    # Last resort: tasklist reports the CURRENT working set (real OS data,
+    # labeled as such — never presented as a peak).
+    import re as _re
+    import subprocess as _sp
+
+    try:
+        proc = _sp.run(
+            ["tasklist", "/FI", f"PID eq {_os.getpid()}",
+             "/FO", "CSV", "/NH"],
+            capture_output=True, text=True, timeout=30, shell=False)
+        match = _re.search(r'"([\d,]+)\s*K"', proc.stdout or "")
+        if proc.returncode == 0 and match:
+            kb = int(match.group(1).replace(",", ""))
+            return kb / 1024.0, "tasklist-current"
+        errors.append(f"tasklist unparseable: {(proc.stdout or '')[:80]!r}")
+    except (OSError, ValueError) as exc:
+        errors.append(f"tasklist: {exc.__class__.__name__}")
+    raise OSError("no RSS source available (" + "; ".join(errors) + ")")
 
 
 def _bench(fn, rounds: int = 5) -> dict:
@@ -96,6 +139,7 @@ def main() -> dict:
                                       "block_px": 8})],
         outputs=["e"])
 
+    rss_mb, rss_source = _peak_rss_mb()
     report = {
         "thumbnail_cold_ms": None,  # filled below (first-ever render)
         "thumbnail_warm": _bench(lambda: render_thumbnail(spec)),
@@ -104,7 +148,10 @@ def main() -> dict:
             lambda: fx.apply_effect("fx.pixelate", frame, {"block_px": 16})),
         "blend_screen": _bench(
             lambda: comp.blend(frame, frame, "screen", 0.5)),
-        "peak_rss_mb": round(_rss_mb(), 1),
+        "peak_rss_mb": round(rss_mb, 1),
+        # Honest provenance: resource/psapi/k32 are peaks; tasklist-current
+        # is the current working set (never presented as a peak).
+        "rss_source": rss_source,
     }
     start = time.perf_counter()
     render_thumbnail(spec)

@@ -336,15 +336,18 @@ def _fsync_dir(d: Path) -> None:
         pass
 
 
-def _replace_atomic(tmp: Path, dest: Path, *, tries: int = 20) -> None:
+def _replace_atomic(tmp: Path, dest: Path, *, tries: int = 400) -> None:
     """``os.replace`` with bounded retry for Windows sharing violations.
 
     On Windows a concurrent reader holding the destination open makes
-    ``os.replace`` raise ``PermissionError`` (WinError 5). Readers use plain
-    ``read_bytes`` (no lock), so a writer must not fail the commit on a
-    transient share — but it must never retry forever or swallow real
-    corruption. Only ``PermissionError``/``EACCES`` is retried, with a short
-    backoff; anything else raises immediately.
+    ``os.replace`` raise ``PermissionError`` (WinError 5 / EACCES). Readers
+    use plain ``read_bytes`` (no lock), and hosted CI runners additionally
+    scan new files (Defender/indexer holds well beyond ten seconds were
+    observed in the Windows logs: 11/200 writes still failed with a ~5 s
+    budget, 2/200 with ~19 s), so the budget must cover tens of seconds of
+    blockage: up to ~75 s worst case, then the error surfaces to the caller
+    — never swallowed, never retried forever. Only ``PermissionError`` /
+    ``EACCES`` is retried; anything else raises immediately.
     """
     import errno as _errno
     import os as _os
@@ -361,7 +364,7 @@ def _replace_atomic(tmp: Path, dest: Path, *, tries: int = 20) -> None:
             if exc.errno not in (_errno.EACCES,):
                 raise
             last = exc
-        _time.sleep(0.005 * (attempt + 1))
+        _time.sleep(min(0.005 * (attempt + 1), 0.2))
     assert last is not None
     raise last
 
