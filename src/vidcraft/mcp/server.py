@@ -33,6 +33,7 @@ from vidcraft.mcp.contracts import (
     ProviderTestIn,
     QAInspectIn,
     RenderCompileIn,
+    ThumbnailIn,
     TranscriptTranscribeIn,
 )
 from vidcraft.mcp.tools import codevideo as _t_codevideo
@@ -40,6 +41,7 @@ from vidcraft.mcp.tools import media as _t_media
 from vidcraft.mcp.tools import project as _t_project
 from vidcraft.mcp.tools import render as _t_render
 from vidcraft.mcp.tools import settings_tools as _t_settings
+from vidcraft.mcp.tools import thumbnail as _t_thumbnail
 from vidcraft.mcp.tools import timeline as _t_timeline
 from vidcraft.mcp.tools.common import (  # noqa: F401 — re-exported for compat
     BACKEND_BY_KIND as _BACKEND_BY_KIND,
@@ -315,6 +317,17 @@ def render_export(project_id: str,
         preset=preset, fps=fps, resolution=resolution,
         audio_bitrate=audio_bitrate, channels=channels,
         hwaccel=hwaccel, ten_bit=ten_bit)
+
+
+@mcp.tool()
+def thumbnail(inp: ThumbnailIn) -> dict:
+    """First-class thumbnail workflow: compose, preview, and package
+    YouTube-style stills from Pillow specs or HTML/TSX sources with real
+    footage frames. Actions: compile (dry-run validate), render (offline
+    Pillow still), preview (Chromium capture), package (parameterized
+    variants + editable manifest). Compositions persist under
+    <project>/thumbnails/<composition_id>/."""
+    return _t_thumbnail.thumbnail_dispatch(SETTINGS, inp)
 
 
 @mcp.tool()

@@ -20,13 +20,18 @@ browser captures of editable HTML/TSX (production path, needs Chromium).
 | Grab a footage frame | `footage_storyboard`, `footage_inspect` | Frame by source timestamp |
 | Project context | `project_open`, `asset_inspect` | Find the source asset + hash |
 | Browser readiness | `settings_capabilities` | `codevideo.render.configured` must be true for the browser path |
+| Compose + validate (dry run) | `thumbnail` | Optional: Pillow spec warnings or browser configured probe; no files |
+| Offline still | `thumbnail` | Pillow spec + footage bind → PNG/JPEG/WebP |
+| Production capture | `thumbnail` | Chromium HTML/TSX capture + staged source |
+| Variant set | `thumbnail` | 1..8 variants + editable manifest |
 | Validate output | `qa_inspect` | Decodability, dimensions |
 
-No MCP tool renders thumbnails directly. The Pillow path builds a
-`ThumbnailSpec` in code; the browser path calls
-`render.browser_thumbnail.render_browser_thumbnail` in code (see
-`references/browser-thumbnail.md`). Both are Python render APIs exercised
-by the test suite — the agent never shells out to a browser or ffmpeg.
+The `thumbnail` tool is the only writer: Pillow specs validate as
+`ThumbnailSpec` in the tool, browser sources stage through the
+controlled toolchain (see `references/browser-thumbnail.md`). The agent
+never shells out to a browser or ffmpeg, never writes files directly.
+Actions live in the tool schema: `compile` (dry run), `render` (Pillow),
+`preview` (browser), `package` (variants).
 
 ## Rules
 
@@ -48,15 +53,17 @@ by the test suite — the agent never shells out to a browser or ffmpeg.
 ## Workflow
 
 1. Extract frame (`footage_storyboard`), note timestamp + asset hash.
-2. Pillow: compose spec (background footage `cover`/`fit` + grade, or solid),
-   rect backplate, headline `TextLayer` with outline/shadow/gradient.
-   Browser: author HTML (staged verbatim) or TSX (esbuild-compiled) + optional
-   CSS (plain, or Tailwind-compiled); bind the footage PNG; pick
+2. Pillow: `thumbnail` action `compile` with a spec (background footage
+   `cover`/`fit` + grade, or solid), rect backplate, headline `TextLayer`.
+   Browser: `compile` with HTML (staged verbatim) or TSX (esbuild-compiled)
+   + optional CSS (plain, or Tailwind-compiled); bind the footage PNG; pick
    frame/seed/props, `device_scale`, and PNG/JPEG/WebP output.
-3. Export, preview at 100%, check safe area + glyphs.
-4. Save the spec JSON (Pillow) or staged entry source (browser,
-   `staged_entry`) next to the export as the editable source.
-5. Variants: change headline/crop/palette/emphasis, keep the same canvas.
+3. `thumbnail` action `render` (Pillow) or `preview` (browser) to export;
+   preview at 100%, check safe area + glyphs.
+4. The tool persists the editable source next to the export (spec JSON or
+   staged entry source) under `<project>/thumbnails/<composition_id>/`.
+5. Variants: `thumbnail` action `package` (Pillow: headline overrides;
+   browser: props overrides), keep the same canvas.
 
 ## Recovery
 

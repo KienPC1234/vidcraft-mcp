@@ -10,6 +10,7 @@ from .common import (
     delivery_request,
     fail,
     fail_code,
+    find_existing_preview,
     ok,
     queue_audio_export,
     queue_render,
@@ -87,11 +88,12 @@ def render_storyboard_impl(settings, trust_store, project_id: str, n: int = 6) -
             return fail_code("PREFLIGHT", "; ".join(pre["blocks"]),
                 location={"project_id": project_id},
                 suggestions=[{"action": "fix the preflight blocks, then retry"}])
-        preview = settings.project_dir(project_id) / "renders" / f"preview_r{p.revision}.mp4"
-        if not preview.exists():
+        preview = find_existing_preview(settings, project_id, p, meta)
+        if preview is None:
             queued = queue_render(settings, trust_store, project_id, p, assets, meta,
-                                   preview, crf=30, preset="veryfast", kind="preview")
-            queued["note"] = ("no preview for this revision yet; storyboard queued "
+                                   settings.project_dir(project_id) / "renders" / f"preview_r{p.revision}.mp4",
+                                   crf=30, preset="veryfast", kind="preview")
+            queued["note"] = ("no verifiable preview for this revision yet; storyboard queued "
                               "behind it — poll job_get, then call render_storyboard again")
             return queued
         sheet = settings.project_dir(project_id) / "renders" / f"storyboard_r{p.revision}.jpg"

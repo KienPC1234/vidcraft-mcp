@@ -30,8 +30,11 @@ Parity matrix (v1 ``compiler`` + ``ffmpeg_backend`` vs this slice)
 * ``overlay-full-plan`` — Pillow straight-alpha ``normal``-mode overlay over
   the full plan window (v1 parity: full-plan picture-only overlays).
 * ``partial-windows`` — sub-canvas overlays at ``(dx, dy)`` with
-  ``0..1`` opacity; Pillow clips out-of-bounds windows, the base outside the
-  window is untouched (v1 parity: explicit ``transform`` x/y/scale).
+  ``0..1`` opacity over an output-frame window (``None`` duration runs to
+  the end of the plan); Pillow clips out-of-bounds windows, the base
+  outside the window is untouched (v1 parity: explicit ``transform``
+  x/y/scale over an ``enable=between(t,start,end)`` window, exact only
+  for the static integer placement subset in ``render.plan_to_slice``).
 * ``cut`` — sequential concatenation (no overlap blending).
 * ``transition-crossfade`` — overlap blend through the existing CPU
   ``tx.crossfade`` with the registry endpoint contract (progress 0 = all A,
@@ -128,7 +131,7 @@ __all__ = [
 ]
 
 #: Bump when scheduling/decode/compose/encode semantics change.
-RENDERER_VERSION = "vidcraft-v2video/2"
+RENDERER_VERSION = "vidcraft-v2video/3"
 
 #: Feature -> "supported" | "unsupported". ``check_support`` + the parity test
 #: assert this table against real specs; nothing is marked supported without
@@ -195,7 +198,16 @@ class SliceSource(BaseModel):
 
 
 class SliceOverlay(BaseModel):
-    """One full-plan Pillow alpha overlay (normal mode only)."""
+    """One Pillow alpha overlay (normal mode only) over a frame window.
+
+    The caller-decoded image pastes at native size at ``(dx, dy)`` with
+    ``opacity`` scaling the alpha; Pillow clips out-of-bounds parts.
+    ``[start_frame, start_frame + duration_frames)`` selects the output
+    frames the overlay covers (``duration_frames=None`` runs to the end
+    of the plan). Windows are the temporal bridge RenderIR v2 overlay
+    nodes need (see ``render.plan_to_slice``); the pre-window slice
+    composited every overlay on every frame.
+    """
 
     model_config = {"arbitrary_types_allowed": True}
 
@@ -203,6 +215,8 @@ class SliceOverlay(BaseModel):
     opacity: float = 1.0
     dx: int = 0
     dy: int = 0
+    start_frame: int = Field(default=0, ge=0)
+    duration_frames: int | None = Field(default=None, gt=0)
 
 
 class SliceAudio(BaseModel):
@@ -436,6 +450,12 @@ def check_support(spec: VideoSliceSpec) -> dict[str, Any]:
     total = sum(s.duration_frames for s in spec.sources) \
         - sum(d for tid, d in windows
               if tid in _CROSSFADE_IDS and d > 0)
+    for i, ov in enumerate(spec.overlays):
+        if ov.start_frame >= total:
+            unsupported.append({"feature": "overlay-window",
+                                "overlay": i, "start_frame": ov.start_frame,
+                                "reason": "window starts past the end of "
+                                          "the plan (renders nothing)"})
     supported = [f for f, s in PARITY_V2VIDEO.items() if s == "supported"]
     return {"supported": supported, "unsupported": unsupported,
             "executable": not unsupported, "total_frames": total}
@@ -478,6 +498,21 @@ def ensure_supported(spec: VideoSliceSpec) -> int:
                                 f"{duration}: cuts do not overlap",
                       location={"boundary": i},
                       suggestions=[{"hint": "use a crossfade id or duration 0"}])
+    for i, ov in enumerate(spec.overlays):
+        if (isinstance(ov.start_frame, bool)
+                or not isinstance(ov.start_frame, int)
+                or ov.start_frame < 0):
+            raise err("SCHEMA", f"overlay {i} start_frame must be an "
+                                 "integer >= 0",
+                      location={"overlay": i},
+                      suggestions=[{"hint": "use whole output frames"}])
+        dur = ov.duration_frames
+        if dur is not None and (isinstance(dur, bool)
+                                or not isinstance(dur, int) or dur < 1):
+            raise err("SCHEMA", f"overlay {i} duration_frames must be a "
+                                 "positive integer or null",
+                      location={"overlay": i},
+                      suggestions=[{"hint": "use null for through-end"}])
     for i, src in enumerate(spec.sources):
         if str(src.vcm_fit) not in ("cover", "none"):
             raise err("SCHEMA", f"vcm_fit must be cover|none, got {src.vcm_fit!r}",
@@ -715,10 +750,21 @@ def _grade_frame(base: Image.Image, grade: dict[str, float],
 
 
 def _composite_overlays(base: Image.Image,
-                        overlays: list[SliceOverlay]) -> Image.Image:
-    """Straight-alpha ``normal``-mode Pillow overlays (full-plan only)."""
+                        overlays: list[SliceOverlay],
+                        out_frame: int) -> Image.Image:
+    """Straight-alpha ``normal``-mode Pillow overlays over a frame window.
+
+    Overlays whose ``[start_frame, start_frame + duration_frames)`` window
+    excludes ``out_frame`` are skipped (a ``None`` duration runs to the end
+    of the plan); the base outside an active window is untouched.
+    """
     canvas = base.convert("RGBA")
     for ov in overlays:
+        if out_frame < ov.start_frame:
+            continue
+        if (ov.duration_frames is not None
+                and out_frame >= ov.start_frame + ov.duration_frames):
+            continue
         over = ov.image.convert("RGBA")
         opacity = float(ov.opacity)
         if opacity < 1.0:
@@ -792,7 +838,7 @@ def _finish_frame(base: Image.Image, spec: VideoSliceSpec,
     later sources win ties. ``vcm_fit: none`` pastes native-size at
     ``(vcm_dx, vcm_dy)`` (Pillow clips); ``cover`` keeps the legacy stretch.
     """
-    composed = _composite_overlays(base, list(spec.overlays))
+    composed = _composite_overlays(base, list(spec.overlays), out_frame)
     for src in spec.sources:
         raw = src.vcm_frames.get(out_frame)
         if raw is None:
@@ -1053,7 +1099,8 @@ def _source_fingerprint(spec: VideoSliceSpec) -> str:
             parts.append(f"audio:{clip.asset}")
     for ov in spec.overlays:
         digest = hashlib.sha256(np_bytes(ov.image))
-        parts.append(f"overlay:{digest.hexdigest()}|{ov.opacity}|{ov.dx}|{ov.dy}")
+        parts.append(f"overlay:{digest.hexdigest()}|{ov.opacity}|{ov.dx}|{ov.dy}"
+                     f"|{ov.start_frame}|{ov.duration_frames}")
     return "|".join(parts)
 
 

@@ -64,6 +64,7 @@ From source:
 - **Timeline:** inserts, gaps, ripple/slip/slide/roll, `jcut` J/L cuts, `mount_sequence` nested projects, `multicam_group`/`multicam_cut`, `remove_silence`, SRT import, karaoke words, text move/fade/scale (`\move \fad \t \fs`), markers, edge/marker snapping, motion keyframes + `set_speed_curve` ramps, per-clip transform, fades, LUTs (`look.lut` as `asset:<id>`), HDR tonemap + 10-bit passthrough.
 - **Audio:** per-clip gain/fades, pitch-safe speed, EQ/denoise/compressor, echo/reverb/room SFX, sidechain ducking, loudnorm, peak limiter, `audio_only` `.m4a`/`.wav` export.
 - **Render:** `render_storyboard` (instant), `render_preview` / `render_export` (single background worker, immediate job handle + coalescing, `job_get` poll, `job_cancel` kill). Delivery overrides: codec, rate control, fps (`24/25/30/50/60` or `30000/1001`), resolution, audio bitrate/channels, `hwaccel`, `ten_bit`. NVENC/QSV only when probed usable, otherwise reported software fallback.
+- **Thumbnails:** first-class `thumbnail` tool (`compile` dry-run, `render` offline Pillow still, `preview` Chromium HTML/TSX capture, `package` parameterized variants + editable manifest). Real footage frames, Tailwind/SVG/gradients, Vietnamese typography; compositions persist under `<project>/thumbnails/<id>/`.
 - **Code-video:** trusted `.vcm` timeline clips, auto pre-render QTRLE overlay composited over raw footage, `video_slot`/`image_slot` media bindings decoded by FFmpeg into the page (see `docs/VCM_MEDIA_SLOTS.md`). Effect/transition roles, TTS, and 3D remain gated — see `docs/STATUS.md`.
 - **Media + AI (explicit opt-in, never auto-download):** `media_scan` (silence/black/freeze/loudness suggestions), `footage_analyze`/`storyboard`/`inspect`/`select`/`track` (classical CV only), `transcript_transcribe` (local faster-whisper / whisper.cpp), `footage_search` (keyword + optional CLIP semantic), `footage_detect` (YOLOv8n, `requires_review`). Fetch is only via `vidcraft models fetch`. See `docs/GPU_SETUP.md`.
 - **Workspace:** portable projects (`.vidcraft/project.json` is truth, `projects.sqlite` is index), copy/link ingest with SHA-256, relink, packaging, cache cleanup, health/retarget, collage, `subtitles=true` SRT sidecar.
@@ -91,15 +92,23 @@ agent op → timeline_patch (validate + dry-run) → atomic transaction → revi
 
 ## Honest limits
 
-No inflated claims. The shipping gate is `docs/STATUS.md` (evidence-based, 2026-12-02). Still missing / gated:
+No inflated claims. The shipping gate is `docs/STATUS.md` (evidence-based, 2026-12-03). Still missing / gated:
 
-- RenderIR v2: still-stage executor (color/effect/transition/grade nodes)
-  plus the parity harness — v1 remains the delivery path for motion/video.
-- VCM `effect`/`transition` *roles* (user JS/HTML): `UNSUPPORTED`, never
-  faked. CPU `fx.*`/`tx.*` code-effects do execute on real frames.
+- RenderIR v2: still-stage executor plus the opt-in plan→slice bridge
+  (`render/plan_to_slice.py`, cuts/crossfade/constant speed/gain/static
+  image overlays). v1 remains the delivery path for every MCP/CLI render;
+  speed curves, ducking, loudness, masks, motion, blend>normal and HDR are
+  v1-only and raise `UNSUPPORTED` in v2 rather than rendering wrong.
+- VCM `effect`/`transition` *roles* run through the H3 frame-input pipeline
+  (manual bindings or an overlay marker covering one silent timeline
+  overlap). Audible/styled sides and shared-clip overlaps stay
+  `UNSUPPORTED`, never faked. CPU `fx.*`/`tx.*` code-effects execute on
+  real frames.
 - Sandbox verified on Linux (`bwrap` + UID); Windows/macOS paths exist but need platform runs.
 - Video slots play from bound asset start (`src_in` trim not applied — bind a pre-trimmed asset).
 - Benchmarks: single 1080p software-x264 run in `docs/BENCHMARKS.md`; no GPU/4K numbers quoted.
+- Browser thumbnail/TSX paths need Playwright Chromium + node/esbuild;
+  without them `thumbnail` returns `NEEDS_EXTRA` and the Pillow path works.
 
 ## Expansion track (Batch 1–4, local working tree)
 

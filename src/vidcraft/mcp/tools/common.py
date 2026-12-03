@@ -107,6 +107,68 @@ def delivery_request(inp):
     return _fb.DeliveryRequest(**inp.model_dump())
 
 
+def timeline_assets_sha(p, meta: dict) -> tuple[str, str]:
+    """Content hashes identifying a timeline+manifest state.
+
+    Shared by the render cache sidecar (queue_render) and the storyboard
+    lookup (find_existing_preview) so the two cannot drift apart.
+    """
+    import json as _json
+
+    try:
+        timeline_sha = hashlib.sha256(
+            p.model_dump_json().encode("utf-8")).hexdigest()
+    except Exception:  # noqa: BLE001
+        timeline_sha = f"rev:{p.revision}"
+    try:
+        assets_sha = hashlib.sha256(_json.dumps(
+            meta, sort_keys=True, separators=(",", ":"),
+            ensure_ascii=False, default=str).encode("utf-8")).hexdigest()
+    except Exception:  # noqa: BLE001
+        assets_sha = "unknown"
+    return timeline_sha, assets_sha
+
+
+def find_existing_preview(settings, project_id: str, p, meta: dict) -> Path | None:
+    """Newest preview file for this revision whose sidecar matches content.
+
+    The default render writes ``preview_r{N}.mp4``; explicit delivery
+    overrides write ``preview_r{N}_{tag}.ext`` (see queue_render). The old
+    storyboard lookup only saw the default name and queued a redundant
+    default render even when a usable tagged preview existed. Any profile
+    shows the same timeline, so a sidecar-matching tagged preview is
+    reusable for the contact sheet. Returns None when nothing verifiable
+    exists (the caller queues a render).
+    """
+    import json as _json
+
+    renders = settings.project_dir(project_id) / "renders"
+    timeline_sha, assets_sha = timeline_assets_sha(p, meta)
+
+    def _matches(sidecar: Path) -> bool:
+        try:
+            recorded = _json.loads(sidecar.read_text(encoding="utf-8"))
+        except Exception:  # noqa: BLE001
+            return False
+        parts = str(recorded.get("key", "")).split("|")
+        return (len(parts) >= 3 and parts[0] == "preview"
+                and parts[1] == project_id and parts[2] == f"r{p.revision}"
+                and recorded.get("timeline_sha") == timeline_sha
+                and recorded.get("assets_sha") == assets_sha)
+
+    default = renders / f"preview_r{p.revision}.mp4"
+    if default.exists() and _matches(
+            default.with_name(default.name + ".sig.json")):
+        return default
+    candidates = [c for c in renders.glob(f"preview_r{p.revision}_*")
+                  if c.is_file() and not c.name.endswith(".sig.json")
+                  and not c.name.endswith(".seqrev.json")
+                  and _matches(c.with_name(c.name + ".sig.json"))]
+    if not candidates:
+        return None
+    return max(candidates, key=lambda c: c.stat().st_mtime)
+
+
 def queue_render(settings, trust_store, project_id: str, p, assets: dict, meta: dict,
                  out: Path, crf: int, preset: str, kind: str, delivery=None) -> dict:
     """Shared submit path: preflight already passed by the caller."""
@@ -164,19 +226,7 @@ def queue_render(settings, trust_store, project_id: str, p, assets: dict, meta: 
     }
 
     def _content_signature() -> dict:
-        try:
-            timeline_sha = hashlib.sha256(
-                p.model_dump_json().encode("utf-8")).hexdigest()
-        except Exception:  # noqa: BLE001
-            timeline_sha = f"rev:{p.revision}"
-        try:
-            import json as _jj
-
-            assets_sha = hashlib.sha256(_jj.dumps(
-                meta, sort_keys=True, separators=(",", ":"),
-                ensure_ascii=False, default=str).encode("utf-8")).hexdigest()
-        except Exception:  # noqa: BLE001
-            assets_sha = "unknown"
+        timeline_sha, assets_sha = timeline_assets_sha(p, meta)
         return {"key": key, "timeline_sha": timeline_sha,
                 "assets_sha": assets_sha,
                 "delivery_signature": plan.get("signature", "")}

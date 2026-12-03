@@ -303,7 +303,7 @@ def test_capability_advertises_frame_fx_with_binding_requirements():
         assert capability["executor"] == "frame-fx"
         assert need in capability["reason"]
     transition = codevideo_render.role_capability("transition")
-    assert "follow-up" in transition["reason"]
+    assert "auto-bind" in transition["reason"] or "auto-bound" in transition["reason"]
     assert "effect" in codevideo_render.supported_roles()
     assert "transition" in codevideo_render.supported_roles()
     unknown = codevideo_render.role_capability("hologram")
@@ -476,7 +476,7 @@ def test_timeline_crossfade_is_unsupported_followup(tmp_path, monkeypatch):
         codevideo_render.prepare_codevideo_project(
             s, project, {}, {}, trust_store=store)
     assert exc.value.payload["code"] == "UNSUPPORTED"
-    assert "follow-up" in exc.value.payload["message"]
+    assert "side" in exc.value.payload["message"]
     assert "x" in exc.value.payload["message"]
 
 

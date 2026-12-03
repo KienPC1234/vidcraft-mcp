@@ -1,49 +1,40 @@
-# Status matrix — evidence-based, 2026-12-02
+# Status matrix — evidence-based, 2026-12-03 (Wave 7)
 
 "Tested" = a test in `tests/` exercises it on this host (Linux, Python 3.14,
 ffmpeg 8.0.1, Playwright 1.65.2 + Chromium, bwrap, uid 994).
 "Needs platform run" = code + tests exist but only Linux was executed here.
 "Missing" = no execution path yet; the tool refuses honestly.
 
-## Closed this round
+## Closed this round (Wave 7)
 
 | Area | Evidence | Status |
 |---|---|---|
-| Crash-safe project writes | atomic tmp+fsync+replace, snapshot recovery, `test_p0_hardening` | tested |
-| Patch idempotency + per-project lock | journal + flock/msvcrt, replay/conflict tests | tested |
-| Monotonic revert | r1→r2→r3→revert(r1)=r4, history retained | tested |
-| Project-id boundary | `POLICY` on `..`, separators, reserved names | tested |
-| Packaged presets/effects in wheel | isolated install from `/tmp`, catalogs load | tested |
-| CI workflows | `.github/workflows/ci.yml` Linux+Windows, wheel smoke | needs platform run |
-| Rational source timebase | `domain/timemap.py`, 32 golden tests + real VFR e2e | tested |
-| Source-rate stamping on patch | `src_rates_stamped`, mixed-fps seek exact | tested |
-| Timeline/MCP hotspot split | handlers + tools, 805 tests before/after | tested |
-| RenderIR v2 parity harness | v1-vs-v2 semantics, `test_render_parity` | tests only (no v2 executor) |
-| Content-signature render cache | `.sig.json`, invalidation tests | tested |
-| Controlled TS/TSX+Tailwind worker | offline, pinned, deterministic hashes | tested |
-| OS sandbox | bwrap prefix + real uid 994 run, read-only composition | tested (Linux) |
-| VCM media slots (image+video) | real red→blue footage painted in HTML | tested (Linux) |
-| Delivery verification | codec/size/fps/pix_fmt/duration, wrong profile fails job | tested |
-| Doctor capability report | codevideo/toolchain/sandbox/gui/fonts lines | tested |
-| Relink byte verification | sha256 mismatch refused, reported | tested |
-| Error envelope hygiene | correlation id, secret scrubbing | tested |
+| Storyboard reuses delivery-tagged previews | `find_existing_preview` sidecar match; `test_wave7_storyboard` 2 tests | tested |
+| RenderIR v2 plan→slice execution bridge | `render/plan_to_slice.py`; cuts/gaps/crossfade/constant-speed/gain/static image overlay; 6 v1-vs-v2 differentials + 12 units/refusals | tested |
+| V2 slice temporal overlay windows | `SliceOverlay.start_frame/duration_frames`, `RENDERER_VERSION /3` | tested |
+| Lowering conditional blocks (exact subset) | xfade with handles, rational speed, static integer image overlay; wipe/over-handle/curve/mask stay blocked | tested |
+| Neighbor-consumed VCM transitions | `codevideo_render` auto-bind (overlay marker covering one overlap, silent sides), side trims + post-fold clock, transition removed; units + real-Chromium E2E incl. v1 export | tested (Linux) |
+| First-class thumbnail MCP workflow | `thumbnail` tool: compile/render/preview/package; Pillow + Chromium; variants + manifest; 7 MCP-surface tests | tested (Linux) |
+| 37-tool contract pin | `test_wave2_parity` tool set + handler purity | tested |
 
 ## Still missing (honest)
 
 | Area | What is missing | Why it is not advertised |
 |---|---|---|
-| RenderIR v2 execution | v2 lowers to typed nodes but no executor stage consumes them; export runs v1 | parity harness only; v1 remains the delivery path |
-| VCM `effect`/`transition` roles | roles need input A/B frames; only generator/overlay execute | `UNSUPPORTED`, never faked |
-| Windows/macOS sandbox + CI | code paths exist (msvcrt lock, platform probes) | only Linux executed here |
-| GUI | `--extra gui`, not installed in CI image | optional, MCP never imports it |
-| Web Live Studio | not started | out of core release gate |
-| Benchmark breadth | one 1080p software-x264 run | no GPU/4K/multi-run numbers yet |
+| RenderIR v2 delivery cutover | v1 still renders exports | adapter is opt-in (`render_plan_slice`), no MCP/CLI caller; parity subset only |
+| V2 duck/loudness/masks/motion/blend>normal/HDR/captions/grades/VCM browser | explicit `UNSUPPORTED` in slice + adapter | each needs a new executor stage; never faked |
+| VCM neighbor transitions | audible sides, styled sides, shared-clip overlaps, multiple overlaps per marker | refused with typed reasons; v1 native transition remains |
+| VCM `local_offset_frames`, VCM clip speed/effects | refused in H3 | no module timeline / alpha-safe implementation |
+| Windows/macOS sandbox + CI | code paths exist | only Linux executed here |
+| VFR per-frame PTS table in probe | documented gap | `timemap` supports explicit tables; probe stays average-rate |
+| GUI / Web Live Studio / marketplace / remote providers | optional | out of core release gate |
+| Benchmarks | one 1080p software-x264 run | no GPU/4K numbers quoted |
 
 ## Known limitations in shipped features
 
-- Video slots play from the bound asset's start; `src_in` trimming of the
-  bound source is not applied yet (bind a pre-trimmed asset).
-- VFR rate stamping uses the container average; exact per-frame mapping needs
-  an explicit PTS table (supported in `timemap`, not wired into probe).
-- Segment cache for the legacy v1 path still keys some intermediates by
-  path/mtime; the v2 cache is content-addressed.
+- HTML thumbnail browser path needs Playwright Chromium + toolchain; without
+  them the tool returns `NEEDS_EXTRA` and the Pillow path still works.
+- VCM transition markers must sit on an overlay track and exactly cover one
+  timeline overlap of `duration_frames`.
+- Partial-window captions/adjustments/grades stay v1 in the v2 bridge.
+- Speed curves, ducking and loudness are v1-only.

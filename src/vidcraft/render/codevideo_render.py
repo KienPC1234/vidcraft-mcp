@@ -82,10 +82,13 @@ Known limits
 * A VCM clip is intended for an overlay track. On a plain video track the
   alpha movie decodes over black, which is correct for an opaque scene but
   not a substitute for slot compositing.
-* H3 is single-clip only: the A/B inputs of a ``transition`` are two assets
-  bound to that clip's own frame ports. A timeline crossfade that borrows
-  neighboring clips is a follow-up and is rejected as ``UNSUPPORTED`` when
-  attempted, never rendered wrong.
+* H3 transition clips bind two assets to their own frame ports by default.
+  A role=``transition`` VCM clip with no manual bindings on an overlay
+  track whose window exactly covers a timeline transition's overlap
+  consumes that transition instead: the host decodes the neighbors' tail
+  and head, the module blends them, and prepare swaps the fold for the
+  opaque output (single transition per clip; styled/scaled sides and
+  shared-clip overlaps stay ``UNSUPPORTED``).
 * H3 outputs are opaque: staged straight-alpha sRGB captures are flattened
   by the yuv420p encode, so the compositor treats the result as ordinary
   footage (``alpha: False``). Data props are validated and keyed, and reach
@@ -139,7 +142,9 @@ RENDERER_VERSION = "vidcraft-codevideo-render/2"
 #: Bump when the frame-input staging/encode pipeline changes enough to
 #: invalidate cached H3 outputs.  Part of every H3 cache key; separate from
 #: RENDERER_VERSION so opaque H.264 caches never collide with alpha movies.
-FX_RENDERER_VERSION = "vidcraft-codevideo-framefx/1"
+#: /2 adds neighbor-consumed timeline transitions (auto-bound A/B windows
+#: keyed separately from manually bound ports).
+FX_RENDERER_VERSION = "vidcraft-codevideo-framefx/2"
 
 #: Executor advertised for pixel-input roles (managed Chromium frame loop,
 #: ``allow_network=False``; see :mod:`vidcraft.render.vcm_frame_fx`).
@@ -196,8 +201,9 @@ def role_capability(role: str | object) -> dict[str, object]:
     ``effect``/``transition`` render through ``frame-fx`` (managed Chromium
     frame loop, ``allow_network=False``) and only with their binding
     contract: exactly one bound ``video_frame`` input port for ``effect``,
-    exactly two (manifest order) for ``transition``. A timeline crossfade
-    that borrows neighboring clips is a follow-up and stays ``UNSUPPORTED``.
+    exactly two (manifest order) for ``transition`` — or, for
+    ``transition`` with no manual bindings, one timeline transition whose
+    overlap window the overlay clip exactly covers (neighbors auto-bound).
     """
     name = str(getattr(role, "value", role))
     executor = ROLE_EXECUTORS.get(name)
@@ -216,8 +222,9 @@ def role_capability(role: str | object) -> dict[str, object]:
                 if name == "effect" else
                 "exactly two bound video_frame input ports in manifest "
                 "order (A/B mix 0->1 across the clip)")
-        extra = ("; transitions across neighboring clips are a follow-up "
-                 "and stay UNSUPPORTED" if name == "transition" else "")
+        extra = ("; without manual bindings the clip must exactly cover "
+                 "one timeline transition overlap (neighbors auto-bound)"
+                 if name == "transition" else "")
         return {
             "role": name,
             "advertised": True,
@@ -438,10 +445,10 @@ def validate_entrypoint_contract(
     straight-alpha sRGB. Overlay roles take no required frame inputs (the
     H1 path composites transparent module output). Pixel-input roles take a
     fixed count instead: exactly one required frame input for ``effect``,
-    exactly two for ``transition`` — any other count is ``UNSUPPORTED``,
-    which is also how a cross-clip timeline transition (neighbors supplying
-    A/B) is refused. Every rejection is ``UNSUPPORTED`` with a reason naming
-    the gap, so callers never have to guess which contract failed.
+    exactly two for ``transition``. A transition clip with no manual
+    bindings is resolved at prepare time against the timeline (neighbor
+    auto-bind); anything else unmatched is ``UNSUPPORTED`` with a reason
+    naming the gap, so callers never have to guess which contract failed.
     """
     role = str(getattr(getattr(entrypoint, "role", ""), "value",
                        getattr(entrypoint, "role", "")))
@@ -1025,7 +1032,8 @@ def _fx_progress(index: int, duration: int) -> float:
 def _fx_cache_key(module_hash: str, entry: str, entrypoint: str,
                   props: dict, media_digest: dict, duration: int,
                   src_in: int, width: int, height: int,
-                  project_fps: Fraction, author_sha256: str) -> str:
+                  project_fps: Fraction, author_sha256: str,
+                  neighbor_tag: str = "") -> str:
     # The exact clip frame list (not just the count) plus src_in is hashed
     # so two trims of one asset never share opaque bytes; the author source
     # hash invalidates on any module edit even when props are unchanged.
@@ -1043,6 +1051,7 @@ def _fx_cache_key(module_hash: str, entry: str, entrypoint: str,
         height,
         f"{project_fps.numerator}/{project_fps.denominator}",
         author_sha256,
+        neighbor_tag,
     )
 
 
@@ -1068,7 +1077,8 @@ def _write_fx_meta(path: Path, key: str, *, module_id: str, module_hash: str,
                    frame_ports: list[str], props: dict, author_sha256: str,
                    duration: int, src_in: int, width: int, height: int,
                    project_fps: Fraction,
-                   media_digest: dict) -> None:
+                   media_digest: dict,
+                   neighbor: dict | None = None) -> None:
     """Write a small, host-path-free H3 cache record (UTF-8, stable order)."""
     payload = {
         "key": key,
@@ -1087,6 +1097,7 @@ def _write_fx_meta(path: Path, key: str, *, module_id: str, module_hash: str,
         "project_fps": f"{project_fps.numerator}/{project_fps.denominator}",
         "progress": "local_frame/(duration-1); 0.0 when duration is 1",
         "media_digest": media_digest,
+        "neighbor": dict(neighbor or {}),
         "codec": "h264",
         "pix_fmt": "yuv420p",
         "alpha": False,
@@ -1150,7 +1161,8 @@ def _encode_opaque_png_sequence(s: Settings, frames_dir: Path, pattern: str,
 def _decode_fx_inputs(s: Settings, asset: Path, kind: str, duration: int,
                       project_fps: Fraction, src_in: int, asset_info: dict,
                       out_dir: Path, width: int, height: int,
-                      *, clip_id: str, port: str) -> list[bytes]:
+                      *, clip_id: str, port: str,
+                      start_sec: Fraction | None = None) -> list[bytes]:
     """Decode one canvas-sized straight-RGBA frame per project frame.
 
     Decoding stays on the host: JavaScript only receives staged PNG data
@@ -1172,7 +1184,8 @@ def _decode_fx_inputs(s: Settings, asset: Path, kind: str, duration: int,
         return [_fit_rgba(raw, width, height)] * duration
     paths = _extract_slot_frames(
         s, Path(asset), duration, project_fps, out_dir,
-        start_sec=_slot_start_sec(src_in, project_fps, asset_info))
+        start_sec=(start_sec if start_sec is not None
+                   else _slot_start_sec(src_in, project_fps, asset_info)))
     frames: list[bytes] = []
     for decoded in paths:
         try:
@@ -1186,6 +1199,169 @@ def _decode_fx_inputs(s: Settings, asset: Path, kind: str, duration: int,
             ) from None
         frames.append(_fit_rgba(raw, width, height))
     return frames
+
+
+def _overlay_track_of(project: Project, clip: Any) -> Any | None:
+    """Overlay track holding ``clip`` (VCM transitions live on overlays)."""
+    for track in project.tracks:
+        if track.type != "overlay":
+            continue
+        if any(c.id == clip.id for c in track.clips if c.enabled):
+            return track
+    return None
+
+
+def _find_neighbor_transition(project: Project, clip: Any,
+                              ) -> list[tuple[Any, Any, Any, Any]]:
+    """Timeline transitions this overlay VCM clip can consume (usually 0-1).
+
+    A match needs: the clip on an overlay track; a transition with
+    ``duration == clip duration`` whose sides are enabled, ordinary
+    (asset-backed, no vcm/sequence), adjacent video clips on one video
+    track with ``right.start - duration == clip.start``. Returns
+    ``(transition, track, left, right)`` tuples. The caller validates
+    sides and bindings; 0 matches fall back to the missing-bindings
+    error, 2+ are ambiguous and refuse loudly.
+    """
+    window = (int(clip.start_frame), int(clip.duration_frames))
+    if window[1] <= 0:
+        return []
+    if _overlay_track_of(project, clip) is None:
+        return []
+    by_id: dict[str, tuple[Any, Any]] = {}
+    for track in project.tracks:
+        for cand in track.clips:
+            if cand.enabled:
+                by_id.setdefault(str(cand.id), (track, cand))
+    first_video = next((t for t in project.tracks if t.type == "video"), None)
+    matches: list[tuple[Any, Any, Any, Any]] = []
+    for tr in project.transitions or []:
+        d = int(getattr(tr, "duration_frames", 0) or 0)
+        if d != window[1]:
+            continue
+        left = by_id.get(str(getattr(tr, "left_clip_id", "")))
+        right = by_id.get(str(getattr(tr, "right_clip_id", "")))
+        if left is None or right is None:
+            continue
+        ltrack, lclip = left
+        rtrack, rclip = right
+        if ltrack is not rtrack or ltrack.type != "video":
+            continue
+        if first_video is not None and ltrack.id != first_video.id:
+            # v1 renders only the first video track: consuming a fold from
+            # another track would desync the delivered picture.
+            continue
+        if str(lclip.id) == str(clip.id) or str(rclip.id) == str(clip.id):
+            continue
+        if (int(rclip.start_frame) - d != window[0]
+                or int(rclip.start_frame) != int(lclip.start_frame)
+                + int(lclip.duration_frames)):
+            continue
+        if (getattr(lclip, "vcm", None) is not None
+                or getattr(rclip, "vcm", None) is not None
+                or getattr(lclip, "sequence_id", None)
+                or getattr(rclip, "sequence_id", None)):
+            continue
+        if not getattr(lclip, "asset_id", None) \
+                or not getattr(rclip, "asset_id", None):
+            continue
+        matches.append((tr, ltrack, lclip, rclip))
+    return matches
+
+
+def _check_neighbor_sides(clip_id: str, left: Any, right: Any, d: int) -> None:
+    """Refuse styled/scaled sides (auto-bound A/B decode raw footage)."""
+    for side, name in ((left, "left"), (right, "right")):
+        problems = []
+        if float(getattr(side, "speed", 1.0) or 1.0) != 1.0 \
+                or getattr(side, "speed_curve", []):
+            problems.append("speed")
+        for field in ("effects", "masks", "motion", "transform"):
+            if getattr(side, field, None):
+                problems.append(field)
+        if problems:
+            raise _unsupported_fx_contract(
+                clip_id,
+                f"neighbor {name} clip {side.id!r} carries "
+                f"{', '.join(problems)}: auto-bound A/B frames decode raw "
+                "footage, so styled sides stay a v1 feature (bake the look "
+                "first or bind assets manually)",
+                {"side": name, "clip_id": str(side.id),
+                 "features": problems},
+            )
+        if int(side.duration_frames) <= d:
+            raise _unsupported_fx_contract(
+                clip_id,
+                f"neighbor {name} clip {side.id!r} holds "
+                f"{side.duration_frames} frames but the overlap needs more "
+                f"than {d} (v1 would silently cut)",
+                {"side": name, "clip_id": str(side.id)},
+            )
+
+
+def _check_marker_clip(clip_id: str, original: Any) -> None:
+    """Refuse VCM transition markers with editorial content of their own."""
+    problems = []
+    for field in ("effects", "masks", "motion", "transform"):
+        if getattr(original, field, None):
+            problems.append(field)
+    if float(getattr(original, "speed", 1.0) or 1.0) != 1.0 \
+            or getattr(original, "speed_curve", []):
+        problems.append("speed")
+    if int(getattr(original, "src_in", 0) or 0) != 0:
+        problems.append("src_in")
+    if problems:
+        raise _unsupported_fx_contract(
+            clip_id,
+            f"transition marker carries {', '.join(problems)}: the marker "
+            "window only positions the overlap, so its own styling is "
+            "meaningless — clear it or bind assets manually",
+            {"clip_id": clip_id, "features": problems},
+        )
+
+
+def _refuse_audible_sides(s: Settings, clip_id: str, left: Any,
+                          right: Any, bound_paths: dict,
+                          frame_ports: list) -> None:
+    """Refuse sides whose assets carry audio streams.
+
+    The H3 output is silent video: v1 dissolves side-camera audio across
+    the fold while the swap would leave a d-frame hole (separate music
+    beds are unaffected — they mix by delay in both paths). Audible
+    footage keeps the v1 native transition or a manual standalone mix
+    (timeline audio then continues untouched).
+    """
+    from vidcraft.media import probe as _probe
+
+    for port, side in ((frame_ports[0], left), (frame_ports[1], right)):
+        try:
+            has_audio = bool(_probe.probe(
+                s, bound_paths[port]).get("has_audio", False))
+        except Exception:  # noqa: BLE001 - undecodable fails at decode.
+            has_audio = False
+        if has_audio:
+            raise _unsupported_fx_contract(
+                clip_id,
+                "neighbor clip " + str(side.id) + " carries an audio "
+                "stream: the opaque H3 output is silent, so consuming "
+                "the fold would drop its mix while v1 dissolves it. "
+                "Use a v1 native transition, strip the sides to silent, "
+                "or bind assets manually (timeline audio then continues).",
+                {"side": str(side.id), "port": port},
+            )
+
+
+def _missing_neighbor_asset(clip_id: str, port: str,
+                            asset_id: str) -> DomainError:
+    """MEDIA error for an auto-bound neighbor asset that is gone."""
+    return err(
+        "MEDIA",
+        "VCM clip " + clip_id + " auto-binds frame port " + port
+        + " to a missing asset " + asset_id + " (ingest or relink it first)",
+        location={"clip_id": clip_id, "port": port, "asset_id": asset_id},
+        suggestions=[{"action": "project_maintain",
+                      "hint": "action=relink"}],
+    )
 
 
 def _prepare_frame_fx(
@@ -1204,13 +1380,17 @@ def _prepare_frame_fx(
     project_fps_frac: Fraction,
     width: int,
     height: int,
-) -> tuple[Path, str, bool]:
-    """Render one frame-input VCM clip; return ``(output, key, rendered)``.
+) -> tuple[Path, str, bool, dict | None]:
+    """Render one frame-input VCM clip.
 
-    ``rendered`` is ``False`` on a cache hit (no browser starts, no bytes
-    are rewritten). Inputs resolve and digest before any browser starts, so
-    missing assets fail as ``MEDIA`` without launching Chromium. Per-frame
-    renders run through :mod:`vidcraft.render.vcm_frame_fx` with
+    Returns ``(output, key, rendered, consumption)``. ``rendered`` is
+    ``False`` on a cache hit (no browser starts, no bytes are rewritten).
+    ``consumption`` is None for standalone clips, or the neighbor
+    auto-bind plan (transition/sides/marker) for overlay transition
+    markers that exactly cover one timeline overlap. Inputs resolve and
+    digest before any browser starts, so missing assets fail as ``MEDIA``
+    without launching Chromium. Per-frame renders run through
+    :mod:`vidcraft.render.vcm_frame_fx` with
     ``progress = local_frame / (duration - 1)``; the opaque PNG captures are
     encoded host-side to single-threaded H.264.
     """
@@ -1218,9 +1398,11 @@ def _prepare_frame_fx(
     frame_ports = _required_frame_ports(entrypoint)
     need = _frame_fx_arity(role)
 
-    # Single-clip only: neighbors can never supply A/B in H3 v1. A timeline
-    # Transition overlapping this clip is the crossfade follow-up.
+    neighbor: tuple[Any, Any, Any, Any] | None = None
+    marker_live: Any = original
     if role == "transition":
+        # The marker is never a transition side: that overlap model stays
+        # unsupported (it would double-render the fold).
         neighbours = sorted(
             str(getattr(item, "id", ""))
             for item in (project.transitions or [])
@@ -1231,35 +1413,68 @@ def _prepare_frame_fx(
         if neighbours:
             raise _unsupported_fx_contract(
                 clip_id,
-                "timeline crossfades across neighboring clips are a "
-                "follow-up: transition inputs must be two assets bound to "
-                "this clip's own frame ports "
+                "a VCM transition clip cannot be a timeline transition "
+                "side: it either binds two assets (standalone) or marks "
+                "one overlap from an overlay track (neighbor auto-bind) "
                 f"(overlapping: {', '.join(neighbours)})",
                 {"entrypoint": entrypoint.id, "role": role,
                  "transitions": neighbours},
             )
+        manual = {str(name): str(asset_id)
+                  for name, asset_id in (ref.bindings or {}).items()
+                  if str(asset_id or "")}
+        if not manual:
+            live = original
+            for track in project.tracks:
+                for cand in track.clips:
+                    if str(cand.id) == clip_id and cand.enabled:
+                        live = cand
+                        break
+            marker_live = live
+            candidates = _find_neighbor_transition(project, live)
+            if len(candidates) > 1:
+                raise _unsupported_fx_contract(
+                    clip_id,
+                    f"ambiguous transition marker matches "
+                    f"{len(candidates)} timeline overlaps: bind two assets "
+                    "manually or narrow the "
+                    "marker to exactly one overlap window",
+                    {"entrypoint": entrypoint.id, "role": role,
+                     "candidates": [str(t.id) for t, _, _, _ in candidates]},
+                )
+            if candidates:
+                _, _, left, right = candidates[0]
+                _check_marker_clip(clip_id, original)
+                _check_neighbor_sides(clip_id, left, right,
+                                      int(original.duration_frames))
+                neighbor = candidates[0]
 
     bound = {str(name): str(asset_id)
              for name, asset_id in (ref.bindings or {}).items()
              if str(asset_id or "")}
-    missing = sorted(set(frame_ports) - set(bound))
-    extra = sorted(set(bound) - set(frame_ports))
-    if missing or extra:
-        parts = []
-        if missing:
-            parts.append("missing bindings for required frame port(s): "
-                         + ", ".join(missing))
-        if extra:
-            parts.append("extra bindings outside the frame ports: "
-                         + ", ".join(extra))
-        raise _unsupported_fx_contract(
-            clip_id,
-            f"entrypoint {entrypoint.id!r} role {role!r} needs exactly "
-            f"{need} bound video_frame input(s) "
-            f"({', '.join(frame_ports)}); " + "; ".join(parts),
-            {"entrypoint": entrypoint.id, "role": role,
-             "frame_ports": frame_ports, "missing": missing, "extra": extra},
-        )
+    # Manual bindings always win: a standalone mix is independent of any
+    # timeline transition (the old behavior for this combination). Neighbor
+    # auto-bind only fires with zero bindings.
+    if neighbor is None:
+        missing = sorted(set(frame_ports) - set(bound))
+        extra = sorted(set(bound) - set(frame_ports))
+        if missing or extra:
+            parts = []
+            if missing:
+                parts.append("missing bindings for required frame port(s): "
+                             + ", ".join(missing))
+            if extra:
+                parts.append("extra bindings outside the frame ports: "
+                             + ", ".join(extra))
+            raise _unsupported_fx_contract(
+                clip_id,
+                f"entrypoint {entrypoint.id!r} role {role!r} needs exactly "
+                f"{need} bound video_frame input(s) "
+                f"({', '.join(frame_ports)}); " + "; ".join(parts),
+                {"entrypoint": entrypoint.id, "role": role,
+                 "frame_ports": frame_ports, "missing": missing,
+                 "extra": extra},
+            )
 
     declared_slots = sorted(
         str(binding.name) for binding in (manifest.media_bindings or []))
@@ -1307,12 +1522,18 @@ def _prepare_frame_fx(
             suggestions=[{"hint": "trim forward or set src_in to 0"}],
         )
 
-    # Resolve + digest every bound asset before any browser starts.
+    # Resolve + digest every input before any browser starts. Manual binds
+    # decode whole bound assets; neighbor auto-bind decodes the left tail
+    # and right head through the same fps-filter clock (mixed-rate safe).
     from vidcraft.storage.store import sha256_file as _sha_file
 
     bound_paths: dict[str, Path] = {}
     media_digest: dict[str, str] = {}
-    for port in frame_ports:
+    # (port, asset_id, frames, src_in, start_sec override).
+    decode_plan: list[tuple[str, str, int, int, Fraction | None]] = []
+    neighbor_tag = ""
+    _manual_ports = list(frame_ports) if neighbor is None else []
+    for port in _manual_ports:
         asset_id = bound[port]
         asset_path = assets.get(asset_id)
         if asset_path is None or not Path(asset_path).exists():
@@ -1330,6 +1551,50 @@ def _prepare_frame_fx(
             Path(asset_path))
         bound_paths[port] = Path(asset_path)
         media_digest[port] = digest
+        decode_plan.append((port, bound[port], duration, src_in, None))
+    if neighbor is not None:
+        tr, _, left, right = neighbor
+        d = int(original.duration_frames)
+        for port, side, tail in ((frame_ports[0], left, True),
+                                (frame_ports[1], right, False)):
+            asset_id = str(side.asset_id)
+            asset_path = assets.get(asset_id)
+            if asset_path is None or not Path(asset_path).exists():
+                raise _missing_neighbor_asset(
+                    clip_id, port, asset_id)
+            info = meta.get(asset_id) or {}
+            info = info if isinstance(info, dict) else {}
+            digest = str(info.get("sha256", "") or "") or _sha_file(
+                Path(asset_path))
+            bound_paths[port] = Path(asset_path)
+            media_digest[port] = digest
+            if tail:
+                tail_start = _slot_start_sec(
+                    int(side.src_in), project_fps_frac, info) \
+                    + Fraction(int(side.duration_frames) - d, 1) \
+                    / project_fps_frac
+                decode_plan.append(
+                    (port, asset_id, d, int(side.src_out) - d, tail_start))
+            else:
+                head_start = _slot_start_sec(
+                    int(side.src_in), project_fps_frac, info)
+                decode_plan.append(
+                    (port, asset_id, d, int(side.src_in), head_start))
+        neighbor_tag = (
+            str(getattr(tr, "id", "")) + ":" + str(left.id) + ":"
+            + str(right.id) + ":" + str(d) + ":"
+            + media_digest[frame_ports[0]][:16] + ":"
+            + media_digest[frame_ports[1]][:16] + ":"
+            # Side windows are part of the identity: a slip/trim edit that
+            # keeps the same assets and overlap must invalidate the cached
+            # pixels (review finding: stale transition footage otherwise).
+            + f"{int(left.start_frame)}:{int(left.duration_frames)}:"
+            + f"{int(left.src_in)}:{int(left.src_out)}:"
+            + f"{int(right.start_frame)}:{int(right.duration_frames)}:"
+            + f"{int(right.src_in)}:{int(right.src_out)}"
+        )
+        _refuse_audible_sides(s, clip_id, left, right, bound_paths,
+                              frame_ports)
 
     props = dict(ref.props or {})
     composition = _composition_dir(s, package, package_sha)
@@ -1347,25 +1612,51 @@ def _prepare_frame_fx(
         height,
         project_fps_frac,
         author_sha,
+        neighbor_tag,
     )
+    consumption: dict | None = None
+    if neighbor is not None:
+        tr, _, left, right = neighbor
+        marker_track = _overlay_track_of(project, original)
+        consumption = {
+            "transition_id": str(getattr(tr, "id", "")),
+            "left_id": str(left.id), "right_id": str(right.id),
+            "track_id": str(left.track_id),
+            "marker_id": clip_id,
+            "marker_track_id": (str(marker_track.id)
+                                if marker_track is not None else ""),
+            "duration": int(original.duration_frames),
+            "insert_at": int(marker_live.start_frame),
+            "left_window": {
+                "start": int(left.start_frame),
+                "duration": int(left.duration_frames),
+                "src_in": int(left.src_in),
+                "src_out": int(left.src_out),
+            },
+            "right_window": {
+                "start": int(right.start_frame),
+                "duration": int(right.duration_frames),
+                "src_in": int(right.src_in),
+                "src_out": int(right.src_out),
+            },
+        }
     cache_dir = _cache_root(s) / key
     cached = _cached_fx(cache_dir, key)
     if cached is not None:
-        return cached, key, False
+        return cached, key, False, consumption
 
     cache_dir.parent.mkdir(parents=True, exist_ok=True)
     staging = Path(tempfile.mkdtemp(prefix=".framefx-", dir=cache_dir.parent))
     try:
         inputs: dict[str, list[bytes]] = {}
-        for port in frame_ports:
-            asset_id = bound[port]
+        for port, asset_id, frames, src, start in decode_plan:
             info = meta.get(asset_id) or {}
             inputs[port] = _decode_fx_inputs(
                 s, bound_paths[port], str(info.get("kind", "") or ""),
-                duration, project_fps_frac, src_in,
+                frames, project_fps_frac, src,
                 info if isinstance(info, dict) else {},
                 staging / "slots" / port, width, height,
-                clip_id=clip_id, port=port)
+                clip_id=clip_id, port=port, start_sec=start)
         frame_dir = staging / "frames"
         frame_dir.mkdir(parents=True, exist_ok=True)
         for index in range(duration):
@@ -1423,6 +1714,12 @@ def _prepare_frame_fx(
             height=height,
             project_fps=project_fps_frac,
             media_digest=media_digest,
+            neighbor=(None if neighbor is None else {
+                "transition_id": str(getattr(neighbor[0], "id", "")),
+                "left_id": str(neighbor[2].id),
+                "right_id": str(neighbor[3].id),
+                "duration_frames": int(original.duration_frames),
+            }),
         )
         shutil.rmtree(frame_dir, ignore_errors=True)
         shutil.rmtree(staging / "slots", ignore_errors=True)
@@ -1432,7 +1729,130 @@ def _prepare_frame_fx(
     except BaseException:
         shutil.rmtree(staging, ignore_errors=True)
         raise
-    return cache_dir / _FX_FILE, key, True
+    return cache_dir / _FX_FILE, key, True, consumption
+
+
+def _consume_neighbor_transition(prepared: Project, consumption: dict,
+                                 fx_asset_id: str, fx_overlay: Path,
+                                 out_assets: dict, out_meta: dict,
+                                 report: dict, key: str) -> None:
+    """Fold a neighbor-consumed timeline transition into prepared output.
+
+    Trims the sides (left loses its overlapped tail, right shifts past its
+    overlapped head), inserts the opaque H3 output on the video track at
+    the marker window, drops the marker from its overlay track, and removes
+    the consumed transition so v1 never folds the same overlap twice.
+    Prepared windows are re-validated against the plan: anything already
+    trimmed by an earlier consumption refuses loudly (shared-clip
+    overlaps stay a v1 feature).
+    """
+    from vidcraft.domain.models import Clip as _Clip
+
+    tr_id = consumption["transition_id"]
+    track = prepared.track(consumption["track_id"])
+    marker_track = prepared.track(consumption["marker_track_id"])
+    d = int(consumption["duration"])
+    tr = next((t for t in prepared.transitions
+               if str(getattr(t, "id", "")) == tr_id), None)
+    if tr is None:
+        raise _unsupported_fx_contract(
+            consumption["marker_id"],
+            f"transition {tr_id!r} was already consumed by another marker: "
+            "overlaps sharing clips stay a v1 feature",
+            {"transition_id": tr_id},
+        )
+    left = next((c for c in track.clips if c.id == consumption["left_id"]),
+                None)
+    right = next((c for c in track.clips if c.id == consumption["right_id"]),
+                 None)
+    if left is None or right is None:
+        raise _unsupported_fx_contract(
+            consumption["marker_id"],
+            f"sides of transition {tr_id!r} left the prepared timeline",
+            {"transition_id": tr_id},
+        )
+    for side, window in ((left, consumption["left_window"]),
+                         (right, consumption["right_window"])):
+        if (int(side.start_frame) != int(window["start"])
+                or int(side.duration_frames) != int(window["duration"])
+                or int(side.src_in) != int(window["src_in"])
+                or int(side.src_out) != int(window["src_out"])):
+            raise _unsupported_fx_contract(
+                consumption["marker_id"],
+                f"side {side.id!r} changed under transition {tr_id!r}: "
+                "overlaps sharing clips stay a v1 feature",
+                {"side": str(side.id), "transition_id": tr_id},
+            )
+    if int(left.duration_frames) <= d or int(right.duration_frames) <= d:
+        raise _unsupported_fx_contract(
+            consumption["marker_id"],
+            f"handles of transition {tr_id!r} no longer exceed the "
+            f"{d}-frame overlap",
+            {"transition_id": tr_id},
+        )
+    for index, clip in enumerate(track.clips):
+        if clip.id == left.id:
+            track.clips[index] = clip.model_copy(update={
+                "duration_frames": int(clip.duration_frames) - d,
+                "src_out": int(clip.src_out) - d,
+            })
+        elif clip.id == right.id:
+            # Head-trim only: the start stays on the fold boundary (the
+            # folded output is gapless: L' + H3 + R' with no transition).
+            track.clips[index] = clip.model_copy(update={
+                "src_in": int(clip.src_in) + d,
+                "duration_frames": int(clip.duration_frames) - d,
+            })
+    r_start = int(right.start_frame)
+    h3_id = consumption["marker_id"] + "~xfade"
+    # Post-fold clock (mirrors the v1 _xfade_shift rule): content at or
+    # after the right boundary sits d frames earlier; visual clips whose
+    # window intersects the consumed B-head region have no proven mapping
+    # and stay v1. Audio mixes by delay, so positioned beds shift with the
+    # same rule and spanning beds ride through untouched.
+    for other_track in prepared.tracks:
+        for index, clip in enumerate(other_track.clips):
+            if clip.id in (left.id, right.id, consumption["marker_id"],
+                           h3_id) or not clip.enabled:
+                continue
+            cs = int(clip.start_frame)
+            ce = cs + int(clip.duration_frames)
+            if other_track.type == "audio":
+                if cs >= r_start:
+                    other_track.clips[index] = clip.model_copy(update={
+                        "start_frame": cs - d})
+                continue
+            if cs < r_start + d and ce > r_start:
+                raise _unsupported_fx_contract(
+                    consumption["marker_id"],
+                    "clip " + str(clip.id) + " intersects the consumed "
+                    "overlap window: re-time it outside the fold or use a "
+                    "v1 native transition",
+                    {"clip_id": str(clip.id), "transition_id": tr_id},
+                )
+            if cs >= r_start + d:
+                other_track.clips[index] = clip.model_copy(update={
+                    "start_frame": cs - d})
+    # Other VCM markers live on the same rule: anything intersecting the
+    # consumed window refuses before it can render at a stale position.
+    insert_at = next(i for i, clip in enumerate(track.clips)
+                     if clip.id == consumption["left_id"])
+    track.clips.insert(insert_at + 1, _Clip(
+        id=h3_id,
+        asset_id=fx_asset_id, track_id=track.id,
+        start_frame=int(consumption["insert_at"]),
+        duration_frames=d, src_in=0, src_out=d))
+    # Track order must follow timeline order: insert by index alone could
+    # misorder when authored order differs from timing order.
+    track.clips.sort(key=lambda c: (int(c.start_frame), str(c.id)))
+    marker_track.clips = [c for c in marker_track.clips
+                          if c.id != consumption["marker_id"]]
+    prepared.transitions = [t for t in prepared.transitions
+                            if str(getattr(t, "id", "")) != tr_id]
+    out_assets[fx_asset_id] = fx_overlay
+    out_meta[fx_asset_id] = {"kind": "video", "alpha": False, "vcm": True}
+    report["assets"].append(fx_asset_id)
+    report["cache_keys"].append(key)
 
 
 def _replace_vcm_clip(prepared: Project, track: Any, original: Any,
@@ -1487,7 +1907,9 @@ def prepare_codevideo_project(
     deep copy is returned whose VCM clips now reference ordinary video assets:
     overlay roles produce transparent alpha movies
     (``meta[...]["alpha"] is True``), while ``effect``/``transition`` roles
-    produce opaque footage (``alpha`` is ``False``).
+    produce opaque footage (``alpha`` is ``False``). A transition marker
+    that consumes a timeline overlap additionally trims the sides, swaps
+    the fold for the rendered output, and drops the transition.
     """
     vcm_clips = [
         (track, clip)
@@ -1548,9 +1970,13 @@ def prepare_codevideo_project(
             # loop over host-decoded RGBA and encode opaque H.264 (never an
             # alpha overlay); every other role keeps the H1/H2 path below.
             if role in FRAME_FX_ROLES:
-                fx_overlay, fx_key, fx_rendered = _prepare_frame_fx(
+                fx_overlay, fx_key, fx_rendered, fx_consumption = \
+                    _prepare_frame_fx(
                     s,
-                    project=project,
+                    # The live prepared project: earlier consumed folds shift
+                    # later windows, so a second marker resolves against the
+                    # shifted timeline (never the stale authored one).
+                    project=prepared,
                     original=original,
                     ref=ref,
                     manifest=manifest,
@@ -1571,6 +1997,11 @@ def prepare_codevideo_project(
                     report["frames"] += fx_duration
                 else:
                     report["cached"] += 1
+                if fx_consumption is not None:
+                    _consume_neighbor_transition(
+                        prepared, fx_consumption, fx_asset_id, fx_overlay,
+                        out_assets, out_meta, report, fx_key)
+                    continue
                 _replace_vcm_clip(prepared, track, original, fx_asset_id,
                                   fx_overlay, out_assets, out_meta, report,
                                   fx_key, duration=fx_duration, alpha=False)

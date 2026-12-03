@@ -109,6 +109,42 @@ class DeliveryIn(BaseModel):
 
 
 
+class ThumbnailIn(BaseModel):
+    """First-class HTML/Pillow thumbnail workflow (one tool, four actions).
+
+    compile = dry-run validate (Pillow warnings or browser configured
+    probe, no files). render = offline Pillow still. preview = Chromium
+    capture of an HTML/TSX composition. package = parameterized variants
+    plus an editable manifest. No unrestricted browser JS: sources are
+    typed (spec dict or document string) and staged by the toolchain.
+    """
+    project_id: str
+    action: Literal["compile", "render", "preview", "package"] = "compile"
+    composition_id: str = "cover"
+    # Pillow path: ThumbnailSpec dict; footage binding for footage backgrounds.
+    spec: dict = Field(default_factory=dict)
+    footage_asset_id: str = ""
+    footage_frame_id: str = "footage"
+    footage_time_sec: float = 0.0
+    headline: str = ""
+    # Browser path: typed source staged by the controlled toolchain.
+    source_kind: str = ""  # "" | "html" | "tsx"
+    document: str = ""
+    css: str = ""
+    use_tailwind: bool = False
+    props: dict = Field(default_factory=dict)
+    frame: int = 0
+    device_scale: int = 1
+    # Output shape (both paths).
+    width: int = 1280
+    height: int = 720
+    output_format: str = "PNG"  # PNG | JPEG | WEBP
+    quality: int = 90
+    # Package variants: [{name, headline?, props?}] (browser variants use
+    # props; Pillow variants use headline).
+    variants: list[dict] = Field(default_factory=list)
+
+
 class MediaScanIn(BaseModel):
     project_id: str = Field(description="Project containing the asset")
     asset_id: str = Field(description="Ingested asset id to analyze")

@@ -17,10 +17,10 @@ or social cut — from brief through editable project to verified export.
 
 ## Workflow recipes
 
-- **Thumbnail set**: `footage_storyboard` frame → still spec (Pillow) or
-  HTML/TSX source (browser path, needs `codevideo.render.configured`) → 3
-  variants → PNG/WebP exports + spec JSON or staged entry (see
-  `vidcraft-html-thumbnail`).
+- **Thumbnail set**: `footage_storyboard` frame → `thumbnail` action
+  `compile` (Pillow spec or HTML/TSX source; browser path needs
+  `codevideo.render.configured`) → `thumbnail` action `render`/`preview`
+  → `thumbnail` action `package` (3 variants + editable manifest).
 - **Product ad (30–45s)**: footage + HTML titles + transitions + music bed +
   ducking + loudnorm; every graphic editable, every asset hash-pinned.
 - **Hybrid code + footage**: VCM `overlay` package (`codevideo`

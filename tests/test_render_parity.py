@@ -325,7 +325,10 @@ def test_parity_transitions_capture_v1_overlap_and_native() -> None:
     assert PARITY["transitions"] == "captured"
 
     nodes, diagnostics = _v2_nodes(project)
-    assert "UNSUPPORTED_FEATURE" in _codes(diagnostics, "block")
+    # Crossfade-family with sufficient handles is consumed exactly by the
+    # plan->slice adapter (see tests/test_wave7_plan_to_slice.py): no
+    # project-level block. The overlap node still carries the v1 rule.
+    assert _executable(diagnostics), diagnostics
     node = nodes["tr_v1_v2"]
     assert node.kind == "transition"
     assert node.inputs == {"a": "v1", "b": "v2"}
@@ -338,6 +341,40 @@ def test_parity_transitions_capture_v1_overlap_and_native() -> None:
     # The concat chain is untouched (v1 compat: no silent re-time).
     concat = next(n for n in nodes.values() if n.kind == "concat")
     assert (concat.start_frame, concat.duration_frames) == (0, 120)
+
+
+def test_parity_wipe_and_overhandle_stay_blocked() -> None:
+    wiped = _project(
+        [
+            Track(id="V1", type="video", clips=[
+                _clip("v1", "V1", start=0, duration=60),
+                _clip("v2", "V1", start=60, duration=60),
+            ]),
+        ],
+        transitions=[Transition(id="transition.wipe_left",
+                                left_clip_id="v1", right_clip_id="v2",
+                                duration_frames=12)],
+    )
+    _, diagnostics = _v2_nodes(wiped)
+    assert "UNSUPPORTED_FEATURE" in _codes(diagnostics, "block")
+    assert not _executable(diagnostics)
+
+    # Overlap at (not below) a side handle: the slice refuses with SCHEMA
+    # where v1 would silently cut, so lowering keeps the block.
+    short = _project(
+        [
+            Track(id="V1", type="video", clips=[
+                _clip("v1", "V1", start=0, duration=10),
+                _clip("v2", "V1", start=10, duration=30),
+            ]),
+        ],
+        transitions=[Transition(id="transition.crossfade",
+                                left_clip_id="v1", right_clip_id="v2",
+                                duration_frames=10)],
+    )
+    _, diagnostics = _v2_nodes(short)
+    assert "UNSUPPORTED_FEATURE" in _codes(diagnostics, "block")
+    assert not _executable(diagnostics)
 
 
 # ---------------------------------------------------------------------------

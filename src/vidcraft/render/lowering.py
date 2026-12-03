@@ -45,13 +45,16 @@ Known limits (deliberately explicit)
   browser stage yet. The working hybrid path is v1
   ``render_preview``/``render_export`` plus ``prepare_codevideo_project``.
 * Transitions, project ducking/loudness, clip effect stacks, masks, motion,
-  speed curves and non-identity transforms are captured as typed v2 nodes
+  speed curves and non-static transforms are captured as typed v2 nodes
   (``transition`` / ``duck`` / ``loudness`` / ``effect``) with the same
   parameters the v1 executor consumes, but stay ``block`` until a v2
   executor stage consumes them — see ``PARITY``. A trailing gap inside a
   range is padded with black so the graph covers the full resolved range.
   A base overrun (``base_end > plan_len``) is left visible instead of being
-  silently shrunk.
+  silently shrunk. The ``render.plan_to_slice`` adapter consumes a
+  proven-exact subset without a block (crossfade-family transitions with
+  sufficient handles, exactly-rational constant speeds, static integer
+  image-overlay placements); everything else keeps its block.
 
 Parity contract (v1 ``compiler`` + ``ffmpeg_backend`` vs v2)
 -----------------------------------------------------------
@@ -70,7 +73,7 @@ from math import ceil
 from typing import Any
 
 from vidcraft.domain.errors import err
-from vidcraft.domain.models import Clip, Project
+from vidcraft.domain.models import Clip, Project, Transition
 from vidcraft.domain.sequences import (
     MAX_SEQUENCE_DEPTH,
     nested_to_parent,
@@ -179,8 +182,35 @@ def _asset_kind(asset_meta: dict | None, asset_id: str) -> str:
     return str(info.get("kind", ""))
 
 
-def _unsupported_features(clip: Clip) -> list[str]:
-    """Named clip features this lowerer does not implement yet."""
+def _exact_rational_speed(speed: Any, speed_curve: list) -> tuple[int, int] | None:
+    """Exact integer ratio for a constant speed, else None.
+
+    The v2 video slice maps sources with exact rational rates (never float
+    division as the source of truth); a float speed whose value is not
+    exactly representable as a small rational stays blocked. Curves always
+    ride the params and always stay blocked (they win over the rate).
+    """
+    if speed_curve:
+        return None
+    if isinstance(speed, bool) or not isinstance(speed, (int, float)):
+        return None
+    if not speed > 0:
+        return None
+    frac = Fraction(speed).limit_denominator(1000)
+    if frac.numerator <= 0 or float(frac) != float(speed):
+        return None
+    return frac.numerator, frac.denominator
+
+
+def _unsupported_features(clip: Clip, *,
+                          skip: frozenset[str] = frozenset()) -> list[str]:
+    """Named clip features this lowerer does not implement yet.
+
+    ``skip`` omits features a downstream stage consumes from the node
+    params (e.g. static overlay placement carried on the blend node):
+    skipping never drops information, it only avoids a block the consumer
+    proves exact.
+    """
     features: list[str] = []
     if clip.effects:
         features.append("effects")
@@ -189,16 +219,19 @@ def _unsupported_features(clip: Clip) -> list[str]:
     if clip.motion:
         features.append("motion")
     if clip.speed != 1.0:
-        features.append("speed")
+        if _exact_rational_speed(clip.speed,
+                                 list(clip.speed_curve or [])) is None:
+            features.append("speed")
     if clip.transform:
         features.append("transform")
     if clip.speed_curve:
         features.append("speed_curve")
-    return features
+    return [f for f in features if f not in skip]
 
 
-def _report_unsupported_clip(clip: Clip, diagnostics: list[Diagnostic]) -> None:
-    features = _unsupported_features(clip)
+def _report_unsupported_clip(clip: Clip, diagnostics: list[Diagnostic], *,
+                             skip: frozenset[str] = frozenset()) -> None:
+    features = _unsupported_features(clip, skip=skip)
     if not features:
         return
     diagnostics.append(_diag(
@@ -229,6 +262,41 @@ def _report_unsupported_audio_clip(clip: Clip,
         "bake the envelope/effects in v1 (or wait for v2 audio lowering) "
         "before expecting an executable plan",
     ))
+
+
+def _static_overlay_placement(clip: Clip, asset_kind: str) -> dict[str, Any] | None:
+    """Exact static placement for an image overlay, or None.
+
+    The v2 video slice pastes native-size images at integer ``(dx, dy)``
+    with full opacity; the v1 backend renders an overlay at ``(x, y)``
+    scaled to ``480 * scale`` px wide. The two agree exactly only for
+    image assets with integer x/y, a positive numeric scale, and no
+    motion/masks/effects/speed — anything else returns None and keeps the
+    existing block. Opacity has no static v1 overlay equivalent (v1 fades
+    ride motion keyframes only), so any motion at all returns None.
+    """
+    if asset_kind != "image":
+        return None
+    if (clip.vcm is not None or clip.masks or clip.effects
+            or clip.speed_curve or clip.speed != 1.0):
+        return None
+    if clip.motion:
+        return None
+    tf = clip.transform or {}
+    if set(tf) - {"x", "y", "scale"}:
+        return None
+    try:
+        x, y = tf["x"], tf["y"]
+    except KeyError:
+        return None
+    if (isinstance(x, bool) or isinstance(y, bool)
+            or not isinstance(x, int) or not isinstance(y, int)):
+        return None
+    scale = tf.get("scale", 1.0)
+    if (isinstance(scale, bool) or not isinstance(scale, (int, float))
+            or not scale > 0):
+        return None
+    return {"x": x, "y": y, "scale": float(scale)}
 
 
 def _source_node(clip: Clip, asset_meta: dict | None,
@@ -279,6 +347,11 @@ def _source_node(clip: Clip, asset_meta: dict | None,
         params={
             "asset_id": clip.asset_id,
             "src_in": src_in,
+            # Stamped source rate (VFR-safe mixed-rate mapping; the v2 slice
+            # floors source frames with this rate, defaulting to the project
+            # rate when the stamp is absent).
+            "src_rate_num": clip.src_rate_num,
+            "src_rate_den": clip.src_rate_den,
             # Constant rate plus the variable ramp (wins over speed, v1
             # parity: compiler.compile_project carries both on every node).
             "speed": clip.speed,
@@ -369,9 +442,11 @@ def _emit_windowed_source(clip: Clip, asset_meta: dict | None,
                           entries: list[IRNodeV2], lowered: dict[str, str],
                           diagnostics: list[Diagnostic], *, overlay: bool,
                           start: int, duration: int,
-                          src_in: int, src_out: int) -> IRNodeV2 | None:
+                          src_in: int, src_out: int,
+                          skip_features: frozenset[str] = frozenset(),
+                          ) -> IRNodeV2 | None:
     """Emit a decode/code source plus its ``effect`` wrapper (if any)."""
-    _report_unsupported_clip(clip, diagnostics)
+    _report_unsupported_clip(clip, diagnostics, skip=skip_features)
     node = _source_node(
         clip, asset_meta, diagnostics, overlay=overlay,
         start_frame=start, duration_frames=duration,
@@ -727,10 +802,18 @@ def _lower_overlays(project: Project, asset_meta: dict | None, base: IRNodeV2,
             continue  # outside the requested range: not emitted/diagnosed
         start, duration, src_in, src_out = window
 
-        if start != 0 or duration != plan_len:
+        kind = _asset_kind(asset_meta, clip.asset_id)
+        placement = _static_overlay_placement(clip, kind)
+        skip: frozenset[str] = (frozenset({"transform"})
+                                if placement is not None else frozenset())
+
+        if (start != 0 or duration != plan_len) and placement is None:
             # blend only carries the overlap window, and the graph has no
             # slice node yet: base frames before/after a partial overlay
             # would be dropped. Stacking full-plan overlays is fine.
+            # (Static image placements skip this block: the v2 slice
+            # composites them over their output-frame window —
+            # see render.plan_to_slice.)
             diagnostics.append(_diag(
                 "OVERLAY_WINDOW_NOT_LOWERED", "block", clip.id,
                 f"overlay clip {clip.id} covers plan frames {start}.."
@@ -753,6 +836,7 @@ def _lower_overlays(project: Project, asset_meta: dict | None, base: IRNodeV2,
             clip, asset_meta, nodes, {}, diagnostics, overlay=True,
             start=start, duration=duration,
             src_in=src_in, src_out=src_out,
+            skip_features=skip,
         )
         if over is None:
             diagnostics.append(_diag(
@@ -765,8 +849,16 @@ def _lower_overlays(project: Project, asset_meta: dict | None, base: IRNodeV2,
         blend = IRNodeV2(
             id=f"blend_{clip.id}", kind="blend",
             inputs={"base": base.id, "over": over.id},
-            start_frame=start,
-            duration_frames=duration,
+            params={"clip_id": clip.id, "asset_id": clip.asset_id,
+                    "asset_kind": kind, "placement": placement},
+            # Static placements ride a full-plan blend over the intact
+            # base chain; the over node keeps its own (partial) window
+            # and the consumer clips per-frame windows itself. The old
+            # truncating blend stays for everything else (with its block:
+            # base frames outside a partial window would be dropped).
+            start_frame=0 if placement is not None else start,
+            duration_frames=(plan_len if placement is not None
+                             else duration),
         )
         nodes.append(blend)
         base = blend
@@ -793,6 +885,8 @@ def _lower_audio(project: Project, diagnostics: list[Diagnostic], *,
                  range_end: int,
                  extra: list[Clip] | None = None,
                  beds: list[tuple[tuple[int, int, str], Clip]] | None = None,
+                 asset_meta: dict | None = None,
+                 bed_ids: frozenset[str] = frozenset(),
                  ) -> tuple[list[IRNodeV2], list[IRNodeV2],
                             dict[str, str], dict[str, str]]:
     """Lower audio clips plus overlay beds; return (nodes, tail, clip->node).
@@ -847,7 +941,14 @@ def _lower_audio(project: Project, diagnostics: list[Diagnostic], *,
             id=clip.id, kind="audio_decode",
             params={
                 "asset_id": clip.asset_id,
+                "asset_kind": _asset_kind(asset_meta, clip.asset_id),
+                # Overlay beds ride the video overlay mapping (the adapter
+                # drops still-image beds exactly as v1 does); bed_ids comes
+                # from the bed construction site, never guessed by suffix.
+                "overlay_bed": clip.id in bed_ids,
                 "src_in": src_in,
+                "src_rate_num": clip.src_rate_num,
+                "src_rate_den": clip.src_rate_den,
                 "gain_db": clip.gain_db,
                 # Variable ramp wins over the constant rate; the per-frame
                 # gain envelope rides in motion (v1 ``_apply_gain_envelope``).
@@ -1077,20 +1178,54 @@ def _lower_adjustments(project: Project, base: IRNodeV2,
     return base
 
 
+#: Transition ids the v2 plan->slice adapter executes honestly. Only the
+#: v1-native ``transition.crossfade`` maps to a real ffmpeg xfade; aliases
+#: (``crossfade``/``tx.crossfade``) are accepted by the slice's CPU tests
+#: but v1 never folds them, so the adapter must not consume them. The
+#: subset relation to ``executor_v2_video._CROSSFADE_IDS`` is pinned by
+#: ``tests/test_wave7_plan_to_slice.py``.
+_ADAPTER_XFADE_IDS = frozenset({"transition.crossfade"})
+
+
+def _transition_executable(tr: Transition, left: IRNodeV2 | None,
+                           right: IRNodeV2 | None) -> bool:
+    """Whether the plan->slice adapter consumes this transition exactly.
+
+    Crossfade-family only, with clean params, a positive overlap, and both
+    handles exceeding the overlap (the slice refuses ``<=`` handles with
+    SCHEMA where v1 would silently cut). Anything else keeps the
+    project-level block.
+    """
+    if tr.id not in _ADAPTER_XFADE_IDS:
+        return False
+    if dict(tr.params or {}):
+        return False
+    d = tr.duration_frames
+    if isinstance(d, bool) or not isinstance(d, int) or d <= 0:
+        return False
+    if left is None or right is None:
+        return False
+    return left.duration_frames > d and right.duration_frames > d
+
+
 def _lower_transitions(project: Project, lowered: dict[str, str],
                        nodes: list[IRNodeV2],
-                       diagnostics: list[Diagnostic]) -> None:
+                       diagnostics: list[Diagnostic]) -> bool:
     """Capture project transitions as overlap ``transition`` nodes.
 
     ``a`` is the left tail, ``b`` the right head, and the node range is the
     overlap window — the v1 xfade rule
     (``out = A[0:da-d] + xfade(A_tail, B_head) + B[d:]`` shrinks output by
     ``d``). Endpoints outside the lowered range (or range edge) are skipped
-    silently; the project-level ``block`` below stays until an executor
-    consumes the overlap.
+    silently. Returns True when the project-level block must stay: any
+    emitted transition the plan->slice adapter cannot consume exactly.
+
+    ``diagnostics`` is otherwise untouched: the project-level block is
+    emitted by lower_project.
     """
     del diagnostics  # project-level block is emitted by lower_project.
     by_id = {node.id: node for node in nodes}
+    keep_block = False
     for tr in project.transitions:
         left = by_id.get(lowered.get(tr.left_clip_id, ""))
         right = by_id.get(lowered.get(tr.right_clip_id, ""))
@@ -1115,6 +1250,9 @@ def _lower_transitions(project: Project, lowered: dict[str, str],
             duration_frames=max(right.start_frame - start, 0),
         )
         nodes.append(node)
+        if not _transition_executable(tr, left, right):
+            keep_block = True
+    return keep_block
 
 
 def lower_project(project: Project, *, asset_meta: dict | None = None,
@@ -1137,14 +1275,8 @@ def lower_project(project: Project, *, asset_meta: dict | None = None,
     range_start, range_end = _resolve_range(project, range_start, range_end)
     diagnostics: list[Diagnostic] = []
 
-    if project.transitions:
-        diagnostics.append(_diag(
-            "UNSUPPORTED_FEATURE", "block", None,
-            f"{len(project.transitions)} transition(s) are not lowered to "
-            "RenderIR v2",
-            "remove transitions or render through v1 until the v2 transition "
-            "pass exists",
-        ))
+    # Transition verdict arrives from _lower_transitions below (handle check
+    # needs lowered node durations); the project-level block is conditional.
     if project.audio_duck:
         diagnostics.append(_diag(
             "UNSUPPORTED_FEATURE", "block", None,
@@ -1186,7 +1318,15 @@ def lower_project(project: Project, *, asset_meta: dict | None = None,
         range_start=range_start, range_end=range_end,
         extra=nested_adjustments,
     )
-    _lower_transitions(project, lowered, nodes, diagnostics)
+    tr_blocked = _lower_transitions(project, lowered, nodes, diagnostics)
+    if tr_blocked:
+        diagnostics.append(_diag(
+            "UNSUPPORTED_FEATURE", "block", None,
+            f"{len(project.transitions)} transition(s) are not lowered to "
+            "RenderIR v2",
+            "remove transitions or render through v1 until the v2 transition "
+            "pass exists",
+        ))
 
     # A range may extend past the last base entry (trailing gap). Pad the base
     # chain with black so the graph covers the full resolved range; an overrun
@@ -1210,7 +1350,8 @@ def lower_project(project: Project, *, asset_meta: dict | None = None,
 
     audio_nodes, decodes, _audio_lowered, clip_tracks = _lower_audio(
         project, diagnostics, range_start=range_start, range_end=range_end,
-        extra=nested_audios, beds=beds,
+        extra=nested_audios, beds=beds, asset_meta=asset_meta,
+        bed_ids=frozenset(clip.id for _, clip in beds),
     )
     audio = _chain_audio_policy(
         project, decodes, clip_tracks, audio_nodes, diagnostics)

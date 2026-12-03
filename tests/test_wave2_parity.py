@@ -139,6 +139,8 @@ EXPECTED_TOOLS = frozenset({
     "settings_capabilities",
     # render
     "render_compile", "render_storyboard", "render_preview", "render_export",
+    # thumbnails (first-class HTML/Pillow workflow: compile/render/preview/package)
+    "thumbnail",
     # media analysis / footage / transcription / AI registries
     "media_scan", "footage_analyze", "footage_storyboard", "footage_inspect",
     "footage_select", "footage_search", "footage_track", "footage_detect",
@@ -161,7 +163,7 @@ def _server_tool_defs() -> dict[str, ast.FunctionDef]:
 
 
 def test_server_tool_set_matches_readme_list() -> None:
-    """36 tools, no more, no fewer. Adding/removing a tool must update this
+    """37 tools, no more, no fewer. Adding/removing a tool must update this
     set (and the README list it mirrors) deliberately."""
     assert set(_server_tool_defs()) == EXPECTED_TOOLS
 
@@ -418,19 +420,29 @@ def test_matrix_covers_lowering_parity() -> None:
 def test_export_actuator_is_v1_only() -> None:
     """Export actually runs the v1 path: ``ffmpeg_backend`` compiles with
     ``compiler`` (never ``lowering``); ``lower_project`` is reachable in
-    ``src`` only from the dry-run ``render_compile`` tool. v2 lowering can
-    therefore never silently change delivered bytes."""
+    ``src`` only from the dry-run ``render_compile`` tool and from the
+    opt-in ``render.plan_to_slice`` bridge (which no MCP tool, CLI command,
+    or app service calls — verified below). v2 lowering can therefore
+    never silently change delivered bytes."""
     backend_src = (SRC / "render" / "ffmpeg_backend.py").read_text(encoding="utf-8")
     assert "compile_project" in backend_src
     assert "lower_project" not in backend_src and "ir_v2" not in backend_src
     hits = []
     for path in sorted((SRC).rglob("*.py")):
-        if path.name in {"lowering.py", "ir_v2.py"}:
+        if path.name in {"lowering.py", "ir_v2.py", "plan_to_slice.py"}:
             continue  # the v2 modules themselves
         text = path.read_text(encoding="utf-8")
         if "lower_project" in text or "render.lowering" in text or "render import lowering" in text:
             hits.append(path.relative_to(SRC).as_posix())
     assert hits == ["mcp/tools/render.py"], f"lowering reachable outside dry-run compile: {hits}"
+    # The bridge module itself must stay out of every delivery path: no
+    # MCP tool, CLI command, or app service may import it (explicit direct
+    # calls in tests stay the only consumers).
+    for path in list((SRC / "mcp").rglob("*.py")) + [SRC / "cli.py"] + list((SRC / "app").rglob("*.py")):
+        if path.name == "__init__.py":
+            continue
+        text = path.read_text(encoding="utf-8")
+        assert "plan_to_slice" not in text, f"adapter reachable from delivery surface: {path}"
 
 
 # --- differentials: same timeline through both paths -----------------------
@@ -559,8 +571,12 @@ def test_diff_duck_and_loudness_carry_v1_policy_with_block() -> None:
 
 
 def test_diff_transition_is_captured_never_faked() -> None:
-    """Transitions lower to overlap nodes with the v1 xfade rule and the
-    native filter map — plus the project-level block. No silent re-time."""
+    """Transitions lower to overlap nodes with the v1 xfade rule.
+
+    Crossfade-family with sufficient handles is consumed exactly by the
+    plan->slice adapter (see tests/test_wave7_plan_to_slice.py): no
+    project-level block. Wipes keep the block (plus the node). No silent
+    re-time either way."""
     project = _project(
         [Track(id="V1", type="video", clips=[
             _clip("v1", "V1", start=0, duration=60),
@@ -570,12 +586,24 @@ def test_diff_transition_is_captured_never_faked() -> None:
                                 right_clip_id="v2", duration_frames=12)],
     )
     nodes, diagnostics = _lower(project)
-    assert "UNSUPPORTED_FEATURE" in _codes(diagnostics, "block")
+    assert _executable(diagnostics), diagnostics
     node = nodes["tr_v1_v2"]
     assert node.kind == "transition" and node.inputs == {"a": "v1", "b": "v2"}
     assert node.params["native_xfade"] == NATIVE_XFADE["transition.crossfade"]
     assert node.params["overlap"] is True
     assert (node.start_frame, node.duration_frames) == (48, 12)
+
+    wiped = _project(
+        [Track(id="V1", type="video", clips=[
+            _clip("v1", "V1", start=0, duration=60),
+            _clip("v2", "V1", start=60, duration=60),
+        ])],
+        transitions=[Transition(id="transition.wipe_left", left_clip_id="v1",
+                                right_clip_id="v2", duration_frames=12)],
+    )
+    _, wipe_diagnostics = _lower(wiped)
+    assert "UNSUPPORTED_FEATURE" in _codes(wipe_diagnostics, "block")
+    assert not _executable(wipe_diagnostics)
 
 
 def test_diff_partial_overlay_and_caption_stay_blocked() -> None:
