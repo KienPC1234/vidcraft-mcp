@@ -194,8 +194,13 @@ Status: squash-merged to `master` and pushed on direct user order.
 - Baseline: `238539f5c5dd199dfeb94f08581efa9133671838`
 - Master commit (squash of 10 local commits): `723c03a59ec2dfd4ab36bf648c7d375a0b84e3f4`
 - Push: `238539f..723c03a master -> master`
-- CI run for this SHA: `47141676675` (see the chat report for the final
-  per-job conclusion; Windows + Linux legs are the cross-platform gate)
+- CI run for the squash SHA `723c03a`: `47141676675` — FAILED (two test
+  defects: a browser-dependent neighbor test missing its skip marker, and
+  a DejaVu-only font expectation on Windows CI).
+- Fix commit `f7a5493` (skip marker + platform font fallback at the MCP
+  boundary); CI run `47144130640` — **SUCCESS on all four jobs**
+  (ubuntu 3.11/3.12, windows 3.11/3.12).
+- Final master: `f7a5493` (fast-forwarded after the green run).
 - Merged feature branches deleted locally per COMMIT_POLICY §4.
 
 Branch history before the squash (all local, now collapsed):
