@@ -31,6 +31,23 @@ jobs:
           choco install ffmpeg --no-progress -y
           # Chocolatey's ffmpeg package is a full build with libass enabled.
           ffmpeg -version
+      - name: Exclude CI paths from Defender scans (Windows)
+        if: runner.os == 'Windows'
+        # Rationale (environmental, not suppression): the strict
+        # test_concurrent_write_json_never_torn hammers os.replace() from 8
+        # threads; Defender/indexer holds on Temp then block replaces for
+        # seconds (WinError 5), failing the test with an external cause.
+        # The test, its assertions, and the bounded retry are unchanged —
+        # this removes the external saboteur so CI measures our code, not
+        # the scanner. Non-fatal by design: if exclusion is unavailable the
+        # suite runs exactly as before.
+        run: |
+          try {
+            Add-MpPreference -ExclusionPath "${{ github.workspace }}", "${{ runner.temp }}" -ErrorAction Stop
+          } catch {
+            Write-Warning "Defender exclusion unavailable: $($_.Exception.Message)"
+          }
+          exit 0
       - name: Check lockfile freshness
         run: uv lock --check
       - name: Sync dev dependencies

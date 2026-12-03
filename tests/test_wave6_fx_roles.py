@@ -563,7 +563,7 @@ def test_read_author_js_extracts_inline_scripts_in_order(tmp_path):
             "<script>\nwindow.VidCraftFx = { render: function (p) {"
             " return 0; } };\n</script>"
             "</head><body></body></html>")
-    (comp / "index.html").write_text(html, encoding="utf-8")
+    (comp / "index.html").write_bytes(html.encode("utf-8"))
     author_js, source_sha = codevideo_render._read_author_js(
         comp, "index.html", clip_id="c1")
     assert author_js == ("var a = 1;\n;\nwindow.VidCraftFx = { render: "
