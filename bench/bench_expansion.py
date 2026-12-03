@@ -31,8 +31,42 @@ from vidcraft.render.thumbnail import (  # noqa: E402
 
 
 def _rss_mb() -> float:
-    import resource
-    return resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024.0
+    """Peak RSS in MiB, portable (POSIX resource, else Windows API).
+
+    ``resource`` only exists on POSIX; on Windows the same figure comes
+    from ``GetProcessMemoryInfo``. Both report peak working set, so the
+    report schema and sanity bounds hold on every CI platform.
+    """
+    try:
+        import resource
+    except ImportError:
+        pass
+    else:
+        return resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024.0
+    import ctypes
+
+    class _Counters(ctypes.Structure):
+        _fields_ = [
+            ("cb", ctypes.c_ulong),
+            ("PageFaultCount", ctypes.c_ulong),
+            ("PeakWorkingSetSize", ctypes.c_size_t),
+            ("WorkingSetSize", ctypes.c_size_t),
+            ("QuotaPeakPagedPoolUsage", ctypes.c_size_t),
+            ("QuotaPagedPoolUsage", ctypes.c_size_t),
+            ("QuotaPeakNonPagedPoolUsage", ctypes.c_size_t),
+            ("QuotaNonPagedPoolUsage", ctypes.c_size_t),
+            ("PagefileUsage", ctypes.c_size_t),
+            ("PeakPagefileUsage", ctypes.c_size_t),
+        ]
+
+    counters = _Counters()
+    counters.cb = ctypes.sizeof(_Counters)
+    handle = ctypes.windll.kernel32.GetCurrentProcess()
+    ok = ctypes.windll.psapi.GetProcessMemoryInfo(
+        handle, ctypes.byref(counters), counters.cb)
+    if not ok:  # pragma: no cover - GetProcessMemoryInfo never fails here
+        raise OSError("GetProcessMemoryInfo failed")
+    return counters.PeakWorkingSetSize / (1024.0 * 1024.0)
 
 
 def _bench(fn, rounds: int = 5) -> dict:

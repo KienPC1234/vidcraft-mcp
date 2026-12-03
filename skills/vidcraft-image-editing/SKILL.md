@@ -8,12 +8,13 @@ description: Still image editing in VIDCraft - non-destructive adjustments, reto
 Use for enhancing stills: exposure/color stacks, curves, HSL, white balance,
 sharpen/denoise, crops, overlays, reference matching.
 
-## Tool map
+## Tool map (real MCP tools only)
 
 | Goal | Tool | Notes |
 |---|---|---|
 | Adjust a project image | `timeline_patch` (adjustment/effect ops) | Non-destructive stack; revert keeps assets |
 | Match a reference look | `timeline_patch` (reference match op) | P1 stack, tested |
+| Check the op schema | `op_catalog`, `op_inspect` | Never guess adjustment params |
 | Export a still | `render_preview`, `render_export` | Stills via preview/compile path |
 | Check result | `qa_inspect`, `footage_inspect` | Scopes + histograms, never taste |
 
@@ -26,6 +27,9 @@ sharpen/denoise, crops, overlays, reference matching.
 3. Masks are manual/classical-assist; the engine never auto-deletes or
    invents labels. Report measurements (blur/exposure/duplicates), not taste.
 4. Batch edits share one reference + one stack; verify per-image, not by faith.
+5. Frame-input code effects (`render/vcm_frame_fx.py`) are a standalone
+   Python backend, not timeline ops: never promise them inside an image
+   adjustment stack — `effect`-role VCM stays `UNSUPPORTED`.
 
 ## Quality check
 

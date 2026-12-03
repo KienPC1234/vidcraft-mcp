@@ -45,9 +45,17 @@ def test_brand_kit_bounded():
 
 
 def test_resolve_font_stack_here():
-    path, name = dt.resolve_font_stack(["DejaVu Sans"])
+    # Cross-platform stack: at least one base face must resolve on any
+    # supported CI host (Linux DejaVu/Liberation, Windows Arial, mac Arial).
+    stack = ["DejaVu Sans", "Liberation Sans", "Arial", "Calibri",
+             "Helvetica", "Verdana", "Tahoma"]
+    expected = next((face for face in stack
+                     if dt.resolve_font(face) is not None), None)
+    assert expected is not None  # no known base face on this host
+    path, name = dt.resolve_font_stack(stack)
+    assert name == expected
     assert path is not None and path.is_file()
-    assert name == "DejaVu Sans"
+    assert path == dt.resolve_font(expected)  # first resolvable wins
 
 
 def test_resolve_unknown_face_returns_none():

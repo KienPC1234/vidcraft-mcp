@@ -8,7 +8,7 @@ description: QA and release review for VIDCraft outputs - preflight, scopes, del
 Use before any export leaves the station: preflight, storyboard/preview
 review, post-export QA, and regression comparison against baselines.
 
-## Tool map
+## Tool map (real MCP tools only)
 
 | Goal | Tool | Notes |
 |---|---|---|
@@ -19,6 +19,7 @@ review, post-export QA, and regression comparison against baselines.
 | Delivery check | `render_export` | Codec/size/fps/pix-fmt/duration gates |
 | Regressions | `timeline_history`, `project_maintain` | Health, relink hash verification |
 | Anomalies | `media_scan`, `footage_detect` | Silence/black/freeze/loudness signals |
+| Job state | `job_get`, `job_cancel` | Poll interval honored; partials never ship |
 
 ## Rules
 
@@ -31,6 +32,10 @@ review, post-export QA, and regression comparison against baselines.
    the final artifact, not the job status alone.
 5. Never weaken a gate to turn red green; never swap a golden fixture to
    match a regression.
+6. Hybrid releases additionally assert: overlay pixel presence at the PiP
+   site, clean alpha outside the footprint (no black box/halo), prop flow
+   into the page, and audible audio bed (RMS gate) — see the hybrid demo
+   recipe in `docs/engineering/WAVE5_DEMOS.md`.
 
 ## Quality check
 

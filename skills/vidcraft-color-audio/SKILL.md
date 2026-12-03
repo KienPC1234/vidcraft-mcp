@@ -8,7 +8,7 @@ description: Color grading and audio finishing in VIDCraft - correction, matchin
 Use for shot-to-shot matching, grading, dialogue cleanup, music beds,
 ducking, and delivery loudness.
 
-## Tool map
+## Tool map (real MCP tools only)
 
 | Goal | Tool | Notes |
 |---|---|---|
@@ -29,6 +29,10 @@ ducking, and delivery loudness.
    opt-in only (`vidcraft models fetch` equivalent flow).
 4. Measure, do not promise: report LUFS/RMS/scopes; no "broadcast-ready"
    claim without numbers.
+5. v1 stays the delivery path for ducking, loudnorm, and audio beds. The v2
+   video slice supports `audio-passthrough` only — `audio-duck` and
+   `audio-loudness` there are `UNSUPPORTED`, so finish audio in v1 and say
+   so when asked.
 
 ## Quality check
 

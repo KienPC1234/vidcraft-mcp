@@ -153,8 +153,10 @@ def _wipe_mask(size: tuple[int, int], progress: float, direction: str,
         pos = 1.0 - yy / max(1, h)
     feather = max(0.0, feather_px / max(1, max(w, h)))
     edge = progress
-    m = np.clip((pos - edge) / max(1e-6, feather or 1e-6), 0, 1) \
-        if feather else (pos >= edge).astype(np.float32)
+    # Contract (see apply_transition): progress 0 = all A, 1 = all B, so the
+    # mask selects B where the sweep has already passed (pos <= edge).
+    m = np.clip((edge - pos) / max(1e-6, feather or 1e-6), 0, 1) \
+        if feather else (pos <= edge).astype(np.float32)
     return Image.fromarray((m * 255).astype(np.uint8), "L")
 
 
@@ -165,6 +167,11 @@ def tx_crossfade(a: Image.Image, b: Image.Image, progress: float,
 
 def tx_wipe(a: Image.Image, b: Image.Image, progress: float,
             params: dict[str, Any]) -> Image.Image:
+    # Exact endpoints (no 1px boundary seam): 0 = all A, 1 = all B.
+    if progress <= 0.0:
+        return a.convert("RGBA")
+    if progress >= 1.0:
+        return b.convert("RGBA")
     p = WipeParams(**params)
     mask = _wipe_mask(a.size, progress, p.direction, p.feather_px)
     base = a.convert("RGBA")
