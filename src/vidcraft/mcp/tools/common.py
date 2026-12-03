@@ -225,6 +225,10 @@ def queue_render(settings, trust_store, project_id: str, p, assets: dict, meta: 
         prepared, prepared_assets, prepared_meta, cv_report = prepare_codevideo_project(
             settings, p, assets, meta, trust_store=trust_store)
         ctx.progress("codevideo", 1, 1)
+        # The backend alone knows the exact applied xfade fold (handle and
+        # adjacency rules live in `_apply_transitions`); the record carries
+        # it out so the check below cannot drift from the render.
+        render_record: dict = {}
         out_path = ffmpeg_backend.render_project(
             settings, prepared, prepared_assets, out, crf=crf, preset=preset,
             asset_meta=prepared_meta,
@@ -232,7 +236,8 @@ def queue_render(settings, trust_store, project_id: str, p, assets: dict, meta: 
             cancel=lambda: ctx.cancelled,
             on_proc=lambda proc: mgr.register_proc(ctx.job_id, proc),
             sequences=seq["projects"] if seq else None,
-            delivery=plan if explicit else None)
+            delivery=plan if explicit else None,
+            record=render_record)
         try:
             out.with_name(out.name + ".sig.json").write_text(
                 _json.dumps(sig, ensure_ascii=False), encoding="utf-8")
@@ -246,13 +251,15 @@ def queue_render(settings, trust_store, project_id: str, p, assets: dict, meta: 
         # not a success: blocks fail the job; warns ride along.
         from vidcraft.render import qa as _qa
 
+        fps_rate = (p.timebase.fps_num / max(p.timebase.fps_den, 1))
+        applied_fold = float(render_record.get("xfade_applied_sec", 0.0) or 0.0)
         expected = {
             "vcodec": plan["codec"], "width": plan["width"],
             "height": plan["height"], "fps": f"{plan['fps_num']}/{plan['fps_den']}",
-            "duration_sec": p.duration_frames() / (p.timebase.fps_num
-                                                    / max(p.timebase.fps_den, 1)),
-            "duration_tolerance": 2.0 / (p.timebase.fps_num
-                                         / max(p.timebase.fps_den, 1)) + 0.1,
+            # Overlap transitions shrink the output (backend folds them);
+            # the applied fold comes from the render record, never re-derived.
+            "duration_sec": p.duration_frames() / fps_rate - applied_fold,
+            "duration_tolerance": 2.0 / fps_rate + 0.1,
         }
         if plan.get("pix_fmt"):
             expected["pix_fmt"] = plan["pix_fmt"]
