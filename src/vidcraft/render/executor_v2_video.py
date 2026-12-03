@@ -260,6 +260,14 @@ def ensure_supported(spec: VideoSliceSpec) -> int:
         raise err("SCHEMA", f"canvas {spec.width}x{spec.height} too small",
                   location={"width": spec.width, "height": spec.height},
                   suggestions=[{"hint": "use >= 16px per side"}])
+    # The slice composes every frame in RAM before encoding (no streaming
+    # yet): cap the canvas and length honestly instead of risking an OOM.
+    if spec.width * spec.height > 3840 * 2160:
+        raise err("UNSUPPORTED",
+                  f"canvas {spec.width}x{spec.height} exceeds the in-RAM "
+                  "slice cap of 3840x2160",
+                  location={"width": spec.width, "height": spec.height},
+                  suggestions=[{"hint": "render 4K through the v1 path"}])
     if len(spec.transitions) > max(0, len(spec.sources) - 1):
         raise err("SCHEMA", "more transitions than source boundaries",
                   location={"transitions": len(spec.transitions),
@@ -271,7 +279,16 @@ def ensure_supported(spec: VideoSliceSpec) -> int:
         _unsup(str(first.get("feature", "unknown")),
                f"v2 video slice does not implement {first}",
                **{k: v for k, v in first.items() if k != "feature"})
-    return int(report["total_frames"])
+    total = int(report["total_frames"])
+    # In-RAM compose (see canvas cap above): refuse slices whose decoded
+    # frames would exhaust memory instead of OOMing mid-render.
+    if total * spec.width * spec.height * 4 > 2 * 1024 * 1024 * 1024:
+        raise err("UNSUPPORTED",
+                  f"slice needs ~{total * spec.width * spec.height * 4 // (1024 * 1024)} MiB "
+                  "of frame RAM (cap 2 GiB)",
+                  location={"total_frames": total},
+                  suggestions=[{"hint": "split the slice or use the v1 path"}])
+    return total
 
 
 # ---------------------------------------------------------------------------
@@ -653,7 +670,8 @@ def _mux_audio_bed(s: Settings, silent: Path, spec: VideoSliceSpec,
 
 
 def _source_fingerprint(spec: VideoSliceSpec) -> str:
-    """Source bytes identity: path + mtime + size (copy-mode hash when able)."""
+    """Source identity: path + mtime + size (mtime/size proxy, NOT a content
+    hash — copy-mode sha256 belongs to the asset manifest, not this slice)."""
     parts: list[str] = []
     for src in spec.sources:
         path = str((src.params or {}).get("path", ""))
@@ -688,8 +706,12 @@ def _source_fingerprint(spec: VideoSliceSpec) -> str:
 
 
 def np_bytes(image: Any) -> bytes:
-    """Stable bytes for an overlay image (RGB pixels only)."""
-    return image.convert("RGB").tobytes()
+    """Stable bytes for an overlay image (straight RGBA pixels).
+
+    Alpha is included: two overlays with identical RGB but different alpha
+    must never share a cache key (false hits served the wrong mp4).
+    """
+    return image.convert("RGBA").tobytes()
 
 
 def composition_cache_key(spec: VideoSliceSpec) -> str:
@@ -727,21 +749,8 @@ def _cache_usable(s: Settings, path: Path, expect_frames: int,
 
 
 def _atomic_publish(src: Path, final: Path) -> None:
-    tmp = final.with_name(
-        f"{final.stem}.tmp-{os.getpid()}-{uuid.uuid4().hex[:8]}{final.suffix}")
-    try:
-        if tmp.exists():
-            tmp.unlink()
-    except OSError:
-        pass
-    try:
-        os.replace(src, final)
-    finally:
-        try:
-            if tmp.exists():
-                tmp.unlink()
-        except OSError:
-            pass
+    """Atomically publish ``src`` as ``final`` (``os.replace`` is atomic)."""
+    os.replace(src, final)
 
 
 # ---------------------------------------------------------------------------

@@ -16,13 +16,14 @@ Full production path, never a standalone muxer:
 Verifies: a decodable MP4 of the right duration / exact frame count /
 canvas, an audio stream with an audible bed, overlay pixels at the PiP site
 driven by the merged props, and clean alpha elsewhere (no black box, no
-halo).  The VCM overlay covers authored frames 0..60: overlays starting
-after 0 freeze in the current v1 backend (secondary clock not offset to the
-enable window — see the inline note and the report-back), so the animation
-proof stays inside the window the path REALLY supports.  What the path
-cannot do is asserted as an honest block elsewhere: ``transition``-role
+halo).  The VCM overlay covers authored frames 0..60; a footage overlay at
+60..120 is covered by ``test_video_overlay_starting_past_zero_animates``
+(the v1 secondary-clock offset, ``ffmpeg_backend``).  What the path cannot
+do is asserted as an honest block elsewhere: ``transition``-role
 entrypoints are ``UNSUPPORTED`` at prepare time, and effects/speed on VCM
-clips stay ``UNSUPPORTED`` at preflight.
+clips stay ``UNSUPPORTED`` at preflight.  The end-to-end and block tests
+need managed Chromium (VCM prepare path); the offset regression test needs
+only ``ffmpeg`` and runs on every CI host.
 """
 from __future__ import annotations
 
@@ -49,7 +50,7 @@ from vidcraft.settings import Settings
 from vidcraft.storage.store import load_project, save_revision
 from vidcraft.timeline.transaction import apply_ops
 
-pytestmark = pytest.mark.skipif(
+needs_browser = pytest.mark.skipif(
     not probe_render()["configured"],
     reason="Playwright's managed Chromium is not configured",
 )
@@ -280,6 +281,7 @@ def _build_timeline(s: Settings, project_id: str, footage_id: str,
     return nxt
 
 
+@needs_browser
 def test_hybrid_overlay_export_end_to_end(tmp_path):
     s = _settings(tmp_path)
     p = create_project(s, "hybrid_export", "square_social")
@@ -421,6 +423,7 @@ def test_hybrid_overlay_export_end_to_end(tmp_path):
     assert green_active - green_plain >= 60, (green_active, green_plain)
 
 
+@needs_browser
 def test_transition_role_entrypoint_is_unsupported(tmp_path):
     """A ``transition``-role entrypoint has no frame-input backend (P2 UC7):
     prepare must refuse it as UNSUPPORTED, never render it wrong."""
@@ -446,6 +449,7 @@ def test_transition_role_entrypoint_is_unsupported(tmp_path):
     assert "frame" in payload["message"]
 
 
+@needs_browser
 def test_vcm_clip_effect_and_speed_stay_blocked(tmp_path):
     """Effects / speed have no safe alpha-overlay implementation: preflight
     blocks them on VCM clips instead of silently dropping them."""
@@ -523,7 +527,53 @@ def test_video_overlay_starting_past_zero_animates(tmp_path):
                                 - late.astype(np.int16))))
     assert diff > 0.5, diff  # overlay animates inside its window
     # Overlay footprint differs from the flat base (visible, not dropped).
-    base_color = np.full(3, [20, 20, 120][::-1], dtype=np.int16)  # BGR
+    base_color = np.array([20, 20, 120], dtype=np.int16)  # BGR of RGB(120,20,20)
     corner = late[slice(180, 360), slice(320, 640)]
     assert float(np.mean(np.abs(corner.astype(np.int16)
                                 - base_color))) > 10.0
+
+
+def test_image_overlay_starting_past_zero_is_visible(tmp_path):
+    """Image overlays share the secondary-clock branch: a still shifted to
+    `start` must show through its window (not dropped, not black)."""
+    from PIL import Image
+
+    s = _settings(tmp_path)
+    p = create_project(s, "overlay_image_offset", "square_social")
+    p.canvas.width = W
+    p.canvas.height = H
+    save_revision(s, p)
+
+    base_png = tmp_path / "base.png"
+    Image.new("RGB", (W, H), (120, 20, 20)).save(base_png)
+    logo_png = tmp_path / "logo.png"
+    Image.new("RGB", (200, 120), (20, 200, 20)).save(logo_png)
+    base_id = ingest_local(s, p.project_id, base_png)["asset_id"]
+    logo_id = ingest_local(s, p.project_id, logo_png)["asset_id"]
+
+    nxt, _ = apply_ops(load_project(s, p.project_id), [
+        {"op": "add_track", "track_id": "O1", "type": "overlay"},
+        {"op": "insert_clip", "track_id": "V1", "asset_id": base_id,
+         "at_frame": 0, "duration_frames": 90},
+        {"op": "insert_clip", "track_id": "O1", "asset_id": logo_id,
+         "at_frame": 30, "duration_frames": 60},
+    ])
+    nxt.revision = p.revision + 1
+    save_revision(s, nxt)
+    timeline = load_project(s, p.project_id)
+
+    out = s.project_dir(p.project_id) / "renders" / "overlay_img.mp4"
+    rendered = ffmpeg_backend.render_project(
+        s, timeline, asset_paths(s, p.project_id), out, crf=30,
+        preset="ultrafast", asset_meta=get_assets_manifest(s, p.project_id))
+    assert rendered.is_file()
+    assert _decoded_frame_count(rendered) == 90
+    # Inside the window the overlay footprint differs from the flat base;
+    # before it (frame 10) the canvas is untouched base red.
+    inside = _frame_at_index(rendered, 60)
+    outside = _frame_at_index(rendered, 10)
+    base_bgr = np.array([20, 20, 120], dtype=np.int16)  # BGR of RGB(120,20,20)
+    assert float(np.mean(np.abs(inside.astype(np.int16)
+                                - base_bgr))) > 3.0
+    assert float(np.mean(np.abs(outside.astype(np.int16)
+                                - base_bgr))) < 8.0

@@ -24,8 +24,10 @@ for thumbnails see `vidcraft-html-thumbnail`.
 | Inspect assets | `asset_inspect` | Check kind, hash, dimensions before use |
 | Read timeline | `timeline_get` | `summary=true` first; full JSON only when needed |
 | Edit | `timeline_patch` | Typed ops, `dry_run` first, `base_revision` required |
+| VCM graphics clips | `timeline_patch` (add_vcm_clip, set_vcm_props, set_layout) | See `vidcraft-code-video` hybrid workflow |
 | Undo / branch | `timeline_history` | Revert never deletes assets |
 | Look up looks | `effect_catalog`, `effect_inspect` | Only `status: tested` effects are advertised |
+| Look up op schema | `op_catalog`, `op_inspect` | Generated from the Pydantic schema; never guess params |
 
 ## Workflow
 
@@ -41,9 +43,12 @@ for thumbnails see `vidcraft-html-thumbnail`.
 
 ## Error recovery
 
-- `SCHEMA`: fix op params (integer frames, valid effect ids), retry dry-run.
+- `SCHEMA`: fix op params (integer frames, valid effect ids — check with
+  `op_inspect`), retry dry-run.
 - `PREFLIGHT`/`UNSUPPORTED`: the effect or role is not implemented; say so,
-  never fake success with a substitute look.
+  never fake success with a substitute look. VCM clips take no effects,
+  transitions, or speed curves; `effect`/`transition` VCM roles stay
+  unsupported.
 - Never write `timeline.json` directly; never expose shell/ffmpeg access.
 
 ## Quality check

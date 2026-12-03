@@ -1696,8 +1696,9 @@ def render_project(s: Settings, project: Project, assets: dict[str, Path], out: 
         # framesync EOF-repeats the last input frame, so every video overlay
         # with start_frame > 0 rendered frozen. Shifting by the same
         # post-shrink `start` the enable expression uses restores 1:1 frame
-        # mapping (image overlays are untouched: a single frame repeats
-        # correctly either way).
+        # mapping. Image inputs share the branch: a single still shifted to
+        # `start` keeps repeating through the window (verified by
+        # test_image_overlay_starting_past_zero_is_visible).
         if start > 0:
             pip = pip.filter("setpts", f"PTS+{start:.6f}/TB")
         # A code-video overlay is rendered at the full project canvas. Unless

@@ -27,8 +27,10 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import html
 import io
 import json
+import re
 import tempfile
 from pathlib import Path
 from typing import Any
@@ -140,6 +142,32 @@ def _motion_attrs(params: dict) -> str:
     return f' data-motion="1" data-rot="{rot}" data-tx="{tx}"'
 
 
+#: Scene background allow-list: strict hex (staged into an attribute/style).
+_HEX_BG = re.compile(r"#[0-9a-fA-F]{6}(?:[0-9a-fA-F]{2})?")
+
+
+def _attr(value: object) -> str:
+    """Escape one interpolated value for a double-quoted HTML attribute."""
+    return html.escape(str(value), quote=True)
+
+
+def _safe_background(raw: object, *, scene_id: str) -> str:
+    """Scene backgrounds must be #RRGGBB[AA] (or the keyword transparent).
+
+    Anything else is SCHEMA: an unvalidated string would land inside a
+    ``style``/attribute context in the staged page.
+    """
+    bg = str(raw or "#000000")
+    if bg == "transparent":
+        return bg
+    if _HEX_BG.fullmatch(bg):
+        return bg
+    raise _schema(f"scene {scene_id!r} background {bg!r} is not "
+                  "#RRGGBB[AA] or transparent",
+                  {"scene_id": scene_id, "background": bg},
+                  "use a hex color such as #101828")
+
+
 def _scene_section(comp_id: str,
                    scene: _composition.Scene,
                    media_slots: dict[str, str]) -> str:
@@ -152,7 +180,7 @@ def _scene_section(comp_id: str,
             slot = f"layer:{layer.id}"
             media_slots[slot] = layer.ref
             parts.append(
-                f'<img data-vc-slot="{slot}" class="lyr" '
+                f'<img data-vc-slot="{_attr(slot)}" class="lyr" '
                 f'style="{opacity}"{motion}/>')
         elif layer.kind == "component":
             try:
@@ -169,16 +197,16 @@ def _scene_section(comp_id: str,
                          f"{snippet}</div>")
         elif layer.kind == "precomp":
             parts.append(
-                f'<div class="lyr nested" data-precomp="{layer.ref}" '
+                f'<div class="lyr nested" data-precomp="{_attr(layer.ref)}" '
                 f'data-window="{layer.start_frame}:{layer.duration_frames}" '
                 f'style="{opacity}"{motion}></div>')
         else:  # audio_cue: no pixels, listed in result metadata.
-            parts.append(f"<!-- audio:{layer.ref} -->")
-    bg = scene.background or "#000000"
+            parts.append(f"<!-- audio:{_attr(layer.ref)} -->")
+    bg = _safe_background(scene.background, scene_id=scene.id)
     inner = "\n".join(parts)
-    return (f'<section class="scene" data-comp="{comp_id}" '
-            f'data-scene="{scene.id}" data-bg="{bg}" style="display:none">'
-            f"{inner}</section>")
+    return (f'<section class="scene" data-comp="{_attr(comp_id)}" '
+            f'data-scene="{_attr(scene.id)}" data-bg="{_attr(bg)}" '
+            f'style="display:none">{inner}</section>')
 
 
 _SEEK_JS = """
@@ -281,8 +309,33 @@ def _address(table: dict, frame: int) -> dict:
         "seek within the flattened total duration")
 
 
+def _caller_dir(raw: str | Path, name: str) -> Path:
+    """Canonicalize a caller-owned directory (absolute, symlinks resolved).
+
+    Relative paths and ``..`` escapes are refused: staging and cache writes
+    must stay inside an explicit absolute directory.
+    """
+    candidate = Path(raw)
+    if not candidate.is_absolute():
+        raise _schema(f"{name} must be an absolute path",
+                      {name: str(raw)},
+                      "pass an absolute caller-owned directory")
+    try:
+        resolved = candidate.resolve()
+    except (OSError, ValueError) as exc:
+        raise _schema(f"{name} is not a usable path: {exc.__class__.__name__}",
+                      {name: str(raw)},
+                      "pass an existing absolute directory") from exc
+    return resolved
+
+
 class CompositionSession:
-    """One staged composition + one browser for O(1) random-access frames."""
+    """One staged composition + one browser for O(1) random-access frames.
+
+    Trust boundary: ``work_dir``/``ctx.cache_dir`` are caller-owned local
+    directories (never MCP-exposed); they must be absolute paths and are
+    canonicalized with symlinks resolved. Staging writes stay inside them.
+    """
 
     def __init__(self, composition: Composition, ctx: SceneRenderContext,
                  *, work_dir: str | Path | None = None) -> None:
@@ -294,8 +347,16 @@ class CompositionSession:
         self._composition = composition
         self._ctx = ctx
         self._owned = work_dir is None
-        self._work = Path(work_dir) if work_dir is not None else Path(
-            tempfile.mkdtemp(prefix="vidcraft-scene-"))
+        if work_dir is not None:
+            self._work = _caller_dir(work_dir, "work_dir")
+        else:
+            self._work = Path(tempfile.mkdtemp(prefix="vidcraft-scene-"))
+        if ctx.cache_dir is not None:
+            # Canonicalize early so cache hits/misses share one identity.
+            self._cache_dir: Path | None = _caller_dir(ctx.cache_dir,
+                                                       "cache_dir")
+        else:
+            self._cache_dir = None
         self._table = stage_composition(self._work, composition,
                                        dict(ctx.library))
         self._key = composition_cache_key(composition, ctx)
@@ -356,9 +417,9 @@ class CompositionSession:
         self.close()
 
     def _cached(self, frame: int) -> bytes | None:
-        if self._ctx.cache_dir is None:
+        if self._cache_dir is None:
             return None
-        candidate = self._ctx.cache_dir / self._key / f"frame_{frame:06d}.png"
+        candidate = self._cache_dir / self._key / f"frame_{frame:06d}.png"
         try:
             if candidate.is_file() and not candidate.is_symlink():
                 return candidate.read_bytes()
@@ -367,9 +428,9 @@ class CompositionSession:
         return None
 
     def _store(self, frame: int, png: bytes) -> None:
-        if self._ctx.cache_dir is None or png is None:
+        if self._cache_dir is None or png is None:
             return
-        target = self._ctx.cache_dir / self._key / f"frame_{frame:06d}.png"
+        target = self._cache_dir / self._key / f"frame_{frame:06d}.png"
         try:
             target.parent.mkdir(parents=True, exist_ok=True)
             tmp = target.with_suffix(".tmp")

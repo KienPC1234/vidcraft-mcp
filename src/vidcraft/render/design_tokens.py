@@ -91,13 +91,6 @@ def _font_search_dirs() -> tuple[str, ...]:
     return tuple(dict.fromkeys(dirs))  # dedupe, keep order
 
 
-_FONT_SEARCH_DIRS = (
-    "/usr/share/fonts",
-    "/usr/local/share/fonts",
-    "/data/fonts",
-)
-
-
 def _schema(message: str, location: dict[str, Any], hint: str):
     return err("SCHEMA", message, location=location,
                suggestions=[{"hint": hint}])

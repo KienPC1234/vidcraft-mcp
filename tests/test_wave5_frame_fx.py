@@ -252,12 +252,13 @@ def test_cpu_fallback_helpers_run_offline(
     fx = cpu_effect_fallback(frame_a, "fx.rgb_shift")
     assert fx.fallback_used and fx.fallback_id == "fx.rgb_shift"
     assert _mean_abs_diff(fx.rgba, frame_a.rgba) > DIFFER_TOL
-    # NOTE: CPU tx.wipe is endpoint-inverted relative to its own docstring
-    # (0.0 yields B, 1.0 yields A — verified empirically; code_effects.py
-    # is owned outside W5-04 and left untouched). Endpoint assertions here
-    # use tx.crossfade, which honors 0 -> A / 1 -> B.
-    tx0 = cpu_transition_fallback(frame_a, frame_b, 0.0, "tx.crossfade")
-    tx1 = cpu_transition_fallback(frame_a, frame_b, 1.0, "tx.crossfade")
+    # NOTE (fixed 2026-12-03 in code_effects.py): CPU tx.wipe used to be
+    # endpoint-inverted; it now honors 0 -> A / 1 -> B like crossfade, so
+    # endpoints are asserted on wipe directly.
+    tx0 = cpu_transition_fallback(frame_a, frame_b, 0.0, "tx.wipe")
+    tx1 = cpu_transition_fallback(frame_a, frame_b, 1.0, "tx.wipe")
+    assert _mean_abs_diff(tx0.rgba, frame_a.rgba) < ENDPOINT_TOL
+    assert _mean_abs_diff(tx1.rgba, frame_b.rgba) < ENDPOINT_TOL
     assert _mean_abs_diff(tx0.rgba, frame_a.rgba) < ENDPOINT_TOL
     assert _mean_abs_diff(tx1.rgba, frame_b.rgba) < ENDPOINT_TOL
     mid = cpu_transition_fallback(frame_a, frame_b, 0.5, "tx.wipe")
