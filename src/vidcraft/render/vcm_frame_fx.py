@@ -1,16 +1,18 @@
-"""Frame-input VCM effect/transition runtime (W5-04).
+"""Frame-input VCM effect/transition runtime (W5-04, wired in W6-02).
 
 The CPU ``fx.*``/``tx.*`` registry (:mod:`vidcraft.render.code_effects`) owns
-deterministic code effects. This module is the browser backend that will one
-day back the ``effect``/``transition`` roles in
-:mod:`vidcraft.render.codevideo_render` (``ROLE_EXECUTORS`` still maps both
-to ``None``/``UNSUPPORTED`` — see that module's ``role_capability``; no
-wiring is changed here): one RGBA frame (effect) or two RGBA frames plus a
-progress value (transition) are staged as ``data:`` URIs, an inline author
-script draws them to a ``W`` x ``H`` canvas under the strict contract
-``window.VidCraftFx.render(progress)``, and the managed-Chromium screenshot
-is the output RGBA frame. ``BrowserExecutor`` owns every pixel and its
-request guard (``allow_network=False``) is inherited, never re-implemented.
+deterministic code effects. This module is the browser backend backing the
+``effect``/``transition`` roles in
+:mod:`vidcraft.render.codevideo_render` (H3): one RGBA frame (effect) or two
+RGBA frames plus a progress value (transition) are staged as ``data:`` URIs,
+an inline author script draws them to a ``W`` x ``H`` canvas under the strict
+contract ``window.VidCraftFx.render(progress)``, and the managed-Chromium
+screenshot is the output RGBA frame. ``BrowserExecutor`` owns every pixel and
+its request guard (``allow_network=False``) is inherited, never
+re-implemented. The H3 timeline path calls :func:`render_frame_effect` /
+:func:`render_frame_transition` once per project frame with
+``progress = local_frame / (duration - 1)`` (``0.0`` for single-frame clips)
+and encodes the opaque frames host-side.
 
 Pixel contract / color-space boundary note
 ------------------------------------------
@@ -35,12 +37,13 @@ from __future__ import annotations
 import base64
 import hashlib
 import io
+import json
 import tempfile
 from pathlib import Path
 from typing import Any, Literal
 
 from PIL import Image
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from vidcraft.codevideo import runtime as _runtime
 from vidcraft.domain.errors import DomainError, err
@@ -129,6 +132,10 @@ class FrameEffectSpec(BaseModel):
     author_js: str
     #: Progress value forwarded to the author hook (effect intensity).
     progress: float = 0.0
+    #: Extra author data exposed as ``window.__VCM_PROPS__`` (the reserved
+    #: ``progress`` key always wins). Must be JSON-serializable; part of the
+    #: frame cache key. Added in W6-02 so H3 timeline props reach the hook.
+    props: dict[str, Any] = Field(default_factory=dict)
     seed: int = 0
     timeout_ms: int = 30000
     #: Explicit CPU escape hatch: a real ``fx.*`` registry id, used only
@@ -147,6 +154,10 @@ class FrameTransitionSpec(BaseModel):
     progress: float
     #: Inline author JS installing ``window.VidCraftFx.render(progress)``.
     author_js: str
+    #: Extra author data exposed as ``window.__VCM_PROPS__`` (the reserved
+    #: ``progress`` key always wins). Must be JSON-serializable; part of the
+    #: frame cache key. Added in W6-02 so H3 timeline props reach the hook.
+    props: dict[str, Any] = Field(default_factory=dict)
     seed: int = 0
     timeout_ms: int = 30000
     #: Explicit CPU escape hatch: a real ``tx.*`` registry id, used only
@@ -262,6 +273,25 @@ def _check_timeout(timeout_ms: int) -> None:
             "keep renders fast; raise the cap only for huge frames")
 
 
+def _check_props(props: Any) -> dict[str, Any]:
+    """Author params must be a JSON-serializable mapping (page-evaluated)."""
+    if not isinstance(props, dict):
+        raise _schema(
+            f"props must be a mapping of JSON values, got "
+            f"{type(props).__name__}",
+            {"props": type(props).__name__},
+            "pass JSON-safe author params or omit props")
+    try:
+        json.dumps(props, sort_keys=True, ensure_ascii=False)
+    except (TypeError, ValueError) as exc:
+        raise _schema(
+            "props are not JSON-serializable: "
+            + " ".join(str(exc).split())[:200],
+            {"props": f"{len(props)} keys"},
+            "pass JSON-safe author params (no bytes, sets or objects)") from None
+    return props
+
+
 def _check_cpu_fallback(fallback: str | None, kind: Literal["fx", "tx"]) -> None:
     if fallback is None:
         return
@@ -340,12 +370,16 @@ def _png_data_uri(png: bytes) -> str:
 
 def _cache_key(kind: str, width: int, height: int, fps_num: int, fps_den: int,
                seed: int, progress: float, staged_entry: str,
-               frame_shas: list[str]) -> str:
+               frame_shas: list[str],
+               props: dict[str, Any] | None = None) -> str:
     digest = hashlib.sha256()
     digest.update(CACHE_KEY_VERSION.encode("utf-8"))
     digest.update(f"|{kind}|{width}x{height}|{fps_num}/{fps_den}|".encode())
     digest.update(f"{seed}|{float(progress):.6f}|".encode("utf-8"))
     digest.update(hashlib.sha256(staged_entry.encode("utf-8")).digest())
+    props_json = json.dumps(props or {}, sort_keys=True, ensure_ascii=False,
+                            separators=(",", ":"), default=str)
+    digest.update(hashlib.sha256(props_json.encode("utf-8")).digest())
     for sha in frame_shas:
         digest.update(f"|{sha}".encode("utf-8"))
     return digest.hexdigest()
@@ -408,7 +442,8 @@ def cpu_transition_fallback(a: FrameInput, b: FrameInput, progress: float,
 
 def _run_browser(frames: dict[str, FrameInput], width: int, height: int,
                  fps_num: int, fps_den: int, seed: int, timeout_ms: int,
-                 author_js: str, progress: float) -> tuple[bytes, bytes, str]:
+                 author_js: str, progress: float,
+                 extra_props: dict[str, Any] | None = None) -> tuple[bytes, bytes, str]:
     """Stage, render one frame, close the executor; return (rgba, png, doc)."""
     report = _runtime.probe_render()
     if not report.get("configured"):
@@ -417,6 +452,10 @@ def _run_browser(frames: dict[str, FrameInput], width: int, height: int,
     for slot, frame in frames.items():
         media[slot] = _png_data_uri(
             _rgba_to_png(frame.rgba, frame.width, frame.height))
+    # The author hook reads its mix from ``window.__VCM_PROPS__.progress``;
+    # caller params ride along but never shadow the reserved progress key.
+    page_props: dict[str, Any] = {**(extra_props or {}),
+                                  "progress": float(progress)}
     with tempfile.TemporaryDirectory(prefix="vidcraft-framefx-") as tmp:
         stage = Path(tmp)
         staged_entry = _stage_entry(stage, width, height,
@@ -443,8 +482,7 @@ def _run_browser(frames: dict[str, FrameInput], width: int, height: int,
                 # try/finally guarantees no orphan Chromium on any failure.
                 # (A leaked driver keeps its event loop running and breaks
                 # every later sync Playwright call in this thread.)
-                result = executor.render(0, props={"progress": float(progress)},
-                                         media=media)
+                result = executor.render(0, props=page_props, media=media)
             finally:
                 executor.close()
         except DomainError:
@@ -479,6 +517,7 @@ def render_frame_effect(spec: FrameEffectSpec) -> FrameFxResult:
     _check_progress(spec.progress)
     _check_timeout(spec.timeout_ms)
     _check_cpu_fallback(spec.cpu_fallback, "fx")
+    _check_props(spec.props)
 
     with tempfile.TemporaryDirectory(prefix="vidcraft-framefx-") as tmp:
         # Pre-stage once so the cache key covers the exact bytes rendered.
@@ -488,7 +527,8 @@ def render_frame_effect(spec: FrameEffectSpec) -> FrameFxResult:
     key = _cache_key("effect", frame.width, frame.height,
                      frame.fps_num, frame.fps_den, spec.seed,
                      float(spec.progress), staged_preview,
-                     [hashlib.sha256(frame.rgba).hexdigest()])
+                     [hashlib.sha256(frame.rgba).hexdigest()],
+                     props=spec.props)
     cached = _CACHE.get(key)
     if cached is not None:
         return cached.model_copy(update={"cache_hit": True})
@@ -497,7 +537,7 @@ def render_frame_effect(spec: FrameEffectSpec) -> FrameFxResult:
         rgba, png, staged_entry = _run_browser(
             {"a": frame}, frame.width, frame.height,
             frame.fps_num, frame.fps_den, spec.seed, spec.timeout_ms,
-            spec.author_js, float(spec.progress))
+            spec.author_js, float(spec.progress), extra_props=spec.props)
     except DomainError as exc:
         if spec.cpu_fallback is None:
             raise
@@ -526,6 +566,7 @@ def render_frame_transition(spec: FrameTransitionSpec) -> FrameFxResult:
     _check_progress(spec.progress)
     _check_timeout(spec.timeout_ms)
     _check_cpu_fallback(spec.cpu_fallback, "tx")
+    _check_props(spec.props)
     if (spec.a.width, spec.a.height) != (spec.b.width, spec.b.height):
         raise _schema(
             f"A/B size mismatch {spec.a.width}x{spec.a.height} vs "
@@ -549,7 +590,8 @@ def render_frame_transition(spec: FrameTransitionSpec) -> FrameFxResult:
                      spec.a.fps_num, spec.a.fps_den, spec.seed,
                      float(spec.progress), staged_preview,
                      [hashlib.sha256(spec.a.rgba).hexdigest(),
-                      hashlib.sha256(spec.b.rgba).hexdigest()])
+                      hashlib.sha256(spec.b.rgba).hexdigest()],
+                     props=spec.props)
     cached = _CACHE.get(key)
     if cached is not None:
         return cached.model_copy(update={"cache_hit": True})
@@ -558,7 +600,7 @@ def render_frame_transition(spec: FrameTransitionSpec) -> FrameFxResult:
         rgba, png, staged_entry = _run_browser(
             {"a": spec.a, "b": spec.b}, width, height,
             spec.a.fps_num, spec.a.fps_den, spec.seed, spec.timeout_ms,
-            spec.author_js, float(spec.progress))
+            spec.author_js, float(spec.progress), extra_props=spec.props)
     except DomainError as exc:
         if spec.cpu_fallback is None:
             raise
