@@ -21,7 +21,7 @@ recorded here, not guessed further.
 
 | ID | Phase | Owner | Files | Status |
 |---|---|---|---|---|
-| W6-01 | MCP integration | — | reuse existing tools; new proof test only | NOT_VERIFIED |
+| W6-01 | MCP integration | architect (this session) | `tests/test_wave6_mcp_proof.py` (new, MCP surface only) | 2 passed: footage flow (create/ingest/patch/storyboard/export_images/export+poll/decodable 90-frame MP4) + VCM flow (build/validate/trust_request/out-of-band approve/preview PNG/add_vcm_clip/export); no direct service/backend calls | — | VERIFIED (local Linux; browser test ran real Chromium) | thumbnail-via-MCP: no such tool exists; `export_images` + `footage_storyboard` are the closest real capabilities (recorded, not faked) |
 | W6-02 | Real VCM effects | — | role wiring → `vcm_frame_fx` (pointers in W5 ledger) | NOT_VERIFIED |
 | W6-03 | RenderIR v2 parity | — | extend `executor_v2_video` slice | NOT_VERIFIED |
 | W6-04 | Creative motion features | — | additive only, no heavy ML | NOT_VERIFIED |
