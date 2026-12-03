@@ -1,7 +1,15 @@
 name: CLA
 
+# Conventional `pull_request` trigger (not `pull_request_target`): this is a
+# single-maintainer repo without forks, so PR code is already trusted and
+# there is no need to run untrusted code with a write token. History:
+# the `pull_request_target` form never fired on any PR event and instead
+# produced a failed zero-job run on every push since its introduction
+# (22/22 push runs failed, 0 PR runs) — a scheduler-level misfire with no
+# check-runs and no merge impact (branch unprotected). If phantom runs
+# return, the remaining lever is repo Settings → Actions (admin UI).
 on:
-  pull_request_target:
+  pull_request:
     types: [opened, synchronize, reopened]
 
 jobs:
@@ -12,5 +20,5 @@ jobs:
         uses: contributor-assistant/github-action@v2.5.2
         with:
           path-to-signatures: 'signatures/cla.json'
-          path-to-document: 'https://github.com/${{ github.repository }}/blob/main/CLA.md'
+          path-to-document: 'https://github.com/${{ github.repository }}/blob/master/CLA.md'
           allowlist: []

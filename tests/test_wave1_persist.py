@@ -296,11 +296,15 @@ def test_concurrent_write_json_never_torn(tmp_path):
     payloads = [{"writer": i, "pad": "x" * 500, "vals": list(range(i, i + 20))}
                 for i in range(8)]
     seen_bad: list[str] = []
+    writer_errors: list[str] = []
     stop = threading.Event()
 
     def writer(pl):
-        for _ in range(25):
-            write_json(target, pl)
+        try:
+            for _ in range(25):
+                write_json(target, pl)
+        except Exception as e:  # noqa: BLE001 — surfaced below, never silent
+            writer_errors.append(f"{pl['writer']}: {e!r}")
 
     def reader():
         rng = random.Random(7)
@@ -331,4 +335,8 @@ def test_concurrent_write_json_never_torn(tmp_path):
     for t in rs:
         t.join(timeout=30)
     assert seen_bad == [], seen_bad[:3]
+    # No writer may die silently in a thread: transient Windows sharing
+    # violations must be absorbed by the bounded retry, real errors must
+    # surface here instead of hiding in stderr.
+    assert writer_errors == [], writer_errors[:3]
     assert json.loads(target.read_text(encoding="utf-8")) in payloads
