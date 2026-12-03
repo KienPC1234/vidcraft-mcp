@@ -189,22 +189,27 @@ Accepted and documented, not fixed this wave:
 
 ## Final delivery (2026-12-03)
 
-Branch: `feat/wave7-integration` (5 scoped commits on top of `238539f`).
-Nothing pushed or merged: `git log origin/master..HEAD` lists only local
-commits; no `git push`, no force-push, no master commit.
+Status: squash-merged to `master` and pushed on direct user order.
 
-Commits:
+- Baseline: `238539f5c5dd199dfeb94f08581efa9133671838`
+- Master commit (squash of 10 local commits): `723c03a59ec2dfd4ab36bf648c7d375a0b84e3f4`
+- Push: `238539f..723c03a master -> master`
+- CI run for this SHA: `47141676675` (see the chat report for the final
+  per-job conclusion; Windows + Linux legs are the cross-platform gate)
+- Merged feature branches deleted locally per COMMIT_POLICY §4.
+
+Branch history before the squash (all local, now collapsed):
 - `33e4070` feat(wave7): storyboard reuses delivery-tagged previews (W7-04)
 - `0d3b355` docs(wave7): record Gate A baseline counts
 - `be3d138` feat(wave7): RenderIR v2 plan-to-slice execution bridge (W7-05..W7-11)
 - `87ebc4c` feat(wave7): first-class HTML thumbnail MCP workflow (W7-17/W7-18)
 - `4005ccb` feat(wave7): neighbor-consumed VCM timeline transitions (W7-12)
+- `34c6026`, `023a1bc`, `87b327c`, `5384947`, `50791cd` fixes/docs/review
 
-Verification: `ruff check src tests` clean; `mypy src` clean (137 files);
-full `pytest -q` → targeted suites re-run green after the independent
-review fixes (Linux, ffmpeg 8.0.1, Playwright 1.65.2 managed Chromium);
-`uv build` sdist+wheel and `vidcraft-doctor` GREEN. Final full-suite count
-is recorded in the chat report for this session (post-review run).
+Verification at the merged tree: `ruff check src tests` clean;
+`mypy src` clean (137 files); `pytest` 1174 passed, 3 skipped, 0 failed
+(1177 collected; Linux, ffmpeg 8.0.1, Playwright 1.65.2 managed Chromium);
+`uv build` sdist+wheel and `vidcraft-doctor` GREEN.
 
 Not implemented this wave (honest, no placeholders):
 W7-13/14/16 (VCM alpha premultiplication, transform-motion, source trim
