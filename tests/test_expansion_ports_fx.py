@@ -130,9 +130,11 @@ def test_transition_endpoints_and_midpoint():
     mid = fx.apply_transition("tx.crossfade", a, b, 0.5).getpixel((5, 5))
     assert abs(mid[0] - 127) <= 2 and abs(mid[2] - 127) <= 2
     wipe0 = fx.apply_transition("tx.wipe", a, b, 0.0, {"direction": "left"})
-    assert wipe0.getpixel((2, 2))[:3] == (0, 0, 255)
+    assert wipe0.getpixel((2, 2))[:3] == (255, 0, 0)
+    assert wipe0.getpixel((30, 14))[:3] == (255, 0, 0)  # all A at 0
     wipe1 = fx.apply_transition("tx.wipe", a, b, 1.0, {"direction": "left"})
-    assert wipe1.getpixel((2, 2))[:3] == (255, 0, 0)
+    assert wipe1.getpixel((2, 2))[:3] == (0, 0, 255)
+    assert wipe1.getpixel((30, 14))[:3] == (0, 0, 255)  # all B at 1
     dip = fx.apply_transition("tx.dip_black", a, b, 0.5)
     assert sum(dip.getpixel((5, 5))[:3]) < 200
 

@@ -1690,6 +1690,16 @@ def render_project(s: Settings, project: Project, assets: dict[str, Path], out: 
                 if rate != 1.0:
                     pip = pip.filter("setpts", f"PTS/{rate}")
                 pip = pip.filter("fps", fps=plan_fps).filter("format", overlay_pix)
+        # Secondary-clock alignment (ramp and plain paths alike): the decoded
+        # window carries timestamps 0..dur (input -ss resets the clock) while
+        # the enable window sits at [start, end]. Without this offset
+        # framesync EOF-repeats the last input frame, so every video overlay
+        # with start_frame > 0 rendered frozen. Shifting by the same
+        # post-shrink `start` the enable expression uses restores 1:1 frame
+        # mapping (image overlays are untouched: a single frame repeats
+        # correctly either way).
+        if start > 0:
+            pip = pip.filter("setpts", f"PTS+{start:.6f}/TB")
         # A code-video overlay is rendered at the full project canvas. Unless
         # the clip author supplies an explicit scale/motion, place it 1:1 at
         # (0,0); the generic PiP default (480px wide, bottom-right) is for
