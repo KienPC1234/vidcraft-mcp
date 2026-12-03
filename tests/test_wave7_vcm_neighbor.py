@@ -308,6 +308,7 @@ def test_ambiguous_markers_refuse(tmp_path, monkeypatch):
     assert "ambiguous" in exc.value.payload["message"]
 
 
+@needs_browser
 def test_manual_bindings_win_over_match(tmp_path, monkeypatch):
     # Manual bindings are a standalone mix, independent of any timeline
     # transition: with real bound assets it renders the whole asset (start

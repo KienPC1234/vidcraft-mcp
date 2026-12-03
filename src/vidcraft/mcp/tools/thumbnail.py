@@ -109,13 +109,18 @@ def _bind_footage_frame(settings, assets: dict, asset_id: str,
 
 
 def _check_font_stack(spec) -> None:
-    """Reject host-path font faces at the MCP boundary (policy).
+    """Reject host-path font faces at the MCP boundary; ensure a covering face.
 
     Family names are resolved inside the configured font dirs; an agent
     must not be able to point the renderer at arbitrary host files
-    (``ThumbnailSpec`` used to be test-only). Project font assets are
-    handled by ``font_attach``/``set_caption_font``, not here.
+    (``ThumbnailSpec`` used to be test-only). When none of the authored
+    faces resolve on this host (e.g. Windows CI without DejaVu), append
+    platform-standard families so Vietnamese headlines do not silently
+    fall back to a bitmap face; the renderer still warns if all miss.
     """
+    from vidcraft.render.design_tokens import resolve_font
+
+    fallbacks = ["Arial", "Liberation Sans", "Segoe UI", "Noto Sans"]
     for layer in spec.layers:
         style = getattr(layer, "style", None)
         if style is None:
@@ -134,6 +139,10 @@ def _check_font_stack(spec) -> None:
                           location={"font_stack": text},
                           suggestions=[{"action": "font_attach",
                                         "hint": "attach project fonts first"}])
+        stack = [str(f) for f in style.font_stack]
+        if not any(resolve_font(face) is not None for face in stack):
+            merged = stack + [f for f in fallbacks if f not in stack]
+            style.font_stack = merged[:8]
 
 
 def _pillow_spec(inp) -> Any:
