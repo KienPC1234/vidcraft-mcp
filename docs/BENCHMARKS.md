@@ -33,3 +33,10 @@ ffmpeg -y -v error -f lavfi -i testsrc=rate=30:size=1280x720:duration=6 \
 Caveats: single machine, single run (not averaged); software x264 only
 (no NVENC/QSV on this box); VCM/Chromium frames are not in this path.
 Publish your hardware + inputs with every number you quote.
+
+## Audio cleanup quality
+
+`uv run python bench/bench_audio_clean.py` measures delay-aligned SI-SNR on
+espeak-ng speech plus deterministic non-stationary noise. Current reference
+run (6 s, 5 dB input, this host): GTCRN 12.98 dB (+7.98), RNNoise 10.00 dB
+(+5.00), spectral 5.15 dB (+0.15). Synthetic — see `docs/AUDIO_CLEAN.md`.

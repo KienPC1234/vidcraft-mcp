@@ -63,6 +63,9 @@ expansion notes were removed on 2026-12-04 (git history keeps every byte).
   `onnxruntime` (extra `audio-ai`, still no torch), or spectral `afftdn`;
   dry/wet strength + pre-denoise high-pass. v1-only; v2 refuses it.
 - GTCRN parity pinned to the upstream streaming implementation (max abs
-  3.1e-5); RNNoise measured a > 8 dB noise-gap drop.
+  3.1e-5); RNNoise measured a > 8 dB noise-gap drop. Stereo is cleaned with
+  one linked mid gain (image preserved) and constant speed is supported
+  (curves refused). Synthetic SI-SNR bench: GTCRN +7.98 dB vs RNNoise
+  +5.00 dB at 5 dB input.
 - Evidence: `docs/AUDIO_CLEAN.md`, `tests/test_audio_clean.py`,
-  `tests/test_audio_clean_gtcrn.py`.
+  `tests/test_audio_clean_gtcrn.py`, `bench/bench_audio_clean.py`.

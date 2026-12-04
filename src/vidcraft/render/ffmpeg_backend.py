@@ -2000,7 +2000,7 @@ def _gtcrn_clean_window(s: Settings, asset: Path, src_in_sec: float,
         [s.ffmpeg_bin, "-v", "error", "-nostdin",
          "-ss", f"{max(0.0, float(src_in_sec)):.6f}",
          "-t", f"{max(0.001, float(duration_sec)):.6f}",
-         "-i", str(asset), "-ac", "1", "-ar", str(gt.SAMPLE_RATE),
+         "-i", str(asset), "-ac", "2", "-ar", str(gt.SAMPLE_RATE),
          "-f", "f32le", "-"],
         capture_output=True, timeout=max(120, int(duration_sec * 10)),
         shell=False)
@@ -2009,18 +2009,26 @@ def _gtcrn_clean_window(s: Settings, asset: Path, src_in_sec: float,
                   location={"where": where},
                   suggestions=[{"action": "project_maintain",
                                 "hint": "relink the asset"}])
-    dry = np.frombuffer(decode.stdout, dtype="<f4").astype(np.float32)
-    if dry.size == 0:
+    raw = np.frombuffer(decode.stdout, dtype="<f4").astype(np.float32)
+    if raw.size < 2:
         raise err("MEDIA", "GTCRN cleanup got an empty audio window",
                   location={"where": where})
-    wet = gt.enhance(dry)
-    n = min(len(dry), len(wet))
-    blended = (1.0 - strength) * dry[:n] + strength * wet[:n]
+    stereo = raw[: (raw.size // 2) * 2].reshape(-1, 2)
+    left, right = stereo[:, 0], stereo[:, 1]
+    if np.array_equal(left, right):
+        wet = gt.enhance(left)
+        wet_l = wet_r = wet
+    else:
+        wet_l, wet_r = gt.enhance_stereo(left, right)
+    n = min(len(left), len(wet_l), len(wet_r))
+    dry = stereo[:n]
+    wet = np.stack([wet_l[:n], wet_r[:n]], axis=1)
+    blended = ((1.0 - strength) * dry + strength * wet).astype(np.float32)
     staged = cache_dir / f".{key}.tmp.wav"
     af = (f"highpass=f={highpass:.2f}," if highpass > 0 else "")
     encode = subprocess.run(
         [s.ffmpeg_bin, "-v", "error", "-nostdin", "-y",
-         "-f", "f32le", "-ar", str(gt.SAMPLE_RATE), "-ac", "1", "-i", "-",
+         "-f", "f32le", "-ar", str(gt.SAMPLE_RATE), "-ac", "2", "-i", "-",
          "-af", af + "aresample=48000", "-ac", "2",
          "-c:a", "pcm_s16le", str(staged)],
         input=blended.tobytes(), capture_output=True,
@@ -2189,18 +2197,20 @@ def _mix_audio_bed(s: Settings, plan, assets: dict[str, Path],
         clean = a.params.get("audio_clean", {}) or {}
         duration_sec = a.duration_frames / fps
         if str(clean.get("engine", "")) == "gtcrn":
-            if curve or abs(arate - 1.0) > 1e-9:
+            if curve:
                 raise err("UNSUPPORTED",
-                          "GTCRN cleanup needs a constant 1.0x clip; bake "
-                          "the speed change first",
+                          "GTCRN cleanup does not support speed curves; "
+                          "use a constant speed or bake the ramp first",
                           location={"where": f"audio {a.id}"},
                           suggestions=[{"action": "set_speed_curve",
-                                        "hint": "set speed 1.0"}])
+                                        "hint": "flatten the ramp"}])
+            source_sec = duration_sec * max(arate, 1e-6)
             cleaned = _gtcrn_clean_window(
-                s, Path(asrc), a_seek_base, duration_sec, clean,
+                s, Path(asrc), a_seek_base, source_sec, clean,
                 asset_sha=str(ameta.get("sha256", "") or ""),
                 where=f"audio {a.id}")
             au = ffmpeg.input(str(cleaned)).audio
+            au = _atempo_chain(au, arate)
             au = au.filter("atrim", start=0,
                            duration=round(duration_sec, 4))
             au = au.filter("asetpts", "PTS-STARTPTS")

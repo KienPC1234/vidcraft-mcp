@@ -30,6 +30,7 @@ __all__ = [
     "VERSION",
     "available",
     "enhance",
+    "enhance_stereo",
     "model_path",
     "model_sha256",
     "stft",
@@ -135,12 +136,8 @@ def _session() -> Any:
                                 providers=["CPUExecutionProvider"])
 
 
-def enhance(x: np.ndarray) -> np.ndarray:
-    """Enhance 16 kHz mono float32 audio; same length as the input."""
-    x = np.asarray(x, dtype=np.float32).reshape(-1)
-    if len(x) == 0:
-        return x
-    spec, _ = stft(x)
+def _enhance_spec(spec: np.ndarray) -> np.ndarray:
+    """Run the streaming model over an STFT; returns the enhanced spectrogram."""
     sess = _session()
     conv = np.zeros((2, 1, 16, 16, 33), dtype=np.float32)
     tra = np.zeros((2, 3, 1, 1, 16), dtype=np.float32)
@@ -153,4 +150,38 @@ def enhance(x: np.ndarray) -> np.ndarray:
             None, {"mix": mix, "conv_cache": conv, "tra_cache": tra,
                    "inter_cache": inter})
         frames.append(enh[0, :, 0, 0] + 1j * enh[0, :, 0, 1])
-    return istft(np.asarray(frames, dtype=np.complex64), len(x))
+    return np.asarray(frames, dtype=np.complex64)
+
+
+def enhance(x: np.ndarray) -> np.ndarray:
+    """Enhance 16 kHz mono float32 audio; same length as the input."""
+    x = np.asarray(x, dtype=np.float32).reshape(-1)
+    if len(x) == 0:
+        return x
+    spec, _ = stft(x)
+    return istft(_enhance_spec(spec), len(x))
+
+
+def enhance_stereo(left: np.ndarray,
+                   right: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Enhance a stereo pair with one linked gain (preserves the image).
+
+    The model runs once on the mid signal; the resulting real gain per
+    time-frequency bin is applied to both channels, so inter-channel level
+    and phase (the stereo image) are preserved instead of collapsing to
+    dual mono. Mono material can use :func:`enhance` directly.
+    """
+    left = np.asarray(left, dtype=np.float32).reshape(-1)
+    right = np.asarray(right, dtype=np.float32).reshape(-1)
+    n = min(len(left), len(right))
+    left, right = left[:n], right[:n]
+    if n == 0:
+        return left, right
+    mid = 0.5 * (left + right)
+    spec_mid, _ = stft(mid)
+    enh_mid = _enhance_spec(spec_mid)
+    gain = np.abs(enh_mid) / (np.abs(spec_mid) + 1e-8)
+    gain = np.clip(gain, 0.0, 4.0).astype(np.float32)
+    spec_l, _ = stft(left)
+    spec_r, _ = stft(right)
+    return (istft(spec_l * gain, n), istft(spec_r * gain, n))
