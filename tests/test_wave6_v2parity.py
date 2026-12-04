@@ -361,11 +361,12 @@ def test_differential_v1_crossfade(tmp_path: Path) -> None:
         (f2,) = _frames.grab_frames(v2_out, [at])
         diff = np.abs(np.asarray(f1).astype(int) - np.asarray(f2).astype(int))
         assert diff.mean() < 8.0
-    # NOTE (Wave 8 fix 0b28bc3: v1 xfade offset da-d -> 0): v1 and v2
-    # now both blend the trimmed overlap honestly through xfade/
-    # tx.crossfade — interiors agree (see
-    # test_wave8_correctness.py::test_v1_xfade_still_interior_blends_honestly).
-    # Interior pixel parity stays sampled, not exhaustive.
+    # NOTE (master state): v1 still feeds a trimmed tail into xfade with the
+    # historical da-d offset, so a still-image overlap renders as a cut while
+    # v2 blends through tx.crossfade — interiors differ by construction;
+    # endpoints agree. The honest-offset v1 fix and its parity test exist
+    # only on the unmerged Wave 8 branches (not on master). Interior pixel
+    # parity stays sampled, not exhaustive.
 
 
 @needs_ffmpeg
