@@ -361,11 +361,11 @@ def test_differential_v1_crossfade(tmp_path: Path) -> None:
         (f2,) = _frames.grab_frames(v2_out, [at])
         diff = np.abs(np.asarray(f1).astype(int) - np.asarray(f2).astype(int))
         assert diff.mean() < 8.0
-    # NOTE (interior, asserted in test_crossfade_render_shrinks_and_blends
-    # instead): v1 feeds trimmed tails into xfade with a full-length
-    # offset, so this still-image case lands as a cut there while v2
-    # blends honestly through tx.crossfade — the overlap interiors differ
-    # by construction, endpoints agree.
+    # NOTE (Wave 8 fix 0b28bc3: v1 xfade offset da-d -> 0): v1 and v2
+    # now both blend the trimmed overlap honestly through xfade/
+    # tx.crossfade — interiors agree (see
+    # test_wave8_correctness.py::test_v1_xfade_still_interior_blends_honestly).
+    # Interior pixel parity stays sampled, not exhaustive.
 
 
 @needs_ffmpeg
