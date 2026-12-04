@@ -1,5 +1,13 @@
-# Status matrix — evidence-based, 2026-12-04 (Wave 9 preview checkpoint, local)
+# Status matrix — evidence-based, 2026-12-04 (Wave 10 keyless assets, local)
 
+> **Wave 10 keyless asset providers (merged locally to `master`; not pushed):**
+> Wikimedia Commons, Internet Archive and Openverse search/resolve/acquire
+> adapters with no API keys; Pexels/Pixabay remain keyed. Openverse acquisition
+> is limited to explicit Wikimedia/Flickr source hosts; SVG is searchable but
+> not acquired; IA permits its own `*.archive.org` CDN suffix. Live keyless
+> search verified for all three; one Wikimedia JPEG live acquisition verified.
+> No YouTube rip. See `docs/engineering/WAVE10_KEYLESS_ASSETS.md`.
+>
 > **Wave 9 checkpoint (merged locally to `master` as a squash commit; not pushed).**
 > `feat/wave9-preview` (`635e360`) adds a real project-frame evaluator: v2
 > single-frame composition through the production per-frame compositor plus a

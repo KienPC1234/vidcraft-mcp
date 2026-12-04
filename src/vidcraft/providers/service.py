@@ -31,7 +31,7 @@ from vidcraft.app.assets import (
 from vidcraft.config.secrets import SecretsStore
 from vidcraft.domain.errors import DomainError, scrub_secrets
 from vidcraft.media.probe import probe
-from vidcraft.providers import pexels, pixabay
+from vidcraft.providers import internet_archive, openverse, pexels, pixabay, wikimedia
 from vidcraft.providers.cache import ProviderCache, cache_key
 from vidcraft.providers.contracts import (
     AcquireRequest,
@@ -56,14 +56,44 @@ DEFAULT_QUOTA_BYTES = 2 * 1024**3
 ITEM_TTL_SEC = 60 * 60
 ITEM_MAX_ENTRIES = 4096
 MIN_DOWNLOAD_BYTES = 16
-_ID_RE = re.compile(r"^[0-9]{1,20}$")
 _TOKEN_RE = re.compile(r"[^\W_]+", re.UNICODE)
 
-_MODULES = {"pexels": pexels, "pixabay": pixabay}
+_MODULES = {
+    "pexels": pexels,
+    "pixabay": pixabay,
+    "wikimedia": wikimedia,
+    "internet_archive": internet_archive,
+    "openverse": openverse,
+}
 _DOWNLOAD_HOSTS = {
     "pexels": pexels.DOWNLOAD_HOSTS,
     "pixabay": pixabay.DOWNLOAD_HOSTS,
+    "wikimedia": wikimedia.DOWNLOAD_HOSTS,
+    "internet_archive": internet_archive.DOWNLOAD_HOSTS,
+    "openverse": openverse.DOWNLOAD_HOSTS,
 }
+#: Providers that work without an API key.  ``_get_key`` returns an empty
+#: string for them; the adapters never read a credential.
+_KEYLESS = frozenset({"wikimedia", "internet_archive", "openverse"})
+_ASSET_ID_PATTERNS = {
+    "pexels": re.compile(r"^[0-9]{1,20}$"),
+    "pixabay": re.compile(r"^[0-9]{1,20}$"),
+    "wikimedia": re.compile(r"^[0-9]{1,20}$"),
+    "internet_archive": re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$"),
+    "openverse": re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{7,127}$"),
+}
+
+
+def _validate_asset_id(provider: str, aid: Any) -> str:
+    text = str(aid or "").strip()
+    pattern = _ASSET_ID_PATTERNS.get(provider)
+    if pattern is None or not pattern.fullmatch(text):
+        raise provider_schema_error(
+            f"{provider} asset id has an invalid shape",
+            provider=provider,
+            location={"provider_asset_id": aid},
+        )
+    return text
 _SENSITIVE_KEYS = frozenset(
     {
         "key",
@@ -112,6 +142,8 @@ def _secrets_store(secrets: Any | None) -> Any:
 
 
 def _get_key(store: Any, provider: str) -> str:
+    if provider in _KEYLESS:
+        return ""
     try:
         raw = store.get(provider)
     except Exception:  # noqa: BLE001 — a broken keychain is "not configured"
@@ -123,7 +155,13 @@ def _get_key(store: Any, provider: str) -> str:
             suggestions=[
                 {
                     "hint": "Configure the key in the local Settings GUI; keys never cross the MCP boundary."
-                }
+                },
+                {"provider": "wikimedia",
+                 "hint": "Wikimedia Commons needs no key."},
+                {"provider": "internet_archive",
+                 "hint": "Internet Archive needs no key."},
+                {"provider": "openverse",
+                 "hint": "Openverse search needs no key."},
             ],
         )
     return raw.strip()
@@ -149,9 +187,11 @@ def _resolve_provider_name(request: SearchRequest, store: Any) -> str:
                 return candidate
         except Exception:  # noqa: BLE001
             continue
-    # No key configured anywhere: pick a stable default so the caller gets a
-    # clear "key not configured" policy error instead of an arbitrary one.
-    return "pexels"
+    # No key configured: keyless sources are the useful default.  Openverse
+    # aggregates images; Internet Archive has the broadest audio/video files
+    # with resolvable download options.
+    media = str(request.media_type or "video").strip().lower()
+    return "openverse" if media == "image" else "internet_archive"
 
 
 # ---------------------------------------------------------------------------
@@ -336,12 +376,7 @@ def _rank_candidates(
 
 def _item_path(settings: Settings, provider: str, aid: str) -> Path:
     name = _validate_provider(provider)
-    if not _ID_RE.fullmatch(str(aid)):
-        raise provider_schema_error(
-            "provider_asset_id must be numeric",
-            provider=name,
-            location={"provider_asset_id": aid},
-        )
+    aid = _validate_asset_id(name, aid)
     return settings.shared_cache_dir / "providers" / "items" / name / f"{aid}.json"
 
 
@@ -450,13 +485,7 @@ def resolve(
 ) -> dict[str, Any]:
     """Resolve one provider asset without accepting caller-supplied URLs."""
     name = _validate_provider(provider)
-    aid = str(provider_asset_id or "").strip()
-    if not _ID_RE.fullmatch(aid):
-        raise provider_schema_error(
-            "provider_asset_id must be numeric",
-            provider=name,
-            location={"provider_asset_id": provider_asset_id},
-        )
+    aid = _validate_asset_id(name, provider_asset_id)
     store = _secrets_store(secrets)
     key = _get_key(store, name)
     candidate = _MODULES[name].resolve(settings, aid, key)
@@ -824,13 +853,7 @@ def acquire(
     """
     store = _secrets_store(secrets)
     provider = _validate_provider(request.provider)
-    aid = str(request.provider_asset_id or "").strip()
-    if not _ID_RE.fullmatch(aid):
-        raise provider_schema_error(
-            "provider_asset_id must be numeric",
-            provider=provider,
-            location={"provider_asset_id": request.provider_asset_id},
-        )
+    aid = _validate_asset_id(provider, request.provider_asset_id)
     if not str(request.intended_use or "").strip():
         raise provider_schema_error(
             "intended_use is required",
@@ -852,7 +875,9 @@ def acquire(
         ) from None
 
     candidate = _load_item(settings, provider, aid)
-    if candidate is None:
+    if candidate is None or not candidate.download_options:
+        # Search may intentionally return metadata without file URLs (Internet
+        # Archive search does); resolve fetches the item's file list.
         data = resolve(settings, provider, aid, store)
         try:
             candidate = AssetCandidate.model_validate(data)

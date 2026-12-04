@@ -1,4 +1,8 @@
-"""Asset discovery/acquisition MCP tool (thin delegation, one surface)."""
+"""Asset discovery/acquisition MCP tool (thin delegation, one surface).
+
+Providers: Pexels/Pixabay (keyed) + Wikimedia Commons, Internet Archive and
+Openverse (keyless).  YouTube ripping is intentionally not implemented.
+"""
 from __future__ import annotations
 
 from .common import fail, ok

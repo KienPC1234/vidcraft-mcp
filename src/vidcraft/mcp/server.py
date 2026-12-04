@@ -131,21 +131,24 @@ def asset_inspect(project_id: str, kind: str = "") -> dict:
 
 @mcp.tool()
 def asset_provider(inp: AssetProviderIn) -> dict:
-    """Controlled stock asset discovery/acquisition (Pexels, Pixabay).
+    """Controlled asset discovery/acquisition.
 
-    ``search`` is read-only: it returns normalized candidates with license
-    status, creator, dimensions, page URL and provider-returned download
-    options; nothing is downloaded. ``resolve`` fetches one provider item.
-    ``approve`` applies the license policy (``ALLOWED`` by default;
-    ``REVIEW_REQUIRED`` needs ``allow_review_required=true``; ``DENIED`` and
-    ``UNKNOWN`` never pass). ``acquire`` downloads ONLY a provider-returned,
-    allow-listed HTTPS URL, verifies media/MIME/SHA-256, ingests it through the
-    existing manifest, records full provenance and a per-project quota; no
+    Providers: Pexels/Pixabay (keyed), and keyless Wikimedia Commons,
+    Internet Archive and Openverse (image/audio; Wikimedia/IA also video).
+    ``search`` is read-only: normalized candidates with license status,
+    creator, dimensions, page URL and provider-returned download options;
+    nothing is downloaded. ``resolve`` fetches one provider item. ``approve``
+    applies the license policy (``ALLOWED`` by default; ``REVIEW_REQUIRED``
+    needs ``allow_review_required=true``; ``DENIED`` and ``UNKNOWN`` never
+    pass). ``acquire`` downloads ONLY a provider-returned, allow-listed HTTPS
+    URL, verifies media/MIME/SHA-256, ingests it through the existing
+    manifest, records full provenance and a per-project quota; no
     caller-supplied URL exists. ``status`` reports quota + provenance.
 
-    Provider keys are read server-side from the OS credential store and never
-    appear in arguments, results or errors. Live provider verification is a
-    separate gate; mocked tests are not a live claim.
+    Keyed provider keys are read server-side and never cross MCP; keyless
+    providers need no credential. YouTube ripping is deliberately absent.
+    Live keyless search/acquisition was exercised separately from CI; mocked
+    tests are not a live claim.
     """
     return _t_asset_provider.asset_provider_impl(SETTINGS, inp)
 

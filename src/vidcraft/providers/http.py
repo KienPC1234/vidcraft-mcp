@@ -2,8 +2,10 @@
 
 Security properties (master §17.2):
   * HTTPS only, no URL userinfo, no non-443 port.
-  * Exact host allow-list (no wildcards); the host is resolved with
-    ``socket.getaddrinfo`` and **every** returned address must be public.
+  * Exact host allow-list, plus explicit leading-dot suffixes (``.archive.org``)
+    only where a provider's own CDN redirects across numbered subdomains; the
+    host is resolved with ``socket.getaddrinfo`` and **every** returned address
+    must be public.
   * The actual TCP connection is pinned to a resolved IP via a tiny
     ``http.client.HTTPSConnection`` subclass, so a second DNS lookup cannot
     rebind the target between validation and connect.  TLS still verifies the
@@ -81,7 +83,10 @@ def _validate_target(url: str, allowed_hosts: set[str]) -> tuple[str, int, str]:
         raise provider_policy_error("URL has an invalid port") from None
     if port != 443:
         raise provider_policy_error("Only the default https port is allowed")
-    if host not in allowed_hosts:
+    if host not in allowed_hosts and not any(
+        entry.startswith(".") and host.endswith(entry)
+        for entry in allowed_hosts
+    ):
         raise provider_policy_error(
             f"Host {host!r} is not allow-listed for this provider",
             details={"host": host},

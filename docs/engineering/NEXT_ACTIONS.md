@@ -1,4 +1,15 @@
-# Next actions — checkpoint 2026-12-04 (Wave 9 merged locally to master)
+# Next actions — checkpoint 2026-12-04 (Wave 10 keyless assets)
+
+## Wave 10 state (merged locally to `master`; not pushed)
+
+- Keyless adapters: Wikimedia Commons, Internet Archive, Openverse.
+- Offline tests: 11 (`test_wave10_keyless_providers.py`); full suite exit 0.
+- Live keyless search verified for all three (Wikimedia/IA/Openverse).
+- Live acquisition verified once (Wikimedia JPEG 379,331 B, ALLOWED).
+- Openverse acquisition is limited to `upload.wikimedia.org` and
+  `*.staticflickr.com`; other sources are discovery-only.
+- SVG is searchable, not acquirable (raster pipeline).
+- **No YouTube rip**; use local `asset_ingest` for owned/rights-cleared files.
 
 ## Wave 9 state (local master, not pushed)
 
