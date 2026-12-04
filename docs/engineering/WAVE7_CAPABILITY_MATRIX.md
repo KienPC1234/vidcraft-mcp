@@ -42,7 +42,7 @@ Base: `238539f`. "tested" = test in `tests/` exercises it on Linux
 
 | Capability | Status | Evidence |
 |---|---|---|
-| Linux CI + full suite | running (this checkout) | pytest background; ruff/mypy/build/doctor green |
-| Windows CI for final SHA | needs platform run | run 47039627628 to be read off GitHub |
+| Linux CI + full suite | tested | run `47244157252` green; local full suite 1174 passed / 3 skipped |
+| Windows CI | verified then gated | run `47144130640` green (4/4 jobs); temporarily disabled 2026-12-04 (Linux-first) |
 | Windows/macOS sandbox, GUI, Live Studio, marketplace, remote providers, ML extras | out of scope / optional | per mission §1; `settings_capabilities` reports honestly |
-| `docs/STATUS.md` accuracy | STALE (to refresh this wave) | claims "no v2 executor"; Wave 6 slice exists |
+| `docs/STATUS.md` accuracy | refreshed | 2026-12-04 rewrite; stale "no v2 executor" claim removed |

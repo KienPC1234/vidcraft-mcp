@@ -1,5 +1,11 @@
 # WAVE 7 task ledger — Public Beta Candidate
 
+> **Status (2026-12-04):** this file is the historical execution log. The
+> work was squash-merged at `723c03a` (follow-ups `f7a5493`, `b96a03d`,
+> `32e7925`, `0394ae7`, `f428923`). For the final state read the "Task board
+> status (final)" table below plus `WAVE7_RELEASE_GATES.md`; earlier sections
+> keep the order things were discovered and fixed.
+
 Base SHA: `238539f5c5dd199dfeb94f08581efa9133671838` (master, PR #7 Wave 6).
 Branch policy: scoped branches only, never commit to master, never push/merge
 without authorization (AGENTS.md + docs/COMMIT_POLICY.md).
@@ -18,6 +24,9 @@ Worktrees: /tmp/opencode/wt-* for coding agents; exclusive file ownership.
 | CI run 47039627628 | TO VERIFY (read off GitHub, not assumed) |
 
 ## Known-gap classification (mission §2)
+
+> Snapshot from the audit at the start of Wave 7. Outcomes are recorded in
+> "Task board status (final)" and the batch sections below.
 
 | # | Suspected gap | Verdict | Evidence |
 |---|---|---|---|
@@ -40,42 +49,42 @@ Worktrees: /tmp/opencode/wt-* for coding agents; exclusive file ownership.
   `thumbnail_preview` (browser, NEEDS_EXTRA-gated), `project_maintain(thumbnail_package)`,
   `edit_plan` advisory brief→shot-plan (no new renderer, honors AGENTS.md rule 11).
 
-## Task board status
+## Task board status (final, 2026-12-04)
 
-| ID | Task | Pri | Owner | Status |
-|---|---|---|---|---|
-| W7-01 | Baseline audit + capability matrix | P0 | architect | IN PROGRESS (this ledger; matrix next) |
-| W7-02 | Fix confirmed release blockers | P0 | — | BLOCKED on W7-01 |
-| W7-03 | VFR PTS integration verification | P1 | — | CONFIRMED_GAP documented; scope TBD |
-| W7-04 | Preview/storyboard cache correctness | P1 | — | CONFIRMED_BUG found; fix not started |
-| W7-05 | V2 audio ducking | P1 | — | PENDING W7-A |
-| W7-06 | V2 loudness | P1 | — | PENDING W7-A |
-| W7-07 | V2 speed curves | P1 | — | PENDING W7-A |
-| W7-08 | V2 complex transitions | P1 | — | PENDING W7-A |
-| W7-09 | V2 masks + blend modes | P1 | — | PENDING W7-A |
-| W7-10 | V2 VCM execution integration | P1 | — | PENDING W7-A |
-| W7-11 | V1/V2 differential harness expansion | P0 | — | PENDING W7-A |
-| W7-12 | VCM neighboring-clip transition bindings | P1 | — | PENDING W7-B |
-| W7-13 | VCM alpha + premultiplication | P1 | — | PENDING W7-B |
-| W7-14 | VCM clip transform + motion support | P1 | — | PENDING W7-B |
-| W7-15 | VCM partial-window execution | P1 | — | PENDING W7-B |
-| W7-16 | VCM source trim + time remapping | P1 | — | PENDING W7-B |
-| W7-17 | HTML thumbnail MCP workflow | P1 | — | SPEC READY (W7-C gaps 1-3) |
-| W7-18 | Thumbnail variant + packaging workflow | P2 | — | SPEC READY (W7-C gap 4) |
-| W7-19 | Advanced typography components | P2 | — | PENDING W7-B (effect inventory) |
-| W7-20 | Track mattes + animated masks | P1 | — | PENDING W7-A/B |
-| W7-21 | Advanced image adjustment stack | P2 | — | NOT STARTED |
-| W7-22 | Reusable motion component library | P2 | — | PENDING W7-B (effect inventory) |
-| W7-23 | Video Director brief/EDL contracts | P1 | — | SPEC READY (W7-C gap 5, advisory-only) |
-| W7-24 | Video Director execution recipe | P1 | — | BLOCKED on W7-23 |
-| W7-25 | Agent Skill real workflow evaluations | P1 | — | PENDING pytest |
-| W7-26 | E2E product advertisement | P0 | — | BLOCKED on W7-01 |
-| W7-27 | E2E educational code video | P1 | — | BLOCKED on W7-01 |
-| W7-28 | E2E social video | P1 | — | BLOCKED on W7-01 |
-| W7-29 | E2E HTML thumbnail | P0 | — | BLOCKED on W7-17 |
-| W7-30 | Security + performance verification | P0 | — | PENDING pytest |
-| W7-31 | Cross-platform release verification | P0 | — | PENDING CI read |
-| W7-32 | Documentation + beta readiness report | P0 | — | BLOCKED on all above |
+| ID | Task | Pri | Final status |
+|---|---|---|---|
+| W7-01 | Baseline audit + capability matrix | P0 | VERIFIED (matrix + host probes) |
+| W7-02 | Fix confirmed release blockers | P0 | VERIFIED (storyboard cache bug + CI test defects) |
+| W7-03 | VFR PTS integration verification | P1 | PARTIAL — documented gap (average rate in probe; explicit tables in `timemap`) |
+| W7-04 | Preview/storyboard cache correctness | P1 | VERIFIED (`find_existing_preview`, 2 tests) |
+| W7-05 | V2 audio ducking | P1 | NOT_IMPLEMENTED — v1-only, explicit `UNSUPPORTED` |
+| W7-06 | V2 loudness | P1 | NOT_IMPLEMENTED — v1-only, explicit `UNSUPPORTED` |
+| W7-07 | V2 speed curves | P1 | NOT_IMPLEMENTED — constant rational speed only |
+| W7-08 | V2 complex transitions | P1 | PARTIAL — native crossfade bridged; wipes/dips stay v1 |
+| W7-09 | V2 masks + blend modes | P1 | NOT_IMPLEMENTED in v2 (v1 tested) |
+| W7-10 | V2 VCM execution integration | P1 | NOT_IMPLEMENTED — v2 has no browser stage; v1 hybrid executes |
+| W7-11 | V1/V2 differential harness expansion | P0 | VERIFIED (6 v1-vs-adapter differentials + refusals) |
+| W7-12 | VCM neighboring-clip transition bindings | P1 | VERIFIED (silent sides, single fold; audible/styled refused) |
+| W7-13 | VCM alpha + premultiplication | P1 | NOT_IMPLEMENTED — premultiplied refused |
+| W7-14 | VCM clip transform + motion support | P1 | PARTIAL — compositor transforms/motion exist; H3 clip styling refused |
+| W7-15 | VCM partial-window execution | P1 | PARTIAL — static image overlay windows; clip speed/effects still v1 |
+| W7-16 | VCM source trim + time remapping | P1 | VERIFIED for H3 inputs (`src_in`); `local_offset_frames` still refused |
+| W7-17 | HTML thumbnail MCP workflow | P1 | VERIFIED (compile/render/preview, 9 tests) |
+| W7-18 | Thumbnail variant + packaging workflow | P2 | VERIFIED (1–8 variants + manifest) |
+| W7-19 | Advanced typography components | P2 | NOT_IMPLEMENTED — kinetic title + TSX components exist from Wave 6 |
+| W7-20 | Track mattes + animated masks | P1 | PARTIAL — v1 mattes tested; v2 refuses masks |
+| W7-21 | Advanced image adjustment stack | P2 | NOT_IMPLEMENTED (image verbs from Wave 4 exist) |
+| W7-22 | Reusable motion component library | P2 | NOT_IMPLEMENTED — TSX components + kinetic helpers exist |
+| W7-23 | Video Director brief/EDL contracts | P1 | NOT_IMPLEMENTED (advisory schema not shipped) |
+| W7-24 | Video Director execution recipe | P1 | NOT_IMPLEMENTED |
+| W7-25 | Agent Skill real workflow evaluations | P1 | VERIFIED (8 skills, real MCP + Chromium) |
+| W7-26 | E2E product advertisement | P0 | PARTIAL — hybrid VCM export proof, not a 30–45 s ad |
+| W7-27 | E2E educational code video | P1 | NOT_IMPLEMENTED |
+| W7-28 | E2E social video | P1 | NOT_IMPLEMENTED |
+| W7-29 | E2E HTML thumbnail | P0 | VERIFIED (1280×720, Vietnamese, 3 variants) |
+| W7-30 | Security + performance verification | P0 | PARTIAL — security reviewed; benchmarks not measured this wave |
+| W7-31 | Cross-platform release verification | P0 | VERIFIED then gated — Linux+Windows green on `f7a5493`; Windows temporarily disabled |
+| W7-32 | Documentation + beta readiness report | P0 | VERIFIED (STATUS/matrix/parity/gates/history, docs pruned) |
 
 ## Batch 2 — V2 promotion bridges (W7-05..W7-11, DONE 2026-12-03)
 

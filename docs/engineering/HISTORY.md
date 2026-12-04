@@ -54,4 +54,4 @@ expansion notes were removed on 2026-12-04 (git history keeps every byte).
   manifest, policy gate); consolidated docs and matrices.
 - Windows CI was green on `f7a5493` (run `47144130640`) and is temporarily
   disabled afterwards (Linux-first, user order).
-- Evidence: `docs/WAVE7_*.md`, `tests/test_wave7_*`.
+- Evidence: `docs/engineering/WAVE7_*.md`, `tests/test_wave7_*`.
