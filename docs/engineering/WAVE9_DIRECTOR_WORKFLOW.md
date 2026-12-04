@@ -16,20 +16,22 @@ never writes the timeline and never calls a provider or LLM.
 
 1. **Inspect local media** — `asset_inspect`; for project-local search use
    `footage_search` (this is NOT stock discovery).
-2. **Discover stock (optional)** — `asset_provider` `action="search"`,
-   `media_type`, query, orientation, resolution/duration filters. Review
-   creator, dimensions, page URL, license status, attribution and ranking
-   signals. Search downloads nothing.
-3. **Resolve one item (optional)** — `action="resolve"` for the numeric provider
-   asset id. Pixabay has no documented single-item endpoint; it resolves from
-   the bounded search item cache.
-4. **Approve under policy** — `action="approve"`. Default accepts `ALLOWED`
-   only. `REVIEW_REQUIRED` needs `allow_review_required=true` after reviewing
-   the terms/identifiable people/trademarks. `DENIED`/`UNKNOWN` never pass.
-5. **Acquire + ingest** — `action="acquire"` with `project_id` and
-   `intended_use`. Only a provider-returned, allow-listed HTTPS URL is fetched;
-   media/MIME/SHA-256/quota/provenance are verified and the existing manifest
-   assigns the asset id. No URL parameter exists.
+2. **Discover stock (optional)** — `director action="plan_assets"` derives
+   requirements from footage entries that have no `asset_id`, searches the
+   approved providers (keyless Wikimedia/IA/Openverse by default), and returns
+   compact candidates with license/creator/page/ranking metadata. It never
+   downloads. (The lower-level `asset_provider search` remains available.)
+3. **Resolve one item (optional)** — `asset_provider action="resolve"` for the
+   numeric/string provider asset id. Pixabay/Openverse resolve from their
+   bounded search item cache where the public API has no detail endpoint.
+4. **Approve under policy** — review candidate license status. Default accepts
+   `ALLOWED` only. `REVIEW_REQUIRED` needs `allow_review_required=true` after
+   reviewing terms/identifiable people/trademarks. `DENIED`/`UNKNOWN` never
+   pass.
+5. **Acquire + ingest** — `director action="acquire_assets"` with explicit
+   `selections=[{requirement_id, provider, provider_asset_id}]`; it runs the
+   normal approve/acquire/ingest/provenance path and returns a copy of the
+   brief whose footage entries carry real manifest asset ids. Never pass a URL.
 6. **Build the brief** — put the resulting **manifest asset id** (never a
    provider URL/path) into `EditBrief.footage`, with integer frames, BCP-47
    caption/marker tags, transition id/frames.

@@ -8,6 +8,12 @@
 > search verified for all three; one Wikimedia JPEG live acquisition verified.
 > No YouTube rip. See `docs/engineering/WAVE10_KEYLESS_ASSETS.md`.
 >
+> **Wave 9G Director asset integration:** `director` (`plan_assets` /
+> `acquire_assets`) + live keyless Demo A: Wikimedia search → 2 acquisitions →
+> EDL → `timeline_patch` → 5 preview frames → strict QA → real 640x360/2.6 s
+> MP4 (224,118 B). Full-range JPEG sources now deliver limited-range
+> `yuv420p`. See `WAVE9_TASK_LEDGER.md`.
+>
 > **Wave 9 checkpoint (merged locally to `master` as a squash commit; not pushed).**
 > `feat/wave9-preview` (`635e360`) adds a real project-frame evaluator: v2
 > single-frame composition through the production per-frame compositor plus a

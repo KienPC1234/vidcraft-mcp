@@ -43,6 +43,17 @@ Host: Linux 7.0.0-43-generic x86_64, Python 3.14.6, ffmpeg 8.0.1-3ubuntu2,
 | Peak RSS | 207.2 MB | same |
 | 1080p/4K/GPU/cross-machine | not quoted | honest limitation |
 
+## Director asset workflow (Wave 9G)
+
+| Capability | Status | Evidence |
+|---|---|---|
+| Derive requirements from missing footage | tested | `director_assets.derive_requirements`; skips satisfied asset ids; `test_wave9_director_assets` |
+| Search candidates without download | tested (offline) + live keyless | `director plan_assets`; live Wikimedia/IA/Openverse search in Wave 10; per-requirement provider errors surfaced |
+| Acquire explicit selections → brief with manifest ids | tested (local) + live keyless | `director acquire_assets`; `edit_plan` validates the returned brief; Demo A live |
+| End-to-end provider asset → editable video | **VERIFIED (keyless live)** | `bench/demo_wave9_asset_to_video.py`: 2 Wikimedia JPEGs → EDL → patch → 5 previews → strict QA → 640x360/2.6 s MP4 (224,118 B) |
+| Automatic creative selection | NOT_IMPLEMENTED | agent reviews candidates; engine never invents "best" |
+| QA-guided revision plan automation | PARTIAL | strict QA returns codes + `allow_fallbacks`; revision remains agent-authored |
+
 ## Asset discovery / acquisition
 
 | Capability | Status | Evidence |

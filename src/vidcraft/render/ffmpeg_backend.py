@@ -1867,6 +1867,14 @@ def render_project(s: Settings, project: Project, assets: dict[str, Path], out: 
                                        f"transfer={hdr['transfer']}:"
                                        f"colormatrix={hdr['space']}")
     out_opts["pix_fmt"] = out_pix_fmt
+    if hdr is None:
+        # JPEG/PNG stills can carry a full-range (yuvj420p) signal through the
+        # graph; convert to limited-range SDR so the delivered file matches the
+        # requested yuv420p profile instead of failing the delivery check after
+        # a successful encode.
+        v = v.filter("scale", out_w, out_h, flags="lanczos", out_range="tv")
+        v = v.filter("format", out_pix_fmt)
+        out_opts["color_range"] = "tv"
     if mixed is not None:
         _run_graph(ffmpeg.output(v, mixed, str(out), t=f"{out_dur:.3f}",
                                  **audio_opts, **out_opts), s, **graph_kwargs)

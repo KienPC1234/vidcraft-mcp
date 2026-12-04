@@ -123,6 +123,31 @@ class AssetProviderIn(BaseModel):
         description="approve: license statuses the policy accepts")
 
 
+class DirectorIn(BaseModel):
+    """Director asset workflow: requirements -> provider candidates -> acquire.
+
+    ``plan_assets`` never downloads: it derives missing footage requirements
+    from a brief and returns normalized provider candidates + license status.
+    ``acquire_assets`` takes explicit selections and returns a brief whose
+    footage entries carry real manifest asset ids.  It never applies a timeline
+    edit; the agent continues with ``edit_plan`` + ``timeline_patch``.
+    """
+    action: Literal["plan_assets", "acquire_assets"] = "plan_assets"
+    project_id: str = ""
+    brief: dict = Field(default_factory=dict)
+    provider: str = ""
+    media_type: str = Field(default="", description="empty = requirement default")
+    limit: int = Field(default=5, ge=1, le=8)
+    intended_use: str = "personal_noncommercial"
+    license_policy: dict = Field(default_factory=dict)
+    allow_review_required: bool = False
+    selections: list[dict] = Field(
+        default_factory=list,
+        description="[{requirement_id, provider, provider_asset_id}]")
+    preferred_width: int = Field(default=0, ge=0)
+    max_bytes: int = Field(default=0, ge=0)
+
+
 class PreviewIn(BaseModel):
     """Interactive project-frame preview (Wave 9).
 

@@ -19,6 +19,7 @@ from vidcraft.mcp.contracts import (
     AssetProviderIn,
     CodeVideoIn,
     DeliveryIn,
+    DirectorIn,
     EditPlanIn,
     FootageAnalyzeIn,
     FootageDetectIn,
@@ -41,6 +42,7 @@ from vidcraft.mcp.contracts import (
 )
 from vidcraft.mcp.tools import asset_provider as _t_asset_provider
 from vidcraft.mcp.tools import codevideo as _t_codevideo
+from vidcraft.mcp.tools import director as _t_director
 from vidcraft.mcp.tools import edit_plan as _t_edit_plan
 from vidcraft.mcp.tools import media as _t_media
 from vidcraft.mcp.tools import preview as _t_preview
@@ -503,6 +505,22 @@ def op_inspect(op: str) -> dict:
     remove_silence, motion_add, mount_sequence). Unknown names return
     NOT_FOUND with the valid op list."""
     return _t_timeline.op_inspect_impl(op)
+
+
+@mcp.tool()
+def director(inp: DirectorIn) -> dict:
+    """Director asset workflow: derive requirements, search approved providers,
+    acquire explicitly selected candidates, and return a brief ready for
+    ``edit_plan``.
+
+    ``plan_assets`` never downloads; it returns normalized candidates with
+    license status/creator/page URL for the agent to review. ``acquire_assets``
+    takes explicit selections (requirement_id + provider + provider_asset_id),
+    runs the normal approve/acquire/ingest/provenance path, and returns a copy
+    of the brief whose footage entries carry real manifest asset ids. It never
+    writes the timeline; continue with ``edit_plan`` + ``timeline_patch``.
+    """
+    return _t_director.director_impl(SETTINGS, inp)
 
 
 @mcp.tool()

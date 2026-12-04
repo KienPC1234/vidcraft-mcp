@@ -32,12 +32,26 @@ native).
   was rebuilt on every request. The cache is keyed by full project content +
   asset paths + nested sequences and is bounded to 8 compiled projects.
 
+## 1080p fixture (same host)
+
+Same 4-clip/3 s/3-crossfade project at **1920x1080p30**, quality standard:
+
+| Measurement | Median | p95 | Cache |
+|---|---:|---:|---:|
+| Cold seek (10 frames) | 130.34 ms | 555.66 ms | 0/10 |
+| Warm seek | **2.90 ms** | 3.04 ms | 10/10 |
+| Sequential scrub (20 frames) | 69.57 ms | 72.44 ms | 0/20 |
+| Random scrub (20 frames) | 105.08 ms | 348.55 ms | 3/20 |
+
+47 entries = 84,950 B; build 2.60 s; peak RSS 928.7 MB. These are same-host
+software measurements, not 4K/GPU claims.
+
 ## What is *not* claimed
 
 - These numbers are same-host local-artifact measurements, not independently
   reproduced by a second machine or reviewer.
-- These are not 1080p/4K numbers, not GPU numbers, and not a cross-platform
-  claim.
+- The 1080p numbers are a preview-compose benchmark, not a 4K/GPU or
+  cross-platform claim.
 - The v1 fallback (captions/VCM/grades) renders a content-addressed full
   reference preview on the first miss; its cold latency is project-length
   dependent and is not represented by the table above. Warm frame reads for

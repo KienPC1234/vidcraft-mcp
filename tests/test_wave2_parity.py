@@ -150,6 +150,7 @@ EXPECTED_TOOLS = frozenset({
     # QA
     "qa_inspect",
     # advisory director (Brief -> Plan -> EDL; applies via timeline_patch)
+    "director",
     "edit_plan",
 })
 
@@ -167,7 +168,7 @@ def _server_tool_defs() -> dict[str, ast.FunctionDef]:
 
 
 def test_server_tool_set_matches_readme_list() -> None:
-    """40 tools, no more, no fewer. Adding/removing a tool must update this
+    """41 tools, no more, no fewer. Adding/removing a tool must update this
     set (and the README list it mirrors) deliberately."""
     assert set(_server_tool_defs()) == EXPECTED_TOOLS
 

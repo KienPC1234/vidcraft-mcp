@@ -58,24 +58,25 @@ the loop and no network access.
    artifact. Use `allow_fallbacks=[CODE]` only after reviewing why the named
    feature cannot render on this host.
 
-## Asset discovery (when provider keys are configured)
+## Asset discovery (keyless or keyed providers)
 
 The engine does not invent footage. If the brief needs media the project does
 not have:
 
-1. Search approved providers with the asset-discovery tool (Pexels/Pixabay);
-   review the returned license status, creator and dimensions. Search alone
-   does not download anything.
-2. Approve the intended use under policy, acquire the provider-owned asset,
-   and let ingest assign a manifest asset id. Provenance stays in the
-   manifest.
-3. Put the resulting **manifest asset id** into `EditBrief.footage`. A
-   provider URL is never an asset id and never a path.
-4. If no key is configured or the provider returns no candidate, say so
-   honestly; do not pretend an asset exists.
-
-Provider search/acquire is a network capability with its own policy and
-security review; the advisory Director still writes nothing itself.
+1. `director action="plan_assets"` derives requirements from footage entries
+   without `asset_id`, searches approved providers (keyless Wikimedia
+   Commons/Internet Archive/Openverse by default; Pexels/Pixabay if
+   configured), and returns license/creator/dimension/ranking metadata.
+   Search alone does not download anything.
+2. Review candidates; `REVIEW_REQUIRED`/`DENIED`/`UNKNOWN` are not approval.
+   Then `director action="acquire_assets"` with explicit selections; it runs
+   the normal approve/acquire/ingest/provenance path and returns a brief whose
+   footage entries carry real manifest asset ids. Never pass a URL.
+3. Continue with `edit_plan` → `timeline_patch` → `preview` → strict QA →
+   `render_export`.
+4. If no provider returns a suitable candidate, say so honestly; do not
+   pretend an asset exists. No YouTube ripping: use `asset_ingest` for files
+   you own or have rights to.
 
 ## Rules
 
