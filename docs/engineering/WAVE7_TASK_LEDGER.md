@@ -200,7 +200,13 @@ Status: squash-merged to `master` and pushed on direct user order.
 - Fix commit `f7a5493` (skip marker + platform font fallback at the MCP
   boundary); CI run `47144130640` — **SUCCESS on all four jobs**
   (ubuntu 3.11/3.12, windows 3.11/3.12).
-- Final master: `f7a5493` (fast-forwarded after the green run).
+- Final master after cleanup/merge (2026-12-04):
+  `92a4d8c` — includes the Wave 7 squash `723c03a`, the CI fix
+  `f7a5493`, the green-CI record `b96a03d`, the temporary Linux-only
+  matrix `32e7925`, and the merged Wave 6 docs closeout.
+- CI: green on all four jobs at `f7a5493` (run `47144130640`); Windows is
+  temporarily disabled by user order from `32e7925` onward (Linux first).
+  Re-enable by adding `windows-latest` back to the matrix.
 - Merged feature branches deleted locally per COMMIT_POLICY §4.
 
 Branch history before the squash (all local, now collapsed):

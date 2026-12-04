@@ -12,7 +12,7 @@ Only VERIFIED counts toward release.
 | D | External agent creates/previews/revises/exports thumbnails via MCP only | VERIFIED (Linux): 7 MCP-surface tests incl. Chromium preview + 3 variants |
 | E | New editing ops serializable, editable, previewable, renderable, tested | PARTIAL — thumbnail workflow + VCM neighbor transitions shipped with tests; typography component library / track mattes / adjustment stack remain open |
 | F | Brief-to-export workflow runs on real MCP contracts, limitations honest | NOT_VERIFIED — existing 8-skill evals cover real workflows; no `edit_plan` (brief/EDL) contract shipped this wave |
-| G | Reproducible install, verified workflows, passing mandatory CI, honest matrix | VERIFIED — Linux (3.11/3.12) and Windows (3.11/3.12) CI green on run `47144130640` for `f7a5493`; wheel+doctor green locally |
+| G | Reproducible install, verified workflows, passing mandatory CI, honest matrix | VERIFIED — Linux and Windows CI green on run `47144130640` for `f7a5493` (4/4 jobs); Windows temporarily disabled by user order 2026-12-04 (Linux-only matrix `32e7925`), re-enable before public release; wheel+doctor green locally |
 
 Release blockers (mission §11, checked at verdict time):
 mandatory CI green, no data-loss bug, required E2E exports pass,
