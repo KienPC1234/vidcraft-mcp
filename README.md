@@ -63,6 +63,7 @@ From source:
 
 - **Timeline:** inserts, gaps, ripple/slip/slide/roll, `jcut` J/L cuts, `mount_sequence` nested projects, `multicam_group`/`multicam_cut`, `remove_silence`, SRT import, karaoke words, text move/fade/scale (`\move \fad \t \fs`), markers, edge/marker snapping, motion keyframes + `set_speed_curve` ramps, per-clip transform, fades, LUTs (`look.lut` as `asset:<id>`), HDR tonemap + 10-bit passthrough.
 - **Audio:** per-clip gain/fades, pitch-safe speed, EQ/denoise/compressor, echo/reverb/room SFX, sidechain ducking, loudnorm, peak limiter, `audio_only` `.m4a`/`.wav` export.
+- **Speech cleanup:** `set_audio_clean` on audio clips — RNNoise (`arnndn`, bundled local model, CPU, no torch) or spectral `afftdn`, with dry/wet strength and a pre-denoise high-pass. v1-only; v2 refuses it explicitly (see `docs/AUDIO_CLEAN.md`).
 - **Render:** `render_storyboard` (instant), `render_preview` / `render_export` (single background worker, immediate job handle + coalescing, `job_get` poll, `job_cancel` kill). Delivery overrides: codec, rate control, fps (`24/25/30/50/60` or `30000/1001`), resolution, audio bitrate/channels, `hwaccel`, `ten_bit`. NVENC/QSV only when probed usable, otherwise reported software fallback.
 - **Thumbnails:** first-class `thumbnail` tool (`compile` dry-run, `render` offline Pillow still, `preview` Chromium HTML/TSX capture, `package` parameterized variants + editable manifest). Real footage frames, Tailwind/SVG/gradients, Vietnamese typography; compositions persist under `<project>/thumbnails/<id>/`.
 - **Code-video:** trusted `.vcm` timeline clips, auto pre-render QTRLE overlay composited over raw footage, `video_slot`/`image_slot` media bindings decoded by FFmpeg into the page (see `docs/VCM_MEDIA_SLOTS.md`). Effect/transition roles, TTS, and 3D remain gated — see `docs/STATUS.md`.
@@ -124,6 +125,7 @@ evidence pointers) is in `docs/engineering/HISTORY.md`.
 - `docs/engineering/HISTORY.md` — one-page wave A–7 record (SHAs, evidence)
 - `docs/engineering/WAVE7_*.md` — current capability matrix, parity report,
   release gates, task ledger
+- `docs/AUDIO_CLEAN.md` — speech cleanup (RNNoise model provenance, limits)
 - `docs/GPU_SETUP.md` — CUDA/CLIP/STT setup
 - `docs/VCM_MEDIA_SLOTS.md` — code-video media contract
 - `docs/ERROR_CODES.md` — error envelope

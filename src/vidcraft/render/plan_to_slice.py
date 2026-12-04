@@ -229,6 +229,9 @@ def _map_audio(leaf: IRNodeV2, asset_paths: dict[str, Any],
         if params.get(key):
             _unsup("motion-masks-fx", f"audio {key} stays a v1 feature",
                    node=leaf.id)
+    if params.get("audio_clean"):
+        _unsup("audio-clean", "speech cleanup stays a v1 feature",
+               node=leaf.id)
     space = params.get("audio_space") or {}
     if any(space.values()) if isinstance(space, dict) else space:
         _unsup("motion-masks-fx", "audio_space sends stay a v1 feature",

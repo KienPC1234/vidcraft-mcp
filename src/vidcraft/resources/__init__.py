@@ -61,7 +61,27 @@ def _extract_to_cache(ref: object, name: str) -> Path | None:
 
 
 def packaged_yaml(name: str) -> Path | None:
-    """Return the packaged ``resources/<name>`` path when available.
+    """Return the packaged ``resources/<name>`` path when available."""
+    return _packaged(name)
+
+
+def packaged_model(relative: str) -> Path | None:
+    """Return a packaged model/resource at ``models/<relative>`` when present.
+
+    Only safe relative paths (no absolute parts, no ``..``) are accepted.
+    The same extraction rules as :func:`packaged_yaml` apply, so a wheel
+    install works from any CWD.
+    """
+    if not isinstance(relative, str) or not relative:
+        return None
+    parts = [p for p in relative.replace("\\", "/").split("/") if p]
+    if not parts or any(p in (".", "..") or ":" in p for p in parts):
+        return None
+    return _packaged("/".join(("models", *parts)))
+
+
+def _packaged(name: str) -> Path | None:
+    """Resolve ``resources/<name>`` (see :func:`packaged_yaml`).
 
     Unpacked installs return the real filesystem path directly. Zip-backed
     imports (installed wheels/zipapps) extract the resource bytes into a
@@ -72,12 +92,13 @@ def packaged_yaml(name: str) -> Path | None:
         not isinstance(name, str)
         or not name
         or name in (".", "..")
-        or "/" in name
-        or "\\" in name
     ):
         return None
+    parts = [p for p in name.replace("\\", "/").split("/") if p]
+    if not parts or any(p in (".", "..") or ":" in p for p in parts):
+        return None
     try:
-        ref = resources.files(__package__).joinpath(name)
+        ref = resources.files(__package__).joinpath(*parts)
     except (TypeError, ValueError):
         ref = None
     if ref is not None:

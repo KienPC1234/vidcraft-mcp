@@ -253,6 +253,8 @@ def _report_unsupported_audio_clip(clip: Clip,
         features.append("speed_curve")
     if clip.effects:
         features.append("effects")
+    if getattr(clip, "audio_clean", None):
+        features.append("audio_clean")
     if not features:
         return
     diagnostics.append(_diag(
@@ -962,6 +964,7 @@ def _lower_audio(project: Project, diagnostics: list[Diagnostic], *,
                 "fade_in_frames": clip.fade_in_frames,
                 "fade_out_frames": clip.fade_out_frames,
                 "audio_space": dict(clip.audio_space or {}),
+                "audio_clean": dict(getattr(clip, "audio_clean", {}) or {}),
             },
             start_frame=start,
             duration_frames=duration,

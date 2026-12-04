@@ -14,6 +14,7 @@ ducking, and delivery loudness.
 |---|---|---|
 | Grade / match shots | `timeline_patch`, `effect_catalog` | Tested color ops only |
 | EQ / denoise / dynamics | `timeline_patch` | Per-clip EQ, compressor, layout |
+| Dialogue cleanup (noise) | `timeline_patch` (op set_audio_clean) | RNNoise bundled local model or spectral; v1 only |
 | Voice-over-music | `timeline_patch` (ducking policy) | Sidechain semantics in v2 `duck` node |
 | Delivery loudness | `timeline_patch` + `render_export` | Single/two-pass loudnorm |
 | Transcribe / align | `transcript_transcribe` | Local weights only, never implicit downloads |

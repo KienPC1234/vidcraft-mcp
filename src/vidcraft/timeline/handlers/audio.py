@@ -113,6 +113,36 @@ def handle_set_channels(ctx: OpCtx, op) -> None:
     ctx.touched.append(c.id)
 
 
+def handle_set_audio_clean(ctx: OpCtx, op) -> None:
+    nxt = ctx.nxt
+    track, c = must_find_unlocked(nxt, cid(op), "set_audio_clean")
+    if getattr(track, "type", "") != "audio":
+        raise E.err("SCHEMA",
+                    "set_audio_clean applies to audio-track clips only",
+                    location={"clip_id": c.id})
+    if not bool(op_get(op, "enabled", True)):
+        c.audio_clean = {}
+        ctx.touched.append(c.id)
+        return
+    engine = str(op_get(op, "engine", "rnnoise"))
+    if engine not in ("rnnoise", "spectral"):
+        raise E.err("SCHEMA", "audio_clean engine must be rnnoise|spectral",
+                    location={"clip_id": c.id})
+    model = str(op_get(op, "model", "voice") or "voice")
+    strength = float(op_get(op, "strength", 0.8))
+    highpass = float(op_get(op, "highpass_hz", 0.0))
+    if not 0.05 <= strength <= 1.0:
+        raise E.err("SCHEMA", f"strength {strength} out of range [0.05, 1]",
+                    location={"clip_id": c.id})
+    if not 0.0 <= highpass <= 300.0:
+        raise E.err("SCHEMA",
+                    f"highpass_hz {highpass} out of range [0, 300]",
+                    location={"clip_id": c.id})
+    c.audio_clean = {"engine": engine, "model": model,
+                     "strength": strength, "highpass_hz": highpass}
+    ctx.touched.append(c.id)
+
+
 def handle_set_audio_space(ctx: OpCtx, op) -> None:
     nxt = ctx.nxt
     _t, c = must_find_unlocked(nxt, cid(op), "set_audio_space")

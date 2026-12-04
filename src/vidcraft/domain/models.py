@@ -82,6 +82,10 @@ class Clip(BaseModel):
     audio_layout: str = "stereo"  # stereo | mono | swap | invert_left | invert_right
     eq: dict = Field(default_factory=dict)  # {low,mid,high} dB + {hp,lp} Hz
     audio_space: dict = Field(default_factory=dict)  # {echo, reverb, delay_ms}: SFX send amounts, all 0 = bypass
+    # Speech cleanup: {engine: rnnoise|spectral, model: voice, strength: 0..1,
+    # highpass_hz: 0..300}. Empty = bypass. rnnoise uses the bundled local
+    # model (CPU, no torch); spectral is FFmpeg afftdn (no model).
+    audio_clean: dict = Field(default_factory=dict)
     motion: dict = Field(default_factory=dict)  # {prop: [{frame,value,interp}]}
     masks: list = Field(default_factory=list)  # tracked masks [{id,shape,keyframes,...}]
     transform: dict = Field(default_factory=dict)  # fit/fill, x/y, scale, rotation, flip

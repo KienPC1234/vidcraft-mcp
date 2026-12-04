@@ -337,6 +337,21 @@ class SetAudioSpace(BaseModel):
     delay_ms: float = 180.0  # echo tap spacing 20..500
 
 
+class SetAudioClean(BaseModel):
+    """Speech cleanup on an audio-track clip: RNNoise (bundled local model,
+    CPU) or FFmpeg spectral denoise. ``enabled=False`` clears the setting.
+    Strength 0..1 blends dry/wet for RNNoise and maps the afftdn reduction
+    for spectral. Highpass runs before the denoiser. No network, no torch;
+    the model is packaged with the wheel (see docs/AUDIO_CLEAN.md)."""
+    op: Literal["set_audio_clean"] = "set_audio_clean"
+    clip_id: str
+    enabled: bool = True
+    engine: Literal["rnnoise", "spectral"] = "rnnoise"
+    model: str = "voice"  # bundled rnnoise model id
+    strength: float = 0.8  # 0..1
+    highpass_hz: float = 0.0  # 0..300, 0 = off
+
+
 class JCut(BaseModel):
     """Atomic J/L cut: split a video clip at one frame and an audio clip at
     a (possibly different) frame in the same patch. Different edit points =
@@ -474,7 +489,7 @@ class SetCaptionFont(BaseModel):
 Op = Annotated[
     InsertClip | RemoveClip | SplitAt | TrimClip | MoveClip | SetGain | SetEffect | RemoveEffect | SetTransition | AddText
     | ReplaceClip | DuplicateClip | AddMarker | SetSpeed | SetFade | SetTransform | SetLock | ImageAdjust | ImportSrt
-    | RippleDelete | RemoveSilence | Slip | Slide | Roll | SetEq | SetDucking | SetLoudness | MotionAdd | MotionClear | AddTrack | SetChannels | CaptionWords | JCut | MountSequence | MulticamGroup | MulticamCut | MaskTrackAdd | MaskTrackClear | SetCaptionFont | SetAudioSpace | SetSpeedCurve | SetLayout
+    | RippleDelete | RemoveSilence | Slip | Slide | Roll | SetEq | SetDucking | SetLoudness | MotionAdd | MotionClear | AddTrack | SetChannels | CaptionWords | JCut | MountSequence | MulticamGroup | MulticamCut | MaskTrackAdd | MaskTrackClear | SetCaptionFont | SetAudioSpace | SetAudioClean | SetSpeedCurve | SetLayout
     | AddVcmClip | SetVcmProps | SetVcmBinding | SetVcmModule,
     Field(discriminator="op"),
 ]

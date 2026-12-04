@@ -1896,6 +1896,107 @@ def _apply_clip_eq(au: Any, eq: dict) -> Any:
     return au
 
 
+_AUDIO_CLEAN_MODELS: dict[str, str] = {"voice": "rnnoise/voice.rnnn"}
+
+
+def _audio_clean_model_path(model: str) -> Path:
+    """Bundled RNNoise model path (typed error when the id/asset is missing)."""
+    relative = _AUDIO_CLEAN_MODELS.get(str(model))
+    if relative is None:
+        raise err("SCHEMA",
+                  f"unknown audio_clean model {model!r}; bundled: "
+                  + ", ".join(sorted(_AUDIO_CLEAN_MODELS)),
+                  location={"model": str(model)},
+                  suggestions=[{"hint": "use model='voice'"}])
+    from vidcraft.resources import packaged_model
+
+    path = packaged_model(relative)
+    if path is None or not path.is_file():
+        raise err("NEEDS_EXTRA",
+                  "the bundled RNNoise model is missing from this install",
+                  location={"model": str(model)},
+                  suggestions=[{"action": "reinstall",
+                                "hint": "reinstall the wheel; the model ships "
+                                        "inside vidcraft/resources/models"}])
+    return Path(path)
+
+
+def _has_audio_filter(s: Settings, name: str) -> bool:
+    """True when the pinned ffmpeg build lists ``name`` in -filters."""
+    import functools
+    import re
+
+    @functools.lru_cache(maxsize=16)
+    def _probe(bin_path: str, stamp: float, wanted: str) -> bool:
+        import subprocess
+
+        try:
+            proc = subprocess.run(
+                [bin_path, "-hide_banner", "-filters"],
+                capture_output=True, text=True, timeout=30, shell=False)
+        except (OSError, subprocess.SubprocessError):
+            return False
+        if proc.returncode != 0:
+            return False
+        pattern = re.compile(rf"^\s*[TSC.]{{1,3}}\s+{re.escape(wanted)}\s",
+                             re.MULTILINE)
+        return bool(pattern.search(proc.stdout or ""))
+
+    try:
+        stamp = Path(s.ffmpeg_bin).stat().st_mtime
+    except OSError:
+        stamp = 0.0
+    return _probe(str(s.ffmpeg_bin), stamp, name)
+
+
+def _apply_audio_clean(au: Any, clean: dict | None, s: Settings,
+                       *, where: str = "audio") -> Any:
+    """Speech cleanup: RNNoise (ARNNDN, local model) or spectral afftdn.
+
+    Empty dict = bypass. ``strength`` blends dry/wet for RNNoise (amix with
+    normalize=0) and maps the afftdn reduction (1..30) for spectral; a 0..300
+    Hz highpass runs first. RNNoise missing from the ffmpeg build is
+    ``UNSUPPORTED`` (never silently skipped); a missing packaged model is
+    ``NEEDS_EXTRA``.
+    """
+    cfg = clean or {}
+    engine = str(cfg.get("engine", "") or "")
+    if not engine:
+        return au
+    try:
+        strength = float(cfg.get("strength", 0.8))
+        highpass = float(cfg.get("highpass_hz", 0.0))
+    except (TypeError, ValueError):
+        raise err("SCHEMA", "audio_clean strength/highpass must be numbers",
+                  location={"where": where}) from None
+    strength = min(1.0, max(0.05, strength))
+    if highpass > 0:
+        au = au.filter("highpass", f=min(300.0, highpass))
+    if engine == "spectral":
+        # afftdn: nr 1..30 reduction, nf fixed floor, tn tracks the noise.
+        return au.filter("afftdn", nr=f"{1.0 + 29.0 * strength:.1f}",
+                         nf=-50, tn=1)
+    if engine != "rnnoise":
+        raise err("SCHEMA", f"unknown audio_clean engine {engine!r}",
+                  location={"where": where, "engine": engine})
+    model_path = _audio_clean_model_path(str(cfg.get("model", "voice")
+                                             or "voice"))
+    if not _has_audio_filter(s, "arnndn"):
+        raise err("UNSUPPORTED",
+                  "this ffmpeg build has no arnndn filter (RNNoise); use "
+                  "engine='spectral' or install a build with arnndn",
+                  location={"where": where},
+                  suggestions=[{"hint": "set engine=spectral"}])
+    if strength >= 0.999:
+        return au.filter("arnndn", m=str(model_path))
+    split = au.filter_multi_output("asplit")
+    dry = split.stream(0)
+    wet = split.stream(1).filter("arnndn", m=str(model_path))
+    return ffmpeg.filter([dry, wet], "amix", inputs=2,
+                         weights=f"{1.0 - strength:.4f} {strength:.4f}",
+                         normalize=0)
+
+
 def _apply_audio_space(au: Any, space: dict | None) -> Any:
     """SFX sends: echo (aecho single tap) + reverb/room tail (aecho taps).
 
@@ -2024,6 +2125,10 @@ def _mix_audio_bed(s: Settings, plan, assets: dict[str, Path],
                            duration=round(a.duration_frames / fps, 4))
             au = au.filter("asetpts", "PTS-STARTPTS")
         au = _apply_channel_layout(au, a.params.get("layout", "stereo") or "stereo")
+        # Speech cleanup runs before corrective EQ: denoise the raw take,
+        # then shape it. Empty config is a byte-identical bypass.
+        au = _apply_audio_clean(au, a.params.get("audio_clean", {}) or {}, s,
+                                where=f"audio {a.id}")
         au = _apply_clip_eq(au, a.params.get("eq", {}) or {})
         au = _apply_audio_space(au, a.params.get("audio_space", {}) or {})
         au = au.filter("volume", db_to_gain(a.params.get("gain_db", 0.0)))

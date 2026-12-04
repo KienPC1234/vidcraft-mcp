@@ -5,6 +5,7 @@ from vidcraft.domain import errors as E
 from vidcraft.domain.models import Project
 
 from .audio import (
+    handle_set_audio_clean,
     handle_set_audio_space,
     handle_set_channels,
     handle_set_ducking,
@@ -151,6 +152,8 @@ def apply_ops(project: Project, ops: list) -> tuple[Project, dict]:
                 handle_set_channels(ctx, op)
             elif kind == "set_audio_space":
                 handle_set_audio_space(ctx, op)
+            elif kind == "set_audio_clean":
+                handle_set_audio_clean(ctx, op)
             elif kind == "mount_sequence":
                 handle_mount_sequence(ctx, op)
             elif kind == "add_vcm_clip":

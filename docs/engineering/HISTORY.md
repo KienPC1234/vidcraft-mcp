@@ -55,3 +55,10 @@ expansion notes were removed on 2026-12-04 (git history keeps every byte).
 - Windows CI was green on `f7a5493` (run `47144130640`) and is temporarily
   disabled afterwards (Linux-first, user order).
 - Evidence: `docs/engineering/WAVE7_*.md`, `tests/test_wave7_*`.
+
+## Post-Wave 7 addition — speech cleanup (2026-12-04)
+
+- `set_audio_clean` op: RNNoise via FFmpeg `arnndn` with the bundled
+  `voice.rnnn` (local, CPU, no torch) or spectral `afftdn`; dry/wet
+  strength + pre-denoise high-pass. v1-only; v2 refuses it.
+- Evidence: `docs/AUDIO_CLEAN.md`, `tests/test_audio_clean.py`.
