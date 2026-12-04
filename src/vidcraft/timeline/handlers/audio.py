@@ -125,8 +125,8 @@ def handle_set_audio_clean(ctx: OpCtx, op) -> None:
         ctx.touched.append(c.id)
         return
     engine = str(op_get(op, "engine", "rnnoise"))
-    if engine not in ("rnnoise", "spectral"):
-        raise E.err("SCHEMA", "audio_clean engine must be rnnoise|spectral",
+    if engine not in ("rnnoise", "spectral", "gtcrn"):
+        raise E.err("SCHEMA", "audio_clean engine must be rnnoise|spectral|gtcrn",
                     location={"clip_id": c.id})
     model = str(op_get(op, "model", "voice") or "voice")
     strength = float(op_get(op, "strength", 0.8))

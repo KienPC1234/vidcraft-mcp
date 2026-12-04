@@ -1949,6 +1949,93 @@ def _has_audio_filter(s: Settings, name: str) -> bool:
     return _probe(str(s.ffmpeg_bin), stamp, name)
 
 
+def _gtcrn_clean_window(s: Settings, asset: Path, src_in_sec: float,
+                        duration_sec: float, cfg: dict, *,
+                        asset_sha: str = "", where: str = "audio") -> Path:
+    """Clean one clip window with GTCRN and cache the 48 kHz stereo result.
+
+    The model runs at 16 kHz mono (resampled by the pinned ffmpeg), then the
+    result is written back at 48 kHz stereo so the normal audio chain and
+    timeline delay apply unchanged. Cache key pins the model hash, asset
+    digest, window, strength and highpass.
+    """
+    import os
+    import subprocess
+
+    import numpy as np
+
+    from vidcraft.render import audio_clean_gtcrn as gt
+    from vidcraft.render.cache_keys import hash_key
+
+    if not gt.available():
+        raise err("NEEDS_EXTRA",
+                  "GTCRN cleanup needs onnxruntime and the bundled model",
+                  location={"where": where, "engine": "gtcrn"},
+                  suggestions=[{"action": "install",
+                                "hint": "uv sync --extra audio-ai"}])
+    strength = min(1.0, max(0.05, float(cfg.get("strength", 0.8))))
+    highpass = min(300.0, max(0.0, float(cfg.get("highpass_hz", 0.0))))
+    digest = asset_sha or ""
+    if not digest:
+        from vidcraft.storage.store import sha256_file
+
+        digest = sha256_file(asset)
+    key = hash_key(
+        "audio_clean_gtcrn",
+        gt.VERSION,
+        gt.model_sha256(),
+        digest,
+        f"{float(src_in_sec):.6f}",
+        f"{float(duration_sec):.6f}",
+        f"{strength:.4f}",
+        f"{highpass:.2f}",
+    )
+    cache_dir = Path(s.shared_cache_dir) / "audio_clean"
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    out = cache_dir / f"{key}.wav"
+    if out.is_file() and out.stat().st_size > 0:
+        return out
+
+    decode = subprocess.run(
+        [s.ffmpeg_bin, "-v", "error", "-nostdin",
+         "-ss", f"{max(0.0, float(src_in_sec)):.6f}",
+         "-t", f"{max(0.001, float(duration_sec)):.6f}",
+         "-i", str(asset), "-ac", "1", "-ar", str(gt.SAMPLE_RATE),
+         "-f", "f32le", "-"],
+        capture_output=True, timeout=max(120, int(duration_sec * 10)),
+        shell=False)
+    if decode.returncode != 0:
+        raise err("MEDIA", "could not decode audio for GTCRN cleanup",
+                  location={"where": where},
+                  suggestions=[{"action": "project_maintain",
+                                "hint": "relink the asset"}])
+    dry = np.frombuffer(decode.stdout, dtype="<f4").astype(np.float32)
+    if dry.size == 0:
+        raise err("MEDIA", "GTCRN cleanup got an empty audio window",
+                  location={"where": where})
+    wet = gt.enhance(dry)
+    n = min(len(dry), len(wet))
+    blended = (1.0 - strength) * dry[:n] + strength * wet[:n]
+    staged = cache_dir / f".{key}.tmp.wav"
+    af = (f"highpass=f={highpass:.2f}," if highpass > 0 else "")
+    encode = subprocess.run(
+        [s.ffmpeg_bin, "-v", "error", "-nostdin", "-y",
+         "-f", "f32le", "-ar", str(gt.SAMPLE_RATE), "-ac", "1", "-i", "-",
+         "-af", af + "aresample=48000", "-ac", "2",
+         "-c:a", "pcm_s16le", str(staged)],
+        input=blended.tobytes(), capture_output=True,
+        timeout=max(120, int(duration_sec * 10)), shell=False)
+    if encode.returncode != 0:
+        try:
+            staged.unlink()
+        except OSError:
+            pass
+        raise err("MEDIA", "could not encode the GTCRN result",
+                  location={"where": where})
+    os.replace(staged, out)
+    return out
+
+
 def _apply_audio_clean(au: Any, clean: dict | None, s: Settings,
                        *, where: str = "audio") -> Any:
     """Speech cleanup: RNNoise (ARNNDN, local model) or spectral afftdn.
@@ -1976,6 +2063,10 @@ def _apply_audio_clean(au: Any, clean: dict | None, s: Settings,
         # afftdn: nr 1..30 reduction, nf fixed floor, tn tracks the noise.
         return au.filter("afftdn", nr=f"{1.0 + 29.0 * strength:.1f}",
                          nf=-50, tn=1)
+    if engine == "gtcrn":
+        # The ONNX model already ran on the clip window (see
+        # _gtcrn_clean_window); the graph consumes that cleaned WAV.
+        return au
     if engine != "rnnoise":
         raise err("SCHEMA", f"unknown audio_clean engine {engine!r}",
                   location={"where": where, "engine": engine})
@@ -2095,7 +2186,25 @@ def _mix_audio_bed(s: Settings, plan, assets: dict[str, Path],
         _vfr_remap_guard(ameta, where=f"audio {a.id}", src_in=a_src_in,
                          speed=arate, curve=curve,
                          effects=a.params.get("effects", []) or [])
-        if curve:
+        clean = a.params.get("audio_clean", {}) or {}
+        duration_sec = a.duration_frames / fps
+        if str(clean.get("engine", "")) == "gtcrn":
+            if curve or abs(arate - 1.0) > 1e-9:
+                raise err("UNSUPPORTED",
+                          "GTCRN cleanup needs a constant 1.0x clip; bake "
+                          "the speed change first",
+                          location={"where": f"audio {a.id}"},
+                          suggestions=[{"action": "set_speed_curve",
+                                        "hint": "set speed 1.0"}])
+            cleaned = _gtcrn_clean_window(
+                s, Path(asrc), a_seek_base, duration_sec, clean,
+                asset_sha=str(ameta.get("sha256", "") or ""),
+                where=f"audio {a.id}")
+            au = ffmpeg.input(str(cleaned)).audio
+            au = au.filter("atrim", start=0,
+                           duration=round(duration_sec, 4))
+            au = au.filter("asetpts", "PTS-STARTPTS")
+        elif curve:
             # Ramp: windowed decode per interval (src_in honored here, unlike
             # the constant path which keeps its legacy full-decode behavior),
             # atempo per piece, concat, then the shared static chain.

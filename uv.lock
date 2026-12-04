@@ -3548,12 +3548,16 @@ dependencies = [
 ]
 
 [package.optional-dependencies]
+audio-ai = [
+    { name = "onnxruntime" },
+]
 codevideo-render = [
     { name = "playwright" },
 ]
 dev = [
     { name = "hypothesis" },
     { name = "mypy" },
+    { name = "onnxruntime" },
     { name = "pytest" },
     { name = "ruff" },
 ]
@@ -3590,6 +3594,8 @@ requires-dist = [
     { name = "keyring", marker = "extra == 'settings'", specifier = ">=25" },
     { name = "mypy", marker = "extra == 'dev'", specifier = ">=1.10" },
     { name = "numpy", specifier = ">=2.0" },
+    { name = "onnxruntime", marker = "extra == 'audio-ai'", specifier = ">=1.17" },
+    { name = "onnxruntime", marker = "extra == 'dev'", specifier = ">=1.17" },
     { name = "open-clip-torch", marker = "extra == 'vision'", specifier = ">=2.0" },
     { name = "opencv-python-headless", specifier = ">=4.8.0" },
     { name = "opentimelineio", marker = "extra == 'interop'", specifier = ">=0.16" },
@@ -3605,7 +3611,7 @@ requires-dist = [
     { name = "tomli-w", specifier = ">=1.0" },
     { name = "torch", marker = "extra == 'vision'", specifier = ">=2.2" },
 ]
-provides-extras = ["settings", "gui", "image-large", "codevideo-render", "stt", "vision", "interop", "dev"]
+provides-extras = ["settings", "gui", "image-large", "codevideo-render", "audio-ai", "stt", "vision", "interop", "dev"]
 
 [[package]]
 name = "watchfiles"

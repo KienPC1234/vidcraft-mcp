@@ -6,11 +6,35 @@ clips before corrective EQ. Two engines, both offline, CPU-only:
 | Engine | Implementation | Model | Status |
 |---|---|---|---|
 | `rnnoise` (default) | FFmpeg `arnndn` | bundled `voice.rnnn` (RNNoise) | tested on Linux (real ffmpeg; noise-gap RMS drop > 8 dB) |
+| `gtcrn` | ONNX Runtime (extra `audio-ai`) | bundled `gtcrn.onnx` (MIT) | tested on Linux (upstream-reference parity 3e-5) |
 | `spectral` | FFmpeg `afftdn` | none | tested on Linux (mild smoother; changes the signal, not a strong remover) |
 
-No Python ML dependency, no network call, nothing downloaded at render
-time. If the ffmpeg build lacks `arnndn`, the render fails with
-`UNSUPPORTED` and tells you to use `spectral` — never a silent bypass.
+No Python ML dependency for `rnnoise`/`spectral`; `gtcrn` needs only
+`onnxruntime` (never torch). No network call, nothing downloaded at render
+time. If a required engine is unavailable, the render fails with
+`NEEDS_EXTRA`/`UNSUPPORTED` and names the install step — never a silent
+bypass.
+
+## GTCRN (modern, still no torch)
+
+GTCRN (2024, MIT) is a 48.2 K-parameter streaming enhancer that beats
+RNNoise on VCTK-DEMAND/DNS3. The wheel ships a single-file ONNX export
+(1.38 MB, weights inlined) produced once from the upstream DNS3
+checkpoint; inference uses `onnxruntime` + numpy only.
+
+```bash
+uv sync --extra audio-ai        # onnxruntime, ~15 MB
+# then: {"op":"set_audio_clean","clip_id":"...","engine":"gtcrn","strength":0.9}
+```
+
+- Runs at 16 kHz mono internally (host resamples to/from 48 kHz with the
+  pinned ffmpeg), so stereo imaging is lost on the cleaned clip.
+- Requires constant `1x` speed (speed/curve refused with `UNSUPPORTED`).
+- Cached per clip window (`cache/audio_clean/<sha>.wav`): model hash +
+  asset digest + window + strength + highpass.
+- Parity: STFT vs torch 3.9e-6, ONNX vs torch streaming 2.1e-5, end-to-end
+  vs the upstream streaming reference max abs 3.1e-5
+  (`tests/test_audio_clean_gtcrn.py`).
 
 ## Op
 
@@ -19,8 +43,9 @@ time. If the ffmpeg build lacks `arnndn`, the render fails with
  "engine": "rnnoise", "strength": 0.8, "highpass_hz": 80}
 ```
 
-- `engine`: `rnnoise` | `spectral`.
-- `model`: bundled id, currently only `voice`.
+- `engine`: `rnnoise` | `spectral` | `gtcrn`.
+- `model`: bundled id, currently only `voice` (RNNoise); GTCRN uses its own
+  bundled ONNX file and ignores this field.
 - `strength` 0.05..1: dry/wet blend for RNNoise (amix, normalize=0); maps
   the afftdn reduction (1..30) for spectral.
 - `highpass_hz` 0..300: high-pass before the denoiser (0 = off).

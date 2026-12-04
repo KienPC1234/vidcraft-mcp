@@ -20,7 +20,7 @@ green on `f7a5493` (run `47144130640`) and is temporarily disabled afterwards
 | Neighbor-consumed VCM transitions | `codevideo_render` auto-bind (overlay marker covering one overlap, silent sides), side trims + post-fold clock, transition removed; units + real-Chromium E2E incl. v1 export | tested (Linux) |
 | First-class thumbnail MCP workflow | `thumbnail` tool: compile/render/preview/package; Pillow + Chromium; variants + manifest; 7 MCP-surface tests | tested (Linux) |
 | 37-tool contract pin | `test_wave2_parity` tool set + handler purity | tested |
-| Speech cleanup (`set_audio_clean`: RNNoise + spectral) | `tests/test_audio_clean.py` (real ffmpeg; bundled model hash; v2 refusal) | tested (Linux) — RNNoise noise-gap drop > 8 dB |
+| Speech cleanup (`set_audio_clean`: RNNoise + GTCRN + spectral) | `tests/test_audio_clean.py`, `test_audio_clean_gtcrn.py` (real ffmpeg; ONNX parity 3e-5; v2 refusal) | tested (Linux) — RNNoise gap drop > 8 dB; GTCRN matched to upstream reference |
 
 ## Still missing (honest)
 

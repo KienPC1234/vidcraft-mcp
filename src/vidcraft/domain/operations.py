@@ -342,11 +342,13 @@ class SetAudioClean(BaseModel):
     CPU) or FFmpeg spectral denoise. ``enabled=False`` clears the setting.
     Strength 0..1 blends dry/wet for RNNoise and maps the afftdn reduction
     for spectral. Highpass runs before the denoiser. No network, no torch;
-    the model is packaged with the wheel (see docs/AUDIO_CLEAN.md)."""
+    the models are packaged with the wheel (see docs/AUDIO_CLEAN.md).
+    ``gtcrn`` runs an ONNX model through onnxruntime (extra `audio-ai`),
+    still without torch; it needs constant 1x speed."""
     op: Literal["set_audio_clean"] = "set_audio_clean"
     clip_id: str
     enabled: bool = True
-    engine: Literal["rnnoise", "spectral"] = "rnnoise"
+    engine: Literal["rnnoise", "spectral", "gtcrn"] = "rnnoise"
     model: str = "voice"  # bundled rnnoise model id
     strength: float = 0.8  # 0..1
     highpass_hz: float = 0.0  # 0..300, 0 = off

@@ -21,6 +21,8 @@ user_data/
 *.bin
 *.pt
 model-cache/
+# packaged models shipped inside the wheel (speech cleanup) are source, not cache
+!src/vidcraft/resources/models/**
 
 # os / ide
 .DS_Store
