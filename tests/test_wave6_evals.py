@@ -12,8 +12,8 @@ the (tool, ok) sequence so per-skill tool-call totals are measured, not
 estimated. Intentional failures (CONFLICT, IDEMPOTENCY_CONFLICT, SCHEMA,
 UNSUPPORTED, VCM_UNTRUSTED, NEEDS_EXTRA) are asserted as recovery steps.
 
-Run with ``W6_EVAL_VERBOSE=1`` to print per-test tool sequences for the
-eval report in ``docs/engineering/WAVE6_EVALS.md``.
+Run with ``W6_EVAL_VERBOSE=1`` to print per-test tool sequences; the
+consolidated engineering record is ``docs/engineering/HISTORY.md``.
 
 No network, no new deps. Offline only.
 """

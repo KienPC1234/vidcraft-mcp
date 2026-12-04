@@ -110,29 +110,20 @@ No inflated claims. The shipping gate is `docs/STATUS.md` (evidence-based, 2026-
 - Browser thumbnail/TSX paths need Playwright Chromium + node/esbuild;
   without them `thumbnail` returns `NEEDS_EXTRA` and the Pillow path works.
 
-## Expansion track (Batch 1–4, local working tree)
+## Capability notes
 
-Beyond the M1 core above, this checkout carries the expansion milestone
-(docs: `docs/engineering/EXPANSION_*.md`):
-
-- HTML-free thumbnail engine: editable `ThumbnailSpec`, 7 templates,
-  A/B variants, Pillow offline renderer (`src/vidcraft/render/thumbnail.py`,
-  `render/thumbnails/`, `render/design_tokens.py`).
-- RenderIR v2 still executor + parity slice: color/correct/adjust/effect/
-  transition nodes, 7 blend modes, CPU `fx.*`/`tx.*` registry
-  (`render/executor_v2.py`, `render/code_effects.py`,
-  `render/compositing.py`, `render/frame_ports.py`).
-- VCM multi-scene compositions + nested precomps + TSX component library
-  (`codevideo/composition.py`, `codevideo/components.py`).
-- Advanced image verbs (`white_balance`/`hsl`/`levels`, Pillow + ffmpeg),
-  `set_layout` overlay op, CPU grid/PiP layouts.
-- 8 Agent Skills (`skills/`) mapped to real MCP tools; E2E thumbnail +
-  hybrid-video demos; `bench/bench_expansion.py`.
-- Browser/GPU motion paths remain NOT_VERIFIED on hosts without Playwright/GPU.
+The expansion milestone (thumbnail engine, RenderIR v2 still executor,
+composition/nesting, CPU effects, image verbs) landed in Wave 4 and is
+folded into the current tree. Authoritative state lives in
+`docs/STATUS.md`; a one-page engineering history (waves A–7, SHAs and
+evidence pointers) is in `docs/engineering/HISTORY.md`.
 
 ## Docs
 
 - `docs/STATUS.md` — what is tested vs gated
+- `docs/engineering/HISTORY.md` — one-page wave A–7 record (SHAs, evidence)
+- `docs/engineering/WAVE7_*.md` — current capability matrix, parity report,
+  release gates, task ledger
 - `docs/GPU_SETUP.md` — CUDA/CLIP/STT setup
 - `docs/VCM_MEDIA_SLOTS.md` — code-video media contract
 - `docs/ERROR_CODES.md` — error envelope

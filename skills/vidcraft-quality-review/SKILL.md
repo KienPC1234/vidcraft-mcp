@@ -34,8 +34,9 @@ review, post-export QA, and regression comparison against baselines.
    match a regression.
 6. Hybrid releases additionally assert: overlay pixel presence at the PiP
    site, clean alpha outside the footprint (no black box/halo), prop flow
-   into the page, and audible audio bed (RMS gate) — see the hybrid demo
-   recipe in `docs/engineering/WAVE5_DEMOS.md`.
+   into the page, and audible audio bed (RMS gate) — run the hybrid
+   workflows in `tests/test_hybrid_vcm_render.py` / the `vidcraft-code-video`
+   skill recipe.
 
 ## Quality check
 

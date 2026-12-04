@@ -1,9 +1,13 @@
-# Status matrix — evidence-based, 2026-12-03 (Wave 7)
+# Status matrix — evidence-based, 2026-12-04 (Wave 7)
 
 "Tested" = a test in `tests/` exercises it on this host (Linux, Python 3.14,
 ffmpeg 8.0.1, Playwright 1.65.2 + Chromium, bwrap, uid 994).
 "Needs platform run" = code + tests exist but only Linux was executed here.
 "Missing" = no execution path yet; the tool refuses honestly.
+
+CI: Linux (3.11/3.12) is the active gate and green on `0394ae7`. Windows was
+green on `f7a5493` (run `47144130640`) and is temporarily disabled afterwards
+(Linux-first, user order 2026-12-04) — re-enable before a public release.
 
 ## Closed this round (Wave 7)
 
