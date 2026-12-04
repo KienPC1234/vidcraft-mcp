@@ -1,25 +1,56 @@
-# Next actions — VidCraft (checkpoint 2026-12-04, single current checkpoint)
-
-Current SHA: `0394ae7` (Wave 7 plus cleanup/merge follow-ups), pushed to
-`origin/master`. Worktree clean; only `master` remains (local + remote).
+# Next actions — checkpoint 2026-12-04 (Wave 8 consolidated)
 
 ## State
-1. Wave 7 merged: storyboard preview reuse, RenderIR v2 plan→slice bridge
-   (proven-exact subset, V1 stays delivery), neighbor-consumed VCM
-   transitions, first-class `thumbnail` MCP tool, docs matrix/parity/gates.
-2. CI: Linux + Windows were green on `f7a5493` (run `47144130640`).
-   **Windows is temporarily disabled in `.github/workflows/ci.yml`**
-   (user order 2026-12-04) while Linux is stabilised; re-enable by adding
-   `windows-latest` back to the matrix `os` list.
-3. Full Linux gate at HEAD: `ruff` clean, `mypy src` clean (137 files),
-   `pytest` 1174 passed / 3 skipped / 0 failed, `uv build` +
-   `vidcraft-doctor` green. Linux CI green on `0394ae7` (run `47244157252`).
 
-## Now
-1. Keep the Linux-only CI green on every push.
-2. Investigate the two Windows-only test defects fixed on `f7a5493`
-   (browser-skip marker, DejaVu font expectation) with the Windows leg
-   re-enabled in a throwaway branch, then restore the full matrix.
-3. Next product priorities: V2 ducking + loudness + caption burn stages,
-   `edit_plan` brief/EDL advisory contract, typography/matte component
-   library, cold/warm 1080p benchmarks.
+- **master is untouched** at `14af989` (GTCRN speed curves). Nothing was
+  pushed or merged to master from this work.
+- Local branch `feat/wave8-consolidated` carries:
+  1. squash-integration of `feat/wave8-integrate` (`c20c9f7`, aggregating
+     the reviewed xfade fix, V2 duck/loudness/static captions, director
+     Brief→EDL + `edit_plan` tool, VCM styled sides, 1080p bench, docs);
+  2. merge of `feat/wave8-streaming` (`f25f7cc`): streaming v2 render,
+     pooled decoder, exact VFR PTS scan/cache/frame selection;
+  3. Batch A correctness on top: `p=k/d` crossfade parity, chained V1
+     folds, audio clock under folds, short-middle validation, content-hash
+     cache identity + validated hits/concurrent staging, GTCRN blockwise
+     inference + cache validation, atomic resource extraction, benchmarks
+     and tests;
+  4. documentation truth pass (`STATUS`, ledger, matrix, parity,
+     benchmarks, gates, README, AUDIO_CLEAN).
+- Previous agent worktrees stay at `/tmp/opencode/wt-wave8-*`; do not reuse
+  their files as a source of truth over this branch.
+
+## Gates (this Linux host)
+
+- `ruff check src tests` clean, `mypy src` clean (141 files).
+- Full `pytest` green (see the final report for the exact count); 5
+  environment-gated skips, no failures.
+- `uv build` produces sdist+wheel; the wheel contains
+  `resources/models/gtcrn/gtcrn.onnx` + `rnnoise/voice.rnnn` + NOTICs;
+  a clean venv install at `/` loads both and runs GTCRN inference.
+- `vidcraft-doctor` GREEN. `.github/workflows/ci.yml` unchanged
+  (Linux-only window; Windows still disabled by the recorded user order).
+
+## Next (priority order)
+
+1. **Audible VCM neighbour transitions** (W8-11): the H3 video output is
+   opaque/silent. Design an independent audio path (resolve left/right
+   source audio, shared timeline clock, overlap handling, no duplicated or
+   dropped samples) before touching the renderer. Refuse until proven.
+2. **Creative captions** (W8-10): frame-driven word highlighting / kinetic
+   cards above the existing static ASS burn; keep Unicode, safe areas and
+   editable timing. Karaoke/partial windows still refuse.
+3. **Alpha/matte contracts** (W8-12/15): codify straight vs premultiplied,
+   sRGB vs linear, RGBA output formats, and halo tests before advertising.
+4. **Cache hardening beyond Batch A** (W8-05 remainder): `CacheStore.get`
+   payload verification, manifest `manifest_key` omission, H1/H3 rate
+   stamps, loudness-bed key, scene-frame integrity, embedding options.
+5. **Piped GTCRN** decode→model→encode to remove the remaining O(window)
+   decode array; listening tests on licensed real recordings.
+6. **Production demos** (W8-28..32) on this branch: product ad, code
+   explainer, social 9:16, hybrid effects, thumbnail suite, with QA.
+7. **Windows restoration branch**: re-enable `windows-latest` in a throwaway
+   branch, fix the two known platform-only test defects, run it; only then
+   claim Windows support. macOS remains NOT_VERIFIED.
+8. Public beta only after the above + independent review of the consolidated
+   branch; microbenchmarks are same-host and never a cross-platform claim.

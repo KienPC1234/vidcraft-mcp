@@ -109,6 +109,26 @@ class DeliveryIn(BaseModel):
 
 
 
+class EditPlanIn(BaseModel):
+    """Advisory Brief -> Plan -> EDL compiler (deterministic, offline).
+
+    ``validate`` dry-runs the brief and returns a summary (ids, op counts,
+    lang tags) or a typed error; ``compile`` returns the full plan + EDL
+    JSON (layout ops, transition pairs, BCP-47 sidecar) the agent applies
+    via the existing ``timeline_patch`` tool. Either way nothing is
+    written: no timeline access, no render, no LLM, no network.
+    """
+    action: Literal["validate", "compile"] = "validate"
+    brief: dict = Field(default_factory=dict,
+                        description="EditBrief JSON: goal, footage[], target_duration_frames, ...")
+    asset_ids: list[str] = Field(default_factory=list,
+                                 description="Known manifest handles (empty = skip license check)")
+    track_ids: list[str] = Field(default_factory=list,
+                                 description="Known track ids (empty = skip track check)")
+    asset_frames: dict[str, int] = Field(default_factory=dict,
+                                         description="Asset handle -> length in frames (empty = skip window check)")
+
+
 class ThumbnailIn(BaseModel):
     """First-class HTML/Pillow thumbnail workflow (one tool, four actions).
 

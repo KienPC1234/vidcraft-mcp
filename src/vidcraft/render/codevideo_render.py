@@ -87,8 +87,13 @@ Known limits
   track whose window exactly covers a timeline transition's overlap
   consumes that transition instead: the host decodes the neighbors' tail
   and head, the module blends them, and prepare swaps the fold for the
-  opaque output (single transition per clip; styled/scaled sides and
-  shared-clip overlaps stay ``UNSUPPORTED``).
+  opaque output (single transition per clip; shared-clip overlaps stay
+  ``UNSUPPORTED``). Neighbor sides may carry a *static placement*
+  (``mode`` fill/fit, numeric ``x``/``y`` pan, ``scale``/``scale_x``/
+  ``scale_y`` zoom, ``flip``) baked host-side with the v1 fill/fit
+  geometry before staging; every other styling (effects, masks, motion,
+  speed, rotation, deinterlace, tonemap, expression pans) stays
+  ``UNSUPPORTED`` with a typed reason.
 * H3 outputs are opaque: staged straight-alpha sRGB captures are flattened
   by the yuv420p encode, so the compositor treats the result as ordinary
   footage (``alpha: False``). Data props are validated and keyed, and reach
@@ -106,6 +111,7 @@ from __future__ import annotations
 import hashlib
 import io
 import json
+import math
 import shutil
 import tempfile
 from fractions import Fraction
@@ -223,7 +229,9 @@ def role_capability(role: str | object) -> dict[str, object]:
                 "exactly two bound video_frame input ports in manifest "
                 "order (A/B mix 0->1 across the clip)")
         extra = ("; without manual bindings the clip must exactly cover "
-                 "one timeline transition overlap (neighbors auto-bound)"
+                 "one timeline transition overlap (neighbors auto-bound; "
+                 "static side placement (mode/x/y/scale/flip) bakes "
+                 "host-side, other styling stays v1)"
                  if name == "transition" else "")
         return {
             "role": name,
@@ -1162,13 +1170,19 @@ def _decode_fx_inputs(s: Settings, asset: Path, kind: str, duration: int,
                       project_fps: Fraction, src_in: int, asset_info: dict,
                       out_dir: Path, width: int, height: int,
                       *, clip_id: str, port: str,
-                      start_sec: Fraction | None = None) -> list[bytes]:
+                      start_sec: Fraction | None = None,
+                      placement: dict | None = None,
+                      side_label: str = "") -> list[bytes]:
     """Decode one canvas-sized straight-RGBA frame per project frame.
 
     Decoding stays on the host: JavaScript only receives staged PNG data
     URIs. Images repeat one fitted frame; video decodes via the H2 slot
     clock (one batched ``fps`` filter from the clip's ``src_in`` offset, so
-    a trimmed clip starts the bound footage at the same moment).
+    a trimmed clip starts the bound footage at the same moment). A static
+    ``placement`` (neighbor-side transform, validated by
+    :func:`_static_placement`) bakes the v1 fill/fit geometry into every
+    frame instead of the default stretch-to-canvas fit; ``None`` keeps the
+    historical stretch path byte-for-byte.
     """
     if kind == "image":
         try:
@@ -1181,6 +1195,10 @@ def _decode_fx_inputs(s: Settings, asset: Path, kind: str, duration: int,
                 location={"clip_id": clip_id, "port": port,
                           "asset_id": Path(asset).name},
             ) from None
+        if placement is not None:
+            return [_fit_static_placement(raw, width, height, placement,
+                                          clip_id=clip_id,
+                                          side_label=side_label)] * duration
         return [_fit_rgba(raw, width, height)] * duration
     paths = _extract_slot_frames(
         s, Path(asset), duration, project_fps, out_dir,
@@ -1197,7 +1215,12 @@ def _decode_fx_inputs(s: Settings, asset: Path, kind: str, duration: int,
                 f"{port!r}: {exc.__class__.__name__}",
                 location={"clip_id": clip_id, "port": port},
             ) from None
-        frames.append(_fit_rgba(raw, width, height))
+        if placement is not None:
+            frames.append(_fit_static_placement(raw, width, height, placement,
+                                                clip_id=clip_id,
+                                                side_label=side_label))
+        else:
+            frames.append(_fit_rgba(raw, width, height))
     return frames
 
 
@@ -1270,13 +1293,21 @@ def _find_neighbor_transition(project: Project, clip: Any,
 
 
 def _check_neighbor_sides(clip_id: str, left: Any, right: Any, d: int) -> None:
-    """Refuse styled/scaled sides (auto-bound A/B decode raw footage)."""
+    """Refuse non-static styling on auto-bound sides (typed per feature).
+
+    Speed curves, effects, masks and motion have no frame-fx baking, so
+    they stay a v1 feature (bake the look first or bind assets manually).
+    A plain ``transform`` dict is validated by :func:`_static_placement`:
+    static placement (mode/x/y/scale/flip) is baked host-side with the v1
+    fill/fit geometry, while rotation, deinterlace, tonemap, expression
+    pans and unknown keys raise their own ``UNSUPPORTED`` reason.
+    """
     for side, name in ((left, "left"), (right, "right")):
         problems = []
         if float(getattr(side, "speed", 1.0) or 1.0) != 1.0 \
                 or getattr(side, "speed_curve", []):
             problems.append("speed")
-        for field in ("effects", "masks", "motion", "transform"):
+        for field in ("effects", "masks", "motion"):
             if getattr(side, field, None):
                 problems.append(field)
         if problems:
@@ -1284,11 +1315,12 @@ def _check_neighbor_sides(clip_id: str, left: Any, right: Any, d: int) -> None:
                 clip_id,
                 f"neighbor {name} clip {side.id!r} carries "
                 f"{', '.join(problems)}: auto-bound A/B frames decode raw "
-                "footage, so styled sides stay a v1 feature (bake the look "
-                "first or bind assets manually)",
+                "footage, so styled sides beyond static placement stay a v1 "
+                "feature (bake the look first or bind assets manually)",
                 {"side": name, "clip_id": str(side.id),
                  "features": problems},
             )
+        _static_placement(clip_id, name, side)
         if int(side.duration_frames) <= d:
             raise _unsupported_fx_contract(
                 clip_id,
@@ -1297,6 +1329,242 @@ def _check_neighbor_sides(clip_id: str, left: Any, right: Any, d: int) -> None:
                 f"than {d} (v1 would silently cut)",
                 {"side": name, "clip_id": str(side.id)},
             )
+
+
+#: Transform keys the H3 static-placement baker understands. Rotation,
+#: deinterlace and tonemap are known but refused with their own typed
+#: reason (no resampling-equivalence proof yet); anything outside this
+#: set is an unknown key and stays a v1 feature.
+_STATIC_PLACEMENT_KNOWN = frozenset({
+    "mode", "x", "y", "scale", "scale_x", "scale_y",
+    "rotation_deg", "flip", "deinterlace", "tonemap",
+})
+
+_STATIC_PLACEMENT_MODES = frozenset({"fill", "fit"})
+_STATIC_PLACEMENT_FLIPS = frozenset({"none", "h", "v", "hv"})
+
+#: Upper zoom bound for host-side baking (memory honesty: an 8x zoom of a
+#: 1080p cover is already ~500 MPix of RGBA; anything larger stays v1).
+_MAX_STATIC_ZOOM = 8.0
+
+
+def _static_placement(clip_id: str, side_label: str,
+                      side: Any) -> dict | None:
+    """Validate a neighbor side's ``transform`` as static placement.
+
+    Returns ``None`` for an unstyled side (plain ``{}``: the existing
+    stretch-to-canvas decode path is used byte-for-byte as before).
+    Otherwise returns a normalized placement
+    ``{"mode", "x", "y", "sx", "sy", "flip"}`` where ``x``/``y`` are
+    absolute crop origins in pixels (``None`` = v1 centered default) and
+    ``sx``/``sy`` are zoom factors. Anything non-static raises
+    ``UNSUPPORTED`` naming the key: rotation, deinterlace, tonemap,
+    non-numeric (expression) pans, out-of-range zooms, unknown keys.
+    Source-dependent checks (pan inside the cover window, zoomed size
+    still covering the canvas) happen at bake time in
+    :func:`_fit_static_placement`, which sees the decoded source aspect.
+    """
+    raw = dict(getattr(side, "transform", None) or {})
+    if not raw:
+        return None
+    unknown = sorted(key for key in raw if key not in _STATIC_PLACEMENT_KNOWN)
+    if unknown:
+        raise _unsupported_fx_contract(
+            clip_id,
+            f"neighbor {side_label} clip {side.id!r} carries unknown "
+            f"transform key(s) {', '.join(unknown)}: only static placement "
+            "(mode/x/y/scale/flip) is baked host-side, the rest stays v1",
+            {"side": side_label, "clip_id": str(side.id),
+             "keys": unknown},
+        )
+    if float(raw.get("rotation_deg", 0.0) or 0.0) != 0.0:
+        raise _unsupported_fx_contract(
+            clip_id,
+            f"neighbor {side_label} clip {side.id!r} carries rotation "
+            f"({raw.get('rotation_deg')} deg): rotated sides stay a v1 "
+            "feature (bake the look first or bind assets manually)",
+            {"side": side_label, "clip_id": str(side.id),
+             "rotation_deg": raw.get("rotation_deg")},
+        )
+    if raw.get("deinterlace", None) not in (None, False):
+        raise _unsupported_fx_contract(
+            clip_id,
+            f"neighbor {side_label} clip {side.id!r} requests deinterlacing: "
+            "interlaced sides stay a v1 feature",
+            {"side": side_label, "clip_id": str(side.id)},
+        )
+    if raw.get("tonemap"):
+        raise _unsupported_fx_contract(
+            clip_id,
+            f"neighbor {side_label} clip {side.id!r} requests tonemapping: "
+            "tonemapped sides stay a v1 feature",
+            {"side": side_label, "clip_id": str(side.id)},
+        )
+    mode = str(raw.get("mode", "fill") or "fill").lower()
+    if mode not in _STATIC_PLACEMENT_MODES:
+        raise _unsupported_fx_contract(
+            clip_id,
+            f"neighbor {side_label} clip {side.id!r} uses transform mode "
+            f"{mode!r}: only fill/fit are baked host-side",
+            {"side": side_label, "clip_id": str(side.id), "mode": mode},
+        )
+    flip = str(raw.get("flip", "none") or "none").lower()
+    if flip not in _STATIC_PLACEMENT_FLIPS:
+        raise _unsupported_fx_contract(
+            clip_id,
+            f"neighbor {side_label} clip {side.id!r} uses flip {flip!r}: "
+            "only none/h/v/hv are baked host-side",
+            {"side": side_label, "clip_id": str(side.id), "flip": flip},
+        )
+    origin: dict[str, float | None] = {}
+    for axis in ("x", "y"):
+        value = raw.get(axis, None)
+        if value is None:
+            origin[axis] = None
+            continue
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            raise _unsupported_fx_contract(
+                clip_id,
+                f"neighbor {side_label} clip {side.id!r} pans with a "
+                f"non-numeric {axis} ({value!r}): expression pans stay v1, "
+                "only pixel offsets bake host-side",
+                {"side": side_label, "clip_id": str(side.id), axis: value},
+            )
+        number = float(value)
+        if not math.isfinite(number):
+            raise _unsupported_fx_contract(
+                clip_id,
+                f"neighbor {side_label} clip {side.id!r} pans with a "
+                f"non-finite {axis}: only finite pixel offsets bake host-side",
+                {"side": side_label, "clip_id": str(side.id), axis: value},
+            )
+        origin[axis] = number
+    try:
+        sx_in = raw.get("scale_x", raw.get("scale", 1.0))
+        sy_in = raw.get("scale_y", raw.get("scale", 1.0))
+        if sx_in is None or sy_in is None:
+            raise ValueError("explicit null scale is not static placement")
+        sx = float(sx_in)
+        sy = float(sy_in)
+    except (TypeError, ValueError):
+        raise _unsupported_fx_contract(
+            clip_id,
+            f"neighbor {side_label} clip {side.id!r} zooms with a "
+            "non-numeric scale: only finite scale factors bake host-side",
+            {"side": side_label, "clip_id": str(side.id)},
+        ) from None
+    for name, zoom in (("scale_x", sx), ("scale_y", sy)):
+        if not math.isfinite(zoom) or zoom <= 0.0 \
+                or zoom > _MAX_STATIC_ZOOM:
+            raise _unsupported_fx_contract(
+                clip_id,
+                f"neighbor {side_label} clip {side.id!r} zooms with "
+                f"{name}={zoom!r}: only (0, 8] zooms bake host-side",
+                {"side": side_label, "clip_id": str(side.id), name: zoom},
+            )
+    return {"mode": mode, "x": origin["x"], "y": origin["y"],
+            "sx": sx, "sy": sy, "flip": flip}
+
+
+def _fit_static_placement(raw: bytes, width: int, height: int,
+                          placement: dict, *, clip_id: str,
+                          side_label: str) -> bytes:
+    """Bake a static placement into straight-RGBA canvas bytes (Pillow).
+
+    Geometry mirrors the v1 full-canvas picture chain
+    (``ffmpeg_backend`` fill/fit base, zoom re-center, flip last):
+    ``fill`` resizes the source to cover the canvas preserving aspect,
+    ``fit`` resizes to fit and pads black centered; the zoom resizes that
+    base; the crop window is the numeric ``x``/``y`` origin (or centered
+    when unset, exactly the v1 default); flip transposes last. A pan
+    outside the cover window or a zoom that no longer covers the canvas
+    raises ``UNSUPPORTED`` (v1 fails the same encode instead of guessing),
+    so this function never invents framing.
+    """
+    try:
+        with Image.open(io.BytesIO(raw)) as img:
+            source = img.convert("RGBA")
+    except Exception as exc:  # noqa: BLE001 - corrupt neighbour bytes
+        raise err(
+            "MEDIA",
+            "bound footage frame is not decodable: "
+            f"{exc.__class__.__name__}",
+            location={"bytes": len(raw)},
+        ) from None
+    sw, sh = source.size
+    if sw <= 0 or sh <= 0:
+        raise err(
+            "MEDIA",
+            "bound footage frame has no pixels to place",
+            location={"clip_id": clip_id, "side": side_label},
+        )
+    mode = placement["mode"]
+    if mode == "fit":
+        scale = min(width / sw, height / sh)
+        fw = max(1, int(sw * scale + 0.5))
+        fh = max(1, int(sh * scale + 0.5))
+        fitted = source.resize((fw, fh), Image.Resampling.LANCZOS)
+        base = Image.new("RGBA", (width, height), (0, 0, 0, 255))
+        base.paste(fitted, ((width - fw) // 2, (height - fh) // 2))
+    else:
+        if sw * height >= sh * width:  # source wider: height constrains
+            cw = max(width, (sw * height + sh - 1) // sh)
+            ch = height
+        else:
+            cw = width
+            ch = max(height, (sh * width + sw - 1) // sw)
+        base = source.resize((cw, ch), Image.Resampling.LANCZOS)
+    bw, bh = base.size
+    sx, sy = float(placement["sx"]), float(placement["sy"])
+    if sx != 1.0 or sy != 1.0:
+        zw, zh = max(1, int(bw * sx + 0.5)), max(1, int(bh * sy + 0.5))
+        base = base.resize((zw, zh), Image.Resampling.LANCZOS)
+        bw, bh = zw, zh
+    if bw < width or bh < height:
+        raise _unsupported_fx_contract(
+            clip_id,
+            f"neighbor {side_label} zoom ({sx:g}x{sy:g}) no longer covers "
+            f"the {width}x{height} canvas: zoom-outs that reveal the edge "
+            "stay v1 (v1 fails the same crop instead of padding)",
+            {"side": side_label, "zoom": [sx, sy],
+             "canvas": [width, height]},
+        )
+    ox = int(placement["x"] + 0.5) if placement["x"] is not None \
+        else (bw - width) // 2
+    oy = int(placement["y"] + 0.5) if placement["y"] is not None \
+        else (bh - height) // 2
+    if not (0 <= ox <= bw - width and 0 <= oy <= bh - height):
+        raise _unsupported_fx_contract(
+            clip_id,
+            f"neighbor {side_label} pans to ({ox}, {oy}) outside the "
+            f"{bw}x{bh} cover window for a {width}x{height} canvas: pans "
+            "beyond the handles stay v1",
+            {"side": side_label, "origin": [ox, oy],
+             "cover": [bw, bh], "canvas": [width, height]},
+        )
+    frame = base.crop((ox, oy, ox + width, oy + height))
+    flip = placement["flip"]
+    if flip in ("h", "hv"):
+        frame = frame.transpose(Image.Transpose.FLIP_LEFT_RIGHT)
+    if flip in ("v", "hv"):
+        frame = frame.transpose(Image.Transpose.FLIP_TOP_BOTTOM)
+    return frame.tobytes("raw", "RGBA")
+
+
+def _neighbor_style_tag(placements: dict[str, dict | None]) -> str:
+    """Cache-key suffix separating styled sides from plain ones.
+
+    Empty when no side carries a placement (existing plain-side cache
+    entries keep their exact keys: no mass invalidation). Otherwise a
+    ``:style:<sha16>`` over the canonical placement JSON, so a trim that
+    keeps assets and windows but changes the styling still re-renders.
+    """
+    live = {port: placement for port, placement in placements.items()
+            if placement}
+    if not live:
+        return ""
+    canonical = json.dumps(live, sort_keys=True, separators=(",", ":"))
+    return ":style:" + hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:16]
 
 
 def _check_marker_clip(clip_id: str, original: Any) -> None:
@@ -1532,6 +1800,8 @@ def _prepare_frame_fx(
     # (port, asset_id, frames, src_in, start_sec override).
     decode_plan: list[tuple[str, str, int, int, Fraction | None]] = []
     neighbor_tag = ""
+    placements: dict[str, dict | None] = {}
+    labels: dict[str, str] = {}
     _manual_ports = list(frame_ports) if neighbor is None else []
     for port in _manual_ports:
         asset_id = bound[port]
@@ -1555,6 +1825,11 @@ def _prepare_frame_fx(
     if neighbor is not None:
         tr, _, left, right = neighbor
         d = int(original.duration_frames)
+        placements = {
+            frame_ports[0]: _static_placement(clip_id, "left", left),
+            frame_ports[1]: _static_placement(clip_id, "right", right),
+        }
+        labels = {frame_ports[0]: "left", frame_ports[1]: "right"}
         for port, side, tail in ((frame_ports[0], left, True),
                                 (frame_ports[1], right, False)):
             asset_id = str(side.asset_id)
@@ -1592,6 +1867,10 @@ def _prepare_frame_fx(
             + f"{int(left.src_in)}:{int(left.src_out)}:"
             + f"{int(right.start_frame)}:{int(right.duration_frames)}:"
             + f"{int(right.src_in)}:{int(right.src_out)}"
+            # Static styling is part of the identity too: the same windows
+            # with a different placement must re-render (empty for plain
+            # sides, so existing cache entries keep their exact keys).
+            + _neighbor_style_tag(placements)
         )
         _refuse_audible_sides(s, clip_id, left, right, bound_paths,
                               frame_ports)
@@ -1656,7 +1935,9 @@ def _prepare_frame_fx(
                 frames, project_fps_frac, src,
                 info if isinstance(info, dict) else {},
                 staging / "slots" / port, width, height,
-                clip_id=clip_id, port=port, start_sec=start)
+                clip_id=clip_id, port=port, start_sec=start,
+                placement=placements.get(port),
+                side_label=labels.get(port, ""))
         frame_dir = staging / "frames"
         frame_dir.mkdir(parents=True, exist_ok=True)
         for index in range(duration):

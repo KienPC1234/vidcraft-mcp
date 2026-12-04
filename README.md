@@ -96,10 +96,14 @@ agent op → timeline_patch (validate + dry-run) → atomic transaction → revi
 No inflated claims. The shipping gate is `docs/STATUS.md` (evidence-based, 2026-12-03). Still missing / gated:
 
 - RenderIR v2: still-stage executor plus the opt-in plan→slice bridge
-  (`render/plan_to_slice.py`, cuts/crossfade/constant speed/gain/static
-  image overlays). v1 remains the delivery path for every MCP/CLI render;
-  speed curves, ducking, loudness, masks, motion, blend>normal and HDR are
-  v1-only and raise `UNSUPPORTED` in v2 rather than rendering wrong.
+  (`render/plan_to_slice.py`): cuts/crossfade (`p=k/d` frame clock),
+  constant speed, gain/mute, static image overlays, constant duck, single/
+  two-pass loudness, static caption burn, VCM frame ingest and exact VFR
+  PTS frame selection. Rendering is streaming (one composed frame at a
+  time; bounded memory) with a pooled reusable decoder. v1 remains the
+  delivery path for every MCP/CLI render; speed curves, masks, motion,
+  blend>normal, HDR, karaoke/partial captions and audible VCM sides raise
+  `UNSUPPORTED` in v2 rather than rendering wrong.
 - VCM `effect`/`transition` *roles* run through the H3 frame-input pipeline
   (manual bindings or an overlay marker covering one silent timeline
   overlap). Audible/styled sides and shared-clip overlaps stay
@@ -107,7 +111,13 @@ No inflated claims. The shipping gate is `docs/STATUS.md` (evidence-based, 2026-
   real frames.
 - Sandbox verified on Linux (`bwrap` + UID); Windows/macOS paths exist but need platform runs.
 - Video slots play from bound asset start (`src_in` trim not applied — bind a pre-trimmed asset).
-- Benchmarks: single 1080p software-x264 run in `docs/BENCHMARKS.md`; no GPU/4K numbers quoted.
+- Benchmarks: decode/streaming/GTCRN/1080p numbers in
+  `docs/engineering/WAVE8_BENCHMARKS.md`; same-host comparisons only, no
+  GPU/4K/cross-machine claims.
+- Crossfades: V1 `xfade` uses `offset=0` inside the trimmed overlap windows
+  (frame `k` shows progress `k/d`); chained `A>B>C` transitions fold. VFR
+  sources use exact per-frame PTS tables in the v2 slice; v1 keeps its
+  honest `VFR_REMAP_UNSUPPORTED` guard for speed/reverse remaps.
 - Browser thumbnail/TSX paths need Playwright Chromium + node/esbuild;
   without them `thumbnail` returns `NEEDS_EXTRA` and the Pillow path works.
 

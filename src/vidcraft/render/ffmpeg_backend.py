@@ -208,6 +208,26 @@ def encode_alpha_png_sequence(s: Settings, frames_dir: Path, pattern: str,
 
 
 
+#: Bump when per-segment render semantics change. Part of every segment key
+#: so an upgrade never serves pixels produced by different code.
+SEG_RENDER_VERSION = "vidcraft-seg/2"
+
+
+def _content_sha256(path: Path) -> str:
+    """SHA-256 of a source file (segment identity, not mtime+size).
+
+    Hashed once per unique path per ``render_project`` call, so an in-place
+    rewrite with a restored mtime cannot reuse a stale segment.
+    """
+    import hashlib
+
+    digest = hashlib.sha256()
+    with Path(path).open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
 def _seg_hash(asset_key: str, src_in: int, dur: int, W: int, H: int,
               fps_n: int, fps_d: int, extra: str = "") -> str:
     import hashlib
@@ -294,12 +314,16 @@ def _atomic_path(final: Path):
             pass
 
 
-def _seg_usable(s: Settings, path: Path) -> bool:
-    """Cache-hit validation: name hit + non-empty + ffprobe-decodable.
+def _seg_usable(s: Settings, path: Path, *,
+                expect_duration: float | None = None,
+                width: int | None = None,
+                height: int | None = None) -> bool:
+    """Cache-hit validation: non-empty + decodable + optional shape check.
 
     A truncated kill-leftover (size 0, missing moov) probes as unusable and
-    re-renders instead of poisoning the concat. Never raises: doubt means
-    re-render (a false miss, never a false hit).
+    re-renders instead of poisoning the concat; when the caller knows the
+    expected duration/canvas, a decodable but wrong file is also a miss.
+    Never raises: doubt means re-render (a false miss, never a false hit).
     """
     try:
         if not path.is_file() or path.stat().st_size <= 0:
@@ -309,7 +333,19 @@ def _seg_usable(s: Settings, path: Path) -> bool:
     try:
         from vidcraft.media import probe as _probe
 
-        if float(_probe.probe(s, path).get("duration", 0) or 0) <= 0:
+        info = _probe.probe(s, path)
+        duration = float(info.get("duration", 0) or 0)
+        if duration <= 0:
+            return False
+        if expect_duration is not None and expect_duration > 0:
+            # Frame-scale tolerance: a 0.1 s segment must not accept a
+            # 0.2 s file; long segments still allow encoder rounding.
+            tolerance = max(0.05, min(0.15, 0.02 * float(expect_duration)))
+            if abs(duration - float(expect_duration)) > tolerance:
+                return False
+        if width is not None and int(info.get("width", 0) or 0) != int(width):
+            return False
+        if height is not None and int(info.get("height", 0) or 0) != int(height):
             return False
     except Exception:  # noqa: BLE001 — unprobable file re-renders
         return False
@@ -1430,13 +1466,15 @@ def render_project(s: Settings, project: Project, assets: dict[str, Path], out: 
     seg_durs: list[float] = []  # seconds, post-speed
     seg_kinds: list[str] = []  # "gap" | "clip:<id>" for transition folding
     total_units = len(segments) + 2  # segments + transitions + assembly
+    content_digests: dict[str, str] = {}
     for i, n in enumerate(segments):
         _check()
         _report("segments", i, total_units)
         if n.kind == "gap":
             gap_dur = n.duration_frames / fps
             gap = cache / f"gap_{n.duration_frames}_{W}x{H}{'_10' if ten_bit else ''}.mp4"
-            if not _seg_usable(s, gap):
+            if not _seg_usable(s, gap, expect_duration=gap_dur,
+                               width=W, height=H):
                 color = ffmpeg.input(
                     f"color=c=black:s={W}x{H}:r={plan_fps}:d={gap_dur:.3f}", f="lavfi")
                 with _atomic_path(gap) as _gap_tmp:
@@ -1462,7 +1500,6 @@ def render_project(s: Settings, project: Project, assets: dict[str, Path], out: 
         if curve and not _is_image(src):
             read_len = sum(p["read_sec"] for p in
                            _motion_mod.ramp_pieces(curve, interp, n.duration_frames, fps))
-        st = Path(src).stat()
         base_tf = dict(n.params.get("transform", {}) or {})
         auto_di = should_deinterlace(base_tf, info)
         if auto_di:
@@ -1477,14 +1514,26 @@ def render_project(s: Settings, project: Project, assets: dict[str, Path], out: 
                          speed=rate, curve=curve,
                          effects=n.params.get("effects", []) or [])
         key_extra = _seg_extra(n.params, base_tf, info, rate)
+        # Delivery pixel format and the segment renderer version belong in
+        # the identity: SDR yuv420p and 10-bit HDR deliveries used to share a
+        # key even though the encoded segments differ.
+        key_extra = dict(key_extra)
+        key_extra["pix_fmt"] = pix_fmt
+        key_extra["renderer"] = SEG_RENDER_VERSION
+        src_key = content_digests.get(str(src))
+        if src_key is None:
+            src_key = _content_sha256(Path(src))
+            content_digests[str(src)] = src_key
         key = _seg_hash(
-            f"{src}|{st.st_mtime_ns}|{st.st_size}",
+            f"{src}|{src_key}",
             n.params["src_in"], n.duration_frames, W, H,
             plan.fps_num, plan.fps_den,
             _canonical(key_extra),
         )
         seg = cache / f"seg_{key}.mp4"
-        if not _seg_usable(s, seg):
+        if not _seg_usable(s, seg,
+                           expect_duration=n.duration_frames / max(fps, 1e-9),
+                           width=W, height=H):
             stack = info.get("edit_stack", [])
             src_w = int(info.get("width", 0) or 0)
             src_h = int(info.get("height", 0) or 0)
@@ -1949,6 +1998,38 @@ def _has_audio_filter(s: Settings, name: str) -> bool:
     return _probe(str(s.ffmpeg_bin), stamp, name)
 
 
+def _valid_clean_wav(path: Path, expected_sec: float) -> bool:
+    """Validate a cached GTCRN WAV: real stereo 48 kHz, right length.
+
+    A truncated/partial WAV (or a decodable file of the wrong shape) must be
+    a cache miss, never a false hit. ``soundfile`` opens the container and
+    reports frames/rate/channels; any doubt means re-render.
+    """
+    try:
+        if not path.is_file() or path.stat().st_size < 1024:
+            return False
+        import soundfile as sf
+
+        info = sf.info(str(path))
+        if int(info.samplerate) != 48000 or int(info.channels) != 2:
+            return False
+        duration = float(info.frames) / float(info.samplerate)
+        if duration <= 0:
+            return False
+        # A header-valid WAV truncated in the data area still reports its
+        # header frame count; require the PCM bytes to actually be present.
+        data_bytes = int(info.frames) * int(info.channels) * 2
+        if path.stat().st_size < 44 + int(data_bytes * 0.95):
+            return False
+        if expected_sec > 0:
+            tolerance = max(0.05, min(0.2, 0.01 * expected_sec))
+            if abs(duration - expected_sec) > tolerance:
+                return False
+        return True
+    except Exception:  # noqa: BLE001 - doubt means re-render
+        return False
+
+
 def _gtcrn_clean_window(s: Settings, asset: Path, src_in_sec: float,
                         duration_sec: float, cfg: dict, *,
                         asset_sha: str = "", where: str = "audio") -> Path:
@@ -1993,7 +2074,19 @@ def _gtcrn_clean_window(s: Settings, asset: Path, src_in_sec: float,
     cache_dir = Path(s.shared_cache_dir) / "audio_clean"
     cache_dir.mkdir(parents=True, exist_ok=True)
     out = cache_dir / f"{key}.wav"
-    if out.is_file() and out.stat().st_size > 0:
+    # Expected output length is the decoded window clipped to the asset's
+    # real duration (a short source legitimately yields a short clean file).
+    expected_sec = float(duration_sec)
+    try:
+        from vidcraft.media import probe as _probe
+
+        asset_dur = float(_probe.probe(s, asset).get("duration", 0) or 0)
+        if asset_dur > 0:
+            expected_sec = min(expected_sec, max(0.001, asset_dur
+                                                 - max(0.0, float(src_in_sec))))
+    except Exception:  # noqa: BLE001 - length check stays conservative
+        pass
+    if _valid_clean_wav(out, expected_sec):
         return out
 
     decode = subprocess.run(
@@ -2024,7 +2117,7 @@ def _gtcrn_clean_window(s: Settings, asset: Path, src_in_sec: float,
     dry = stereo[:n]
     wet = np.stack([wet_l[:n], wet_r[:n]], axis=1)
     blended = ((1.0 - strength) * dry + strength * wet).astype(np.float32)
-    staged = cache_dir / f".{key}.tmp.wav"
+    staged = cache_dir / f".{key}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp.wav"
     af = (f"highpass=f={highpass:.2f}," if highpass > 0 else "")
     encode = subprocess.run(
         [s.ffmpeg_bin, "-v", "error", "-nostdin", "-y",
@@ -2485,8 +2578,14 @@ def _apply_transitions(s: Settings, cache: Path, plan_fps: str,
     spans: list[tuple[str, str, float]] = []
 
     def find_clip(cid: str) -> int:
+        # A folded item keeps the ORIGINAL rightmost clip id, so a transition
+        # that starts on the merged item (B>C after A>B) still finds its left
+        # side. The old clip:-only match silently dropped every chained
+        # transition to a hard cut.
         for i, it in enumerate(items):
             if it["kind"] == f"clip:{cid}":
+                return i
+            if it.get("right_id") == cid:
                 return i
         return -1
 
@@ -2506,10 +2605,10 @@ def _apply_transitions(s: Settings, cache: Path, plan_fps: str,
             continue  # insufficient handles -> hard cut, qa warns
         key = _seg_hash(
             f"xfade|{Path(A['file']).name}|{Path(B['file']).name}|"
-            f"{int(tr.duration_frames)}|{tr.id}|{pix_fmt}",
+            f"{int(tr.duration_frames)}|{tr.id}|{pix_fmt}|off0",
             0, tr.duration_frames, 0, 0, 0, 1)
         X = cache / f"x_{key}.mp4"
-        if not _seg_usable(s, X):
+        if not _seg_usable(s, X, expect_duration=da + db - d):
             a_full = ffmpeg.input(str(A["file"])).video
             b_full = ffmpeg.input(str(B["file"])).video
             # trim resets timestamps but not the frame rate; xfade demands CFR
@@ -2522,15 +2621,25 @@ def _apply_transitions(s: Settings, cache: Path, plan_fps: str,
             brest = (b_full.filter("trim", d, db).filter("setpts", "PTS-STARTPTS")
                      .filter("fps", fps=plan_fps))
             kind = NATIVE_XFADE[tr.id]
+            # ta/tb are already the trimmed overlap windows (each exactly d
+            # long), so the xfade clock starts at 0: the old full-length
+            # da-d offset sat past ta's end and rendered still sides as
+            # pure A through the overlap interior (endpoints agreed).
             x = ffmpeg.filter([ta, tb], "xfade", transition=kind,
-                              duration=f"{d:.3f}", offset=f"{da - d:.3f}")
+                              duration=f"{d:.3f}", offset="0")
             v = ffmpeg.concat(ahead, x, brest)
             with _atomic_path(X) as _x_tmp:
                 _run_graph(ffmpeg.output(v, str(_x_tmp), vcodec="libx264",
                                          pix_fmt=pix_fmt), s,
                            on_proc=on_proc, is_cancelled=is_cancelled)
-        items[li:ri + 1] = [{"kind": f"xfade:{tr.left_clip_id}>{tr.right_clip_id}",
-                             "file": X, "dur": da + db - d}]
+        items[li:ri + 1] = [{
+            "kind": f"xfade:{tr.left_clip_id}>{tr.right_clip_id}",
+            "file": X, "dur": da + db - d,
+            # Original boundary ids survive the fold: the next transition in
+            # a chain must find this item as its left side.
+            "left_id": A.get("left_id", tr.left_clip_id),
+            "right_id": tr.right_clip_id,
+        }]
         applied += d
         spans.append((tr.left_clip_id, tr.right_clip_id, d))
     return [it["file"] for it in items], [it["dur"] for it in items], applied, spans

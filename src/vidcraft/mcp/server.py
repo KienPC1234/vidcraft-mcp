@@ -18,6 +18,7 @@ from vidcraft.mcp.contracts import (
     AssetIngestIn,
     CodeVideoIn,
     DeliveryIn,
+    EditPlanIn,
     FootageAnalyzeIn,
     FootageDetectIn,
     FootageInspectIn,
@@ -37,6 +38,7 @@ from vidcraft.mcp.contracts import (
     TranscriptTranscribeIn,
 )
 from vidcraft.mcp.tools import codevideo as _t_codevideo
+from vidcraft.mcp.tools import edit_plan as _t_edit_plan
 from vidcraft.mcp.tools import media as _t_media
 from vidcraft.mcp.tools import project as _t_project
 from vidcraft.mcp.tools import render as _t_render
@@ -447,6 +449,17 @@ def op_inspect(op: str) -> dict:
     remove_silence, motion_add, mount_sequence). Unknown names return
     NOT_FOUND with the valid op list."""
     return _t_timeline.op_inspect_impl(op)
+
+
+@mcp.tool()
+def edit_plan(inp: EditPlanIn) -> dict:
+    """Advisory Brief -> Plan -> EDL compiler (deterministic, offline).
+
+    ``validate`` dry-runs the brief (typed errors, nothing written);
+    ``compile`` returns the plan + EDL JSON the agent applies via the
+    existing ``timeline_patch`` tool. Never writes the timeline, never
+    renders, no LLM, no network."""
+    return _t_edit_plan.edit_plan_impl(inp)
 
 
 def main() -> None:

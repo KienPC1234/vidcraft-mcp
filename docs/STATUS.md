@@ -1,4 +1,24 @@
-# Status matrix — evidence-based, 2026-12-04 (Wave 7)
+# Status matrix — evidence-based, 2026-12-04 (Wave 8 consolidated, local)
+
+> Wave 8 consolidated tree (local branch `feat/wave8-consolidated`; master
+> untouched): honest xfade `offset=0` inside the trimmed overlap windows +
+> chained `A>B>C` folds; advisory Brief->Plan->EDL + thin `edit_plan` MCP tool
+> (38 tools) + brief-from-SRT; v2 duck/loudness/static-caption stages (V1
+> delivery preserved); VCM styled sides + sequential styled folds; 1080p
+> bench reproducible.
+>
+> Batch A adds: streaming v2 video (O(1) retained frame memory, encoder
+> backpressure, `RENDERER_VERSION /5`), pooled reusable source decoder
+> (9.45× sequential decode), exact rational VFR PTS scan + content-addressed
+> cache + prior-stamp frame selection, frame-by-frame V1/V2 crossfade parity
+> (`p=k/d`), content-hash cache identity (V2 opt-in API + V1 segments) + validated hits, GTCRN blockwise
+> inference (bit-exact, RTF ≈0.6), validated audio-clean cache, atomic
+> resource extraction, and verified bundled models in a clean wheel.
+>
+> `lowering.PARITY` intentionally unpromoted (lowering still blocks by
+> design). Everything below this line is earlier history, kept intact.
+
+## Wave 7 history (2026-12-04, unchanged)
 
 "Tested" = a test in `tests/` exercises it on this host (Linux, Python 3.14,
 ffmpeg 8.0.1, Playwright 1.65.2 + Chromium, bwrap, uid 994).
@@ -27,13 +47,13 @@ green on `f7a5493` (run `47144130640`) and is temporarily disabled afterwards
 | Area | What is missing | Why it is not advertised |
 |---|---|---|
 | RenderIR v2 delivery cutover | v1 still renders exports | adapter is opt-in (`render_plan_slice`), no MCP/CLI caller; parity subset only |
-| V2 duck/loudness/masks/motion/blend>normal/HDR/captions/grades/VCM browser | explicit `UNSUPPORTED` in slice + adapter | each needs a new executor stage; never faked |
+| V2 masks/motion/blend>normal/HDR/grades/VCM browser, karaoke/partial captions | explicit `UNSUPPORTED` in slice + adapter | each needs a new executor stage; duck/loudness/static captions now execute (`test_wave8_v2parity`) |
 | VCM neighbor transitions | audible sides, styled sides, shared-clip overlaps, multiple overlaps per marker | refused with typed reasons; v1 native transition remains |
 | VCM `local_offset_frames`, VCM clip speed/effects | refused in H3 | no module timeline / alpha-safe implementation |
 | Windows/macOS sandbox + CI | code paths exist | only Linux executed here |
-| VFR per-frame PTS table in probe | documented gap | `timemap` supports explicit tables; probe stays average-rate |
+| VFR frame selection in v1 | v2 slice consumes exact PTS tables; v1 still average-seeks | `media.pts` scan/cache + `SliceSource.vfr_pts` are integrated in v2; v1 keeps its honest guard (`VFR_REMAP_UNSUPPORTED` for remaps) |
 | GUI / Web Live Studio / marketplace / remote providers | optional | out of core release gate |
-| Benchmarks | one 1080p software-x264 run | no GPU/4K numbers quoted |
+| Benchmarks | decode/streaming/GTCRN/1080p numbers on one host | no GPU/4K/cross-machine claims; see `WAVE8_BENCHMARKS.md` |
 
 ## Known limitations in shipped features
 

@@ -245,8 +245,9 @@ def test_linked_gain_preserves_stereo_image(monkeypatch) -> None:
     rng = np.random.default_rng(3)
     left = rng.standard_normal(8000).astype(np.float32) * 0.1
     right = rng.standard_normal(8000).astype(np.float32) * 0.1
-    monkeypatch.setattr(gt, "_enhance_spec",
-                        lambda spec: (spec * 0.5).astype(np.complex64))
+    monkeypatch.setattr(
+        gt, "_enhance_spec_block",
+        lambda spec, state: ((spec * 0.5).astype(np.complex64), state))
     out_l, out_r = gt.enhance_stereo(left, right)
     expected = 0.5 * (left - right)
     got = out_l - out_r

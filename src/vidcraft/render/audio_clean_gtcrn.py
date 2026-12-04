@@ -138,38 +138,101 @@ def _session() -> Any:
 
 def _enhance_spec(spec: np.ndarray) -> np.ndarray:
     """Run the streaming model over an STFT; returns the enhanced spectrogram."""
+    enh, _state = _enhance_spec_block(spec, _model_state())
+    return enh
+
+
+def _model_state() -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Fresh streaming state (conv/tra/inter caches), as the model expects."""
+    return (
+        np.zeros((2, 1, 16, 16, 33), dtype=np.float32),
+        np.zeros((2, 3, 1, 1, 16), dtype=np.float32),
+        np.zeros((2, 1, 33, 16), dtype=np.float32),
+    )
+
+
+def _enhance_spec_block(
+    spec: np.ndarray, state: tuple[np.ndarray, np.ndarray, np.ndarray],
+) -> tuple[np.ndarray, tuple[np.ndarray, np.ndarray, np.ndarray]]:
+    """Enhance one block of STFT frames, carrying the streaming state.
+
+    The model is causal/streaming: running consecutive blocks through this
+    helper with the returned state is exactly equivalent to one call over the
+    concatenated frames (the state IS the stream history). No cross-fade is
+    needed or applied.
+    """
     sess = _session()
-    conv = np.zeros((2, 1, 16, 16, 33), dtype=np.float32)
-    tra = np.zeros((2, 3, 1, 1, 16), dtype=np.float32)
-    inter = np.zeros((2, 1, 33, 16), dtype=np.float32)
-    frames: list[np.ndarray] = []
+    conv, tra, inter = state
+    frames = np.empty_like(spec)
     for t in range(spec.shape[0]):
         mix = np.stack([spec[t].real, spec[t].imag],
                        axis=-1)[None, :, None, :].astype(np.float32)
         enh, conv, tra, inter = sess.run(
             None, {"mix": mix, "conv_cache": conv, "tra_cache": tra,
                    "inter_cache": inter})
-        frames.append(enh[0, :, 0, 0] + 1j * enh[0, :, 0, 1])
-    return np.asarray(frames, dtype=np.complex64)
+        frames[t] = enh[0, :, 0, 0] + 1j * enh[0, :, 0, 1]
+    return frames, (conv, tra, inter)
 
 
-def enhance(x: np.ndarray) -> np.ndarray:
-    """Enhance 16 kHz mono float32 audio; same length as the input."""
+def enhance(x: np.ndarray, *, block_frames: int = 2048) -> np.ndarray:
+    """Enhance 16 kHz mono float32 audio; same length as the input.
+
+    Bounded STFT/inference memory: frames are built and pushed through the
+    model in blocks of ``block_frames`` (default 2048 ≈ 33 s of 16 kHz
+    audio), and the inverse is overlap-added straight into the output. The
+    result is exactly the full-frame computation — same frame order, same
+    window, same OLA. The frame-index matrix and enhanced-spectrogram list
+    are block-bounded; the padded input, output accumulator and norm arrays
+    are still O(recording length) because this API returns the full array
+    (a fully piped decode→model→encode path is the next step).
+    """
     x = np.asarray(x, dtype=np.float32).reshape(-1)
     if len(x) == 0:
         return x
-    spec, _ = stft(x)
-    return istft(_enhance_spec(spec), len(x))
+    if isinstance(block_frames, bool) or not isinstance(block_frames, int) \
+            or block_frames <= 0:
+        raise ValueError(f"block_frames must be a positive integer, "
+                         f"got {block_frames!r}")
+    win = _window()
+    pad = N_FFT // 2
+    padded = _reflect_pad(x, pad)
+    total_frames = 1 + (len(padded) - N_FFT) // HOP
+    total = N_FFT + HOP * (total_frames - 1)
+    out = np.zeros(total, dtype=np.float32)
+    norm = np.zeros(total, dtype=np.float32)
+    state = _model_state()
+    for start in range(0, total_frames, block_frames):
+        count = min(block_frames, total_frames - start)
+        idx = (np.arange(N_FFT)[None, :]
+               + HOP * np.arange(start, start + count)[:, None])
+        spec = np.fft.rfft(padded[idx] * win, n=N_FFT).astype(np.complex64)
+        enh, state = _enhance_spec_block(spec, state)
+        irf = np.fft.irfft(enh, n=N_FFT, axis=1).astype(np.float32)
+        for t in range(count):
+            pos = (start + t) * HOP
+            out[pos:pos + N_FFT] += irf[t] * win
+            norm[pos:pos + N_FFT] += win * win
+    out = (out / np.maximum(norm, 1e-8)).astype(np.float32)
+    out = out[pad:len(out) - pad] if len(out) > 2 * pad else out
+    if len(out) < len(x):
+        out = np.pad(out, (0, len(x) - len(out)))
+    return out[:len(x)].astype(np.float32)
 
 
-def enhance_stereo(left: np.ndarray,
-                   right: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+def enhance_stereo(left: np.ndarray, right: np.ndarray, *,
+                   block_frames: int = 2048) -> tuple[np.ndarray,
+                                                       np.ndarray]:
     """Enhance a stereo pair with one linked gain (preserves the image).
 
     The model runs once on the mid signal; the resulting real gain per
     time-frequency bin is applied to both channels, so inter-channel level
     and phase (the stereo image) are preserved instead of collapsing to
     dual mono. Mono material can use :func:`enhance` directly.
+
+    Blocks are processed with carried model state and per-channel specs are
+    built per block, so the STFT/inference intermediates stay block-bounded.
+    The padded inputs and output/norm accumulators are O(length) (the API
+    returns full-length arrays).
     """
     left = np.asarray(left, dtype=np.float32).reshape(-1)
     right = np.asarray(right, dtype=np.float32).reshape(-1)
@@ -177,11 +240,52 @@ def enhance_stereo(left: np.ndarray,
     left, right = left[:n], right[:n]
     if n == 0:
         return left, right
+    if isinstance(block_frames, bool) or not isinstance(block_frames, int) \
+            or block_frames <= 0:
+        raise ValueError(f"block_frames must be a positive integer, "
+                         f"got {block_frames!r}")
+    win = _window()
+    pad = N_FFT // 2
     mid = 0.5 * (left + right)
-    spec_mid, _ = stft(mid)
-    enh_mid = _enhance_spec(spec_mid)
-    gain = np.abs(enh_mid) / (np.abs(spec_mid) + 1e-8)
-    gain = np.clip(gain, 0.0, 4.0).astype(np.float32)
-    spec_l, _ = stft(left)
-    spec_r, _ = stft(right)
-    return (istft(spec_l * gain, n), istft(spec_r * gain, n))
+    padded_mid = _reflect_pad(mid, pad)
+    padded_l = _reflect_pad(left, pad)
+    padded_r = _reflect_pad(right, pad)
+    total_frames = 1 + (len(padded_mid) - N_FFT) // HOP
+    total = N_FFT + HOP * (total_frames - 1)
+    out_l = np.zeros(total, dtype=np.float32)
+    out_r = np.zeros(total, dtype=np.float32)
+    norm = np.zeros(total, dtype=np.float32)
+    state = _model_state()
+    for start in range(0, total_frames, block_frames):
+        count = min(block_frames, total_frames - start)
+        idx = (np.arange(N_FFT)[None, :]
+               + HOP * np.arange(start, start + count)[:, None])
+        spec_mid = np.fft.rfft(padded_mid[idx] * win,
+                               n=N_FFT).astype(np.complex64)
+        enh_mid, state = _enhance_spec_block(spec_mid, state)
+        gain = np.abs(enh_mid) / (np.abs(spec_mid) + 1e-8)
+        gain = np.clip(gain, 0.0, 4.0).astype(np.float32)
+        spec_l = np.fft.rfft(padded_l[idx] * win, n=N_FFT).astype(
+            np.complex64)
+        spec_r = np.fft.rfft(padded_r[idx] * win, n=N_FFT).astype(
+            np.complex64)
+        irf_l = np.fft.irfft(spec_l * gain, n=N_FFT, axis=1).astype(
+            np.float32)
+        irf_r = np.fft.irfft(spec_r * gain, n=N_FFT, axis=1).astype(
+            np.float32)
+        for t in range(count):
+            pos = (start + t) * HOP
+            out_l[pos:pos + N_FFT] += irf_l[t] * win
+            out_r[pos:pos + N_FFT] += irf_r[t] * win
+            norm[pos:pos + N_FFT] += win * win
+    denom = np.maximum(norm, 1e-8)
+
+    def _finish(out: np.ndarray) -> np.ndarray:
+        scaled = (out / denom).astype(np.float32)
+        scaled = scaled[pad:len(scaled) - pad] if len(scaled) > 2 * pad \
+            else scaled
+        if len(scaled) < n:
+            scaled = np.pad(scaled, (0, n - len(scaled)))
+        return scaled[:n].astype(np.float32)
+
+    return _finish(out_l), _finish(out_r)

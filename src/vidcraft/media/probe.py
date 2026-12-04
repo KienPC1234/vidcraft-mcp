@@ -56,8 +56,9 @@ def probe(s: Settings, path: Path, timeout: int = 30) -> dict:
     r_num, r_den = _rate_pair(r_txt)
     # VFR suspicion (signal, never verdict): CFR sources report avg == r_frame
     # rate; differing valid pairs mean the container average hides variance.
-    # Per-frame PTS tables stay out of probe (needs -show_frames, too slow);
-    # timemap consumes explicit tables supplied by a later scan step.
+    # Per-frame PTS tables stay out of probe() (needs -show_frames, too slow
+    # for the default path); use probe_frames() below for the opt-in slow
+    # path and feed its table to timemap.vfr_index_at / vfr_pts_at.
     vfr_suspect = (
         fps_num > 0 and r_num > 0
         and (fps_num * r_den != r_num * fps_den)
@@ -85,3 +86,78 @@ def probe(s: Settings, path: Path, timeout: int = 30) -> dict:
         "color_space": str(video.get("color_space", "unknown") or "unknown").lower(),
         "streams": len(streams),
     }
+
+
+def probe_frames(s: Settings, path: Path, *, timeout: int = 60,
+                 max_frames: int = 10000) -> dict:
+    """Opt-in per-frame PTS table for VFR sources (slow path, explicit only).
+
+    ``probe()`` stays fast (``-show_streams`` only) and reports only the
+    average rate + ``vfr_suspect``; call this when ``vfr_suspect`` is true
+    and a remap needs exact timestamps. The returned ``pts`` list (seconds,
+    file order) feeds ``timemap.vfr_pts_at`` / ``timemap.vfr_index_at``
+    directly — the map never invents timestamps, so an empty or capped
+    table raises instead of guessing.
+
+    List-args only (``shell=False``), pinned ``settings`` binary, ``timeout``
+    enforced, stderr truncated. ``max_frames`` caps the decoded frame table;
+    exceeding it raises (pass a larger explicit cap, or transcode
+    to CFR) rather than silently truncating the timeline.
+    """
+    import math
+
+    if int(max_frames) <= 0:
+        raise ValueError(f"max_frames must be > 0, got {max_frames!r}")
+    raw = Path(path).expanduser()
+    try:
+        canon = raw.resolve()
+    except OSError as e:
+        raise RuntimeError(f"cannot resolve media path {raw}: {e}") from e
+    # Policy boundary: only regular files are probed (parity with the ingest
+    # layer, which owns approved-root enforcement — see settings.is_path_allowed).
+    if not canon.is_file():
+        raise RuntimeError(f"media file not found: {canon}")
+    try:
+        if canon.stat().st_size <= 0:
+            raise RuntimeError(f"media file is empty: {canon}")
+    except OSError as e:
+        raise RuntimeError(f"cannot stat media file {canon}: {e}") from e
+    cmd = [
+        s.ffprobe,
+        "-v", "error",
+        "-select_streams", "v:0",
+        "-show_entries", "frame=pkt_pts_time,best_effort_timestamp_time",
+        "-of", "json",
+        str(canon),
+    ]
+    try:
+        out = subprocess.run(cmd, capture_output=True, text=True,
+                             timeout=int(timeout), shell=False)
+    except FileNotFoundError as e:
+        raise RuntimeError(f"ffprobe not found: {s.ffprobe}. Install FFmpeg 7.") from e
+    if out.returncode != 0:
+        raise RuntimeError(f"ffprobe frame PTS probe failed: {out.stderr[:500]}")
+    try:
+        data = json.loads(out.stdout or "{}")
+    except json.JSONDecodeError as e:
+        raise RuntimeError(f"ffprobe frame PTS probe emitted invalid JSON: {e}") from e
+    pts: list[float] = []
+    for fr in data.get("frames", []) or []:
+        raw_ts = fr.get("pkt_pts_time", fr.get("best_effort_timestamp_time"))
+        try:
+            t = float(raw_ts)
+        except (TypeError, ValueError):
+            continue
+        if math.isfinite(t):
+            pts.append(t)
+    if not pts:
+        raise RuntimeError(
+            f"ffprobe -show_frames found no video timestamps in {canon.name} "
+            "(not a video stream?)")
+    if len(pts) > int(max_frames):
+        raise RuntimeError(
+            f"frame table has {len(pts)} frames over max_frames={max_frames}; "
+            "pass a larger explicit cap or transcode to CFR")
+    monotonic = all(b >= a for a, b in zip(pts, pts[1:]))
+    return {"pts": pts, "count": len(pts), "monotonic": monotonic,
+            "source": canon.name}

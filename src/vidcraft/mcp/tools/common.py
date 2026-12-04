@@ -129,6 +129,25 @@ def timeline_assets_sha(p, meta: dict) -> tuple[str, str]:
     return timeline_sha, assets_sha
 
 
+def _media_usable(settings, path: Path) -> bool:
+    """True when a cached media file is non-empty and ffprobe-decodable.
+
+    A sidecar only proves *which* inputs produced a file; it says nothing
+    about the bytes. A killed render can leave a truncated preview with an
+    older matching sidecar, so reuse must probe the media itself (doubt =
+    miss = re-render, never a false hit).
+    """
+    from vidcraft.media import probe as _probe
+
+    try:
+        if not path.is_file() or path.stat().st_size <= 0:
+            return False
+        info = _probe.probe(settings, path)
+        return float(info.get("duration", 0) or 0) > 0
+    except Exception:  # noqa: BLE001 - any doubt means re-render
+        return False
+
+
 def find_existing_preview(settings, project_id: str, p, meta: dict) -> Path | None:
     """Newest preview file for this revision whose sidecar matches content.
 
@@ -157,12 +176,13 @@ def find_existing_preview(settings, project_id: str, p, meta: dict) -> Path | No
                 and recorded.get("assets_sha") == assets_sha)
 
     default = renders / f"preview_r{p.revision}.mp4"
-    if default.exists() and _matches(
-            default.with_name(default.name + ".sig.json")):
+    if (default.exists() and _media_usable(settings, default)
+            and _matches(default.with_name(default.name + ".sig.json"))):
         return default
     candidates = [c for c in renders.glob(f"preview_r{p.revision}_*")
                   if c.is_file() and not c.name.endswith(".sig.json")
                   and not c.name.endswith(".seqrev.json")
+                  and _media_usable(settings, c)
                   and _matches(c.with_name(c.name + ".sig.json"))]
     if not candidates:
         return None
@@ -247,7 +267,8 @@ def queue_render(settings, trust_store, project_id: str, p, assets: dict, meta: 
 
     sig = _content_signature()
     sidecar = out.with_name(out.name + ".sig.json")
-    if out.exists() and _sidecar_matches(sidecar, sig):
+    if out.exists() and _media_usable(settings, out) \
+            and _sidecar_matches(sidecar, sig):
         note = ("output already existed for this content signature; no re-encode"
                 if not seq else
                 "output already existed for these nested revisions; no re-encode")

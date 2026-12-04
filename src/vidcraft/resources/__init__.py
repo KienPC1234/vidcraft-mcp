@@ -22,6 +22,8 @@ def _cache_dir() -> Path:
     cache directory below is never deleted on return: entries are keyed by
     content hash, so extraction is deterministic across calls and processes.
     """
+    import os
+
     try:
         from vidcraft import __version__ as _version
     except Exception:  # noqa: BLE001
@@ -31,12 +33,26 @@ def _cache_dir() -> Path:
         for char in str(_version)
     ).strip("._-") or "unknown"
     cache = Path(tempfile.gettempdir()) / f"vidcraft-resources-{safe}"
-    cache.mkdir(parents=True, exist_ok=True)
+    cache.mkdir(mode=0o700, parents=True, exist_ok=True)
+    try:
+        os.chmod(cache, 0o700)  # private: model/resource cache is per-user
+    except OSError:
+        pass
     return cache
 
 
 def _extract_to_cache(ref: object, name: str) -> Path | None:
-    """Materialise a zip-backed traversable into the persistent cache."""
+    """Materialise a zip-backed traversable into the persistent cache.
+
+    Writes through a unique temp file and ``os.replace`` so a concurrent
+    reader never observes a partial model/resource (the old direct
+    ``write_bytes`` could publish half a file), and creates nested
+    directories so ``models/<pack>/<file>`` resources extract correctly from
+    zip wheels.
+    """
+    import os
+    import uuid
+
     read_bytes = getattr(ref, "read_bytes", None)
     if not callable(read_bytes):
         return None
@@ -53,9 +69,22 @@ def _extract_to_cache(ref: object, name: str) -> Path | None:
             return target
     except OSError:
         pass
+    tmp = target.with_name(f".{target.name}.tmp-{os.getpid()}-"
+                           f"{uuid.uuid4().hex[:8]}")
     try:
-        target.write_bytes(data)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        # Never write through a pre-existing symlink planted in the cache
+        # path (the directory name is derived from a public content hash).
+        if target.parent.is_symlink() or target.is_symlink():
+            return None
+        tmp.write_bytes(data)
+        os.replace(tmp, target)
     except OSError:
+        try:
+            if tmp.exists():
+                tmp.unlink()
+        except OSError:
+            pass
         return None
     return target
 

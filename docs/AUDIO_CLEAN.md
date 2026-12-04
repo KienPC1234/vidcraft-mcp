@@ -111,3 +111,33 @@ sha in this file and in the NOTICE, and re-run `tests/test_audio_clean.py`.
 - Bundled models add ~1.7 MB to the wheel (RNNoise 300 KB + GTCRN 1.38 MB).
 - Windows CI is currently disabled (Linux-first); the ONNX/ffmpeg paths
   are platform-neutral but not verified on Windows in this pipeline.
+
+## Long recordings and cache integrity (Wave 8)
+
+- GTCRN inference and reconstruction are blockwise: STFT frames are built in
+  blocks (default 2048 ≈ 33 s at 16 kHz), the model's streaming state
+  (`conv_cache`/`tra_cache`/`inter_cache`) is carried across blocks, and the
+  inverse is overlap-added directly into the output. This is not an
+  approximation with cross-fades: `tests/test_wave8_audio_stream.py` compares
+  block sizes 1, 3, 5, 17, 256 and 2048 against the full-frame reference on
+  non-hop-aligned signals and asserts **bit-exact** arrays (max abs diff 0.0).
+  No seams, no duplicated or missing samples, exact output length.
+- The pre-Wave-8 path built a `frames × 512` integer index matrix plus a full
+  enhanced-spectrogram list; at 1 h/16 kHz that was ~1.4 GB of intermediates
+  before model work. Those intermediates are now block-bounded. The decoded
+  clip window and the returned cleaned array are still O(window) — a fully
+  piped decode→model→encode path is the documented next step.
+- Measured on the reference host (`bench/bench_gtcrn_stream.py`, block 2048):
+  10 s → 6.05 s (RTF 0.605, 96.5 MiB), 60 s → 35.73 s (RTF 0.596,
+  141.6 MiB), 300 s → 171.57 s (RTF 0.572, 249.7 MiB). Same-host numbers,
+  not a cross-machine claim; no GPU involved.
+- Cleaned-WAV cache hits are validated with `soundfile` (48 kHz, stereo,
+  expected duration within tolerance); a truncated/wrong-shape cache file is
+  a miss and is re-rendered. The staging filename is unique per process, so
+  concurrent renders cannot publish each other's partial WAV.
+- The cache key pins the model SHA-256, the asset digest, the exact window,
+  strength and high-pass. Replacing the model invalidates every entry
+  (tested). The bundled GTCRN model is included in the built wheel; a clean
+  install from an unrelated CWD loads it and runs inference (verified with
+  `vidcraft_mcp-0.1.0-py3-none-any.whl`). Zip-backed resource extraction now
+  creates nested directories and publishes atomically.

@@ -2,13 +2,19 @@
 
 Executes a documented SUBSET of ``RenderPlanV2``-shaped timelines to a real
 mp4: rational frame scheduling, host-side source decode (images via Pillow,
-video via cv2), per-frame grading delegated to the still-stage executor
-(:mod:`vidcraft.render.executor_v2` — imported, never modified), Pillow alpha
-overlays, cut-only concatenation, VCM frame ingest (frames produced by
-:mod:`vidcraft.render.scene_runtime` — this module never touches a browser),
-audio passthrough muxed with ``apad``/``atrim`` so A/V sync is exact by
+video via a pooled cv2 decoder), per-frame grading delegated to the still-
+stage executor (:mod:`vidcraft.render.executor_v2` — imported, never
+modified), Pillow alpha overlays, cut-only concatenation, VCM frame ingest
+(frames produced by :mod:`vidcraft.render.scene_runtime` — this module never
+touches a browser), exact VFR PTS mapping when a table is supplied, audio
+passthrough muxed with ``apad``/``atrim`` so A/V sync is exact by
 construction, content-addressed segment caching, and cancellation/failure
 cleanup that never presents partial outputs as done.
+
+Rendering is STREAMING (Wave 8): each output frame is composed, written to
+the encoder's stdin (the pipe is the backpressure boundary) and released.
+Retained frame memory is O(1) in timeline length; a 1080p timeline longer
+than 30 s renders without a whole-timeline frame list.
 
 V1 (``compiler`` + ``ffmpeg_backend``) remains the delivery path: this module
 adds a new file only and changes no v1 byte. Anything outside the supported
@@ -23,7 +29,14 @@ Parity matrix (v1 ``compiler`` + ``ffmpeg_backend`` vs this slice)
   via floor-mapped resampling; VFR-stamped inputs via prior-stamp mapping
   (pure timing, no browser).
 * ``image-decode`` — Pillow host-side decode, cover-fit to canvas.
-* ``video-decode`` — cv2 host-side decode at speed 1.0, no ramp.
+* ``video-decode`` — pooled cv2 host-side decode at speed 1.0, no ramp
+  (one reusable capture per source; sequential reads use ``read``, small
+  gaps use ``grab``, random/reverse use a frame seek; decoded frames are
+  LRU-cached).
+* ``vfr-pts`` — an optional exact per-source PTS table (seconds as
+  ``Fraction``, from ``media.pts.scan_frame_pts``) maps output frames with
+  the prior-stamp rule and timestamp-seeks with index verification. Speed
+  stays 1/1 on VFR; anything else is refused (never average-mapped).
 * ``color-source`` — flat ``#RRGGBB`` canvas fill (gaps).
 * ``still-grade`` — per-frame ``color_correct`` (numeric
   brightness/contrast/saturation) delegated to ``executor_v2.execute_still``.
@@ -50,8 +63,25 @@ Parity matrix (v1 ``compiler`` + ``ffmpeg_backend`` vs this slice)
   either path (v1 loops one still).
 * ``audio-gain-mute`` — per-clip linear ``gain_db`` ([-60, 24] like v1
   ``set_gain``) applied before the timeline delay; ``muted`` beds are
-  skipped (all-muted renders silent). Ducking/loudnorm have no slice
-  representation and raise explicitly when passed.
+  skipped (all-muted renders silent). General ducking/loudnorm dicts have
+  no slice representation and raise explicitly when passed.
+* ``audio-duck-constant`` — constant sidechain policy over stereo
+  voice+music beds (``AudioDuckPolicy``): the exact v1 chain
+  (``sidechaincompress`` with ``threshold=round(10^(db/20),4)``,
+  ``ratio``/``attack``/``release`` mirrored, ``amix`` normalize=0, then
+  ``alimiter`` limit=0.9) with the same ffmpeg>=9 50 ms edge-fade guard
+  v1 applies. Needs >=1 voice and >=1 music bed; ducking under a folded
+  transition stays v1 (clock semantics unmodeled).
+* ``audio-loudness-single`` / ``audio-loudness-two-pass`` — v1 master bus
+  (``AudioLoudnessPolicy``: ``loudnorm`` with ``LRA=11`` after the limiter;
+  two-pass measures the bed first via ``scan_loudness``, then applies
+  linear gain, falling back to single-pass when measurement fails — the
+  v1 rule). Needs at least one audible bed.
+* ``caption-static`` — full-plan static timed text (``SliceCaption``:
+  non-empty text, empty karaoke ``words``, empty ``motion``) burned with
+  the v1 ASS writer (``subtitle_ass.write_ass``) through libass ``ass``,
+  so pixels match the v1 burn. Partial windows, karaoke and motion stay
+  v1 (each refused with its own reason).
 * ``vcm-ingest`` — caller-supplied PNG bytes per output frame (produced e.g.
   by ``scene_runtime``); composited as full-frame overlays.
 * ``vcm-placement`` — per-source ``vcm_fit: none`` pastes a smaller-than-
@@ -72,8 +102,12 @@ Parity matrix (v1 ``compiler`` + ``ffmpeg_backend`` vs this slice)
 * ``speed-curves`` — float ``speed != 1.0``, ``speed_curve``,
   ``time.reverse``, ``time.freeze``, any speed on stills (v1 renders
   still-speed as a no-op; refusing is louder than ignoring).
-* ``audio-duck`` / ``audio-loudness`` — sidechain + loudnorm stay in v1
-  (passing ``audio_duck``/``audio_loudness`` raises explicitly).
+* ``audio-duck`` / ``audio-loudness`` — the legacy raw-dict policies
+  (``VideoSliceSpec.audio_duck``/``audio_loudness``) stay v1-only and
+  raise explicitly when passed. The constant-policy subset executes
+  through the typed ``duck``/``loudness`` fields instead (see
+  ``audio-duck-constant`` / ``audio-loudness-single`` / two-pass above):
+  the adapter sets those, never the raw dicts.
 * ``complex-transitions`` — every non-crossfade overlap transition
   (``transition.*``, ``tx.*`` wipes/dips/slides), crossfade ids without a
   positive ``transition_durations`` entry, and crossfades whose overlap
@@ -89,15 +123,20 @@ Parity matrix (v1 ``compiler`` + ``ffmpeg_backend`` vs this slice)
 
 from __future__ import annotations
 
+import functools
 import hashlib
 import io
 import json
+import math
 import os
 import subprocess
+import threading
+import time
 import uuid
+from collections import OrderedDict
 from fractions import Fraction
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Literal
 
 from PIL import Image
 from pydantic import BaseModel, Field
@@ -109,19 +148,29 @@ from vidcraft.settings import Settings
 from vidcraft.storage.jobs import Cancelled
 
 __all__ = [
+    "LOUDNESS_LRA",
     "PARITY_V2VIDEO",
     "RENDERER_VERSION",
+    "AudioDuckPolicy",
+    "AudioLoudnessPolicy",
+    "SliceAudio",
+    "SliceCaption",
+    "SourceDecoder",
     "VideoSliceSpec",
     "VideoSliceResult",
     "audio_duration_sec",
+    "audio_start_shift",
     "check_support",
+    "clear_decoder_cache",
     "composition_cache_key",
     "decode_image",
     "decode_video_frame",
     "ensure_supported",
     "frame_timestamp",
+    "get_decoder",
     "map_source_frame",
     "map_source_frame_at_speed",
+    "map_vfr_output_index",
     "map_vfr_stamps",
     "probe_streams",
     "render_slice",
@@ -131,11 +180,17 @@ __all__ = [
 ]
 
 #: Bump when scheduling/decode/compose/encode semantics change.
-RENDERER_VERSION = "vidcraft-v2video/3"
+#: /4 = v2 duck/loudness/caption stages (integrated batch).
+#: /5 = streaming encode (one composed frame at a time; no whole-timeline
+#: frame list) + pooled decoder + exact VFR frame selection.
+RENDERER_VERSION = "vidcraft-v2video/5"
 
 #: Feature -> "supported" | "unsupported". ``check_support`` + the parity test
 #: assert this table against real specs; nothing is marked supported without
-#: harness proof, and v1 output is never changed to match v2.
+#: harness proof, and v1 output is never changed to match v2. The legacy
+#: ``audio-duck``/``audio-loudness`` keys stay "unsupported" (raw-dict
+#: policies are refused); the proven constant-policy subsets advertise
+#: under their own keys below.
 PARITY_V2VIDEO: dict[str, str] = {
     "rational-schedule": "supported",
     "image-decode": "supported",
@@ -148,11 +203,16 @@ PARITY_V2VIDEO: dict[str, str] = {
     "transition-crossfade": "supported",
     "constant-speed": "supported",
     "audio-gain-mute": "supported",
+    "audio-duck-constant": "supported",
+    "audio-loudness-single": "supported",
+    "audio-loudness-two-pass": "supported",
+    "caption-static": "supported",
     "vcm-ingest": "supported",
     "vcm-placement": "supported",
     "audio-passthrough": "supported",
     "cache": "supported",
     "cancel-cleanup": "supported",
+    "vfr-pts": "supported",
     "speed-curves": "unsupported",
     "audio-duck": "unsupported",
     "audio-loudness": "unsupported",
@@ -195,6 +255,11 @@ class SliceSource(BaseModel):
     vcm_dx: int = 0
     vcm_dy: int = 0
     vcm_fit: str = "cover"
+    # Exact VFR presentation timestamps (seconds, one per source frame, from
+    # media.pts.scan_frame_pts). When set, ``local`` output frames map through
+    # the prior-stamp rule and the decoder timestamp-seeks with verification;
+    # speed must stay 1/1 (speed on irregular PTS is refused, never averaged).
+    vfr_pts: list[Fraction] | None = None
 
 
 class SliceOverlay(BaseModel):
@@ -234,6 +299,62 @@ class SliceAudio(BaseModel):
     src_in_sec: float = 0.0
     gain_db: float = 0.0
     muted: bool = False
+    # Duck bus (adapter-set): "voice" keys compression of "music" (v1
+    # grouping: clips on the voice track vs everything else). "all" is
+    # the no-duck bed. Raw specs must not mix "all" with a duck policy.
+    bus: Literal["voice", "music", "all"] = "all"
+
+
+class AudioDuckPolicy(BaseModel):
+    """Constant sidechain-duck policy (exact v1 ``audio_duck`` mapping).
+
+    ``threshold_db`` maps to ``threshold=round(10^(db/20),4)`` (linear
+    gain, the v1 formula verbatim); ``ratio``/``attack_ms``/``release_ms``
+    ride ``sidechaincompress`` as v1 passes them (float/int coercion).
+    Non-numeric entries never reach the filter: the support gate refuses
+    them. Needs >= 1 voice and >= 1 music bed (``SliceAudio.bus``).
+    """
+
+    voice_track: str = ""
+    music_tracks: list[str] = Field(default_factory=list)
+    threshold_db: float = -20.0
+    ratio: float = 8.0
+    attack_ms: int = 20
+    release_ms: int = 400
+
+
+#: Fixed LRA for the v1 master bus (``ffmpeg_backend`` hardcodes 11).
+LOUDNESS_LRA = 11.0
+
+
+class AudioLoudnessPolicy(BaseModel):
+    """Master-bus loudness (v1 ``audio_loudness`` mapping).
+
+    Single-pass applies ``loudnorm`` directly; two-pass measures the bed
+    first (``scan_loudness``) then applies linear gain with the measured
+    values, falling back to single-pass when measurement fails (the v1
+    rule). LRA is fixed at 11.0 like v1; only ``single``/``two_pass``
+    modes map — anything else is refused, never approximated.
+    """
+
+    target_lufs: float = -14.0
+    true_peak: float = -1.5
+    mode: str = "single"
+
+
+class SliceCaption(BaseModel):
+    """One full-plan static caption burned through libass (v1 ASS writer).
+
+    Static only: non-empty ``text`` with empty karaoke ``words`` and empty
+    ``motion``. Partial windows, karaoke and motion stay v1 features and
+    are refused at the gate. Times are output-plan frames (rational).
+    """
+
+    text: str = Field(min_length=1)
+    style_id: str = ""
+    font_family: str = ""
+    start_frame: int = Field(ge=0)
+    duration_frames: int = Field(gt=0)
 
 
 class VideoSliceSpec(BaseModel):
@@ -257,8 +378,16 @@ class VideoSliceSpec(BaseModel):
     transition_durations: list[int] = Field(default_factory=list)
     # v1-only audio policies: no slice representation. Non-empty values
     # raise UNSUPPORTED explicitly instead of rendering un-ducked/unlimited.
+    # (Legacy raw-dict aliases; the typed adapter path uses ``duck`` /
+    # ``loudness`` below — the adapter never sets these dicts.)
     audio_duck: dict[str, Any] = Field(default_factory=dict)
     audio_loudness: dict[str, Any] = Field(default_factory=dict)
+    # Typed constant-policy bridge (adapter-set, differentially tested):
+    # sidechain duck over voice/music buses, master-bus loudness, and
+    # full-plan static captions burned through libass. None/empty = off.
+    duck: AudioDuckPolicy | None = None
+    loudness: AudioLoudnessPolicy | None = None
+    captions: list[SliceCaption] = Field(default_factory=list)
 
 
 class VideoSliceResult(BaseModel):
@@ -371,6 +500,93 @@ def _boundary_windows(spec: VideoSliceSpec) -> list[tuple[str, int]]:
     return out
 
 
+def _duck_numbers(duck: AudioDuckPolicy) -> str | None:
+    """Reason when duck numerics do not map exactly (v1 coercion), else None.
+
+    v1 passes ``threshold=round(10^(db/20),4)``, ``ratio=float(...)``,
+    ``attack/release=int(...)`` straight to ``sidechaincompress``: only
+    finite numbers with whole-millisecond attack/release map; anything
+    else is refused, never approximated.
+    """
+    for name in ("threshold_db", "ratio"):
+        value = getattr(duck, name)
+        if (isinstance(value, bool) or not isinstance(value, (int, float))
+                or not math.isfinite(float(value))):
+            return f"{name} must be a finite number"
+    if not float(duck.ratio) > 0:
+        return "ratio must be > 0"
+    for name in ("attack_ms", "release_ms"):
+        value = getattr(duck, name)
+        if (isinstance(value, bool) or not isinstance(value, (int, float))
+                or not math.isfinite(float(value))):
+            return f"{name} must be a number"
+        if float(value) < 0 or not float(value).is_integer():
+            return f"{name} must be a whole number >= 0"
+    return None
+
+
+def _check_duck_policy(spec: VideoSliceSpec,
+                       unsupported: list[dict[str, Any]]) -> None:
+    """Gate the constant-policy duck subset (needs voice + music buses)."""
+    duck = spec.duck
+    assert duck is not None
+    reason = _duck_numbers(duck)
+    if reason is not None:
+        unsupported.append({"feature": "audio-duck", "reason": reason})
+        return
+    voice = [c for c in spec.audio if not c.muted and c.bus == "voice"]
+    music = [c for c in spec.audio if not c.muted and c.bus == "music"]
+    if not voice or not music:
+        unsupported.append({
+            "feature": "audio-duck",
+            "reason": "needs >= 1 voice and >= 1 music bed (a policy "
+                      "without both buses names no executable subset)",
+        })
+        return
+    if [c for c in spec.audio if not c.muted and c.bus == "all"]:
+        unsupported.append({
+            "feature": "audio-duck",
+            "reason": "unbussed ('all') beds cannot ride a duck policy; "
+                      "tag every bed voice|music",
+        })
+        return
+    for tid, d in _boundary_windows(spec):
+        if tid in _CROSSFADE_IDS and d > 0:
+            unsupported.append({
+                "feature": "audio-duck",
+                "reason": "ducking under a folded transition stays a v1 "
+                          "feature (clock semantics unmodeled)",
+            })
+            return
+
+
+def _check_loudness_policy(spec: VideoSliceSpec,
+                           unsupported: list[dict[str, Any]]) -> None:
+    """Gate the master-bus loudness subset (needs an audible bed)."""
+    loud = spec.loudness
+    assert loud is not None
+    if loud.mode not in ("single", "two_pass"):
+        unsupported.append({
+            "feature": "audio-loudness",
+            "reason": f"mode {loud.mode!r} has no v2 mapping "
+                      "(single|two_pass only)",
+        })
+        return
+    for name in ("target_lufs", "true_peak"):
+        value = getattr(loud, name)
+        if (isinstance(value, bool) or not isinstance(value, (int, float))
+                or not math.isfinite(float(value))):
+            unsupported.append({"feature": "audio-loudness",
+                                "reason": f"{name} must be a finite number"})
+            return
+    if not any(not c.muted for c in spec.audio):
+        unsupported.append({
+            "feature": "audio-loudness",
+            "reason": "nothing to normalize: no audible beds "
+                      "(pass no policy for silent video)",
+        })
+
+
 def check_support(spec: VideoSliceSpec) -> dict[str, Any]:
     """Report which slice features this path can execute (no I/O)."""
     unsupported: list[dict[str, Any]] = []
@@ -416,6 +632,33 @@ def check_support(spec: VideoSliceSpec) -> dict[str, Any]:
             unsupported.append({"feature": "unknown-source", **loc})
         if src.kind == "image" and not str(params.get("path", "")):
             unsupported.append({"feature": "unknown-source", **loc})
+        if src.vfr_pts is not None:
+            if src.kind != "video":
+                unsupported.append({"feature": "vfr-pts",
+                                    "reason": "VFR tables apply to video only",
+                                    **loc})
+            elif not src.vfr_pts:
+                unsupported.append({"feature": "vfr-pts",
+                                    "reason": "empty PTS table", **loc})
+            else:
+                try:
+                    speed = _parse_speed(params)
+                except DomainError:
+                    speed = (1, 1)
+                if speed != (1, 1) or float(params.get("speed", 1.0)
+                                            or 1.0) != 1.0:
+                    unsupported.append(
+                        {"feature": "vfr-pts",
+                         "reason": "VFR sources play at speed 1 only; "
+                                   "speed/ramp on irregular PTS is not "
+                                   "average-mapped", **loc})
+                src_in = int(params.get("src_in", 0) or 0)
+                if src_in < 0 or src_in >= len(src.vfr_pts):
+                    unsupported.append(
+                        {"feature": "vfr-pts",
+                         "reason": f"src_in {src_in} is outside a "
+                                   f"{len(src.vfr_pts)}-frame PTS table",
+                         **loc})
         if str(src.vcm_fit) not in ("cover", "none"):
             unsupported.append({"feature": "vcm-placement",
                                 "reason": "vcm_fit must be cover|none", **loc})
@@ -447,6 +690,10 @@ def check_support(spec: VideoSliceSpec) -> dict[str, Any]:
         unsupported.append({"feature": "audio-duck"})
     if dict(spec.audio_loudness or {}):
         unsupported.append({"feature": "audio-loudness"})
+    if spec.duck is not None:
+        _check_duck_policy(spec, unsupported)
+    if spec.loudness is not None:
+        _check_loudness_policy(spec, unsupported)
     total = sum(s.duration_frames for s in spec.sources) \
         - sum(d for tid, d in windows
               if tid in _CROSSFADE_IDS and d > 0)
@@ -455,6 +702,12 @@ def check_support(spec: VideoSliceSpec) -> dict[str, Any]:
             unsupported.append({"feature": "overlay-window",
                                 "overlay": i, "start_frame": ov.start_frame,
                                 "reason": "window starts past the end of "
+                                          "the plan (renders nothing)"})
+    for i, cap in enumerate(spec.captions):
+        if cap.start_frame >= total:
+            unsupported.append({"feature": "captions",
+                                "caption": i, "start_frame": cap.start_frame,
+                                "reason": "caption starts past the end of "
                                           "the plan (renders nothing)"})
     supported = [f for f, s in PARITY_V2VIDEO.items() if s == "supported"]
     return {"supported": supported, "unsupported": unsupported,
@@ -467,14 +720,20 @@ def ensure_supported(spec: VideoSliceSpec) -> int:
         raise err("SCHEMA", f"canvas {spec.width}x{spec.height} too small",
                   location={"width": spec.width, "height": spec.height},
                   suggestions=[{"hint": "use >= 16px per side"}])
-    # The slice composes every frame in RAM before encoding (no streaming
-    # yet): cap the canvas and length honestly instead of risking an OOM.
-    if spec.width * spec.height > 3840 * 2160:
+    # Frames are composed and piped to the encoder one at a time (streaming,
+    # RENDERER_VERSION /4), so length no longer multiplies retained RAM. The
+    # remaining honest limit is a single composited RGBA frame: compositing
+    # holds a handful of canvas-sized buffers at once, so refuse sizes that
+    # cannot fit comfortably in one process rather than risk an OOM.
+    max_frame_bytes = 512 * 1024 * 1024
+    if spec.width * spec.height * 4 > max_frame_bytes:
         raise err("UNSUPPORTED",
-                  f"canvas {spec.width}x{spec.height} exceeds the in-RAM "
-                  "slice cap of 3840x2160",
+                  f"canvas {spec.width}x{spec.height} needs "
+                  f"{spec.width * spec.height * 4 // (1024 * 1024)} MiB per "
+                  "RGBA frame (cap 512 MiB)",
                   location={"width": spec.width, "height": spec.height},
-                  suggestions=[{"hint": "render 4K through the v1 path"}])
+                  suggestions=[{"hint": "render the delivery canvas through "
+                                        "the v1 path"}])
     n_bounds = max(0, len(spec.sources) - 1)
     if len(spec.transitions) > n_bounds:
         raise err("SCHEMA", "more transitions than source boundaries",
@@ -519,6 +778,25 @@ def ensure_supported(spec: VideoSliceSpec) -> int:
                       location={"source": i},
                       suggestions=[{"hint": "none pastes native-size at "
                                             "(vcm_dx, vcm_dy)"}])
+        if src.vfr_pts is not None:
+            if not src.vfr_pts:
+                raise err("SCHEMA", f"source {i} has an empty VFR PTS table",
+                          location={"source": i},
+                          suggestions=[{"hint": "omit the field for CFR "
+                                                "sources"}])
+            for j, stamp in enumerate(src.vfr_pts):
+                if not isinstance(stamp, Fraction) or stamp < 0:
+                    raise err("SCHEMA",
+                              f"source {i} PTS[{j}] must be a non-negative "
+                              "rational",
+                              location={"source": i, "index": j})
+                if j and stamp < src.vfr_pts[j - 1]:
+                    raise err("SCHEMA",
+                              f"source {i} VFR PTS table is not sorted at {j} "
+                              "(equal timestamps are allowed and kept)",
+                              location={"source": i, "index": j},
+                              suggestions=[{"hint": "use distinct, sorted "
+                                                    "timestamps"}])
         _parse_speed(dict(src.params or {}))
         _parse_src_rate(dict(src.params or {}), spec.fps_num, spec.fps_den)
     report = check_support(spec)
@@ -541,15 +819,28 @@ def ensure_supported(spec: VideoSliceSpec) -> int:
                                     "right_frames": right},
                           suggestions=[{"hint": "shorten the overlap or "
                                                 "lengthen the sides"}])
+    # A source must hold its head overlap (consumed by the previous fold)
+    # plus its tail overlap. Without this the frame plan overruns the source
+    # and render_slice raised a bare RuntimeError after validation passed.
+    head = 0
+    for i, src in enumerate(spec.sources):
+        tail = 0
+        if i < len(_boundary_windows(spec)):
+            tid, duration = _boundary_windows(spec)[i]
+            if tid in _CROSSFADE_IDS and duration > 0:
+                tail = duration
+        if src.duration_frames < head + tail:
+            raise err("SCHEMA",
+                      f"source {i} holds {src.duration_frames} frames but its "
+                      f"head+tail overlaps need {head + tail} "
+                      f"({head} + {tail}); it has no solo frames",
+                      location={"source": i, "duration_frames":
+                                src.duration_frames, "head": head,
+                                "tail": tail},
+                      suggestions=[{"hint": "shorten the overlaps or lengthen "
+                                            "the source"}])
+        head = tail
     total = int(report["total_frames"])
-    # In-RAM compose (see canvas cap above): refuse slices whose decoded
-    # frames would exhaust memory instead of OOMing mid-render.
-    if total * spec.width * spec.height * 4 > 2 * 1024 * 1024 * 1024:
-        raise err("UNSUPPORTED",
-                  f"slice needs ~{total * spec.width * spec.height * 4 // (1024 * 1024)} MiB "
-                  "of frame RAM (cap 2 GiB)",
-                  location={"total_frames": total},
-                  suggestions=[{"hint": "split the slice or use the v1 path"}])
     return total
 
 
@@ -635,6 +926,43 @@ def map_source_frame_at_speed(out_frame: int, src_num: int, src_den: int,
             // (dst_num * speed_den * src_den))
 
 
+def map_vfr_output_index(times: list[Fraction] | tuple[Fraction, ...],
+                         src_in: int, rel_frame: int,
+                         fps_num: int, fps_den: int) -> int:
+    """Map a clip-local output frame onto a VFR source frame (prior stamp).
+
+    The clip starts on source frame ``src_in``; its PTS is the anchor. Output
+    frame ``rel_frame`` sits ``rel_frame * fps_den / fps_num`` seconds later
+    (speed is 1/1 on VFR — enforced by the support gate), and the source frame
+    is the newest one whose PTS is ``<=`` that instant. Exact rationals, one
+    bisect, no float seconds. Never returns a frame before ``src_in``.
+    """
+    if not times:
+        raise err("SCHEMA", "VFR PTS table is empty",
+                  location={},
+                  suggestions=[{"hint": "scan the source timestamps first"}])
+    _positive("fps_num", fps_num)
+    _positive("fps_den", fps_den)
+    if isinstance(src_in, bool) or not isinstance(src_in, int):
+        raise err("SCHEMA", "src_in must be a whole source frame",
+                  location={"src_in": src_in})
+    if src_in < 0 or src_in >= len(times):
+        raise err("SCHEMA", f"src_in {src_in} is outside a {len(times)}-frame "
+                            "PTS table",
+                  location={"src_in": src_in, "frames": len(times)},
+                  suggestions=[{"hint": "keep src_in inside the source"}])
+    if isinstance(rel_frame, bool) or not isinstance(rel_frame, int) \
+            or rel_frame < 0:
+        raise err("SCHEMA", "rel_frame must be a whole frame >= 0",
+                  location={"rel_frame": rel_frame})
+    import bisect
+
+    anchor = times[src_in]
+    instant = anchor + Fraction(rel_frame * fps_den, fps_num)
+    index = bisect.bisect_right(times, instant) - 1
+    return max(src_in, int(index))
+
+
 def map_vfr_stamps(stamps: list[Fraction], out_time: Fraction) -> int:
     """Map an output time onto VFR-stamped source frames (prior-stamp rule).
 
@@ -676,6 +1004,11 @@ def decode_image(path: str | Path, width: int, height: int) -> Image.Image:
         raise err("MEDIA", f"image source undecodable: {exc}",
                   location={"path": str(path)},
                   suggestions=[{"hint": "use a PNG/JPEG/WebP still"}]) from exc
+    return _cover_fit(frame, width, height)
+
+
+def _cover_fit(frame: Image.Image, width: int, height: int) -> Image.Image:
+    """Cover-fit an RGBA image to ``(width, height)`` (crop, never distort)."""
     ratio = max(width / frame.width, height / frame.height)
     resized = frame.resize((max(1, int(frame.width * ratio)),
                             max(1, int(frame.height * ratio))),
@@ -685,39 +1018,304 @@ def decode_image(path: str | Path, width: int, height: int) -> Image.Image:
     return resized.crop((left, top, left + width, top + height))
 
 
+#: Extensions Pillow can read as a single still image. A still placed on a
+#: video track (v1 ``media_decode`` over a PNG/JPG asset) loops in v1; the v2
+#: slice must do the same instead of asking cv2 for frame N of a 1-frame file.
+_STILL_SUFFIXES = frozenset({
+    ".png", ".jpg", ".jpeg", ".webp", ".bmp", ".tif", ".tiff",
+})
+
+
+def is_single_frame_image(path: str | Path) -> bool:
+    """True when ``path`` is a decodable single-frame image (never guesses)."""
+    target = Path(path)
+    if target.suffix.lower() not in _STILL_SUFFIXES:
+        return False
+    try:
+        with Image.open(target) as handle:
+            return int(getattr(handle, "n_frames", 1)) == 1
+    except (OSError, ValueError):
+        return False
+
+
+@functools.lru_cache(maxsize=8)
+def _still_frame_cached(path: str, mtime_ns: int, ctime_ns: int, size: int,
+                        width: int, height: int) -> Image.Image:
+    return decode_image(path, width, height)
+
+
+def decode_still_looped(path: str | Path, width: int,
+                        height: int) -> Image.Image:
+    """Decode a still for any frame index (v1 loops a still on a video track).
+
+    Cached by path + mtime + ctime + size + canvas, and a copy is returned so
+    callers may composite in place without corrupting the cached cover-fit.
+    """
+    target = Path(path)
+    try:
+        st = target.stat()
+    except OSError:
+        raise err("NOT_FOUND", f"image source not found: {target}",
+                  location={"path": str(target)},
+                  suggestions=[{"hint": "ingest the asset first"}]) from None
+    return _still_frame_cached(str(target), st.st_mtime_ns,
+                               st.st_ctime_ns, st.st_size,
+                               width, height).copy()
+
+
+class SourceDecoder:
+    """Reusable video decoder: one capture per source, deterministic seeks.
+
+    ``decode_video_frame`` used to open and close a ``cv2.VideoCapture`` for
+    every frame (a real cost: container open + first-keyframe seek each time).
+    This class keeps the capture open, decodes sequential requests with
+    ``read`` (no seek at all), bridges small forward gaps with ``grab``, and
+    falls back to an explicit ``CAP_PROP_POS_FRAMES`` seek for random /
+    reverse requests. Decoded RGB frames are held in a small LRU cache so
+    repeated frames (still holds, speed ramps) are byte-identical and free.
+
+    cv2 frame-index seeking is exact for CFR sources; for VFR sources callers
+    pass an exact PTS table and use :meth:`read_vfr`, which seeks by frame
+    index and verifies the landed frame against the table. This class never
+    claims timestamp-exact seeking (``CAP_PROP_POS_MSEC`` is backend-
+    dependent) and falls back to a full sequential decode when verification
+    fails.
+    """
+
+    #: Forward gaps up to this many frames are bridged with ``grab`` instead
+    #: of a seek (seeking is the expensive part, grabbing is cheap).
+    MAX_GRAB = 12
+
+    def __init__(self, path: str | Path, *, cache_size: int = 4) -> None:
+        self.path = Path(path)
+        self.cache_size = max(0, int(cache_size))
+        self._cap: Any = None
+        self._pos = -1
+        self._cache: "OrderedDict[int, Any]" = OrderedDict()
+        self._lock = threading.RLock()
+
+    # -- lifecycle ---------------------------------------------------------
+    def _ensure_open(self) -> None:
+        import cv2  # local import: keeps the module importable without cv2
+
+        if self._cap is not None:
+            return
+        cap = cv2.VideoCapture(str(self.path))
+        if not cap.isOpened():
+            cap.release()
+            missing = not self.path.exists()
+            raise err("NOT_FOUND" if missing else "MEDIA",
+                      f"video source not openable: {self.path}",
+                      location={"path": str(self.path)},
+                      suggestions=[{"hint": "ingest a decodable mp4 first"}])
+        self._cap = cap
+        self._pos = -1
+
+    def close(self) -> None:
+        with self._lock:
+            cap, self._cap = self._cap, None
+            self._pos = -1
+            self._cache.clear()
+        if cap is not None:
+            try:
+                cap.release()
+            except OSError:
+                pass
+
+    def __enter__(self) -> "SourceDecoder":
+        return self
+
+    def __exit__(self, *exc: Any) -> None:
+        self.close()
+
+    # -- cache -------------------------------------------------------------
+    def _remember(self, index: int, rgb: Any) -> None:
+        if self.cache_size <= 0:
+            return
+        self._cache[index] = rgb
+        self._cache.move_to_end(index)
+        while len(self._cache) > self.cache_size:
+            self._cache.popitem(last=False)
+
+    def clear_cache(self) -> None:
+        """Explicit eviction of decoded frames (capture stays open)."""
+        with self._lock:
+            self._cache.clear()
+
+    # -- reads -------------------------------------------------------------
+    def _fail(self, frame_index: int) -> Any:
+        raise err("MEDIA", f"video source has no frame {frame_index}: "
+                           f"{self.path}",
+                  location={"path": str(self.path), "frame": frame_index},
+                  suggestions=[{"hint": "keep src_in inside the source"}])
+
+    def read(self, index: int) -> Any:
+        """Decode source frame ``index`` (RGB uint8 array), LRU-cached."""
+        if isinstance(index, bool) or not isinstance(index, int):
+            raise err("SCHEMA", "frame_index must be a whole frame",
+                      location={"frame_index": index},
+                      suggestions=[{"hint": "use whole source frames"}])
+        if index < 0:
+            raise err("SCHEMA", "frame_index must be >= 0",
+                      location={"frame_index": index},
+                      suggestions=[{"hint": "use whole source frames"}])
+        import cv2
+
+        with self._lock:
+            cached = self._cache.get(index)
+            if cached is not None:
+                self._cache.move_to_end(index)
+                return cached
+            self._ensure_open()
+            cap = self._cap
+            if self._pos < 0 and index == 0:
+                ok, frame = cap.read()
+            elif self._pos >= 0 and index == self._pos + 1:
+                ok, frame = cap.read()
+            elif self._pos >= 0 and self._pos < index <= self._pos + self.MAX_GRAB:
+                for _ in range(index - self._pos - 1):
+                    cap.grab()
+                ok, frame = cap.read()
+            else:
+                cap.set(cv2.CAP_PROP_POS_FRAMES, int(index))
+                ok, frame = cap.read()
+            if not ok or frame is None:
+                self._fail(index)
+            self._pos = index
+            rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+            self._remember(index, rgb)
+            return rgb
+
+    def read_vfr(self, pts: list[Fraction], index: int) -> Any:
+        """Exact VFR frame read (frame-index seek, verified by PTS).
+
+        cv2 ``CAP_PROP_POS_MSEC`` seeking is not reliable on every backend
+        (OpenCV 5.1 silently returns frame 0 for some VFR mp4s), so this
+        path seeks by **frame index** and verifies the landed frame against
+        the exact PTS table: ``CAP_PROP_POS_MSEC`` after the read must equal
+        ``pts[index]`` within 1.5 ms. A backend that lands elsewhere is
+        corrected by a full sequential decode from frame 0 (exact, never
+        silently wrong). Sequential requests skip the seek entirely.
+        """
+        if not pts:
+            raise err("SCHEMA", "VFR frame read needs a PTS table",
+                      location={"index": index},
+                      suggestions=[{"hint": "scan the source timestamps "
+                                            "first"}])
+        if index < 0 or index >= len(pts):
+            raise err("SCHEMA", f"VFR frame {index} is outside a "
+                                f"{len(pts)}-frame table",
+                      location={"index": index, "frames": len(pts)},
+                      suggestions=[{"hint": "clamp src_in to the source"}])
+        import cv2
+
+        with self._lock:
+            cached = self._cache.get(index)
+            if cached is not None:
+                self._cache.move_to_end(index)
+                return cached
+            if self._pos >= 0 and index < self._pos:
+                self._restart()
+            self._ensure_open()
+            cap = self._cap
+            sequential = (self._pos < 0 and index == 0) or (
+                self._pos >= 0 and index == self._pos + 1)
+            if sequential:
+                ok, frame = cap.read()
+                landed = index
+            else:
+                cap.set(cv2.CAP_PROP_POS_FRAMES, int(index))
+                ok, frame = cap.read()
+                landed = -1
+                if ok and frame is not None:
+                    try:
+                        realised = float(cap.get(cv2.CAP_PROP_POS_MSEC))
+                    except (TypeError, ValueError):
+                        realised = -1.0
+                    expected = float(pts[index])
+                    if realised >= 0 and abs(realised / 1000.0
+                                             - expected) <= 0.0015:
+                        landed = index
+            if not ok or frame is None:
+                self._fail(index)
+            if landed != index:
+                # Exact fallback: decode from the first frame forward.
+                self._restart()
+                rgb = None
+                for pos in range(index + 1):
+                    rgb = self.read(pos)
+                return rgb
+            self._pos = index
+            rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+            self._remember(index, rgb)
+            return rgb
+
+    def _restart(self) -> None:
+        """Drop the capture and caches; the next read reopens at frame 0."""
+        self.close()
+
+
+#: Bounded pool of open decoders (identity = resolved path + mtime + size).
+_DECODERS: "OrderedDict[tuple[str, int, int, int], SourceDecoder]" = OrderedDict()
+_DECODER_LOCK = threading.RLock()
+_MAX_OPEN_DECODERS = 4
+
+
+def _decoder_key(path: str | Path) -> tuple[str, int, int, int]:
+    """Pool identity: path + mtime + ctime + size.
+
+    ctime catches an in-place rewrite whose mtime was restored (POSIX). It is
+    a cheap stat, not a content hash: the composition cache hashes bytes,
+    while a per-frame decoder lookup cannot afford to. On Windows ctime is a
+    creation time, so a same-size rewrite with a restored mtime could still
+    reuse a pooled capture — Windows decoding is NOT_VERIFIED and the render
+    cache's content hash only selects the output path, it does not refresh
+    the decoder pool.
+    """
+    resolved = Path(path).expanduser().resolve()
+    try:
+        st = resolved.stat()
+        return (str(resolved), int(st.st_mtime_ns), int(st.st_ctime_ns),
+                int(st.st_size))
+    except OSError:
+        return (str(resolved), 0, 0, 0)
+
+
+def get_decoder(path: str | Path) -> SourceDecoder:
+    """Return a pooled decoder for ``path`` (reused across calls/renders).
+
+    Identity includes mtime and size so a re-ingested file never inherits a
+    stale capture. Eviction closes the least-recently-used capture.
+    """
+    key = _decoder_key(path)
+    with _DECODER_LOCK:
+        decoder = _DECODERS.get(key)
+        if decoder is None:
+            decoder = SourceDecoder(key[0])
+            _DECODERS[key] = decoder
+            while len(_DECODERS) > _MAX_OPEN_DECODERS:
+                _, evicted = _DECODERS.popitem(last=False)
+                evicted.close()
+        else:
+            _DECODERS.move_to_end(key)
+        return decoder
+
+
+def clear_decoder_cache() -> None:
+    """Close every pooled decoder (tests, shutdown, explicit memory release)."""
+    with _DECODER_LOCK:
+        decoders = list(_DECODERS.values())
+        _DECODERS.clear()
+    for decoder in decoders:
+        decoder.close()
+
+
 def decode_video_frame(path: str | Path, frame_index: int,
                        width: int, height: int) -> Image.Image:
-    """Decode one video frame host-side (cv2) and cover-fit it (RGBA)."""
-    import cv2  # local import: keeps module importable without cv2
-
-    if frame_index < 0:
-        raise err("SCHEMA", "frame_index must be >= 0",
-                  location={"frame_index": frame_index},
-                  suggestions=[{"hint": "use whole source frames"}])
-    cap = cv2.VideoCapture(str(path))
-    try:
-        if not cap.isOpened():
-            raise err("NOT_FOUND" if not Path(path).exists() else "MEDIA",
-                      f"video source not openable: {path}",
-                      location={"path": str(path)},
-                      suggestions=[{"hint": "ingest a decodable mp4 first"}])
-        cap.set(cv2.CAP_PROP_POS_FRAMES, int(frame_index))
-        ok, frame = cap.read()
-        if not ok or frame is None:
-            raise err("MEDIA", f"video source has no frame {frame_index}: {path}",
-                      location={"path": str(path), "frame": frame_index},
-                      suggestions=[{"hint": "keep src_in inside the source"}])
-        rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-    finally:
-        cap.release()
+    """Decode one video frame host-side (pooled cv2) and cover-fit it (RGBA)."""
+    rgb = get_decoder(path).read(frame_index)
     img = Image.fromarray(rgb, "RGB").convert("RGBA")
-    ratio = max(width / img.width, height / img.height)
-    resized = img.resize((max(1, int(img.width * ratio)),
-                          max(1, int(img.height * ratio))),
-                         Image.Resampling.LANCZOS)
-    left = (resized.width - width) // 2
-    top = (resized.height - height) // 2
-    return resized.crop((left, top, left + width, top + height))
+    return _cover_fit(img, width, height)
 
 
 # ---------------------------------------------------------------------------
@@ -808,9 +1406,9 @@ def _frame_plan(spec: VideoSliceSpec) -> list[tuple[Any, ...]]:
     Singles are ``("single", seg, local)``; overlaps are
     ``("xfade", segA, segB, localA, k, d)`` where ``localA`` is the
     A-side source-local frame and ``k``/``d`` the blend position
-    (progress ``(k + 1) / (d + 1)`` — pure endpoints live outside the
-    window, matching the v1 xfade overlap model). Assumes ``ensure_supported``
-    passed (handles validated there).
+    (progress ``k / d`` — the first overlap frame is all A, the last is
+    ``(d-1)/d`` toward B, exactly the v1 ``offset=0`` xfade clock). Assumes
+    ``ensure_supported`` passed (handles validated there).
     """
     windows = _boundary_windows(spec)
     is_xfade = [tid in _CROSSFADE_IDS and d > 0
@@ -828,6 +1426,25 @@ def _frame_plan(spec: VideoSliceSpec) -> list[tuple[Any, ...]]:
                 plan.append(("xfade", i, i + 1,
                              src.duration_frames - tail + k, k, tail))
     return plan
+
+
+def audio_start_shift(spec: VideoSliceSpec, start_frame: int) -> int:
+    """Frames a folded crossfade moves an authored timeline item left.
+
+    Each applied overlap shrinks the output, so content authored at or after
+    the left side's end plays ``d`` frames earlier (the v1 ``_xfade_shift``
+    rule). Without this an audio bed authored at the second clip start sits
+    ``d`` frames late relative to the picture.
+    """
+    windows = _boundary_windows(spec)
+    end = 0
+    shift = 0
+    for i, (tid, duration) in enumerate(windows):
+        end += spec.sources[i].duration_frames
+        if tid in _CROSSFADE_IDS and duration > 0 \
+                and int(start_frame) >= end:
+            shift += int(duration)
+    return shift
 
 
 def _finish_frame(base: Image.Image, spec: VideoSliceSpec,
@@ -870,8 +1487,12 @@ def _compose_output_frame(spec: VideoSliceSpec, out_frame: int,
                                        seg_b, int(k))
         graded_a = _grade_frame(base_a, grade_a, spec.width, spec.height)
         graded_b = _grade_frame(base_b, grade_b, spec.width, spec.height)
+        # Honest xfade progress: the overlap window is exactly d frames and
+        # the first one sits at transition start (p=0, all A); the last at
+        # (d-1)/d — the same clock v1's offset=0 xfade uses. The old
+        # (k+1)/(d+1) never hit either endpoint and drifted from v1.
         blended = _fx.apply_transition("tx.crossfade", graded_a, graded_b,
-                                       (int(k) + 1) / (int(d) + 1), {})
+                                       int(k) / int(d), {})
         return _finish_frame(blended, spec, out_frame)
     _, seg, local = entry
     base, grade = _decode_base(spec, spec.sources[seg], seg, int(local))
@@ -896,15 +1517,34 @@ def compose_frame(base: Image.Image, spec: VideoSliceSpec,
 
 
 def _run(cmd: list[str], timeout: int = 300,
-         data: bytes | None = None) -> None:
+         data: bytes | None = None, cwd: Path | None = None) -> None:
     try:
         proc = subprocess.run(cmd, input=data, capture_output=True,
-                              timeout=timeout, shell=False)
+                              timeout=timeout, shell=False,
+                              cwd=str(cwd) if cwd is not None else None)
     except FileNotFoundError as exc:
         raise RuntimeError("ffmpeg not found. Install FFmpeg 7.") from exc
     if proc.returncode != 0:
         raise RuntimeError(
             f"ffmpeg failed: {(proc.stderr or b'').decode(errors='replace')[-800:]}")
+
+
+def _ffmpeg_major(s: Settings) -> int:
+    """Major version of the pinned ffmpeg (0 = unknown -> legacy behavior).
+
+    Local mirror of the v1 probe (``ffmpeg_backend._ffmpeg_major``): one
+    ``-version`` call per render is cheap enough that no cache is needed.
+    """
+    try:
+        import re as _re
+
+        proc = subprocess.run(
+            [s.ffmpeg_bin, "-version"], capture_output=True, text=True,
+            timeout=15, shell=False)
+        match = _re.search(r"ffmpeg version (?:n?)(\d+)", proc.stdout or "")
+        return int(match.group(1)) if match else 0
+    except Exception:  # noqa: BLE001 — unknown version means legacy path
+        return 0
 
 
 def probe_streams(s: Settings, path: Path) -> dict[str, Any]:
@@ -922,7 +1562,10 @@ def probe_streams(s: Settings, path: Path) -> dict[str, Any]:
         streams = []
     out: dict[str, Any] = {"duration": float(info.get("duration", 0) or 0),
                            "has_audio": bool(info.get("has_audio", False)),
-                           "video_duration": None, "audio_duration": None}
+                           "video_duration": None, "audio_duration": None,
+                           "width": int(info.get("width", 0) or 0),
+                           "height": int(info.get("height", 0) or 0),
+                           "fps_num": 0, "fps_den": 1}
     for stream in streams:
         try:
             dur = float(stream.get("duration", 0) or 0)
@@ -930,6 +1573,20 @@ def probe_streams(s: Settings, path: Path) -> dict[str, Any]:
             dur = 0.0
         if stream.get("codec_type") == "video" and out["video_duration"] is None:
             out["video_duration"] = dur
+            try:
+                out["width"] = int(stream.get("width") or out["width"])
+                out["height"] = int(stream.get("height") or out["height"])
+            except (TypeError, ValueError):
+                pass
+            rate = str(stream.get("avg_frame_rate")
+                       or stream.get("r_frame_rate") or "")
+            if "/" in rate:
+                try:
+                    a, b = rate.split("/", 1)
+                    if int(a) > 0 and int(b) > 0:
+                        out["fps_num"], out["fps_den"] = int(a), int(b)
+                except (TypeError, ValueError):
+                    pass
         if stream.get("codec_type") == "audio" and out["audio_duration"] is None:
             out["audio_duration"] = dur
     if out["video_duration"] in (None, 0.0):
@@ -949,65 +1606,255 @@ def audio_duration_sec(s: Settings, path: Path) -> float:
     return float(_probe.probe(s, path).get("duration", 0) or 0)
 
 
-def _encode_silent(s: Settings, frames: list[Image.Image], spec: VideoSliceSpec,
-                   tmp_video: Path, cancel: Callable[[], bool] | None,
-                   on_frame: Callable[[int, int], None] | None = None) -> None:
-    """Pipe raw RGB frames to the pinned ffmpeg (silent video first)."""
-    cmd = [s.ffmpeg_bin, "-y", "-v", "error",
-           "-f", "rawvideo", "-pix_fmt", "rgb24",
-           "-s", f"{spec.width}x{spec.height}",
-           "-r", f"{spec.fps_num}/{spec.fps_den}",
-           "-i", "-",
-           "-an", "-c:v", "libx264", "-preset", "ultrafast",
-           "-pix_fmt", "yuv420p", "-movflags", "+faststart",
-           str(tmp_video)]
+def _encoder_cmd(s: Settings, spec: VideoSliceSpec, dest: Path) -> list[str]:
+    return [s.ffmpeg_bin, "-y", "-v", "error",
+            "-f", "rawvideo", "-pix_fmt", "rgb24",
+            "-s", f"{spec.width}x{spec.height}",
+            "-r", f"{spec.fps_num}/{spec.fps_den}",
+            "-i", "-",
+            "-an", "-c:v", "libx264", "-preset", "ultrafast",
+            "-pix_fmt", "yuv420p", "-movflags", "+faststart",
+            str(dest)]
+
+
+def _open_encoder(s: Settings, spec: VideoSliceSpec,
+                  dest: Path) -> subprocess.Popen[bytes]:
+    """Spawn the pinned encoder with a piped raw-RGB stdin (list argv only).
+
+    The pipe is the backpressure boundary: ``stdin.write`` blocks while the
+    encoder catches up, so the compose loop cannot outrun the encoder and
+    cannot accumulate frames in RAM.
+    """
     try:
-        proc = subprocess.Popen(cmd, stdin=subprocess.PIPE,
+        return subprocess.Popen(_encoder_cmd(s, spec, dest),
+                                stdin=subprocess.PIPE,
                                 stdout=subprocess.PIPE,
                                 stderr=subprocess.PIPE, shell=False)
     except FileNotFoundError as exc:
         raise RuntimeError("ffmpeg not found. Install FFmpeg 7.") from exc
+
+
+def _encoder_stderr(proc: subprocess.Popen[bytes]) -> str:
+    """Kill and reap the encoder, returning truncated stderr for the error.
+
+    Idempotent: a second call after the process was reaped returns the same
+    text instead of trying to read an already-consumed pipe.
+    """
+    cached = getattr(proc, "_vidcraft_stderr", None)
+    if cached is not None:
+        return str(cached)
     try:
-        assert proc.stdin is not None
-        for i, frame in enumerate(frames):
-            if cancel is not None and cancel():
-                try:
-                    proc.kill()
-                except OSError:
-                    pass
-                raise Cancelled("cancel requested during v2 video encode")
-            proc.stdin.write(frame.convert("RGB").tobytes())
-            if on_frame is not None:
-                on_frame(i + 1, len(frames))
-        proc.stdin.close()
-        _, serr = proc.communicate(timeout=300)
-        if proc.returncode != 0:
-            raise RuntimeError(
-                f"ffmpeg encode failed: "
-                f"{(serr or b'').decode(errors='replace')[-800:]}")
-    except Cancelled:
+        proc.kill()
+    except OSError:
+        pass
+    if proc.stdin is not None and not proc.stdin.closed:
         try:
-            proc.kill()
+            proc.stdin.close()
         except OSError:
             pass
+    try:
+        _, serr = proc.communicate(timeout=30)
+    except subprocess.TimeoutExpired:
+        serr = b""
+    except ValueError:  # stdin already closed by communicate()
+        serr = b""
+    text = (serr or b"").decode(errors="replace")[-800:]
+    try:
+        setattr(proc, "_vidcraft_stderr", text)
+    except (AttributeError, TypeError):  # pragma: no cover - Popen allows it
+        pass
+    return text
+
+
+#: A single frame write must not block forever when the encoder stalls.
+ENCODER_WRITE_TIMEOUT_SEC = 300.0
+
+
+def _write_encoder(proc: subprocess.Popen[bytes], frame: Image.Image,
+                   done: int, total: int,
+                   cancel: Callable[[], bool] | None,
+                   timeout: float = ENCODER_WRITE_TIMEOUT_SEC) -> None:
+    """Write one composited frame without an uninterruptible pipe block.
+
+    The actual ``stdin.write`` runs on a short-lived thread; the caller
+    waits in 50 ms slices, so cancellation is observed even while the pipe
+    is full, and a stalled encoder is killed by the caller instead of
+    hanging the job forever. The pipe still provides backpressure.
+    """
+    if cancel is not None and cancel():
+        raise Cancelled("cancel requested during v2 video encode")
+    if proc.stdin is None:  # pragma: no cover - Popen always gives a pipe
+        raise RuntimeError("v2 video encoder stdin is unavailable")
+    data = frame.convert("RGB").tobytes()
+    outcome: dict[str, Any] = {}
+
+    def _writer() -> None:
+        try:
+            assert proc.stdin is not None
+            proc.stdin.write(data)
+            proc.stdin.flush()
+            outcome["ok"] = True
+        except BaseException as exc:  # noqa: BLE001 - re-raised by the caller
+            outcome["error"] = exc
+
+    thread = threading.Thread(target=_writer, name="v2-encoder-write",
+                              daemon=True)
+    started = time.monotonic()
+    thread.start()
+    while thread.is_alive():
+        thread.join(0.05)
+        if cancel is not None and cancel():
+            raise Cancelled("cancel requested while waiting for the encoder")
+        if time.monotonic() - started > timeout:
+            raise RuntimeError(
+                f"ffmpeg encoder stalled writing frame {done}/{total} "
+                f"(>{timeout:.0f}s)")
+    error = outcome.get("error")
+    if error is not None:
+        if isinstance(error, (BrokenPipeError, OSError)):
+            raise RuntimeError(
+                f"ffmpeg encode stopped after {done}/{total} frames: "
+                f"{_encoder_stderr(proc)}") from error
+        raise RuntimeError(f"ffmpeg encode write failed: {error}") from error
+
+
+def _finish_encoder(proc: subprocess.Popen[bytes]) -> None:
+    """Close stdin, wait for the encoder, raise on a non-zero exit."""
+    if proc.stdin is not None and not proc.stdin.closed:
+        proc.stdin.close()
+    try:
+        _, serr = proc.communicate(timeout=300)
+    except subprocess.TimeoutExpired as exc:
+        raise RuntimeError(
+            f"ffmpeg encode timed out: {_encoder_stderr(proc)}") from exc
+    if proc.returncode != 0:
+        raise RuntimeError(
+            f"ffmpeg encode failed: "
+            f"{(serr or b'').decode(errors='replace')[-800:]}")
+
+
+def _encode_silent(s: Settings, frames: list[Image.Image] | Any,
+                   spec: VideoSliceSpec, tmp_video: Path,
+                   cancel: Callable[[], bool] | None,
+                   on_frame: Callable[[int, int], None] | None = None,
+                   total: int | None = None) -> None:
+    """Pipe frames to the pinned ffmpeg (silent video first).
+
+    Kept as a thin convenience wrapper: ``frames`` may be any iterable and
+    is consumed lazily, so callers never need a materialized frame list.
+    """
+    proc = _open_encoder(s, spec, tmp_video)
+    count = 0
+    try:
+        for frame in frames:
+            count += 1
+            _write_encoder(proc, frame, count,
+                           int(total) if total is not None else count, cancel)
+            if on_frame is not None:
+                on_frame(count, int(total) if total is not None else count)
+        _finish_encoder(proc)
+    except Cancelled:
+        _encoder_stderr(proc)
         raise
     except Exception:
-        try:
-            proc.kill()
-        except OSError:
-            pass
+        _encoder_stderr(proc)
         raise
+
+
+def _mix_wavs(s: Settings, beds: list[Path], tmp: Path, name: str,
+              cancel: Callable[[], bool] | None) -> Path:
+    """Mix extracted bed wavs (single bed passes through, like v1)."""
+    if len(beds) == 1:
+        return beds[0]
+    if cancel is not None and cancel():
+        raise Cancelled("cancel requested during v2 audio mix")
+    out = tmp / f"{name}_mix.wav"
+    inputs: list[str] = []
+    for bed in beds:
+        inputs += ["-i", str(bed)]
+    _run([s.ffmpeg_bin, "-y", "-v", "error", *inputs,
+          "-filter_complex", f"amix=inputs={len(beds)}:normalize=0",
+          "-ar", "48000", "-ac", "2", "-c:a", "pcm_s16le", str(out)])
+    return out
+
+
+def _duck_buses(s: Settings, vbus: Path, mbus: Path, duck: AudioDuckPolicy,
+                tmp: Path) -> Path:
+    """Sidechain-duck the music bus under the voice bus (exact v1 mapping).
+
+    ``threshold=round(10^(db/20),4)`` is the v1 formula verbatim; ratio /
+    attack / release ride ``sidechaincompress`` as v1 passes them, then
+    ``amix`` normalize=0 and ``alimiter`` limit=0.9 (the v1 post-duck
+    chain position). ffmpeg duplicates ``[0:a]`` for detector + mix, the
+    same stream v1 splits with ``asplit``.
+    """
+    thr = round(10.0 ** (float(duck.threshold_db) / 20.0), 4)
+    ratio = float(duck.ratio)
+    attack = int(duck.attack_ms)
+    release = int(duck.release_ms)
+    out = tmp / "ducked.wav"
+    _run([s.ffmpeg_bin, "-y", "-v", "error", "-i", str(vbus), "-i", str(mbus),
+          "-filter_complex",
+          f"[1:a][0:a]sidechaincompress=threshold={thr}:ratio={ratio}:"
+          f"attack={attack}:release={release}[ducked];"
+          "[0:a][ducked]amix=inputs=2:normalize=0,alimiter=limit=0.9",
+          "-ar", "48000", "-ac", "2", "-c:a", "pcm_s16le", str(out)])
+    return out
+
+
+def _loudnorm_filter(loud: AudioLoudnessPolicy,
+                     measured: tuple[float, float, float] | None) -> str:
+    """v1 master-bus filter: single-pass, or measured linear two-pass."""
+    base = (f"loudnorm=I={float(loud.target_lufs)}:"
+            f"TP={float(loud.true_peak)}:LRA={LOUDNESS_LRA}")
+    if measured is None:
+        return base
+    return (f"{base}:measured_I={measured[0]}:measured_TP={measured[1]}:"
+            f"measured_LRA={measured[2]}:linear=true")
+
+
+def _measure_bed(s: Settings, bed: Path) -> tuple[float, float, float] | None:
+    """Measure the bed (``scan_loudness``); None when unmeasurable.
+
+    v1 falls back to single-pass loudnorm on measurement failure (qa
+    warns there); the slice mirrors the fallback.
+    """
+    from vidcraft.render import scan as _scan
+
+    try:
+        got = _scan.scan_loudness(s, bed)
+    except Exception:  # noqa: BLE001 — doubt means single-pass, never a lie
+        return None
+    try:
+        return (float(got["integrated_lufs"]),
+                float(got["true_peak_dbtp"]), float(got["lra"]))
+    except (KeyError, TypeError, ValueError):
+        return None
 
 
 def _mux_audio_bed(s: Settings, silent: Path, spec: VideoSliceSpec,
                    out_dur: float, tmp: Path,
                    cancel: Callable[[], bool] | None) -> Path | None:
-    """Extract/mix audio beds to exactly ``out_dur`` and mux with copy video."""
+    """Extract/mix audio beds to exactly ``out_dur`` and mux with copy video.
+
+    Plain beds keep the legacy path byte-identical (gain -> delay -> amix
+    -> pad/trim). Duck/loudness policies ride the v1 chain positions
+    instead: bus mixes -> sidechain -> amix -> limiter -> (optional
+    single/measured loudnorm) -> pad/trim. Two-pass loudnorm is two
+    ffmpeg passes with timeouts (no MCP blocking concern inside the
+    slice: every call already carries a timeout).
+    """
     audible = [clip for clip in spec.audio if not clip.muted]
     if not audible:
         return None
+    duck = spec.duck
+    loud = spec.loudness
     fps = spec.fps_num / max(spec.fps_den, 1)
-    beds: list[Path] = []
+    # ffmpeg>=9 alimiter workaround (v1 parity): delayed beds with no
+    # fades hang the limiter, so the policy paths (which always limit)
+    # carry the same 50 ms edges v1 adds. Plain beds keep legacy bytes.
+    major = _ffmpeg_major(s) if (duck is not None or loud is not None) else 0
+    tagged: list[tuple[SliceAudio, Path]] = []
     for i, clip in enumerate(audible):
         if cancel is not None and cancel():
             raise Cancelled("cancel requested during v2 audio extract")
@@ -1016,15 +1863,27 @@ def _mux_audio_bed(s: Settings, silent: Path, spec: VideoSliceSpec,
                       location={"audio": i},
                       suggestions=[{"hint": "ingest the audio asset first"}])
         bed = tmp / f"bed_{i}.wav"
-        delay_ms = int(max(0.0, clip.start_frame / fps) * 1000)
+        # Post-fold output clock: beds authored after a crossfade boundary
+        # start earlier by the overlap, matching the picture and v1.
+        authored_start = int(clip.start_frame) - audio_start_shift(
+            spec, int(clip.start_frame))
+        delay_ms = int(max(0.0, authored_start / fps) * 1000)
+        dur_sec = clip.duration_frames / fps
         extract: list[str] = [s.ffmpeg_bin, "-y", "-v", "error",
                               "-ss", f"{max(clip.src_in_sec, 0.0):.3f}",
                               "-i", str(clip.asset),
-                              "-t", f"{clip.duration_frames / fps:.3f}"]
+                              "-t", f"{dur_sec:.3f}"]
+        chain: list[str] = []
         if abs(float(clip.gain_db)) > 1e-9:
             # Per-clip static gain before the timeline delay (v1 applies its
             # gain stage in the same position: after EQ/space, before delay).
-            extract += ["-af", f"volume={_db_to_gain(clip.gain_db):.6f}"]
+            chain.append(f"volume={_db_to_gain(clip.gain_db):.6f}")
+        if major >= 9 and dur_sec > 0.02:
+            edge = min(0.05, dur_sec / 4)
+            chain.append(f"afade=t=in:st=0:d={edge:.3f}")
+            chain.append(f"afade=t=out:st={dur_sec - edge:.3f}:d={edge:.3f}")
+        if chain:
+            extract += ["-af", ",".join(chain)]
         extract += ["-ar", "48000", "-ac", "2", "-c:a", "pcm_s16le", str(bed)]
         _run(extract)
         if delay_ms > 0:
@@ -1033,20 +1892,50 @@ def _mux_audio_bed(s: Settings, silent: Path, spec: VideoSliceSpec,
                   "-af", f"adelay={delay_ms}|{delay_ms}",
                   "-c:a", "pcm_s16le", str(delayed)])
             bed = delayed
-        beds.append(bed)
-    mixed = tmp / "mixed.wav"
-    if len(beds) == 1:
-        _run([s.ffmpeg_bin, "-y", "-v", "error", "-i", str(beds[0]),
-              "-af", f"apad,atrim=duration={out_dur:.3f},asetpts=PTS-STARTPTS",
-              "-ar", "48000", "-ac", "2", "-c:a", "pcm_s16le", str(mixed)])
+        tagged.append((clip, bed))
+    beds = [bed for _, bed in tagged]
+    if duck is None and loud is None:
+        mixed = tmp / "mixed.wav"
+        if len(beds) == 1:
+            _run([s.ffmpeg_bin, "-y", "-v", "error", "-i", str(beds[0]),
+                  "-af", f"apad,atrim=duration={out_dur:.3f},asetpts=PTS-STARTPTS",
+                  "-ar", "48000", "-ac", "2", "-c:a", "pcm_s16le", str(mixed)])
+        else:
+            inputs: list[str] = []
+            for bed in beds:
+                inputs += ["-i", str(bed)]
+            _run([s.ffmpeg_bin, "-y", "-v", "error", *inputs,
+                  "-filter_complex",
+                  f"amix=inputs={len(beds)}:normalize=0,"
+                  f"apad,atrim=duration={out_dur:.3f},asetpts=PTS-STARTPTS",
+                  "-ar", "48000", "-ac", "2", "-c:a", "pcm_s16le", str(mixed)])
     else:
-        inputs: list[str] = []
-        for bed in beds:
-            inputs += ["-i", str(bed)]
-        _run([s.ffmpeg_bin, "-y", "-v", "error", *inputs,
-              "-filter_complex",
-              f"amix=inputs={len(beds)}:normalize=0,"
-              f"apad,atrim=duration={out_dur:.3f},asetpts=PTS-STARTPTS",
+        if duck is not None:
+            # check_support guarantees both buses non-empty.
+            voice = [bed for clip, bed in tagged if clip.bus == "voice"]
+            music = [bed for clip, bed in tagged if clip.bus == "music"]
+            vbus = _mix_wavs(s, voice, tmp, "voice", cancel)
+            mbus = _mix_wavs(s, music, tmp, "music", cancel)
+            premix = _duck_buses(s, vbus, mbus, duck, tmp)
+        elif len(beds) == 1:
+            premix = beds[0]
+        else:
+            premix = _mix_wavs(s, beds, tmp, "premix", cancel)
+        chain = []
+        if duck is None:
+            # v1 applies the limiter after every mix; the duck path
+            # already carries it inside _duck_buses.
+            chain.append("alimiter=limit=0.9")
+        if loud is not None:
+            measured = None
+            if loud.mode == "two_pass":
+                measured = _measure_bed(s, premix)
+            chain.append(_loudnorm_filter(loud, measured))
+        chain += ["apad", f"atrim=duration={out_dur:.3f}",
+                  "asetpts=PTS-STARTPTS"]
+        mixed = tmp / "mixed.wav"
+        _run([s.ffmpeg_bin, "-y", "-v", "error", "-i", str(premix),
+              "-af", ",".join(chain),
               "-ar", "48000", "-ac", "2", "-c:a", "pcm_s16le", str(mixed)])
     muxed = tmp / "muxed.mp4"
     _run([s.ffmpeg_bin, "-y", "-v", "error", "-i", str(silent),
@@ -1061,15 +1950,36 @@ def _mux_audio_bed(s: Settings, silent: Path, spec: VideoSliceSpec,
 # ---------------------------------------------------------------------------
 
 
+def _file_digest(path: Path) -> str:
+    """Streaming SHA-256 of a source file (content identity, not mtime).
+
+    A same-size in-place rewrite with a restored mtime is a different input
+    and MUST miss the cache; mtime+size is not an identity. Hashing is O(file
+    size) once per key computation; render cost dwarfs it for real footage.
+    Falls back to a stat marker only when the file cannot be read (the caller
+    then re-renders and fails loudly elsewhere).
+    """
+    try:
+        digest = hashlib.sha256()
+        with Path(path).open("rb") as handle:
+            for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+                digest.update(chunk)
+        return digest.hexdigest()
+    except OSError:
+        try:
+            st = Path(path).stat()
+            return f"unreadable|{st.st_mtime_ns}|{st.st_size}"
+        except OSError:
+            return "unreadable|missing"
+
+
 def _source_fingerprint(spec: VideoSliceSpec) -> str:
-    """Source identity: path + mtime + size (mtime/size proxy, NOT a content
-    hash — copy-mode sha256 belongs to the asset manifest, not this slice)."""
+    """Source identity: path + content digest + every timing/effect param."""
     parts: list[str] = []
     for src in spec.sources:
         path = str((src.params or {}).get("path", ""))
         if src.kind in ("image", "video") and path and Path(path).exists():
-            st = Path(path).stat()
-            parts.append(f"{path}|{st.st_mtime_ns}|{st.st_size}")
+            parts.append(f"{path}|{_file_digest(Path(path))}")
         elif src.kind == "color":
             parts.append(f"color:{(src.params or {}).get('color', '#000000')}")
         else:
@@ -1089,14 +1999,29 @@ def _source_fingerprint(spec: VideoSliceSpec) -> str:
                 digest.update(src.vcm_frames[key])
             parts.append("vcm:" + digest.hexdigest())
         parts.append(f"vcmfit:{src.vcm_fit}|{src.vcm_dx}|{src.vcm_dy}")
+        if src.vfr_pts:
+            digest = hashlib.sha256()
+            for stamp in src.vfr_pts:
+                digest.update(f"{stamp.numerator}/{stamp.denominator};"
+                              .encode("utf-8"))
+            parts.append("vfr:" + digest.hexdigest())
     for clip in spec.audio:
         if clip.asset.exists():
-            st = clip.asset.stat()
-            parts.append(f"audio:{clip.asset}|{st.st_mtime_ns}|{st.st_size}"
+            parts.append(f"audio:{clip.asset}|{_file_digest(clip.asset)}"
                          f"|{clip.start_frame}|{clip.duration_frames}"
-                         f"|{clip.src_in_sec}|{clip.gain_db}|{clip.muted}")
+                         f"|{clip.src_in_sec}|{clip.gain_db}|{clip.muted}"
+                         f"|{clip.bus}")
         else:
             parts.append(f"audio:{clip.asset}")
+    if spec.duck is not None:
+        parts.append("duck:" + json.dumps(spec.duck.model_dump(),
+                                          sort_keys=True, default=str))
+    if spec.loudness is not None:
+        parts.append("loudness:" + json.dumps(spec.loudness.model_dump(),
+                                              sort_keys=True, default=str))
+    for cap in spec.captions:
+        parts.append(f"caption:{cap.text}|{cap.style_id}|{cap.font_family}"
+                     f"|{cap.start_frame}|{cap.duration_frames}")
     for ov in spec.overlays:
         digest = hashlib.sha256(np_bytes(ov.image))
         parts.append(f"overlay:{digest.hexdigest()}|{ov.opacity}|{ov.dx}|{ov.dy}"
@@ -1124,15 +2049,27 @@ def composition_cache_key(spec: VideoSliceSpec) -> str:
         "transitions": list(spec.transitions),
         "transition_durations": list(spec.transition_durations),
         "audio": [(str(c.asset), c.start_frame, c.duration_frames,
-                   c.src_in_sec, c.gain_db, c.muted) for c in spec.audio],
+                   c.src_in_sec, c.gain_db, c.muted, c.bus)
+                  for c in spec.audio],
+        "duck": spec.duck.model_dump() if spec.duck is not None else None,
+        "loudness": (spec.loudness.model_dump()
+                     if spec.loudness is not None else None),
+        "captions": [(c.text, c.style_id, c.font_family, c.start_frame,
+                      c.duration_frames) for c in spec.captions],
         "sources": _source_fingerprint(spec),
     }, sort_keys=True, ensure_ascii=False)
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
 def _cache_usable(s: Settings, path: Path, expect_frames: int,
-                  fps_num: int, fps_den: int) -> bool:
-    """Cache-hit validation: non-empty + ffprobe-decodable + duration match."""
+                  fps_num: int, fps_den: int,
+                  width: int | None = None,
+                  height: int | None = None) -> bool:
+    """Cache-hit validation: decodable + duration + canvas match.
+
+    A same-duration but wrong-resolution (or poisoned) file must be a miss:
+    the sidecar/name proves identity of inputs, never the bytes.
+    """
     try:
         if not path.is_file() or path.stat().st_size <= 0:
             return False
@@ -1144,8 +2081,22 @@ def _cache_usable(s: Settings, path: Path, expect_frames: int,
         return False
     if float(info.get("duration", 0) or 0) <= 0:
         return False
+    if width is not None and int(info.get("width", 0) or 0) != int(width):
+        return False
+    if height is not None and int(info.get("height", 0) or 0) != int(height):
+        return False
+    got_num = int(info.get("fps_num", 0) or 0)
+    got_den = int(info.get("fps_den", 1) or 1)
+    if got_num > 0:
+        expected_rate = fps_num / fps_den
+        if abs(got_num / got_den - expected_rate) > 0.01:
+            return False
     expect = video_duration_sec(expect_frames, fps_num, fps_den)
-    return abs(float(info["duration"]) - expect) < 0.25
+    # Tight, frame-scaled tolerance: the old flat 0.25 s accepted a 1-frame
+    # file for a 3-frame spec (a decodable false hit).
+    frame_sec = float(fps_den) / float(fps_num)
+    tolerance = max(0.04, 1.5 * frame_sec)
+    return abs(float(info["duration"]) - expect) <= tolerance
 
 
 def _atomic_publish(src: Path, final: Path) -> None:
@@ -1179,17 +2130,88 @@ def _decode_base(spec: VideoSliceSpec, src: SliceSource, index: int,
     if src.kind == "video":
         params = dict(src.params or {})
         src_in = int(params.get("src_in", 0) or 0)
-        speed_num, speed_den = _parse_speed(params)
-        rate_num, rate_den = _parse_src_rate(params, spec.fps_num,
-                                             spec.fps_den)
-        mapped = map_source_frame_at_speed(
-            local, rate_num, rate_den, spec.fps_num, spec.fps_den,
-            speed_num, speed_den)
-        return decode_video_frame(str(params.get("path", "")),
-                                  src_in + mapped,
-                                  spec.width, spec.height), dict(src.grade or {})
+        path = str(params.get("path", ""))
+        # Still image on a video slot: v1 loops the still (media_decode of an
+        # image asset). cv2 cannot seek frame N of a 1-frame file, so decode
+        # it through Pillow for every local frame (matching v1 exactly).
+        if is_single_frame_image(path):
+            return decode_still_looped(path, spec.width, spec.height), \
+                dict(src.grade or {})
+        decoder = get_decoder(path)
+        if src.vfr_pts:
+            index = map_vfr_output_index(src.vfr_pts, src_in, local,
+                                         spec.fps_num, spec.fps_den)
+            rgb = decoder.read_vfr(list(src.vfr_pts), index)
+        else:
+            speed_num, speed_den = _parse_speed(params)
+            rate_num, rate_den = _parse_src_rate(params, spec.fps_num,
+                                                 spec.fps_den)
+            mapped = map_source_frame_at_speed(
+                local, rate_num, rate_den, spec.fps_num, spec.fps_den,
+                speed_num, speed_den)
+            rgb = decoder.read(src_in + mapped)
+        img = Image.fromarray(rgb, "RGB").convert("RGBA")
+        return _cover_fit(img, spec.width, spec.height), dict(src.grade or {})
     _unsup("unknown-source", f"unknown source kind {src.kind!r}", source=index)
     raise AssertionError("unreachable")
+
+
+def _burn_captions_ass(s: Settings, silent: Path, spec: VideoSliceSpec,
+                       tmp: Path) -> Path:
+    """Burn full-plan static captions through libass (v1 ASS writer).
+
+    The ASS file comes from the v1 writer (``subtitle_ass.write_ass``) over
+    a synthetic project carrying the caption windows, so escaping, Unicode
+    handling and timing match the v1 burn. Fonts come from the configured
+    caption stack (``Settings.caption_fonts``); project-attached font files
+    are staged only by the v1 render path, so a project that relies on
+    ``font_attach`` should render through v1 (documented limit, not a claim
+    that v2 reproduces attached fonts). The filter runs with a relative
+    filename and ``cwd=tmp`` (the v1 rule for Windows drive-letter paths).
+    Only the static subset reaches here — karaoke/motion/partial windows are
+    refused at the gate.
+    """
+    from vidcraft.domain.models import Canvas, Clip, Project, Track
+    from vidcraft.render.subtitle_ass import write_ass
+
+    clips = [Clip(id=f"cap{i}", asset_id="", track_id="T",
+                  start_frame=cap.start_frame,
+                  duration_frames=cap.duration_frames,
+                  text=cap.text, style_id=cap.style_id,
+                  font_family=cap.font_family)
+             for i, cap in enumerate(spec.captions)]
+    project = Project(
+        project_id="v2slice", timebase=Timebase(fps_num=spec.fps_num,
+                                                fps_den=spec.fps_den),
+        canvas=Canvas(width=spec.width, height=spec.height),
+        tracks=[Track(id="T", type="text", clips=clips)],
+    )
+    ass_path = tmp / "slice.ass"
+    if write_ass(project, ass_path, fonts=s.caption_fonts) is None:
+        return silent  # unreachable (gate requires a non-empty caption)
+    burned = tmp / "burned.mp4"
+    _run([s.ffmpeg_bin, "-y", "-v", "error", "-i", str(silent),
+          "-vf", "ass=slice.ass",
+          "-c:v", "libx264", "-preset", "ultrafast",
+          "-pix_fmt", "yuv420p", "-movflags", "+faststart", str(burned)],
+         cwd=tmp)
+    return burned
+
+
+def _cleanup_slice_work(work: Path) -> None:
+    """Remove every transient file this slice can create in ``work``."""
+    for pattern in ("silent-*.mp4", "final-*.mp4", "bed_*.wav", "*_mix.wav"):
+        for leftover in work.glob(pattern):
+            try:
+                leftover.unlink()
+            except OSError:
+                pass
+    for name in ("mixed.wav", "muxed.mp4", "ducked.wav", "burned.mp4",
+                 "slice.ass"):
+        try:
+            (work / name).unlink()
+        except OSError:
+            pass
 
 
 def render_slice(spec: VideoSliceSpec, out: Path, *,
@@ -1202,7 +2224,12 @@ def render_slice(spec: VideoSliceSpec, out: Path, *,
     total = ensure_supported(spec)
     out_dur = video_duration_sec(total, spec.fps_num, spec.fps_den)
 
-    work = Path(work_dir) if work_dir is not None else out.parent / "_v2video"
+    # A private work dir per render: the default used to be a shared
+    # ``_v2video`` whose glob cleanup could delete another concurrent
+    # render's in-flight files. Callers may still pass one explicitly.
+    own_work = work_dir is None
+    work = (Path(work_dir) if work_dir is not None
+            else out.parent / f"_v2video_{uuid.uuid4().hex[:8]}")
     work.mkdir(parents=True, exist_ok=True)
     if cancel is not None and cancel():
         raise Cancelled("cancel requested before v2 video render")
@@ -1215,57 +2242,59 @@ def render_slice(spec: VideoSliceSpec, out: Path, *,
         raise RuntimeError(
             f"v2 frame plan covers {len(plan)} frames, expected {total}")
 
-    frames: list[Image.Image] = []
+    tmp_video = work / f"silent-{uuid.uuid4().hex[:8]}.mp4"
+    encoder: subprocess.Popen[bytes] | None = None
     try:
+        # STREAMING (W8-01): compose one frame, write it to the encoder, drop
+        # the reference, repeat. Retained frame memory is O(1) in timeline
+        # length; the encoder pipe applies backpressure. Cancellation aborts
+        # the encoder and never publishes a partial file.
+        encoder = _open_encoder(s, spec, tmp_video)
         for out_frame, entry in enumerate(plan):
             if cancel is not None and cancel():
                 raise Cancelled("cancel requested during v2 frame compose")
-            frames.append(_compose_output_frame(spec, out_frame, entry))
+            frame = _compose_output_frame(spec, out_frame, entry)
+            _write_encoder(encoder, frame, out_frame + 1, total, cancel)
+            del frame
             if on_frame is not None:
-                on_frame(len(frames), total)
+                on_frame(out_frame + 1, total)
+        _finish_encoder(encoder)
+        encoder = None  # finished; do not signal it again
 
-        tmp_video = work / f"silent-{uuid.uuid4().hex[:8]}.mp4"
-        try:
-            _encode_silent(s, frames, spec, tmp_video, cancel)
-            muxed = _mux_audio_bed(s, tmp_video, spec, out_dur, work, cancel)
-            staged = muxed if muxed is not None else tmp_video
-            final_tmp = work / f"final-{uuid.uuid4().hex[:8]}.mp4"
-            if staged != final_tmp:
-                try:
-                    if final_tmp.exists():
-                        final_tmp.unlink()
-                except OSError:
-                    pass
-                os.replace(staged, final_tmp)
-                staged = final_tmp
-            out.parent.mkdir(parents=True, exist_ok=True)
-            _atomic_publish(staged, out)
-        finally:
-            for leftover in work.glob("silent-*.mp4"):
-                try:
-                    leftover.unlink()
-                except OSError:
-                    pass
-            for leftover in work.glob("final-*.mp4"):
-                try:
-                    leftover.unlink()
-                except OSError:
-                    pass
-            for leftover in work.glob("bed_*.wav"):
-                try:
-                    leftover.unlink()
-                except OSError:
-                    pass
-            for name in ("mixed.wav", "muxed.mp4"):
-                try:
-                    (work / name).unlink()
-                except OSError:
-                    pass
-    except (Cancelled, Exception):
-        # Failure cleanup: a failed/cancelled render never leaves `out`
-        # behind as if it were done (fresh partials removed; a previous
-        # good output is left untouched — absence, never a lie).
+        if spec.captions:
+            # libass burn re-encodes the silent video (same frames);
+            # the audio mux below copies this picture untouched.
+            tmp_video = _burn_captions_ass(s, tmp_video, spec, work)
+        muxed = _mux_audio_bed(s, tmp_video, spec, out_dur, work, cancel)
+        staged = muxed if muxed is not None else tmp_video
+        final_tmp = work / f"final-{uuid.uuid4().hex[:8]}.mp4"
+        if staged != final_tmp:
+            try:
+                if final_tmp.exists():
+                    final_tmp.unlink()
+            except OSError:
+                pass
+            os.replace(staged, final_tmp)
+            staged = final_tmp
+        out.parent.mkdir(parents=True, exist_ok=True)
+        _atomic_publish(staged, out)
+    except Cancelled:
+        if encoder is not None:
+            _encoder_stderr(encoder)
         raise
+    except Exception:
+        if encoder is not None:
+            _encoder_stderr(encoder)
+        raise
+    finally:
+        # Runs for success, cancel and failure alike: a failed/cancelled
+        # render never leaves partials behind, and the private work dir is
+        # removed. A previous good `out` is untouched.
+        _cleanup_slice_work(work)
+        if own_work:
+            import shutil
+
+            shutil.rmtree(work, ignore_errors=True)
     try:
         probe_streams(s, out)  # decodability gate; raises when unusable
     except Exception as exc:  # noqa: BLE001
@@ -1292,14 +2321,35 @@ def render_slice_cached(spec: VideoSliceSpec, out_dir: Path, *,
     key = composition_cache_key(spec)
     out_dir.mkdir(parents=True, exist_ok=True)
     cached = out_dir / f"v2video_{key}.mp4"
-    if _cache_usable(s, cached, total, spec.fps_num, spec.fps_den):
+    if _cache_usable(s, cached, total, spec.fps_num, spec.fps_den,
+                     spec.width, spec.height):
         return VideoSliceResult(
             path=cached, width=spec.width, height=spec.height,
             fps_num=spec.fps_num, fps_den=spec.fps_den, frame_count=total,
             duration_sec=video_duration_sec(total, spec.fps_num, spec.fps_den),
             cache_hit=True, warnings=[])
-    work = out_dir / f"_work_{key[:12]}"
-    result = render_slice(spec, cached, settings=s, cancel=cancel,
-                          on_frame=on_frame, work_dir=work)
-    result.cache_hit = False
-    return result
+    # Unique work + staging names: concurrent same-key renders must not
+    # delete each other's in-flight files, and a failed re-render must never
+    # leave a stale/poisoned file under the cache name looking like success.
+    token = uuid.uuid4().hex[:8]
+    work = out_dir / f"_work_{key[:12]}_{token}"
+    staging = out_dir / f".v2video_{key}.{token}.tmp.mp4"
+    try:
+        result = render_slice(spec, staging, settings=s, cancel=cancel,
+                              on_frame=on_frame, work_dir=work)
+        if not _cache_usable(s, staging, total, spec.fps_num, spec.fps_den,
+                             spec.width, spec.height):
+            raise RuntimeError("v2 render did not produce a valid staged file")
+        os.replace(staging, cached)
+        result.path = cached
+        result.cache_hit = False
+        return result
+    finally:
+        try:
+            if staging.exists():
+                staging.unlink()
+        except OSError:
+            pass
+        import shutil
+
+        shutil.rmtree(work, ignore_errors=True)

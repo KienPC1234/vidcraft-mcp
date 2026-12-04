@@ -23,33 +23,50 @@ Consumable subset (each pinned by ``tests/test_wave7_plan_to_slice.py``)
 * Audio beds: ``gain_db`` in [-60, 24], speed exactly 1.0, stereo layout,
   no fades/eq/space/motion/curve/effects. Source offsets convert
   frames -> seconds with the stamped source rate.
+* Audio duck: a ``duck`` node whose voice/music tails map bed-by-bed
+  (constant policy only — finite ``threshold_db``/``ratio`` > 0 and whole
+  ``attack_ms``/``release_ms`` >= 0; >= 1 voice and >= 1 music bed after
+  the still-bed drop; no folded transition underneath). The exact v1
+  sidechain mapping executes in the slice (``audio-duck-constant``).
+* Audio loudness: a ``loudness`` node with finite ``target_lufs`` /
+  ``true_peak`` and ``mode`` single|two_pass over at least one audible
+  bed (the v1 master-bus mapping, measured two-pass included).
+* Captions: full-plan static ``caption`` nodes (non-empty text, empty
+  karaoke ``words``, empty ``motion``) burned through the v1 ASS writer
+  + libass (``caption-static``). Event order follows track order.
 
 Refused (``UNSUPPORTED``): VCM code_scene/code_overlay (the v2 slice has
-no browser stage), caption nodes (no in-slice burn stage), duck/loudness
-nodes, masks/motion/effect stacks (except the benign static-placement
-overlay wrapper), video overlays, non-crossfade transitions, and every
-adjustment grade (v1 additive eq vs slice still-stage tonemap differ —
-mapping would need per-effect proof).
+no browser stage), unmapped duck/loudness params (non-numeric policy,
+unknown loudness mode, empty buses, ducking under a folded transition),
+caption karaoke words / motion / partial windows, masks/motion/effect
+stacks (except the benign static-placement overlay wrapper), video
+overlays, non-crossfade transitions, and every adjustment grade (v1
+additive eq vs slice still-stage tonemap differ — mapping would need
+per-effect proof).
 """
 from __future__ import annotations
 
+import math
 from fractions import Fraction
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Literal
 
 from PIL import Image
 
-from vidcraft.domain.errors import err
+from vidcraft.domain.errors import DomainError, err
 from vidcraft.render import executor_v2_video as v2v
 from vidcraft.render import lowering as _lowering
+from vidcraft.settings import Settings
 from vidcraft.render.executor_v2_video import (
+    AudioDuckPolicy,
+    AudioLoudnessPolicy,
     SliceAudio,
+    SliceCaption,
     SliceOverlay,
     SliceSource,
     VideoSliceSpec,
 )
 from vidcraft.render.ir_v2 import IRNodeV2, RenderPlanV2
-from vidcraft.settings import Settings
 
 __all__ = [
     "ADAPTER_SUBSET",
@@ -58,6 +75,8 @@ __all__ = [
 ]
 
 #: Human-readable contract of what the adapter consumes (mirrors PARITY).
+#: "consumed" = the documented subset maps exactly; anything outside the
+#: subset refuses with UNSUPPORTED (never rendered wrong, never dropped).
 ADAPTER_SUBSET: dict[str, str] = {
     "base-cuts": "consumed",
     "transition-crossfade": "consumed",
@@ -65,9 +84,9 @@ ADAPTER_SUBSET: dict[str, str] = {
     "partial-window-image-overlay": "consumed",
     "audio-gain": "consumed",
     "grades": "refused",
-    "captions": "refused",
-    "audio-duck": "refused",
-    "audio-loudness": "refused",
+    "captions": "consumed",
+    "audio-duck": "consumed",
+    "audio-loudness": "consumed",
     "video-overlay": "refused",
     "vcm-render": "refused",
     "motion-masks-fx": "refused",
@@ -111,8 +130,45 @@ def _check_speed(params: dict[str, Any], node_id: str) -> tuple[int, int]:
     return ratio
 
 
+def _attach_vfr_table(source: SliceSource, node_id: str,
+                      settings: Settings | None) -> SliceSource:
+    """Attach an exact PTS table when the source is VFR (cached scan).
+
+    The fast ``probe()`` only flags ``vfr_suspect``; the controlled
+    ``media.pts`` scan runs once per content hash and caches the table, so a
+    bridge render uses real presentation timestamps instead of the container
+    average. A known-VFR source whose scan fails is refused, never
+    average-mapped.
+    """
+    if settings is None:
+        return source
+    path = str(source.params.get("path", ""))
+    if not path:
+        return source
+    from vidcraft.media import probe as _probe
+    from vidcraft.media import pts as _pts
+
+    try:
+        info = _probe.probe(settings, Path(path))
+    except Exception:  # noqa: BLE001 - unprobeable falls back (v1 guard)
+        return source
+    if not bool(info.get("vfr_suspect")):
+        return source
+    try:
+        table = _pts.scan_frame_pts_cached(settings, Path(path))
+    except DomainError as exc:
+        raise err("UNSUPPORTED",
+                  "VFR source needs an exact PTS table but the scan failed",
+                  location={"node": node_id, "path": path,
+                            "error": exc.payload.get("code", "MEDIA")},
+                  suggestions=[{"hint": "transcode to CFR or retry the scan"}]
+                  ) from exc
+    return source.model_copy(update={"vfr_pts": list(table.times)})
+
+
 def _leaf_source(node: IRNodeV2, asset_paths: dict[str, Any],
-                 fps_num: int, fps_den: int) -> SliceSource:
+                 fps_num: int, fps_den: int,
+                 settings: Settings | None = None) -> SliceSource:
     """Map one base-chain leaf to a slice source (no transitions yet)."""
     params = dict(node.params or {})
     duration = int(node.duration_frames)
@@ -155,7 +211,7 @@ def _leaf_source(node: IRNodeV2, asset_paths: dict[str, Any],
             _unsup("unknown-source", f"asset file missing: {path}",
                    node=node.id)
         num, den = _check_speed(params, node.id)
-        return SliceSource(
+        source = SliceSource(
             kind="video", duration_frames=duration,
             params={"path": path, "src_in": int(params.get("src_in", 0) or 0),
                     "speed_num": num, "speed_den": den,
@@ -163,6 +219,7 @@ def _leaf_source(node: IRNodeV2, asset_paths: dict[str, Any],
                                         or fps_num),
                     "src_rate_den": int(params.get("src_rate_den", fps_den)
                                         or fps_den)})
+        return _attach_vfr_table(source, node.id, settings)
     _unsup("motion-masks-fx" if node.kind == "effect" else "unknown-source",
            f"base node {node.id} kind {node.kind!r} is not consumable",
            node=node.id)
@@ -194,26 +251,166 @@ def _collect_base_leaves(node: IRNodeV2, by_id: dict[str, IRNodeV2],
     raise AssertionError("unreachable")
 
 
-def _collect_audio_leaves(node: IRNodeV2, by_id: dict[str, IRNodeV2],
-                          ) -> list[IRNodeV2]:
-    """Ordered audio_decode leaves under the mux audio tail."""
-    if node.kind == "audio_mix":
-        out: list[IRNodeV2] = []
-        for port in ("a", "b"):
-            out.extend(_collect_audio_leaves(by_id[node.inputs[port]], by_id))
-        return out
+def _duck_policy(params: dict[str, Any], node_id: str) -> AudioDuckPolicy:
+    """Validate raw duck params exactly (v1 defaults, v1 coercion).
+
+    Missing entries fall back to the v1 defaults (the lowering always
+    fills them); present entries must be numbers (no bools) with whole
+    non-negative attack/release. Anything unmapped refuses loudly —
+    never approximated.
+    """
+
+    def _num(name: str, default: float) -> float:
+        value = params.get(name, default)
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            _unsup("audio-duck",
+                   f"duck {name} must be a number, got {value!r}",
+                   node=node_id)
+            raise AssertionError("unreachable")
+        if not math.isfinite(float(value)):
+            _unsup("audio-duck", f"duck {name} must be finite",
+                   node=node_id)
+            raise AssertionError("unreachable")
+        return float(value)
+
+    def _whole(name: str, default: int) -> int:
+        value = params.get(name, default)
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            _unsup("audio-duck",
+                   f"duck {name} must be a number, got {value!r}",
+                   node=node_id)
+            raise AssertionError("unreachable")
+        if float(value) < 0 or not float(value).is_integer():
+            _unsup("audio-duck",
+                   f"duck {name} must be a whole number >= 0, "
+                   f"got {value!r}", node=node_id)
+            raise AssertionError("unreachable")
+        return int(value)
+
+    voice_track = params.get("voice_track", "")
+    if not isinstance(voice_track, str):
+        _unsup("audio-duck", "duck voice_track must be a track id",
+               node=node_id)
+        raise AssertionError("unreachable")
+    music_tracks = params.get("music_tracks", []) or []
+    if (not isinstance(music_tracks, list)
+            or any(not isinstance(t, str) for t in music_tracks)):
+        _unsup("audio-duck", "duck music_tracks must be a list of track ids",
+               node=node_id)
+        raise AssertionError("unreachable")
+    ratio = _num("ratio", 8.0)
+    if not ratio > 0:
+        _unsup("audio-duck", f"duck ratio must be > 0, got {ratio!r}",
+               node=node_id)
+        raise AssertionError("unreachable")
+    return AudioDuckPolicy(
+        voice_track=voice_track, music_tracks=list(music_tracks),
+        threshold_db=_num("threshold_db", -20.0), ratio=ratio,
+        attack_ms=_whole("attack_ms", 20),
+        release_ms=_whole("release_ms", 400),
+    )
+
+
+def _loudness_policy(params: dict[str, Any],
+                     node_id: str) -> AudioLoudnessPolicy:
+    """Validate raw loudness params (single|two_pass, finite targets)."""
+    mode = params.get("mode", "single")
+    if mode not in ("single", "two_pass"):
+        _unsup("audio-loudness",
+               f"loudness mode {mode!r} stays a v1 feature "
+               "(single|two_pass only)", node=node_id)
+        raise AssertionError("unreachable")
+
+    def _target(name: str, default: float) -> float:
+        value = params.get(name, default)
+        if (isinstance(value, bool) or not isinstance(value, (int, float))
+                or not math.isfinite(float(value))):
+            _unsup("audio-loudness",
+                   f"loudness {name} must be a finite number, got {value!r}",
+                   node=node_id)
+            raise AssertionError("unreachable")
+        return float(value)
+
+    return AudioLoudnessPolicy(
+        target_lufs=_target("target_lufs", -14.0),
+        true_peak=_target("true_peak", -1.5),
+        mode=mode,
+    )
+
+
+def _consume_audio_tail(
+    node: IRNodeV2, by_id: dict[str, IRNodeV2],
+    bus: Literal["voice", "music", "all"] = "all",
+) -> tuple[list[tuple[IRNodeV2, Literal["voice", "music", "all"]]],
+           tuple[dict[str, Any], str] | None,
+           tuple[dict[str, Any], str] | None]:
+    """Split the mux audio tail into beds + policies.
+
+    Returns ``(beds, duck, loud)`` where ``beds`` is ``[(leaf, bus)]``
+    (``bus`` is ``voice``/``music`` under a duck node, else the outer
+    bus) and ``duck``/``loud`` are ``(params, node_id)`` or None. Nested
+    policies (a policy under a bus, two policies on one tail) stay v1 —
+    the lowering never emits them.
+    """
     if node.kind == "audio_decode":
-        return [node]
-    if node.kind in ("duck", "loudness"):
-        _unsup("audio-duck" if node.kind == "duck" else "audio-loudness",
-               "project audio policy stays a v1 feature", node=node.id)
-    _unsup("audio-gain-mute" if node.kind == "audio_decode" else "unknown-source",
+        return ([(node, bus)], None, None)
+    if node.kind == "audio_mix":
+        beds: list[tuple[IRNodeV2, Literal["voice", "music", "all"]]] = []
+        duck: tuple[dict[str, Any], str] | None = None
+        loud: tuple[dict[str, Any], str] | None = None
+        for port in ("a", "b"):
+            sub, d, lo = _consume_audio_tail(by_id[node.inputs[port]],
+                                             by_id, bus)
+            beds.extend(sub)
+            if d is not None:
+                if duck is not None:
+                    _unsup("audio-duck",
+                           "two duck policies on one tail stay a v1 feature",
+                           node=node.id)
+                    raise AssertionError("unreachable")
+                duck = d
+            if lo is not None:
+                if loud is not None:
+                    _unsup("audio-loudness",
+                           "two loudness policies on one tail stay a v1 "
+                           "feature", node=node.id)
+                    raise AssertionError("unreachable")
+                loud = lo
+        return (beds, duck, loud)
+    if node.kind == "duck":
+        if "music" not in node.inputs:
+            _unsup("audio-duck",
+                   "duck music bus unconnected (v1 renders silent here); "
+                   "refusing instead of muxing silence-as-signal",
+                   node=node.id)
+            raise AssertionError("unreachable")
+        voice, vd, vl = _consume_audio_tail(by_id[node.inputs["voice"]],
+                                            by_id, "voice")
+        music, md, ml = _consume_audio_tail(by_id[node.inputs["music"]],
+                                            by_id, "music")
+        if vd is not None or vl is not None or md is not None or ml is not None:
+            _unsup("audio-duck",
+                   "nested audio policy under a duck bus stays a v1 feature",
+                   node=node.id)
+            raise AssertionError("unreachable")
+        return (voice + music, (dict(node.params or {}), node.id), None)
+    if node.kind == "loudness":
+        beds, duck, loud = _consume_audio_tail(
+            by_id[node.inputs["samples"]], by_id, bus)
+        if loud is not None:
+            _unsup("audio-loudness",
+                   "two loudness policies on one tail stay a v1 feature",
+                   node=node.id)
+            raise AssertionError("unreachable")
+        return (beds, duck, (dict(node.params or {}), node.id))
+    _unsup("unknown-source",
            f"audio node kind {node.kind!r} is not consumable", node=node.id)
     raise AssertionError("unreachable")
 
 
 def _map_audio(leaf: IRNodeV2, asset_paths: dict[str, Any],
-               fps_num: int, fps_den: int) -> SliceAudio:
+               fps_num: int, fps_den: int,
+               bus: Literal["voice", "music", "all"] = "all") -> SliceAudio:
     """Map one audio_decode leaf (strict gate, v1 semantics preserved)."""
     params = dict(leaf.params or {})
     asset_id = str(params.get("asset_id", ""))
@@ -260,7 +457,50 @@ def _map_audio(leaf: IRNodeV2, asset_paths: dict[str, Any],
     return SliceAudio(asset=path, start_frame=int(leaf.start_frame),
                       duration_frames=int(leaf.duration_frames),
                       src_in_sec=float(Fraction(src_in * fps_den, fps_num)),
-                      gain_db=gain, muted=False)
+                      gain_db=gain, muted=False, bus=bus)
+
+
+def _consume_caption(node: IRNodeV2, plan_len: int) -> SliceCaption:
+    """Map one caption node to the static full-plan burn subset.
+
+    Karaoke words, motion and partial windows stay v1 features — each
+    refuses with its own reason (never silently dropped, never
+    approximated).
+    """
+    params = dict(node.params or {})
+    text = params.get("text", "")
+    if not isinstance(text, str) or not text.strip():
+        _unsup("captions", "blank caption text has no burn subset",
+               node=node.id)
+        raise AssertionError("unreachable")
+    if params.get("words"):
+        _unsup("captions",
+               f"caption {node.id} karaoke words stay a v1 feature",
+               node=node.id)
+        raise AssertionError("unreachable")
+    if params.get("motion"):
+        _unsup("captions",
+               f"caption {node.id} motion stays a v1 feature",
+               node=node.id)
+        raise AssertionError("unreachable")
+    style_id = params.get("style_id", "")
+    font_family = params.get("font_family", "")
+    if not isinstance(style_id, str) or not isinstance(font_family, str):
+        _unsup("captions",
+               f"caption {node.id} style_id/font_family must be strings",
+               node=node.id)
+        raise AssertionError("unreachable")
+    start, duration = int(node.start_frame), int(node.duration_frames)
+    if start != 0 or duration != plan_len:
+        _unsup("captions",
+               f"caption clip {node.id} covers plan frames {start}.."
+               f"{start + duration} of {plan_len}; only full-plan static "
+               "captions are bridged (partial windows stay v1)",
+               node=node.id)
+        raise AssertionError("unreachable")
+    return SliceCaption(text=text, style_id=style_id,
+                        font_family=font_family,
+                        start_frame=start, duration_frames=duration)
 
 
 def _map_overlay(blend: IRNodeV2, by_id: dict[str, IRNodeV2],
@@ -318,7 +558,8 @@ def _map_overlay(blend: IRNodeV2, by_id: dict[str, IRNodeV2],
 
 
 def plan_to_slice(plan: RenderPlanV2, diagnostics: list[dict] | None,
-                  asset_paths: dict[str, Any]) -> VideoSliceSpec:
+                  asset_paths: dict[str, Any], *,
+                  settings: Settings | None = None) -> VideoSliceSpec:
     """Convert a lowered plan to an executable slice spec.
 
     Raises ``UNSUPPORTED`` naming the first unconsumable node (never a
@@ -342,13 +583,16 @@ def plan_to_slice(plan: RenderPlanV2, diagnostics: list[dict] | None,
         raise AssertionError("unreachable")
 
     cur = by_id[encode.inputs["frame"]]
+    plan_len = int(encode.duration_frames)
     overlays: list[SliceOverlay] = []
+    captions: list[SliceCaption] = []
+    consumed: set[str] = set()  # policy/caption nodes bridged, not refused
     leaves: list[IRNodeV2] = []
 
     def _walk(node: IRNodeV2) -> None:
         # One recursive pass over the video tail (tail-pad concats unwrap
-        # transparently; overlays append outermost-first and are reversed
-        # below into slice compose order).
+        # transparently; overlays and captions append outermost-first and
+        # are reversed below into slice compose order).
         if node.kind == "concat":
             _walk(by_id[node.inputs["a"]])
             _walk(by_id[node.inputs["b"]])
@@ -359,8 +603,10 @@ def plan_to_slice(plan: RenderPlanV2, diagnostics: list[dict] | None,
                        node=node.id)
             over_node = by_id[node.inputs["over"]]
             if over_node.kind == "caption":
-                _unsup("captions", "caption burn stays a v1 (libass) "
-                                    "feature", node=over_node.id)
+                captions.append(_consume_caption(over_node, plan_len))
+                consumed.add(over_node.id)
+                _walk(by_id[node.inputs["base"]])
+                return
             overlays.append(_map_overlay(node, by_id, asset_paths))
             _walk(by_id[node.inputs["base"]])
             return
@@ -375,29 +621,72 @@ def plan_to_slice(plan: RenderPlanV2, diagnostics: list[dict] | None,
 
     _walk(cur)
     overlays.reverse()  # innermost blend first = slice compose order.
+    captions.reverse()  # track order (matches the v1 ASS event order).
+    transitions = [n for n in plan.nodes if n.kind == "transition"]
+    # Consume the mux audio tail BEFORE the global revalidation below, so
+    # on-tail duck/loudness policies are bridged (not refused); anything
+    # outside the tail is still refused there.
+    audio: list[SliceAudio] = []
+    duck_pol: AudioDuckPolicy | None = None
+    loud_pol: AudioLoudnessPolicy | None = None
+    if "audio" in mux.inputs:
+        audio_tail = by_id[mux.inputs["audio"]]
+        raw_beds, raw_duck, raw_loud = _consume_audio_tail(
+            audio_tail, by_id)
+        if raw_duck is not None:
+            duck_pol = _duck_policy(raw_duck[0], raw_duck[1])
+            consumed.add(raw_duck[1])
+        if raw_loud is not None:
+            loud_pol = _loudness_policy(raw_loud[0], raw_loud[1])
+            consumed.add(raw_loud[1])
+        bedless = [(leaf, bus) for leaf, bus in raw_beds
+                   if not dict(leaf.params or {}).get("overlay_bed")]
+        # Still-image beds drop exactly as v1 drops them (stills never
+        # carry audio). Only surviving audio gates the xfade rule.
+        if transitions and bedless:
+            _unsup("audio-over-xfade", "audio under transitions stays a "
+                                        "v1 feature (clock semantics)",
+                   node="mux")
+        if duck_pol is not None:
+            assert raw_duck is not None  # set iff duck_pol is set above
+            if (not [1 for _, b in bedless if b == "voice"]
+                    or not [1 for _, b in bedless if b == "music"]):
+                _unsup("audio-duck",
+                       "duck policy with an empty voice/music bus renders "
+                       "silent in v1; refusing instead of muxing "
+                       "silence-as-signal", node=raw_duck[1])
+                raise AssertionError("unreachable")
+        for leaf, bus in bedless:
+            audio.append(_map_audio(leaf, asset_paths, fps_num, fps_den,
+                                    bus=bus))
     # Global revalidation: the walk only consumes nodes on the encode chain
-    # and the mux audio tail. Any remaining node kind is refused here so an
-    # off-chain node (partial grade, caption, VCM, ...) can never be
-    # dropped silently. Diagnostics are informational; the graph decides.
+    # and the mux audio tail. Any remaining node of a bridgeable kind is
+    # refused here so an off-chain node (partial grade, karaoke caption,
+    # VCM, ...) can never be dropped silently. Diagnostics are
+    # informational; the graph decides.
     for node in plan.nodes:
+        if node.id in consumed:
+            continue
         if node.kind == "adjustment":
             _unsup("motion-masks-fx", "grades stay a v1 feature",
                    node=node.id)
         if node.kind == "caption":
-            _unsup("captions", "caption burn stays a v1 (libass) feature",
+            # Not consumed by the walk (off-chain or outside the static
+            # full-plan subset): diagnose the subset reason first so a
+            # partial/karaoke/motion caption names its gap; a mapped but
+            # off-chain caption is still refused (never silently dropped).
+            _consume_caption(node, plan_len)
+            _unsup("captions",
+                   f"caption {node.id} is off the encode chain; only "
+                   "chain-composited full-plan static captions burn",
                    node=node.id)
         if node.kind in ("code_scene", "code_overlay"):
             _unsup("vcm-render", "VCM nodes need the v1 browser stage",
                    node=node.id)
         if node.kind in ("duck", "loudness"):
             _unsup("audio-duck" if node.kind == "duck" else "audio-loudness",
-                   "project audio policy stays a v1 feature", node=node.id)
-
-    transitions = [n for n in plan.nodes if n.kind == "transition"]
-    for name in ("duck", "loudness"):
-        if any(n.kind == name for n in plan.nodes):
-            _unsup("audio-duck" if name == "duck" else "audio-loudness",
-                   "project audio policy stays a v1 feature", node=name)
+                   "project audio policy outside the mux tail stays a v1 "
+                   "feature", node=node.id)
 
     leaf_index = {leaf.id: i for i, leaf in enumerate(leaves)}
     bounds: dict[int, tuple[str, int]] = {}  # leaf idx -> (tid, overlap d)
@@ -435,7 +724,8 @@ def plan_to_slice(plan: RenderPlanV2, diagnostics: list[dict] | None,
     spec_transitions: list[str] = []
     spec_durations: list[int] = []
     for i, leaf in enumerate(leaves):
-        src = _leaf_source(leaf, asset_paths, fps_num, fps_den)
+        src = _leaf_source(leaf, asset_paths, fps_num, fps_den,
+                           settings=settings)
         if (i in bounds or (i - 1) in bounds) and src.kind == "video":
             # The slice blends full side windows (head and tail decode
             # from the same source window); constant speed under an
@@ -456,20 +746,6 @@ def plan_to_slice(plan: RenderPlanV2, diagnostics: list[dict] | None,
             spec_transitions.append("cut")
             spec_durations.append(0)
         sources.append(src)
-
-    audio: list[SliceAudio] = []
-    if "audio" in mux.inputs:
-        audio_tail = by_id[mux.inputs["audio"]]
-        bedless = [leaf for leaf in _collect_audio_leaves(audio_tail, by_id)
-                   if not dict(leaf.params or {}).get("overlay_bed")]
-        # Still-image beds drop exactly as v1 drops them (stills never
-        # carry audio). Only surviving audio gates the xfade rule.
-        if transitions and bedless:
-            _unsup("audio-over-xfade", "audio under transitions stays a "
-                                        "v1 feature (clock semantics)",
-                   node="mux")
-        for leaf in bedless:
-            audio.append(_map_audio(leaf, asset_paths, fps_num, fps_den))
 
     # Remap overlay windows through xfade shrinks (v1 post-shrink clock):
     # output_frame = plan_frame - (overlaps fully before plan_frame).
@@ -509,7 +785,9 @@ def plan_to_slice(plan: RenderPlanV2, diagnostics: list[dict] | None,
                           fps_num=fps_num, fps_den=fps_den,
                           sources=sources, overlays=remapped, audio=audio,
                           transitions=spec_transitions,
-                          transition_durations=spec_durations)
+                          transition_durations=spec_durations,
+                          duck=duck_pol, loudness=loud_pol,
+                          captions=captions)
     total = v2v.ensure_supported(spec)
     expected = int(encode.duration_frames) - sum(
         d for _, d in bounds.values())
@@ -530,6 +808,7 @@ def render_plan_slice(plan: RenderPlanV2, diagnostics: list[dict] | None,
                       work_dir: Path | None = None,
                       ) -> Any:
     """Convert a lowered plan and render it through the v2 video slice."""
-    spec = plan_to_slice(plan, diagnostics, asset_paths)
-    return v2v.render_slice(spec, out, settings=settings, cancel=cancel,
+    s = settings or Settings()
+    spec = plan_to_slice(plan, diagnostics, asset_paths, settings=s)
+    return v2v.render_slice(spec, out, settings=s, cancel=cancel,
                             work_dir=work_dir)
