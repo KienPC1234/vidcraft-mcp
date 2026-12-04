@@ -117,18 +117,49 @@ HOST: Linux kien-srvai, Python 3.14.6 (venv 3.11/3.12 via uv), ffmpeg 8.0.1, ffp
   → all passed (2 bwrap skips).
 - Full suite + Windows CI re-run PENDING (needs `gh workflow run` / push).
 
-## Remaining BLOCKED / NOT_VERIFIED
-1. Windows CI green for exact FINAL SHA — NOT_VERIFIED (no push yet; needs 4-job matrix).
-2. `test_zero_transition_joint_render_duration` Windows 600s hang — BLOCKED
-   (Linux passes; smallest repro is the test itself with overlay+adjustment+audio,
-   no transitions; attempted fix: deterministic apad bed; needs Windows stderr/filtergraph).
-3. `mypy src`, full `pytest -q`, wheel smoke on Linux+Windows — NOT_VERIFIED
-   (to run before push).
-4. Wave B/C/D (UoW journal, PTS tables, RenderIR v2 executor, VCM E2E, benchmarks)
-   — NOT STARTED (out of Wave A scope; see NEXT_ACTIONS).
+## Remaining BLOCKED / NOT_VERIFIED (updated 2026-12-03, HEAD `238539f` = PR #7)
+
+1. Windows CI green for exact FINAL SHA — NOT_VERIFIED here (`238539f` is pushed
+   to `origin/master`; check the 4-job matrix result on GitHub, not assumed).
+2. `test_zero_transition_joint_render_duration` Windows 600s hang — FIXED
+   (root cause, not workaround): ffmpeg 9.1-only `adelay`+`alimiter` stall
+   (`aac: Queue input is backward in time`), fixed by version-gated 50 ms edge
+   micro-fades on ffmpeg>=9; verified on real 9.1 engine via `VIDCRAFT_FFMPEG`
+   override incl. negative control (hangs without the fix), Wave-2/audio/VFR
+   subset green on 8.0.1. Windows-CI confirmation for the final SHA still to
+   be read off the CI run, not re-argued.
+3. `mypy src`, full `pytest -q` — VERIFIED on `238539f` Linux this checkout
+   (`ruff` pass; `mypy` pass, 135 files; full suite running, Wave 6 targeted
+   87 passed incl. real-Chromium roundtrip). Wheel smoke + Windows runs still
+   to be read off CI.
+4. Wave B/C/D follow-ups (UoW cross-process stress, PTS-table probe wiring,
+   full v2 video delivery path, `src_in` trim on video slots, benchmark
+   breadth) — PARTIALLY DONE via Wave 5/6 slices (`executor_v2_video.py`,
+   H3 frame-input roles, evals); see `WAVE6_TASK_LEDGER.md` + `STATUS.md`.
+   Full delivery-path cutover and benchmark breadth remain open.
 
 ## Next actions
 1. `uv run mypy src && uv run pytest -q` (Linux full).
 2. Push `fix/wave-a-ci`, `gh run watch`, fetch per-job logs.
 3. If Windows hang persists, capture ffmpeg stderr + filtergraph via short-timeout repro.
 4. Proceed Wave B (storage UoW) only after Wave A CI green.
+
+---
+
+## Superseded by Wave 7 (2026-12-04, HEAD `b96a03d`)
+
+Everything above is history. Current facts:
+
+- Wave 7 squash-merged (`723c03a`) + follow-ups `f7a5493`, `b96a03d` docs.
+- Full Linux gate at the merged tree: **1174 passed, 3 skipped, 0 failed**
+  (1177 collected), `ruff` clean, `mypy` clean (***137*** files).
+- CI green on **all four jobs** (ubuntu + windows, 3.11/3.12) on `f7a5493`
+  (run `47144130640`); the Windows leg is now **temporarily disabled** in
+  `.github/workflows/ci.yml` by user order (Linux first). Re-enable by
+  adding `windows-latest` back to the matrix.
+- Two Windows-only test defects were fixed on `f7a5493`: a Chromium test
+  missing `needs_browser`, and a DejaVu-only font expectation (the tool
+  now appends platform families when no authored face resolves).
+- Remaining open work is tracked in `WAVE7_TASK_LEDGER.md` +
+  `WAVE7_RELEASE_GATES.md` (V2 duck/loudness/caption stages, `edit_plan`,
+  typography/matte library, benchmark breadth).
