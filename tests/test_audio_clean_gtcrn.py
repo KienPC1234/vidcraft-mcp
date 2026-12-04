@@ -190,7 +190,7 @@ def test_constant_speed_is_supported(tmp_path: Path) -> None:
 
 @needs_ffmpeg
 @needs_onnx
-def test_speed_curve_is_unsupported(tmp_path: Path) -> None:
+def test_speed_curve_is_supported(tmp_path: Path) -> None:
     s = _settings(tmp_path)
     src = _mixed_wav(s, tmp_path / "mixed.wav")
     project = _project(Clip(id="a1", asset_id="bed", track_id="A1",
@@ -199,11 +199,11 @@ def test_speed_curve_is_unsupported(tmp_path: Path) -> None:
                             speed_curve=[{"frame": 0, "rate": 1.0},
                                          {"frame": 15, "rate": 2.0}],
                             audio_clean={"engine": "gtcrn"}))
-    with pytest.raises(DomainError) as exc:
-        audio_export.render_audio_only(s, project, {"bed": src},
-                                       tmp_path / "x.m4a")
-    assert exc.value.payload["code"] == "UNSUPPORTED"
-    assert "curve" in exc.value.payload["message"]
+    out = audio_export.render_audio_only(s, project, {"bed": src},
+                                         tmp_path / "ramp.wav")
+    info = v2v.probe_streams(s, out)
+    assert abs(float(info["duration"]) - 1.0) < 0.15
+    assert _mean_db(s, out, 0.2, 0.5) > -60.0
 
 
 def _stereo_wav(s: Settings, path: Path) -> Path:

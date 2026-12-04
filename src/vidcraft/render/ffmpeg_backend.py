@@ -2197,20 +2197,38 @@ def _mix_audio_bed(s: Settings, plan, assets: dict[str, Path],
         clean = a.params.get("audio_clean", {}) or {}
         duration_sec = a.duration_frames / fps
         if str(clean.get("engine", "")) == "gtcrn":
+            from vidcraft.render import motion as _ramp
+
             if curve:
-                raise err("UNSUPPORTED",
-                          "GTCRN cleanup does not support speed curves; "
-                          "use a constant speed or bake the ramp first",
-                          location={"where": f"audio {a.id}"},
-                          suggestions=[{"action": "set_speed_curve",
-                                        "hint": "flatten the ramp"}])
-            source_sec = duration_sec * max(arate, 1e-6)
-            cleaned = _gtcrn_clean_window(
-                s, Path(asrc), a_seek_base, source_sec, clean,
-                asset_sha=str(ameta.get("sha256", "") or ""),
-                where=f"audio {a.id}")
-            au = ffmpeg.input(str(cleaned)).audio
-            au = _atempo_chain(au, arate)
+                # Clean the whole source span the ramp will read, then run
+                # the existing windowed atempo decode over the cleaned file
+                # (offsets restart at 0). One model pass, exact ramp timing.
+                pieces = _ramp.ramp_pieces(curve, interp,
+                                           a.duration_frames, fps)
+                span_sec = sum(float(pc["read_sec"]) for pc in pieces)
+                cleaned = _gtcrn_clean_window(
+                    s, Path(asrc), a_seek_base, span_sec, clean,
+                    asset_sha=str(ameta.get("sha256", "") or ""),
+                    where=f"audio {a.id}")
+                parts, in_off = [], 0.0
+                for pc in pieces:
+                    gpo: dict[str, Any] = {"t": f"{pc['read_sec']:.3f}"}
+                    if in_off > 0:
+                        gpo["ss"] = f"{in_off:.3f}"
+                    part = ffmpeg.input(str(cleaned), **gpo).audio
+                    part = _atempo_chain(part, pc["rate"])
+                    parts.append(part)
+                    in_off += float(pc["read_sec"])
+                au = (ffmpeg.concat(*parts, v=0, a=1)
+                      if len(parts) > 1 else parts[0])
+            else:
+                source_sec = duration_sec * max(arate, 1e-6)
+                cleaned = _gtcrn_clean_window(
+                    s, Path(asrc), a_seek_base, source_sec, clean,
+                    asset_sha=str(ameta.get("sha256", "") or ""),
+                    where=f"audio {a.id}")
+                au = ffmpeg.input(str(cleaned)).audio
+                au = _atempo_chain(au, arate)
             au = au.filter("atrim", start=0,
                            duration=round(duration_sec, 4))
             au = au.filter("asetpts", "PTS-STARTPTS")

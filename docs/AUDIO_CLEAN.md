@@ -31,8 +31,9 @@ uv sync --extra audio-ai        # onnxruntime, ~15 MB
   ffmpeg). Stereo is processed with **one linked mid-signal gain applied to
   both channels**, so inter-channel level/phase (the stereo image) survives
   instead of collapsing to dual mono.
-- Constant speed is supported (the source span is cleaned, then `atempo`
-  matches the timeline); speed *curves* are refused with `UNSUPPORTED`.
+- Constant speed and speed curves are supported: the whole source span the
+  clip reads is cleaned once, then the existing `atempo`/ramp decode maps it
+  onto the timeline.
 - Cached per clip window (`cache/audio_clean/<sha>.wav`): model hash +
   asset digest + source window + strength + highpass.
 - Parity: STFT vs torch 3.9e-6, ONNX vs torch streaming 2.1e-5, end-to-end
