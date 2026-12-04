@@ -1,5 +1,22 @@
-# Status matrix — evidence-based, 2026-12-04 (Wave 8 consolidated, local)
+# Status matrix — evidence-based, 2026-12-04 (Wave 9 preview checkpoint, local)
 
+> **Wave 9 checkpoint (merged locally to `master` as a squash commit; not pushed).**
+> `feat/wave9-preview` (`635e360`) adds a real project-frame evaluator: v2
+> single-frame composition through the production per-frame compositor plus a
+> content-addressed v1 reference fallback for captions/VCM/grades; a validated
+> preview frame cache with content signatures (not revision-only); a bounded
+> priority scheduler with latest-request-wins/coalescing/sessions; a loopback
+> token-protected preview transport; and opt-in strict preflight
+> (`render_export(strict=true)`) that turns named silent-loss warnings into
+> recoverable blocks. New tests: 32 focused; parity vs real v1 export
+> mean-abs ≤14. Bench (640x360): warm scrub 2.43 ms median, cold 21.96 ms
+> median. Asset discovery/acquisition is implemented on a separate branch
+> (`feat/wave9-assets`, merged locally): Pexels/Pixabay search/resolve, license
+> policy, SSRF-hardened acquisition, provenance ingest and one `asset_provider`
+> MCP tool. **Live provider verification is NOT_VERIFIED** (no real key run);
+> offline contract/security/ingest tests are green. Continuous playback and
+> VCM Wave 9 hybrid cases are **not** claimed.
+>
 > Wave 8 merged to master as squash commit `c0678a2` and pushed to
 > `origin/master` (2026-12-04, explicit user authorization). Honest xfade
 > `offset=0` inside the trimmed overlap windows +

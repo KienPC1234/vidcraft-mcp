@@ -134,7 +134,10 @@ def render_preview_impl(settings, trust_store, project_id: str, **delivery_kwarg
 
 
 def render_export_impl(settings, trust_store, project_id: str, audio_only: bool = False,
-                       subtitles: bool = False, **delivery_kwargs) -> dict:
+                       subtitles: bool = False, strict: bool = False,
+                       allow_fallbacks: list[str] | None = None,
+                       commercial: bool | None = None,
+                       **delivery_kwargs) -> dict:
     from vidcraft.app.service import asset_paths, get_assets_manifest
     from vidcraft.render import qa
     from vidcraft.render import subtitles as subtitle_export
@@ -147,8 +150,34 @@ def render_export_impl(settings, trust_store, project_id: str, audio_only: bool 
         assets = asset_paths(settings, project_id)
         meta = get_assets_manifest(settings, project_id)
         seq = seq_context(settings, p)
-        pre = qa.preflight(p, {k: str(v) for k, v in assets.items()}, meta, settings,
-                           seq=seq or None, trust_store=trust_store)
+        strict_report = None
+        if strict:
+            from vidcraft.render.preflight_strict import (
+                StrictPreflightPolicy,
+                evaluate as strict_evaluate,
+                format_message,
+            )
+
+            strict_report = strict_evaluate(
+                p, {k: str(v) for k, v in assets.items()}, meta, settings,
+                seq=seq or None, trust_store=trust_store,
+                policy=StrictPreflightPolicy(
+                    allow_fallbacks=list(allow_fallbacks or []),
+                    commercial=commercial))
+            pre = strict_report["base"]
+            if not strict_report["ok"]:
+                return fail_code(
+                    "PREFLIGHT", format_message(strict_report),
+                    location={"project_id": project_id},
+                    details={"strict": strict_report},
+                    suggestions=[{"action": "qa_inspect",
+                                  "params": {"strict": True}},
+                                 {"hint": "fix the named timeline feature, or "
+                                            "pass allow_fallbacks=[code] after review"}])
+        else:
+            pre = qa.preflight(p, {k: str(v) for k, v in assets.items()}, meta,
+                               settings, seq=seq or None,
+                               trust_store=trust_store)
         if not pre["ok"]:
             return fail_code("PREFLIGHT", "; ".join(pre["blocks"]),
                 location={"project_id": project_id},
@@ -193,9 +222,26 @@ def qa_inspect_impl(settings, trust_store, inp) -> dict:
         p = load_project(settings, inp.project_id)
         assets = asset_paths(settings, inp.project_id)
         meta = get_assets_manifest(settings, inp.project_id)
-        pre = _qa.preflight(p, {k: str(v) for k, v in assets.items()}, meta, settings,
-                            seq=seq_context(settings, p) or None, trust_store=trust_store)
-        out: dict = {"preflight": pre}
+        seq = seq_context(settings, p)
+        if getattr(inp, "strict", False):
+            from vidcraft.render.preflight_strict import (
+                StrictPreflightPolicy,
+                evaluate as strict_evaluate,
+            )
+
+            pre = strict_evaluate(
+                p, {k: str(v) for k, v in assets.items()}, meta, settings,
+                seq=seq or None, trust_store=trust_store,
+                policy=StrictPreflightPolicy(
+                    allow_fallbacks=list(getattr(inp, "allow_fallbacks", []) or []),
+                    commercial=getattr(inp, "commercial", None)))
+            out: dict = {"preflight": pre, "strict": True,
+                         "legacy_preflight": pre["base"]}
+        else:
+            pre = _qa.preflight(p, {k: str(v) for k, v in assets.items()}, meta,
+                                settings, seq=seq or None,
+                                trust_store=trust_store)
+            out = {"preflight": pre}
         if inp.artifact:
             art = _Path(inp.artifact).expanduser()
             if not art.exists():

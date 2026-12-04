@@ -361,7 +361,7 @@ def ingest_local(s: Settings, project_id: str, src: Path,
     ext = rp.suffix.lower()
     if ext in (".mp4", ".mov", ".mkv", ".webm"):
         kind = "video"
-    elif ext in (".mp3", ".wav", ".m4a", ".flac", ".aac"):
+    elif ext in (".mp3", ".wav", ".m4a", ".flac", ".aac", ".ogg", ".opus"):
         kind = "audio"
     elif ext in (".ttf", ".otf", ".ttc"):
         kind = "font"

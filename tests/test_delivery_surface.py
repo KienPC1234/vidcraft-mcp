@@ -31,7 +31,8 @@ def test_shared_delivery_fields():
     for name, default in preview.items():
         assert default == fields[name].default, name
     export = _flat_params(m.render_export)
-    assert set(export) == set(fields) | {"audio_only", "subtitles"}
+    assert set(export) == set(fields) | {
+        "audio_only", "subtitles", "strict", "allow_fallbacks", "commercial"}
     for name in fields:
         assert export[name] == fields[name].default, name
 

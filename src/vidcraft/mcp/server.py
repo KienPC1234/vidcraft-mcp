@@ -16,6 +16,7 @@ from vidcraft.codevideo.trust import TrustStore
 from vidcraft.mcp.contracts import (
     AiModelIn,
     AssetIngestIn,
+    AssetProviderIn,
     CodeVideoIn,
     DeliveryIn,
     EditPlanIn,
@@ -30,6 +31,7 @@ from vidcraft.mcp.contracts import (
     MaintainIn,
     MediaScanIn,
     PatchIn,
+    PreviewIn,
     ProjectCreateIn,
     ProviderTestIn,
     QAInspectIn,
@@ -37,9 +39,11 @@ from vidcraft.mcp.contracts import (
     ThumbnailIn,
     TranscriptTranscribeIn,
 )
+from vidcraft.mcp.tools import asset_provider as _t_asset_provider
 from vidcraft.mcp.tools import codevideo as _t_codevideo
 from vidcraft.mcp.tools import edit_plan as _t_edit_plan
 from vidcraft.mcp.tools import media as _t_media
+from vidcraft.mcp.tools import preview as _t_preview
 from vidcraft.mcp.tools import project as _t_project
 from vidcraft.mcp.tools import render as _t_render
 from vidcraft.mcp.tools import settings_tools as _t_settings
@@ -123,6 +127,27 @@ def asset_inspect(project_id: str, kind: str = "") -> dict:
 
 
 # ---------- timeline ----------
+
+
+@mcp.tool()
+def asset_provider(inp: AssetProviderIn) -> dict:
+    """Controlled stock asset discovery/acquisition (Pexels, Pixabay).
+
+    ``search`` is read-only: it returns normalized candidates with license
+    status, creator, dimensions, page URL and provider-returned download
+    options; nothing is downloaded. ``resolve`` fetches one provider item.
+    ``approve`` applies the license policy (``ALLOWED`` by default;
+    ``REVIEW_REQUIRED`` needs ``allow_review_required=true``; ``DENIED`` and
+    ``UNKNOWN`` never pass). ``acquire`` downloads ONLY a provider-returned,
+    allow-listed HTTPS URL, verifies media/MIME/SHA-256, ingests it through the
+    existing manifest, records full provenance and a per-project quota; no
+    caller-supplied URL exists. ``status`` reports quota + provenance.
+
+    Provider keys are read server-side from the OS credential store and never
+    appear in arguments, results or errors. Live provider verification is a
+    separate gate; mocked tests are not a live claim.
+    """
+    return _t_asset_provider.asset_provider_impl(SETTINGS, inp)
 
 
 @mcp.tool()
@@ -293,7 +318,10 @@ def render_export(project_id: str,
                   preset: str = "", fps: str = "", resolution: str = "",
                   audio_bitrate: str = "192k", channels: int = 0,
                   hwaccel: str = "off", ten_bit: bool = False,
-                  audio_only: bool = False, subtitles: bool = False) -> dict:
+                  audio_only: bool = False, subtitles: bool = False,
+                  strict: bool = False,
+                  allow_fallbacks: list[str] | None = None,
+                  commercial: bool | None = None) -> dict:
     """Queue the final export on the background worker. Same contract as
     render_preview: immediate return, estimate, poll job_get.
 
@@ -311,14 +339,37 @@ def render_export(project_id: str,
     the video; it still honours audio_bitrate and channels, and reports the
     path in artifacts.audio. subtitles=true writes exports/export_r<N>.srt
     from the timeline's text clips next to the export (also with audio_only).
-    Both default to false, keeping the previous byte-for-byte video path."""
+    Both default to false, keeping the previous byte-for-byte video path.
+
+    strict=true runs the Wave 9 strict preflight: a no-op effect, hard-cut
+    transition, ignored mask/font, flattened nested text/transition or
+    approximate ramp becomes a recoverable PREFLIGHT error instead of an
+    apparently successful export. ``allow_fallbacks`` lists named warning
+    codes the user explicitly accepts. Default false preserves compatibility."""
     return _t_render.render_export_impl(
         SETTINGS, TRUST_STORE, project_id,
-        audio_only=audio_only, subtitles=subtitles,
+        audio_only=audio_only, subtitles=subtitles, strict=strict,
+        allow_fallbacks=allow_fallbacks, commercial=commercial,
         codec=codec, rate_control=rate_control, bitrate=bitrate, crf=crf,
         preset=preset, fps=fps, resolution=resolution,
         audio_bitrate=audio_bitrate, channels=channels,
         hwaccel=hwaccel, ten_bit=ten_bit)
+
+
+@mcp.tool()
+def preview(inp: PreviewIn) -> dict:
+    """Interactive project-frame preview (rendered timeline clock).
+
+    ``frame`` returns one corrected frame through the content-addressed
+    preview cache: the v2 per-frame compositor when the timeline is inside its
+    verified subset, otherwise a content-addressed full-v1 reference preview
+    (captions, VCM, grades/masks/motion, nested flattening). The result names
+    ``render_backend``, ``cache_hit``, ``stale``, ``limitations`` and the
+    output ``path``; ``inline`` adds bounded base64. ``session_open``/
+    ``session_close`` manage explicit scrub sessions. This is frame
+    scrubbing, not continuous playback.
+    """
+    return _t_preview.preview_impl(SETTINGS, TRUST_STORE, inp)
 
 
 @mcp.tool()

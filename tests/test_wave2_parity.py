@@ -130,7 +130,7 @@ def test_transaction_module_is_a_facade() -> None:
 EXPECTED_TOOLS = frozenset({
     # project / assets / code-video (README: project management + code-video)
     "project_create", "project_list", "project_open", "project_maintain",
-    "asset_ingest", "asset_inspect", "codevideo",
+    "asset_ingest", "asset_inspect", "asset_provider", "codevideo",
     # timeline + effects + history + jobs
     "timeline_get", "timeline_patch", "effect_catalog", "effect_inspect",
     "timeline_history", "job_get", "job_cancel", "op_catalog", "op_inspect",
@@ -139,6 +139,8 @@ EXPECTED_TOOLS = frozenset({
     "settings_capabilities",
     # render
     "render_compile", "render_storyboard", "render_preview", "render_export",
+    # interactive project-frame preview (Wave 9)
+    "preview",
     # thumbnails (first-class HTML/Pillow workflow: compile/render/preview/package)
     "thumbnail",
     # media analysis / footage / transcription / AI registries
@@ -165,7 +167,7 @@ def _server_tool_defs() -> dict[str, ast.FunctionDef]:
 
 
 def test_server_tool_set_matches_readme_list() -> None:
-    """38 tools, no more, no fewer. Adding/removing a tool must update this
+    """40 tools, no more, no fewer. Adding/removing a tool must update this
     set (and the README list it mirrors) deliberately."""
     assert set(_server_tool_defs()) == EXPECTED_TOOLS
 
@@ -422,9 +424,10 @@ def test_matrix_covers_lowering_parity() -> None:
 def test_export_actuator_is_v1_only() -> None:
     """Export actually runs the v1 path: ``ffmpeg_backend`` compiles with
     ``compiler`` (never ``lowering``); ``lower_project`` is reachable in
-    ``src`` only from the dry-run ``render_compile`` tool and from the
-    opt-in ``render.plan_to_slice`` bridge (which no MCP tool, CLI command,
-    or app service calls — verified below). v2 lowering can therefore
+    ``src`` only from the dry-run ``render_compile`` tool, the read-only
+    interactive preview evaluator (Wave 9, never an export actuator), and the
+    opt-in ``render.plan_to_slice`` bridge (which no MCP delivery tool, CLI
+    command, or app service calls — verified below). v2 lowering can therefore
     never silently change delivered bytes."""
     backend_src = (SRC / "render" / "ffmpeg_backend.py").read_text(encoding="utf-8")
     assert "compile_project" in backend_src
@@ -436,7 +439,14 @@ def test_export_actuator_is_v1_only() -> None:
         text = path.read_text(encoding="utf-8")
         if "lower_project" in text or "render.lowering" in text or "render import lowering" in text:
             hits.append(path.relative_to(SRC).as_posix())
-    assert hits == ["mcp/tools/render.py"], f"lowering reachable outside dry-run compile: {hits}"
+    # Preview evaluates frames (read-only); it must never feed render_export.
+    assert set(hits) == {"mcp/tools/render.py", "preview/evaluator.py"}, (
+        f"lowering reachable outside dry-run compile/preview: {hits}")
+    for path in [SRC / "preview" / "evaluator.py"]:
+        text = path.read_text(encoding="utf-8")
+        # The preview path may call the v1 renderer to build a reference
+        # preview, but it must never reach the delivery/queue surface.
+        assert "vidcraft.mcp.tools" not in text and "queue_render" not in text, path
     # The bridge module itself must stay out of every delivery path: no
     # MCP tool, CLI command, or app service may import it (explicit direct
     # calls in tests stay the only consumers).

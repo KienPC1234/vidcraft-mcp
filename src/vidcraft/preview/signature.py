@@ -1,0 +1,249 @@
+"""Content-addressed dependency signatures for preview frames.
+
+Why not hash only ``project.revision``? A revision bump from an audio tweak or
+an unrelated text clip must not throw away every visual frame, while a source
+replacement or a timing change must never reuse a stale frame.
+
+The signature has three parts:
+
+* **timing** — spans of every visual clip, the full transition list, canvas and
+  timebase. Any edit that can shift frame identity invalidates all frames
+  (correctness over hit rate).
+* **visible content** — full visual bodies of only the clips active at the
+  requested frame. A transform/text/effect edit invalidates the frames where
+  that clip is visible, not the whole timeline.
+* **asset provenance** — manifest SHA-256 / edit-stack for every referenced
+  asset (including VCM bindings), so replacing bytes under the same id misses.
+
+Audio-only clip fields are stripped for the visual signature: a gain or EQ
+tweak never invalidates an unaffected picture. The backend renders the same
+composition; the caller appends the backend/renderer tag to the cache key.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+from pathlib import Path
+from typing import Any
+
+from vidcraft.domain.models import Clip, Project
+
+#: Bump when the composition semantics for a frame change.
+FRAME_SIGNATURE_VERSION = "preview-frame/1"
+
+_AUDIO_ONLY_CLIP_KEYS = frozenset({
+    "gain_db", "fade_in_frames", "fade_out_frames", "audio_layout", "eq",
+    "audio_space", "audio_clean",
+})
+_VISUAL_TRACK_TYPES = frozenset({"video", "overlay", "text", "adjustment"})
+_TIMING_TRACK_TYPES = frozenset({"video", "overlay", "adjustment"})
+
+
+def _canonical(value: Any) -> str:
+    return json.dumps(value, sort_keys=True, separators=(",", ":"),
+                      ensure_ascii=False, default=str)
+
+
+def _asset_stamp(meta: dict, asset_id: str) -> dict:
+    info = meta.get(asset_id, {}) if asset_id else {}
+    return {
+        "id": asset_id,
+        "sha256": info.get("sha256", ""),
+        "edit_stack": info.get("edit_stack", []),
+        "edit_stack_version": info.get("edit_stack_version", 0),
+        "kind": info.get("kind", ""),
+        "width": info.get("width", 0),
+        "height": info.get("height", 0),
+    }
+
+
+def _visual_clip_payload(clip: Clip, meta: dict) -> dict:
+    body = clip.model_dump(mode="json")
+    for key in _AUDIO_ONLY_CLIP_KEYS:
+        body.pop(key, None)
+    body["_asset"] = _asset_stamp(meta, clip.asset_id)
+    if clip.vcm is not None:
+        body["_vcm_bindings"] = {
+            port: _asset_stamp(meta, aid)
+            for port, aid in sorted((clip.vcm.bindings or {}).items())
+        }
+    return body
+
+
+def _is_active(clip: Clip, frame: int) -> bool:
+    return (bool(clip.enabled) and clip.start_frame <= frame
+            < clip.start_frame + clip.duration_frames)
+
+
+def _timing_payload(project: Project) -> dict:
+    tracks: list[dict] = []
+    for track in project.tracks:
+        if track.type not in _TIMING_TRACK_TYPES:
+            continue
+        tracks.append({
+            "id": track.id,
+            "type": track.type,
+            "muted": track.muted,
+            "clips": sorted(
+                ({"id": c.id, "start": c.start_frame, "dur": c.duration_frames,
+                  "src_in": c.src_in, "src_out": c.src_out,
+                  "enabled": bool(c.enabled)}
+                 for c in track.clips),
+                key=lambda item: (item["start"], item["id"]),
+            ),
+        })
+    transitions = sorted(
+        (t.model_dump(mode="json") for t in project.transitions),
+        key=lambda t: (t.get("left_clip_id", ""), t.get("right_clip_id", "")),
+    )
+    return {
+        "version": FRAME_SIGNATURE_VERSION,
+        "canvas": [int(project.canvas.width), int(project.canvas.height)],
+        "timebase": [int(project.timebase.fps_num), int(project.timebase.fps_den)],
+        "profile_id": project.profile_id,
+        "policy_id": project.policy_id,
+        "tracks": tracks,
+        "transitions": transitions,
+        "multicam_groups": project.multicam_groups,
+    }
+
+
+def _visible_payload(project: Project, frame: int, meta: dict) -> dict:
+    visible: list[dict] = []
+    has_video = False
+    # A transition can show the incoming clip at an output frame before its
+    # authored start (overlap fold). Treat every transition endpoint as
+    # visible for signature purposes: a transform/effect/asset edit there must
+    # never reuse an old blend frame. This is intentionally conservative;
+    # correctness beats a few extra misses.
+    transition_ids = {t.left_clip_id for t in project.transitions}
+    transition_ids.update(t.right_clip_id for t in project.transitions)
+    for track in project.tracks:
+        if track.type not in _VISUAL_TRACK_TYPES:
+            continue
+        for clip in sorted(track.clips, key=lambda c: (c.start_frame, c.id)):
+            active = _is_active(clip, frame)
+            if not active and clip.id not in transition_ids:
+                continue
+            if track.type == "video":
+                has_video = True
+            visible.append({
+                "track": track.id,
+                "track_type": track.type,
+                "track_muted": track.muted,
+                "clip": _visual_clip_payload(clip, meta),
+            })
+    return {
+        "frame": int(frame),
+        "video_present": has_video,
+        "visible": visible,
+    }
+
+
+def _sequences_payload(sequences: dict[str, Project] | None,
+                       meta: dict) -> dict:
+    """Nested project content + nested asset stamps.
+
+    A parent mount clip alone does not capture edits inside the mounted
+    project; without this a nested edit returns a stale parent frame.
+    """
+    out: dict = {}
+    for pid, seq in sorted((sequences or {}).items()):
+        out[pid] = {
+            "project": seq.model_dump(mode="json"),
+            "assets": {
+                aid: _asset_stamp(meta, aid)
+                for aid in sorted(_referenced_assets(seq))
+            },
+        }
+    return out
+
+
+def frame_dependency_signature(project: Project, meta: dict, frame: int,
+                               *, sequences: dict[str, Project] | None = None
+                               ) -> str:
+    """SHA-256 of everything that can change the pixels of ``frame``."""
+    payload = {
+        "timing": _timing_payload(project),
+        "visible": _visible_payload(project, int(frame), meta),
+        "sequences": _sequences_payload(sequences, meta),
+    }
+    return hashlib.sha256(_canonical(payload).encode("utf-8")).hexdigest()
+
+
+def _referenced_assets(project: Project) -> set[str]:
+    ids: set[str] = set()
+    for track in project.tracks:
+        for clip in track.clips:
+            if clip.asset_id:
+                ids.add(clip.asset_id)
+            if clip.vcm is not None:
+                ids.update(aid for aid in (clip.vcm.bindings or {}).values()
+                           if aid)
+    return ids
+
+
+def project_content_signature(project: Project, meta: dict,
+                              assets: dict[str, Any] | None = None,
+                              sequences: dict[str, Project] | None = None) -> str:
+    """Cheap identity of the compiled project graph for the spec cache.
+
+    Includes the full canonical project, the referenced asset stamps and the
+    resolved paths, so reloading the same content reuses a compiled v2 spec
+    while a moved/replaced source or a nested edit recompiles. This is a
+    performance key only; frame cache correctness still rides
+    :func:`frame_dependency_signature`.
+    """
+    ids = _referenced_assets(project)
+    payload = {
+        "version": "preview-project/1",
+        "project": project.model_dump(mode="json"),
+        "assets": {aid: _asset_stamp(meta, aid) for aid in sorted(ids)},
+        "paths": {
+            aid: str((assets or {}).get(aid, ""))
+            for aid in sorted(ids)
+        },
+        "sequences": {
+            pid: seq.model_dump(mode="json")
+            for pid, seq in sorted((sequences or {}).items())
+        },
+    }
+    return hashlib.sha256(_canonical(payload).encode("utf-8")).hexdigest()
+
+
+def reference_preview_signature(project: Project, assets: dict[str, Path],
+                                meta: dict, *, delivery_tag: str = "",
+                                sequences: dict[str, Project] | None = None
+                                ) -> str:
+    """Identity of a full v1 reference preview (fallback path).
+
+    Uses the exact project graph (already VCM-prepared by the caller) plus a
+    per-asset content stamp. Manifest SHA-256 is trusted when present (ingest
+    records it); otherwise size+mtime_ns is a bounded last resort. Nested
+    mounted projects participate so a nested edit never reuses a stale
+    reference.
+    """
+    stamps: dict[str, dict] = {}
+    for aid, path in sorted(assets.items()):
+        info = meta.get(aid, {}) or {}
+        stamp = {"sha256": info.get("sha256", ""),
+                 "edit_stack": info.get("edit_stack", []),
+                 "edit_stack_version": info.get("edit_stack_version", 0)}
+        if not stamp["sha256"]:
+            try:
+                st = Path(path).stat()
+                stamp["stat"] = [st.st_size, st.st_mtime_ns]
+            except OSError:
+                stamp["stat"] = ["missing"]
+        stamps[aid] = stamp
+    payload = {
+        "version": "preview-reference/1",
+        "project": project.model_dump(mode="json"),
+        "assets": stamps,
+        "delivery": delivery_tag,
+        "sequences": {
+            pid: seq.model_dump(mode="json")
+            for pid, seq in sorted((sequences or {}).items())
+        },
+    }
+    return hashlib.sha256(_canonical(payload).encode("utf-8")).hexdigest()

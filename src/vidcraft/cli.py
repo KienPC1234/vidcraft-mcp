@@ -561,5 +561,63 @@ def demo(out: str) -> None:
     click.echo(f"output: {dest}")
 
 
+@main.command("preview-serve")
+@click.option("--port", default=0, type=int,
+              help="Loopback port (0 = ephemeral)")
+def preview_serve(port: int) -> None:
+    """Serve single project frames on 127.0.0.1 for an interactive client.
+
+    Prints the URL and a per-start bearer token. The client sends the token in
+    the ``X-VidCraft-Token`` header. Only /health, /stats and /frame exist;
+    there is no file/URL browsing. Ctrl+C stops it.
+    """
+    import time as _time
+
+    from vidcraft.app.assets import asset_paths, get_assets_manifest
+    from vidcraft.app.sequences import build_render_context
+    from vidcraft.preview.service import get_service
+    from vidcraft.preview.transport import FrameQuery, PreviewTransport
+    from vidcraft.storage.store import load_project
+
+    service = get_service(SETTINGS)
+
+    def _frame(q: FrameQuery):
+        p = load_project(SETTINGS, q.project_id)
+        if q.revision and int(q.revision) != int(p.revision):
+            from vidcraft.domain.errors import err as _err
+
+            raise _err("CONFLICT",
+                       f"project is at revision {p.revision}, frame request "
+                       f"asked for {q.revision}",
+                       location={"requested_revision": q.revision,
+                                 "current_revision": p.revision})
+        assets = asset_paths(SETTINGS, q.project_id)
+        meta = get_assets_manifest(SETTINGS, q.project_id)
+        ctx = build_render_context(SETTINGS, p)
+        if ctx:
+            assets.update(ctx["assets"])
+            meta.update(ctx["meta"])
+        return service.frame(
+            p, assets, meta, q.frame, quality=q.quality,
+            context=q.context(),
+            sequences=ctx["projects"] if ctx else None)
+
+    transport = PreviewTransport(
+        _frame, stats_provider=service.stats, port=int(port)).start()
+    click.echo(f"preview url:   {transport.url}")
+    click.echo(f"auth header:   X-VidCraft-Token: {transport.token}")
+    click.echo("routes:        /health /stats /frame?project_id=&revision=&frame=&quality=")
+    click.echo("Ctrl+C to stop.")
+    try:
+        while True:
+            _time.sleep(1.0)
+            service.sessions.close_expired()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        transport.stop()
+        service.close()
+
+
 if __name__ == "__main__":
     main()

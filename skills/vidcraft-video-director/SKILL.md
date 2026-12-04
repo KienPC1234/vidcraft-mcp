@@ -27,8 +27,10 @@ the loop and no network access.
 | Commit the layout | `timeline_patch` (`dry_run=false`, same `base_revision`, fresh `request_id`) | All-or-nothing; clip ids are minted here |
 | Read clip ids | `timeline_get` (`summary=true`) | V1 clips in start order map to Plan shots 0..n |
 | Wire transitions | `timeline_patch` (second patch, `set_transition` ops) | Needs the committed clip ids — never guessed |
+| Inspect a specific frame | `preview` (`action="frame"`, rendered-timeline frame) | Returns backend/cache/stale/limitations + PNG; use for transition interiors, captions, revisions |
 | Verify before export | `render_storyboard` → `render_preview` → `qa_inspect` | Export without preflight is a bug |
-| Deliver | `render_export` | Then `qa_inspect` with `artifact` set (post-verify) |
+| Strict preflight | `qa_inspect` (`strict=true`) | Named silent-loss warnings become blocks; fix or explicitly allow |
+| Deliver | `render_export` (`strict=true`) | Then `qa_inspect` with `artifact` set (post-verify) |
 | Look up op schemas | `op_catalog`, `op_inspect` | Never guess op params |
 
 ## Workflow
@@ -46,8 +48,34 @@ the loop and no network access.
    resend with `dry_run=false` and a fresh `request_id`.
 4. `timeline_get`, take the V1 clip ids in start order, build the transition
    patch (`EDL.transition_ops`), dry-run then commit.
-5. `render_storyboard` → `render_preview` → `qa_inspect` → `render_export`
-   → `qa_inspect` on the artifact.
+5. Inspect the actual result: `preview` frames at first/last, each clip
+   boundary, transition interiors and caption windows. The frame index is the
+   rendered/output clock (transitions fold the authored timeline); the result
+   names the backend, cache hit, stale status and any limitations. A stale
+   frame is never current: reload the project and request again.
+6. `render_storyboard` → `render_preview` → `qa_inspect` (optionally
+   `strict=true`) → `render_export(strict=true)` → `qa_inspect` on the
+   artifact. Use `allow_fallbacks=[CODE]` only after reviewing why the named
+   feature cannot render on this host.
+
+## Asset discovery (when provider keys are configured)
+
+The engine does not invent footage. If the brief needs media the project does
+not have:
+
+1. Search approved providers with the asset-discovery tool (Pexels/Pixabay);
+   review the returned license status, creator and dimensions. Search alone
+   does not download anything.
+2. Approve the intended use under policy, acquire the provider-owned asset,
+   and let ingest assign a manifest asset id. Provenance stays in the
+   manifest.
+3. Put the resulting **manifest asset id** into `EditBrief.footage`. A
+   provider URL is never an asset id and never a path.
+4. If no key is configured or the provider returns no candidate, say so
+   honestly; do not pretend an asset exists.
+
+Provider search/acquire is a network capability with its own policy and
+security review; the advisory Director still writes nothing itself.
 
 ## Rules
 
@@ -67,7 +95,11 @@ the loop and no network access.
    platform (`effect_catalog` / `effect_inspect`). Transitions come from
    the `transition.*` family (`transition.cut` needs no object).
 6. Preview before export. A render without preflight, and an export
-   without post-verify, are bugs.
+   without post-verify, are bugs. Prefer `qa_inspect(strict=true)` and
+   `render_export(strict=true)`; a named silent-loss block is a recoverable
+   error, not permission to claim success.
+7. `preview` is frame scrubbing, not continuous playback. Do not describe a
+   sequence of requested PNGs as real-time playback or synchronized audio.
 
 ## What the director does NOT do
 

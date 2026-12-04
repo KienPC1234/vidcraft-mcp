@@ -1,0 +1,697 @@
+"""Unified project-frame evaluator (Wave 9A).
+
+Given a project revision and an output-frame index, return the visible frame
+with an explicit backend and provenance. Two proven paths only:
+
+1. **v2-slice** — lower the project to RenderIR v2, adapt the supported
+   subset to a ``VideoSliceSpec``, and compose *one* frame through the exact
+   per-frame compositor the v2 renderer uses. No video is encoded; the
+   ``SourceDecoder`` pool is reused. Captions and every node the adapter
+   refuses are deliberately NOT composed here (no silent omission).
+2. **v1-preview** — prepare VCM modules (trust-gated), render one
+   content-addressed full v1 reference preview through the production
+   ``ffmpeg_backend.render_project``, and extract the requested frame with
+   the pinned ffmpeg. This is the correct fallback for captions, VCM,
+   grades/masks/motion, nested text/transition flattening and anything else
+   v2 does not execute.
+
+The fallback is explicit: the result names it in ``render_backend`` and
+``limitations``. It is never presented as a v2 fast path.
+
+``frame_index`` is the rendered/output clock (the same clock as
+``render_preview``/``render_export``); ``authored_frame`` is informational
+and ``None`` inside a transition blend where two authored frames are visible.
+"""
+from __future__ import annotations
+
+import io
+import hashlib
+import json
+import os
+import subprocess
+import threading
+import time
+import uuid
+from collections import OrderedDict
+from fractions import Fraction
+from pathlib import Path
+from typing import Any, Callable
+
+from PIL import Image
+
+from vidcraft.domain.errors import DomainError, err
+from vidcraft.domain.models import Project
+from vidcraft.preview.cache import PreviewFrameCache
+from vidcraft.preview.contracts import (
+    QUALITY_MAX_EDGE,
+    CapabilityLimitation,
+    PreviewContext,
+    PreviewQuality,
+    ProjectFrameResult,
+)
+from vidcraft.preview.signature import (
+    frame_dependency_signature,
+    project_content_signature,
+    reference_preview_signature,
+)
+from vidcraft.render.executor_v2_video import (
+    RENDERER_VERSION as V2_RENDERER_VERSION,
+    VideoSliceSpec,
+    compose_slice_frame,
+    ensure_supported as _v2_ensure_supported,
+    slice_frame_plan,
+)
+from vidcraft.render.lowering import lower_project
+from vidcraft.render.plan_to_slice import plan_to_slice
+from vidcraft.settings import Settings
+from vidcraft.storage.store import timeline_path
+
+#: Bump when the v1 reference preview semantics change.
+V1_REFERENCE_VERSION = "preview-reference-render/1"
+CACHE_HASH_LEN = 40
+
+
+class _V2Refusal(Exception):
+    def __init__(self, message: str, *, code: str = "UNSUPPORTED"):
+        super().__init__(message)
+        self.code = code
+        self.message = message
+
+
+#: Compiled v2 specs are bounded and keyed by content+paths+sequences. This
+#: turns repeated scrub requests from "re-lower and re-probe every clip" into
+#: an in-memory lookup; the disk frame cache remains the correctness layer.
+_SPEC_CACHE: OrderedDict[
+    str, tuple[VideoSliceSpec | None, int, list[tuple[Any, ...]],
+               _V2Refusal | None]] = OrderedDict()
+_SPEC_LOCK = threading.RLock()
+_SPEC_CACHE_MAX = 8
+#: A compiled spec can retain overlay PIL images and VFR timestamp tables.
+#: Keep the in-memory tier for ordinary projects only; a huge project still
+#: renders correctly, it just re-lowers instead of pinning hundreds of MB.
+_SPEC_MAX_SOURCES = 128
+_SPEC_MAX_OVERLAYS = 16
+_SPEC_MAX_VFR_STAMPS = 2_000_000
+
+
+def _spec_cache_worthy(spec: VideoSliceSpec) -> bool:
+    if len(spec.sources) > _SPEC_MAX_SOURCES:
+        return False
+    if len(spec.overlays) > _SPEC_MAX_OVERLAYS:
+        return False
+    if sum(int(source.duration_frames) for source in spec.sources) > 200_000:
+        return False
+    overlay_bytes = 0
+    for overlay in spec.overlays:
+        image = getattr(overlay, "image", None)
+        if image is not None:
+            overlay_bytes += int(getattr(image, "width", 0)) * int(
+                getattr(image, "height", 0)) * 4
+    if overlay_bytes > 64 * 1024 * 1024:
+        return False
+    stamps = sum(len(source.vfr_pts or ()) for source in spec.sources)
+    return stamps <= _SPEC_MAX_VFR_STAMPS
+
+
+def _compiled_v2(settings: Settings, project: Project, assets: dict[str, Any],
+                 meta: dict, sequences: dict[str, Project] | None
+                 ) -> tuple[VideoSliceSpec | None, int, list[tuple[Any, ...]],
+                            _V2Refusal | None]:
+    key = (f"{settings.data_dir.resolve()}|"
+           f"{project_content_signature(project, meta, assets, sequences)}")
+    with _SPEC_LOCK:
+        hit = _SPEC_CACHE.get(key)
+        if hit is not None:
+            _SPEC_CACHE.move_to_end(key)
+            spec, total, schedule, refusal = hit
+            return spec, total, schedule, refusal
+    try:
+        spec, total, schedule = _build_v2_spec(settings, project, assets, meta,
+                                                sequences)
+        entry: tuple[VideoSliceSpec | None, int, list[tuple[Any, ...]],
+                     _V2Refusal | None] = (spec, total, schedule, None)
+    except _V2Refusal as exc:
+        entry = (None, 0, [], exc)
+    if entry[0] is not None and not _spec_cache_worthy(entry[0]):
+        return entry
+    with _SPEC_LOCK:
+        _SPEC_CACHE[key] = entry
+        _SPEC_CACHE.move_to_end(key)
+        while len(_SPEC_CACHE) > _SPEC_CACHE_MAX:
+            _SPEC_CACHE.popitem(last=False)
+    return entry
+
+
+def _quality_dims(width: int, height: int, quality: str) -> tuple[int, int]:
+    max_edge = QUALITY_MAX_EDGE.get(quality, 0)
+    if not max_edge or max(width, height) <= max_edge:
+        return int(width), int(height)
+    scale = max_edge / float(max(width, height))
+    return max(1, round(width * scale)), max(1, round(height * scale))
+
+
+def _png_bytes(image: Image.Image, width: int, height: int,
+               quality: str) -> tuple[bytes, int, int]:
+    target_w, target_h = _quality_dims(width, height, quality)
+    if image.size != (target_w, target_h):
+        image = image.resize((target_w, target_h), Image.Resampling.LANCZOS)
+    buf = io.BytesIO()
+    image.convert("RGB").save(buf, format="PNG", compress_level=6)
+    return buf.getvalue(), target_w, target_h
+
+
+def _cache_key(content_signature: str, quality: str) -> str:
+    return hashlib.sha256(
+        f"{content_signature}|{quality}".encode("utf-8")).hexdigest()
+
+
+def _build_v2_spec(settings: Settings, project: Project, assets: dict[str, Any],
+                   meta: dict, sequences: dict[str, Project] | None
+                   ) -> tuple[VideoSliceSpec, int, list[tuple[Any, ...]]]:
+    try:
+        plan, diagnostics = lower_project(
+            project, asset_meta=meta, sequences=sequences or None)
+        spec = plan_to_slice(plan, diagnostics, assets, settings=settings)
+        if spec.captions:
+            raise _V2Refusal(
+                "captions are burned after encode by libass; single-frame v2 "
+                "compose would silently omit them")
+        total = _v2_ensure_supported(spec)
+        schedule = slice_frame_plan(spec)
+        return spec, int(total), schedule
+    except _V2Refusal:
+        raise
+    except DomainError as exc:
+        payload = exc.payload
+        raise _V2Refusal(str(payload.get("message", "v2 unsupported")),
+                         code=str(payload.get("code", "UNSUPPORTED"))) from exc
+    except Exception as exc:  # noqa: BLE001 — an unexpected v2 bug is a refusal
+        raise _V2Refusal(f"v2 frame path unavailable: {exc}") from exc
+
+
+def _authored_frame(spec: VideoSliceSpec, schedule: list[tuple[Any, ...]],
+                    frame: int) -> int | None:
+    prefix: list[int] = []
+    acc = 0
+    for source in spec.sources:
+        prefix.append(acc)
+        acc += int(source.duration_frames)
+    entry = schedule[frame]
+    if entry[0] == "single":
+        return prefix[int(entry[1])] + int(entry[2])
+    # Inside a crossfade blend two authored frames are visible at once.
+    return None
+
+
+def _atomic_target(final: Path) -> Path:
+    # Keep the real suffix last: ffmpeg infers the muxer from the extension.
+    return final.with_name(
+        f".{final.stem}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp{final.suffix}")
+
+
+def _prune_reference_previews(root: Path, keep: int = 8) -> None:
+    """Reference previews are content-addressed and re-renderable; keep the
+    newest few so interactive use cannot grow the project forever."""
+    try:
+        files = sorted(root.glob("ref_*.mp4"),
+                       key=lambda p: p.stat().st_mtime, reverse=True)
+    except OSError:
+        return
+    for old in files[max(1, keep):]:
+        try:
+            old.unlink(missing_ok=True)
+            old.with_name(old.name + ".json").unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
+def _video_probe(settings: Settings, path: Path) -> dict:
+    from vidcraft.media.probe import probe
+
+    return probe(settings, path)
+
+
+def _video_frame_count(settings: Settings, path: Path,
+                       info: dict | None = None) -> int:
+    info = info or _video_probe(settings, path)
+    nb = str(info.get("nb_frames", "") or "")
+    if nb.isdigit() and int(nb) > 0:
+        return int(nb)
+    fps_num = int(info.get("fps_num", 0) or 0)
+    fps_den = int(info.get("fps_den", 0) or 0)
+    duration = float(info.get("duration", 0) or 0)
+    if fps_num > 0 and duration > 0:
+        return max(0, int(round(duration * fps_num / max(fps_den, 1))))
+    import cv2
+
+    cap = cv2.VideoCapture(str(path))
+    try:
+        count = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
+        return max(0, count)
+    finally:
+        cap.release()
+
+
+def _ref_usable(settings: Settings, path: Path, sidecar: Path,
+                signature: str) -> dict | None:
+    try:
+        meta = json.loads(sidecar.read_text(encoding="utf-8"))
+    except Exception:  # noqa: BLE001
+        return None
+    if meta.get("version") != V1_REFERENCE_VERSION \
+            or meta.get("signature") != signature:
+        return None
+    if not path.is_file() or path.stat().st_size <= 0:
+        return None
+    try:
+        stat = path.stat()
+    except OSError:
+        return None
+    if "bytes" in meta and int(meta["bytes"]) != stat.st_size:
+        return None
+    if "mtime_ns" in meta and int(meta["mtime_ns"]) != stat.st_mtime_ns:
+        return None
+    try:
+        info = _video_probe(settings, path)
+    except Exception:  # noqa: BLE001
+        return None
+    if int(info.get("width", 0)) != int(meta.get("width", -1)) \
+            or int(info.get("height", 0)) != int(meta.get("height", -1)):
+        return None
+    expected = float(meta.get("duration_sec", 0) or 0)
+    fps = int(meta.get("fps_num", 0) or 0) / max(
+        int(meta.get("fps_den", 1) or 1), 1)
+    tolerance = (2.0 / fps + 0.1) if fps > 0 else 0.25
+    if abs(float(info.get("duration", 0) or 0) - expected) > tolerance:
+        return None
+    return meta
+
+
+def _ensure_reference_preview(
+    settings: Settings, project: Project, assets: dict[str, Any], meta: dict,
+    *, trust_store: Any, sequences: dict[str, Project] | None,
+    cancel: Callable[[], bool] | None,
+) -> tuple[Path, int, dict, list[str]]:
+    """Render (or reuse) the full v1 reference preview for this content.
+
+    A *pre-signature* over the raw project (including VCM module hashes and
+    binding asset digests) is checked BEFORE preparing VCM modules, so a
+    cached reference never pays the module-render cost again. The signature
+    covers the full graph + asset bytes, so a revision bump with no visual
+    change reuses it and any visible/timing edit re-keys it. A failed render
+    never publishes a file under the reference name.
+    """
+    from vidcraft.render.codevideo_render import prepare_codevideo_project
+    from vidcraft.render import ffmpeg_backend
+
+    fps_num = int(project.timebase.fps_num)
+    fps_den = max(int(project.timebase.fps_den), 1)
+    delivery_tag = (f"{V1_REFERENCE_VERSION}|crf=30|preset=veryfast|"
+                    f"{project.canvas.width}x{project.canvas.height}|"
+                    f"{fps_num}/{fps_den}|{V2_RENDERER_VERSION}")
+    vcm_hashes = sorted({
+        clip.vcm.module_hash
+        for track in project.tracks for clip in track.clips
+        if clip.enabled and clip.vcm is not None
+    })
+    if vcm_hashes:
+        # A reference rendered while a module was trusted must not be reused
+        # after trust is revoked. Include the current trust bit in the key.
+        from vidcraft.codevideo.trust import TrustStore
+
+        store = trust_store if trust_store is not None else TrustStore()
+        tags = ",".join(f"{h}:{int(bool(store.is_trusted(h)))}"
+                        for h in vcm_hashes)
+        delivery_tag += f"|vcmtrust:{tags}"
+    signature = reference_preview_signature(
+        project, assets, meta, delivery_tag=delivery_tag, sequences=sequences)
+    root = settings.project_dir(project.project_id) / "renders" / "preview_frames"
+    root.mkdir(parents=True, exist_ok=True)
+    final = root / f"ref_{signature[:CACHE_HASH_LEN]}.mp4"
+    sidecar = final.with_name(final.name + ".json")
+    warnings: list[str] = []
+    reused = _ref_usable(settings, final, sidecar, signature)
+    if reused is not None:
+        return final, int(reused.get("frame_count", 0)), reused, warnings
+
+    prepared, prepared_assets, prepared_meta, cv_report = prepare_codevideo_project(
+        settings, project, assets, meta, trust_store=trust_store)
+    staging = _atomic_target(final)
+    record: dict = {}
+    try:
+        ffmpeg_backend.render_project(
+            settings, prepared, prepared_assets, staging, crf=30,
+            preset="veryfast", asset_meta=prepared_meta,
+            cancel=cancel, sequences=sequences or None, record=record)
+        probe = _video_probe(settings, staging)
+        frame_count = _video_frame_count(settings, staging, probe)
+        if frame_count <= 0:
+            raise RuntimeError("v1 reference preview produced zero frames")
+        os.replace(staging, final)
+        final_stat = final.stat()
+        payload = {
+            "version": V1_REFERENCE_VERSION,
+            "signature": signature,
+            "project_id": prepared.project_id,
+            "revision": int(prepared.revision),
+            "width": int(probe.get("width", prepared.canvas.width)),
+            "height": int(probe.get("height", prepared.canvas.height)),
+            "fps_num": fps_num, "fps_den": fps_den,
+            "duration_sec": float(probe.get("duration", 0) or 0),
+            "frame_count": frame_count,
+            "bytes": int(final_stat.st_size),
+            "mtime_ns": int(final_stat.st_mtime_ns),
+            "xfade_applied_sec": float(record.get("xfade_applied_sec", 0.0) or 0.0),
+            "codevideo": cv_report,
+            "created_at": time.time(),
+        }
+        from vidcraft.storage.store import write_json
+
+        write_json(sidecar, payload)
+        _prune_reference_previews(root, keep=8)
+        if int(cv_report.get("rendered", 0) or 0):
+            warnings.append(
+                f"VCM_PREPARED: {cv_report.get('rendered')} module render(s), "
+                f"{cv_report.get('cached')} cached")
+        return final, frame_count, payload, warnings
+    finally:
+        try:
+            if staging.exists():
+                staging.unlink()
+        except OSError:
+            pass
+
+
+def _extract_v1_frame(settings: Settings, video: Path, frame: int) -> Image.Image:
+    out = video.with_name(f".frame_{os.getpid()}_{uuid.uuid4().hex[:8]}.png")
+    try:
+        cmd = [
+            settings.ffmpeg_bin, "-y", "-hide_banner", "-loglevel", "error",
+            "-i", str(video),
+            "-vf", f"select=eq(n\\,{int(frame)})",
+            "-vsync", "0", "-frames:v", "1", str(out),
+        ]
+        proc = subprocess.run(cmd, capture_output=True, text=True,
+                              timeout=180, shell=False)
+        if proc.returncode != 0:
+            raise err("PREFLIGHT",
+                      f"v1 reference frame extraction failed: "
+                      f"{(proc.stderr or '')[-400:]}",
+                      location={"frame": int(frame), "video": video.name})
+        if not out.is_file() or out.stat().st_size <= 0:
+            raise err("SCHEMA",
+                      f"frame {frame} is outside this project's rendered "
+                      "timeline (transitions fold the output shorter)",
+                      location={"frame": int(frame)})
+        with Image.open(out) as im:
+            return im.convert("RGB").copy()
+    finally:
+        try:
+            out.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
+def _hdr_preview_limitation(project: Project) -> CapabilityLimitation | None:
+    for track in project.tracks:
+        if track.type != "video":
+            continue
+        for clip in track.clips:
+            if clip.enabled and (clip.transform or {}).get("hdr") == "passthrough":
+                return CapabilityLimitation(
+                    code="HDR_PREVIEW_8BIT",
+                    message="HDR passthrough preview is decoded to an 8-bit PNG; "
+                            "do not treat it as a color-managed HDR reference",
+                    backend="v1-preview")
+    return None
+
+
+def _assert_vcm_trust(project: Project, trust_store: Any) -> None:
+    """Refuse a VCM frame before any cache hit when trust was revoked.
+
+    Preview must not keep serving pixels from a module that is no longer
+    trusted just because the image is cached.
+    """
+    hashes = sorted({
+        clip.vcm.module_hash
+        for track in project.tracks for clip in track.clips
+        if clip.enabled and clip.vcm is not None
+    })
+    if not hashes:
+        return
+    from vidcraft.codevideo.trust import TrustStore
+
+    store = trust_store if trust_store is not None else TrustStore()
+    for module_hash in hashes:
+        if not store.is_trusted(module_hash):
+            raise err("VCM_UNTRUSTED",
+                      "preview refused: a VCM module is not trusted",
+                      location={"module_hash": module_hash},
+                      suggestions=[{"action": "codevideo",
+                                    "hint": "re-approve the package hash, "
+                                            "then retry"}],
+                      recoverable=True)
+
+
+def _preflight_notes(settings: Settings, project: Project,
+                     assets: dict[str, Any], meta: dict,
+                     sequences: dict[str, Project] | None,
+                     trust_store: Any) -> tuple[list[str], list[CapabilityLimitation]]:
+    """Surface QA warnings/blocks on the v1 fallback (never silent).
+
+    The v1 reference render is the correct path for captions/VCM/nested
+    projects, but it can still render a warned/blocked feature as a no-op.
+    The preview reports those names instead of pretending the frame is clean.
+    """
+    from vidcraft.render import qa as _qa
+
+    seq = ({"projects": sequences or {}, "assets": assets, "meta": meta}
+           if sequences else None)
+    try:
+        report = _qa.preflight(
+            project, {k: str(v) for k, v in assets.items()}, meta, settings,
+            seq=seq, trust_store=trust_store)
+    except Exception as exc:  # noqa: BLE001 — QA must not break a preview
+        return [f"PREFLIGHT_UNAVAILABLE: {exc}"[:300]], []
+    warnings = [f"PREFLIGHT_WARN: {w}" for w in report.get("warns", [])]
+    limitations = [
+        CapabilityLimitation(code="PREFLIGHT_BLOCK", message=b,
+                             backend="v1-preview")
+        for b in report.get("blocks", [])
+    ]
+    return warnings, limitations
+
+
+def _current_revision(settings: Settings, project_id: str,
+                      fallback: int) -> int:
+    try:
+        raw = json.loads(timeline_path(settings, project_id).read_text(
+            encoding="utf-8"))
+        return int(raw.get("revision", fallback))
+    except Exception:  # noqa: BLE001
+        return int(fallback)
+
+
+def render_project_frame(
+    settings: Settings,
+    project: Project,
+    assets: dict[str, Any],
+    meta: dict,
+    frame_index: int,
+    *,
+    quality: str = PreviewQuality.standard.value,
+    context: PreviewContext | None = None,
+    cache: PreviewFrameCache | None = None,
+    trust_store: Any = None,
+    sequences: dict[str, Project] | None = None,
+    cancel: Callable[[], bool] | None = None,
+    expected_revision: int | None = None,
+) -> ProjectFrameResult:
+    """Evaluate one frame of a project revision.
+
+    Raises typed ``DomainError`` for an invalid revision/frame or an
+    unsupported fallback policy; never returns a frame from a different
+    revision as current.
+    """
+    started = time.perf_counter()
+    ctx = context or PreviewContext()
+    if quality not in {q.value for q in PreviewQuality}:
+        raise err("SCHEMA", f"unknown preview quality {quality!r}",
+                  location={"quality": quality})
+    if expected_revision is not None and int(expected_revision) != int(project.revision):
+        raise err("CONFLICT",
+                  f"preview requested revision {expected_revision} but the "
+                  f"project is at revision {project.revision}",
+                  location={"requested_revision": int(expected_revision),
+                            "current_revision": int(project.revision)},
+                  suggestions=[{"action": "reload the project, then request "
+                                         "the frame again"}])
+    frame_index = int(frame_index)
+    if frame_index < 0:
+        raise err("SCHEMA", "frame must be >= 0",
+                  location={"frame": frame_index})
+    cache = cache or PreviewFrameCache(settings)
+    current = project
+    _assert_vcm_trust(current, trust_store)
+    limitations: list[CapabilityLimitation] = []
+    hdr = _hdr_preview_limitation(current)
+    if hdr is not None:
+        limitations.append(hdr)
+    warnings: list[str] = []
+    base_signature = frame_dependency_signature(
+        current, meta, frame_index, sequences=sequences)
+
+    # ---- v2 single-frame path ------------------------------------------
+    v2_refusal: _V2Refusal | None = None
+    try:
+        spec, total, schedule, refusal = _compiled_v2(
+            settings, current, assets, meta, sequences)
+        if refusal is not None:
+            raise refusal
+        assert spec is not None  # refusal handled above
+        if frame_index >= total:
+            raise err("SCHEMA",
+                      f"frame {frame_index} outside rendered timeline "
+                      f"[0,{total})",
+                      location={"frame": frame_index, "frames": total})
+        content_signature = (
+            f"{current.project_id}|{base_signature}|v2|{quality}|"
+            f"{V2_RENDERER_VERSION}")
+        key = _cache_key(content_signature, quality)
+        hit = cache.get(key, expected_signature=content_signature,
+                        expected_quality=quality, project_id=current.project_id)
+        if hit is not None and hit.frame_index == frame_index:
+            png = cache.read_png(key)
+            if png is not None:
+                current_rev = _current_revision(settings, current.project_id,
+                                                current.revision)
+                authored = _authored_frame(spec, schedule, frame_index)
+                return ProjectFrameResult(
+                    project_id=current.project_id, revision=current.revision,
+                    current_revision=current_rev, frame_index=frame_index,
+                    timestamp_num=frame_index * int(current.timebase.fps_den),
+                    timestamp_den=int(current.timebase.fps_num),
+                    timestamp_sec=round(float(Fraction(
+                        frame_index * int(current.timebase.fps_den),
+                        int(current.timebase.fps_num))), 6),
+                    width=hit.width, height=hit.height,
+                    render_backend="v2-slice", cache_hit=True, cache_key=key,
+                    quality=quality, content_signature=content_signature,
+                    warnings=warnings, limitations=limitations,
+                    render_ms=round((time.perf_counter() - started) * 1000, 2),
+                    stale=current_rev != current.revision,
+                    authored_frame=authored, png_bytes=png)
+        try:
+            image = compose_slice_frame(spec, frame_index, settings=settings,
+                                        plan=schedule)
+        except DomainError as exc:
+            payload = exc.payload
+            raise _V2Refusal(str(payload.get("message", "v2 compose failed")),
+                             code=str(payload.get("code", "UNSUPPORTED"))) from exc
+        except Exception as exc:  # noqa: BLE001 — fall back, never guess
+            raise _V2Refusal(f"v2 single-frame compose failed: {exc}") from exc
+        png, width, height = _png_bytes(image, int(spec.width),
+                                        int(spec.height), quality)
+        cache.put(key, png, project_id=current.project_id,
+                  revision=current.revision, frame_index=frame_index,
+                  quality=quality, render_backend="v2-slice",
+                  content_signature=content_signature)
+        current_rev = _current_revision(settings, current.project_id,
+                                        current.revision)
+        return ProjectFrameResult(
+            project_id=current.project_id, revision=current.revision,
+            current_revision=current_rev, frame_index=frame_index,
+            timestamp_num=frame_index * int(current.timebase.fps_den),
+            timestamp_den=int(current.timebase.fps_num),
+            timestamp_sec=round(float(Fraction(
+                frame_index * int(current.timebase.fps_den),
+                int(current.timebase.fps_num))), 6),
+            width=width, height=height, render_backend="v2-slice",
+            cache_hit=False, cache_key=key, quality=quality,
+            content_signature=content_signature, warnings=warnings,
+            limitations=limitations,
+            render_ms=round((time.perf_counter() - started) * 1000, 2),
+            stale=current_rev != current.revision,
+            authored_frame=_authored_frame(spec, schedule, frame_index),
+            png_bytes=png)
+    except _V2Refusal as exc:
+        v2_refusal = exc
+        limitations.append(CapabilityLimitation(
+            code=exc.code, message=exc.message, backend="v2-slice"))
+
+    # ---- v1 reference-preview fallback ---------------------------------
+    if not ctx.allow_v1_fallback or ctx.require_fast:
+        reason = v2_refusal.message if v2_refusal is not None else "v2 path unavailable"
+        raise err("UNSUPPORTED",
+                  f"this frame needs the v1 preview fallback ({reason}); "
+                  "set allow_v1_fallback=true to render it",
+                  location={"frame": frame_index, "quality": quality},
+                  details={"limitations": [item.model_dump() for item in limitations]},
+                  suggestions=[{"action": "preview",
+                                "params": {"allow_v1_fallback": True}}])
+    pre_warnings, pre_limitations = _preflight_notes(
+        settings, current, assets, meta, sequences, trust_store)
+    warnings.extend(pre_warnings)
+    limitations.extend(pre_limitations)
+    content_signature = (
+        f"{current.project_id}|{base_signature}|v1|{quality}|"
+        f"{V1_REFERENCE_VERSION}")
+    key = _cache_key(content_signature, quality)
+    hit = cache.get(key, expected_signature=content_signature,
+                    expected_quality=quality, project_id=current.project_id)
+    if hit is not None and hit.frame_index == frame_index:
+        png = cache.read_png(key)
+        if png is not None:
+            current_rev = _current_revision(settings, current.project_id,
+                                            current.revision)
+            return ProjectFrameResult(
+                project_id=current.project_id, revision=current.revision,
+                current_revision=current_rev, frame_index=frame_index,
+                timestamp_num=frame_index * int(current.timebase.fps_den),
+                timestamp_den=int(current.timebase.fps_num),
+                timestamp_sec=round(float(Fraction(
+                    frame_index * int(current.timebase.fps_den),
+                    int(current.timebase.fps_num))), 6),
+                width=hit.width, height=hit.height,
+                render_backend="v1-preview", cache_hit=True, cache_key=key,
+                quality=quality, content_signature=content_signature,
+                warnings=warnings, limitations=limitations,
+                render_ms=round((time.perf_counter() - started) * 1000, 2),
+                stale=current_rev != current.revision,
+                authored_frame=None, png_bytes=png)
+
+    reference, frame_count, ref_meta, ref_warnings = _ensure_reference_preview(
+        settings, current, assets, meta, trust_store=trust_store,
+        sequences=sequences, cancel=cancel)
+    warnings.extend(ref_warnings)
+    if frame_index >= frame_count:
+        raise err("SCHEMA",
+                  f"frame {frame_index} outside rendered timeline "
+                  f"[0,{frame_count}) (transitions fold the output shorter)",
+                  location={"frame": frame_index, "frames": frame_count},
+                  details={"reference": reference.name})
+    image = _extract_v1_frame(settings, reference, frame_index)
+    png, width, height = _png_bytes(image, int(ref_meta.get(
+        "width", current.canvas.width)), int(ref_meta.get(
+            "height", current.canvas.height)), quality)
+    cache.put(key, png, project_id=current.project_id,
+              revision=current.revision, frame_index=frame_index,
+              quality=quality, render_backend="v1-preview",
+              content_signature=content_signature)
+    current_rev = _current_revision(settings, current.project_id,
+                                    current.revision)
+    return ProjectFrameResult(
+        project_id=current.project_id, revision=current.revision,
+        current_revision=current_rev, frame_index=frame_index,
+        timestamp_num=frame_index * int(current.timebase.fps_den),
+        timestamp_den=int(current.timebase.fps_num),
+        timestamp_sec=round(float(Fraction(
+            frame_index * int(current.timebase.fps_den),
+            int(current.timebase.fps_num))), 6),
+        width=width, height=height, render_backend="v1-preview",
+        cache_hit=False, cache_key=key, quality=quality,
+        content_signature=content_signature, warnings=warnings,
+        limitations=limitations,
+        render_ms=round((time.perf_counter() - started) * 1000, 2),
+        stale=current_rev != current.revision,
+        authored_frame=None, png_bytes=png)

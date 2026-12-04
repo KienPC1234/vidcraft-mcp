@@ -1,0 +1,312 @@
+"""Bounded, validated preview-frame cache (Wave 9B).
+
+Two storage tiers:
+
+* a small in-process LRU of PNG bytes (repeat scrub requests skip disk),
+* a bounded on-disk store under ``<workspace>/cache/preview_frames/``.
+
+Cache identity is the *content signature* (plus quality/backend/renderer),
+never just ``project.revision`` — see :mod:`vidcraft.preview.signature`.
+Every hit is verified against its sidecar: file presence, byte count, SHA-256,
+PNG decodability and expected width/height. Doubt means a miss (re-render),
+never a stale hit. Publication is atomic (unique tmp + ``os.replace``), so a
+cancelled or crashed render cannot leave a truncated PNG under a valid key.
+"""
+from __future__ import annotations
+
+import hashlib
+import io
+import os
+import threading
+import time
+import uuid
+from collections import OrderedDict
+from pathlib import Path
+
+from PIL import Image
+
+from vidcraft.preview.contracts import FrameCacheEntry, FrameCacheStats
+from vidcraft.settings import Settings
+from vidcraft.storage.store import write_json
+
+#: Bounded by default; override via env for large interactive deployments.
+DEFAULT_MAX_BYTES = 512 * 1024 * 1024
+DEFAULT_MAX_ENTRIES = 4000
+DEFAULT_MEMORY_ENTRIES = 64
+CACHE_VERSION = "preview-frame-cache/1"
+
+
+def _env_int(name: str, default: int, lo: int, hi: int) -> int:
+    try:
+        value = int(os.environ.get(name, "") or default)
+    except ValueError:
+        value = default
+    return max(lo, min(hi, value))
+
+
+class PreviewFrameCache:
+    def __init__(self, settings: Settings, *, root: Path | None = None,
+                 max_bytes: int | None = None,
+                 max_entries: int | None = None,
+                 memory_entries: int | None = None):
+        self._root = (Path(root) if root is not None
+                      else settings.shared_cache_dir / "preview_frames")
+        self._root.mkdir(parents=True, exist_ok=True)
+        self._max_bytes = max_bytes if max_bytes is not None else _env_int(
+            "VIDCRAFT_PREVIEW_CACHE_MB", DEFAULT_MAX_BYTES // (1024 * 1024),
+            8, 8192) * 1024 * 1024
+        self._max_entries = max_entries if max_entries is not None else _env_int(
+            "VIDCRAFT_PREVIEW_CACHE_ENTRIES", DEFAULT_MAX_ENTRIES, 16, 100_000)
+        self._memory_entries = (memory_entries if memory_entries is not None
+                                else DEFAULT_MEMORY_ENTRIES)
+        self._lock = threading.RLock()
+        self._mem: OrderedDict[str, bytes] = OrderedDict()
+        self._hits = 0
+        self._misses = 0
+        self._invalid = 0
+        self._evicted = 0
+
+    # -- paths -----------------------------------------------------------
+    @property
+    def root(self) -> Path:
+        return self._root
+
+    def png_path(self, key: str) -> Path:
+        return self._root / f"{key}.png"
+
+    def meta_path(self, key: str) -> Path:
+        return self._root / f"{key}.json"
+
+    def display_path(self, key: str) -> str:
+        return str(self.png_path(key))
+
+    # -- read ------------------------------------------------------------
+    def get(self, key: str, *, expected_signature: str | None = None,
+            expected_quality: str | None = None,
+            expected_width: int | None = None,
+            expected_height: int | None = None,
+            project_id: str | None = None) -> FrameCacheEntry | None:
+        with self._lock:
+            png = self._mem.get(key)
+            if png is not None:
+                entry = self._read_meta(key)
+                if entry is not None and self._entry_matches(
+                        entry, png, expected_signature, expected_quality,
+                        expected_width, expected_height, project_id):
+                    self._mem.move_to_end(key)
+                    self._hits += 1
+                    return entry
+                self._mem.pop(key, None)
+                self._invalid += 1
+
+            entry = self._read_meta(key)
+            if entry is None:
+                self._misses += 1
+                return None
+            try:
+                png = self.png_path(key).read_bytes()
+            except OSError:
+                self._misses += 1
+                return None
+            if not self._entry_matches(
+                    entry, png, expected_signature, expected_quality,
+                    expected_width, expected_height, project_id):
+                self._invalid += 1
+                self._quarantine(key)
+                return None
+            self._remember(key, png)
+            self._hits += 1
+            return entry
+
+    def read_png(self, key: str) -> bytes | None:
+        """Raw payload for a previously verified entry (transport path)."""
+        with self._lock:
+            png = self._mem.get(key)
+            if png is not None:
+                self._mem.move_to_end(key)
+                return png
+        try:
+            return self.png_path(key).read_bytes()
+        except OSError:
+            return None
+
+    def _read_meta(self, key: str) -> FrameCacheEntry | None:
+        path = self.meta_path(key)
+        try:
+            import json
+
+            raw = json.loads(path.read_text(encoding="utf-8"))
+            if raw.get("cache_version") != CACHE_VERSION:
+                return None
+            return FrameCacheEntry(**raw["entry"])
+        except Exception:  # noqa: BLE001 — corrupt sidecar is a miss
+            return None
+
+    @staticmethod
+    def _entry_matches(entry: FrameCacheEntry, png: bytes,
+                       signature: str | None, quality: str | None,
+                       width: int | None, height: int | None,
+                       project_id: str | None) -> bool:
+        if not png or len(png) != entry.bytes:
+            return False
+        if hashlib.sha256(png).hexdigest() != entry.png_sha256:
+            return False
+        if signature is not None and entry.content_signature != signature:
+            return False
+        if quality is not None and entry.quality != quality:
+            return False
+        if project_id is not None and entry.project_id != project_id:
+            return False
+        if width is not None and entry.width != width:
+            return False
+        if height is not None and entry.height != height:
+            return False
+        try:
+            with Image.open(io.BytesIO(png)) as im:
+                if im.format != "PNG" or im.size != (entry.width, entry.height):
+                    return False
+                im.load()
+            return True
+        except Exception:  # noqa: BLE001
+            return False
+
+    # -- write -----------------------------------------------------------
+    def put(self, key: str, png_bytes: bytes, *, project_id: str,
+            revision: int, frame_index: int, quality: str,
+            render_backend: str, content_signature: str) -> FrameCacheEntry:
+        if not png_bytes:
+            raise ValueError("refusing to cache an empty preview PNG")
+        with Image.open(io.BytesIO(png_bytes)) as im:
+            if im.format != "PNG":
+                raise ValueError("preview cache only accepts PNG payloads")
+            width, height = im.size
+            im.load()
+        entry = FrameCacheEntry(
+            key=key, project_id=project_id, revision=int(revision),
+            frame_index=int(frame_index), quality=quality, width=width,
+            height=height, render_backend=render_backend,
+            content_signature=content_signature,
+            png_sha256=hashlib.sha256(png_bytes).hexdigest(),
+            bytes=len(png_bytes), created_at=time.time())
+        with self._lock:
+            self._atomic_write_bytes(self.png_path(key), png_bytes)
+            write_json(self.meta_path(key), {
+                "cache_version": CACHE_VERSION,
+                "entry": entry.model_dump(mode="json"),
+            })
+            self._remember(key, png_bytes)
+            self._evict()
+        return entry
+
+    @staticmethod
+    def _atomic_write_bytes(final: Path, data: bytes) -> None:
+        final.parent.mkdir(parents=True, exist_ok=True)
+        tmp = final.with_name(f".{final.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp")
+        try:
+            with tmp.open("wb") as handle:
+                handle.write(data)
+                handle.flush()
+                try:
+                    os.fsync(handle.fileno())
+                except OSError:
+                    pass
+            os.replace(tmp, final)
+        finally:
+            try:
+                if tmp.exists():
+                    tmp.unlink()
+            except OSError:
+                pass
+
+    def _remember(self, key: str, png: bytes) -> None:
+        self._mem[key] = png
+        self._mem.move_to_end(key)
+        while len(self._mem) > self._memory_entries:
+            self._mem.popitem(last=False)
+
+    def _quarantine(self, key: str) -> None:
+        for path in (self.png_path(key), self.meta_path(key)):
+            try:
+                path.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+    # -- maintenance -----------------------------------------------------
+    def _iter_meta(self) -> list[tuple[Path, dict]]:
+        out: list[tuple[Path, dict]] = []
+        for path in self._root.glob("*.json"):
+            try:
+                import json
+
+                raw = json.loads(path.read_text(encoding="utf-8"))
+                if raw.get("cache_version") == CACHE_VERSION and isinstance(
+                        raw.get("entry"), dict):
+                    out.append((path, raw))
+            except Exception:  # noqa: BLE001
+                continue
+        return out
+
+    def _evict(self) -> None:
+        metas = self._iter_meta()
+        known = {str(raw["entry"].get("key", path.stem)) for path, raw in metas}
+        # A crash between the PNG and sidecar writes leaves an unreferenced
+        # PNG; it can never be served (no metadata) and must not grow forever.
+        for png in self._root.glob("*.png"):
+            if png.stem not in known:
+                try:
+                    png.unlink(missing_ok=True)
+                except OSError:
+                    pass
+        total = sum(int(raw["entry"].get("bytes", 0)) for _, raw in metas)
+        # Oldest first by creation time, then path for determinism.
+        metas.sort(key=lambda item: (float(item[1]["entry"].get("created_at", 0)),
+                                     str(item[0])))
+        while metas and (total > self._max_bytes
+                         or len(metas) > self._max_entries):
+            path, raw = metas.pop(0)
+            key = str(raw["entry"].get("key", path.stem))
+            size = int(raw["entry"].get("bytes", 0))
+            self._mem.pop(key, None)
+            for target in (self.png_path(key), self.meta_path(key)):
+                try:
+                    target.unlink(missing_ok=True)
+                except OSError:
+                    pass
+            total -= size
+            self._evicted += 1
+
+    def invalidate_project(self, project_id: str) -> int:
+        """Explicitly drop every frame for one project (signature misses are
+        the normal path; this supports cache hygiene/uninstall)."""
+        removed = 0
+        with self._lock:
+            for path, raw in self._iter_meta():
+                entry = raw["entry"]
+                if entry.get("project_id") != project_id:
+                    continue
+                key = str(entry.get("key", path.stem))
+                self._mem.pop(key, None)
+                for target in (self.png_path(key), self.meta_path(key)):
+                    try:
+                        target.unlink(missing_ok=True)
+                        removed += 1
+                    except OSError:
+                        pass
+            self._evict()
+        return removed
+
+    def stats(self, project_id: str | None = None) -> FrameCacheStats:
+        with self._lock:
+            metas = self._iter_meta()
+            total = sum(int(raw["entry"].get("bytes", 0)) for _, raw in metas)
+            per_project = 0
+            if project_id is not None:
+                per_project = sum(
+                    1 for _, raw in metas
+                    if raw["entry"].get("project_id") == project_id)
+            return FrameCacheStats(
+                entries=len(metas), bytes=total, max_bytes=self._max_bytes,
+                max_entries=self._max_entries,
+                memory_entries=len(self._mem), hits=self._hits,
+                misses=self._misses, invalid=self._invalid,
+                evicted=self._evicted, project_entries=per_project)

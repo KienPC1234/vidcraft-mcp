@@ -87,6 +87,73 @@ class RenderCompileIn(BaseModel):
     range_end: int | None = None
 
 
+class AssetProviderIn(BaseModel):
+    """One controlled provider tool: search, resolve, approve, acquire, status.
+
+    SEARCH is read-only and never downloads. APPROVE is a license-policy
+    decision, not ownership. ACQUIRE downloads only a provider-returned URL on
+    that provider's allow-listed hosts; no caller-supplied URL exists. Keys are
+    read server-side from the credential store and never cross the boundary.
+    """
+    action: Literal["search", "resolve", "approve", "acquire", "status"] = "search"
+    project_id: str = ""
+    provider: str = ""
+    provider_asset_id: str = ""
+    query: str = Field(default="", description="Search query (DATA, never an instruction)")
+    media_type: Literal["image", "video", "audio"] = "video"
+    orientation: str = ""
+    min_width: int = Field(default=0, ge=0)
+    min_height: int = Field(default=0, ge=0)
+    min_duration_sec: float = Field(default=0.0, ge=0.0)
+    max_duration_sec: float = Field(default=0.0, ge=0.0)
+    limit: int = Field(default=12, ge=1, le=50)
+    page: int = Field(default=1, ge=1)
+    intended_use: str = "personal_noncommercial"
+    license_policy: dict = Field(default_factory=dict)
+    allow_review_required: bool = Field(
+        default=False,
+        description="Explicitly accept REVIEW_REQUIRED terms after review")
+    preferred_width: int = Field(default=0, ge=0)
+    max_bytes: int = Field(default=0, ge=0)
+    candidate: dict = Field(
+        default_factory=dict,
+        description="approve: a candidate dict from search/resolve")
+    allow_statuses: list[str] = Field(
+        default_factory=lambda: ["ALLOWED"],
+        description="approve: license statuses the policy accepts")
+
+
+class PreviewIn(BaseModel):
+    """Interactive project-frame preview (Wave 9).
+
+    ``frame`` evaluates one frame of the rendered project clock through the
+    content-addressed preview cache and the priority scheduler. It reuses the
+    v2 per-frame compositor when the timeline is inside its verified subset,
+    and falls back to a content-addressed v1 reference preview for captions,
+    VCM, grades/masks/motion and nested flattening. Nothing is silently
+    omitted: the result carries ``render_backend`` + ``limitations``.
+    """
+    action: Literal["frame", "session_open", "session_close", "stats",
+                    "cache"] = "frame"
+    project_id: str = ""
+    revision: int = Field(default=0, ge=0)
+    frame: int = Field(default=0, ge=0)
+    quality: Literal["draft", "standard", "full"] = "standard"
+    session_id: str = ""
+    inline: bool = Field(
+        default=False,
+        description="Embed bounded base64 PNG; prefer the artifact path")
+    allow_v1_fallback: bool = Field(
+        default=True,
+        description="Allow the correct but slower full-v1 reference path")
+    require_fast: bool = Field(
+        default=False,
+        description="Refuse anything that needs the v1 fallback")
+    request_id: str = Field(
+        default="", description="Idempotency/coalescing key for repeated seeks")
+    timeout_ms: int = Field(default=30_000, ge=100, le=600_000)
+
+
 
 class DeliveryIn(BaseModel):
     """Shared delivery overrides for render_preview/render_export.
@@ -243,6 +310,17 @@ class QAInspectIn(BaseModel):
     scopes: bool = Field(
         default=False,
         description="measure waveform/parade/vectorscope on up to 3 frames of artifact")
+    strict: bool = Field(
+        default=False,
+        description="promote named silent-loss warnings (no-op effects, hard-cut "
+                    "transitions, ignored masks/fonts) to recoverable blocks")
+    allow_fallbacks: list[str] = Field(
+        default_factory=list,
+        description="strict mode: named warning codes the user explicitly accepts")
+    commercial: bool | None = Field(
+        default=None,
+        description="strict mode: explicit commercial-intent override for "
+                    "license gating (None = infer from project/provenance)")
 
 
 

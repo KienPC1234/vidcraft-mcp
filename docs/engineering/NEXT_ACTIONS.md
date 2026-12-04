@@ -1,3 +1,42 @@
+# Next actions — checkpoint 2026-12-04 (Wave 9 merged locally to master)
+
+## Wave 9 state (local master, not pushed)
+
+- `feat/wave9-preview` (`635e360`) implements the project-frame evaluator,
+  content-addressed frame cache, priority scheduler/sessions, loopback preview
+  transport and opt-in strict preflight. Focused tests green; full suite run
+  on the merged tree (see the final report for the count).
+- `feat/wave9-assets` (`3b13efe` + `d4151e2`) implements Pexels/Pixabay
+  search/resolve, license approval, SSRF-hardened acquisition, provenance
+  ingest and the `asset_provider` MCP tool. 45 offline tests are green.
+  **Live provider verification is NOT_VERIFIED**; no real key was used.
+- `feat/wave9-integrate` was squash-merged into local `master`
+  (`18b9b9c`); nothing was pushed. The feature branches/worktrees remain for
+  audit.
+- Demos: `bench/demo_wave9_preview.py` produced real frames + a real export at
+  `/tmp/vidcraft-wave9-demo-b` (v1 fallback due to the caption; cache hits
+  verified). VCM is not part of that demo.
+
+## Next (priority order)
+
+1. Exercise Pexels and Pixabay with real keys (Gates E/F); mocked contract
+   tests do not count as live verification.
+2. Wire provider candidates into the Director: requirements -> provider search
+   -> approve -> acquire -> `edit_plan` compile -> dry-run patch. Keep all
+   mutations inside `timeline_patch` (`dry_run`, `base_revision`,
+   `request_id`).
+3. Add a Level 2 before/after VCM preview E2E (trusted module + real
+   Chromium) and a packaged client demo of the loopback transport.
+4. VCM Wave 9 hybrid cases (audible transitions, alpha contracts,
+   motion/masks, shared-clip chaining) remain typed refusals; implement one
+   proven case per batch.
+5. Re-run clean-wheel model inference; restore Windows CI only on explicit
+   authorization, then macOS.
+6. Public beta only after the above and independent review; no continuous
+   playback claim without a real playback clock/audio/buffering implementation.
+
+---
+
 # Next actions — checkpoint 2026-12-04 (Wave 8 consolidated)
 
 ## State

@@ -163,6 +163,7 @@ __all__ = [
     "check_support",
     "clear_decoder_cache",
     "composition_cache_key",
+    "compose_slice_frame",
     "decode_image",
     "decode_video_frame",
     "ensure_supported",
@@ -176,6 +177,7 @@ __all__ = [
     "render_slice",
     "render_slice_cached",
     "schedule_frames",
+    "slice_frame_plan",
     "video_duration_sec",
 ]
 
@@ -1498,6 +1500,51 @@ def _compose_output_frame(spec: VideoSliceSpec, out_frame: int,
     base, grade = _decode_base(spec, spec.sources[seg], seg, int(local))
     return _finish_frame(_grade_frame(base, grade, spec.width,
                                       spec.height), spec, out_frame)
+
+
+def slice_frame_plan(spec: VideoSliceSpec) -> list[tuple[Any, ...]]:
+    """Public read-only view of the per-output-frame plan (no encoding).
+
+    Entries are ``("single", seg, local)`` or
+    ``("xfade", segA, segB, localA, k, d)`` — the exact schedule the render
+    loop consumes. Interactive preview uses it to map an output frame back to
+    its authored source frame without re-deriving the transition clock.
+    """
+    ensure_supported(spec)
+    return _frame_plan(spec)
+
+
+def compose_slice_frame(spec: VideoSliceSpec, out_frame: int, *,
+                        settings: Settings | None = None,
+                        plan: list[tuple[Any, ...]] | None = None) -> Image.Image:
+    """Compose exactly one output frame of a supported slice (no encode).
+
+    Reuses the production per-frame compositor (base decode, grades,
+    crossfade blend, overlays, VCM ingest) without writing a video. This is
+    the single-frame primitive behind interactive preview; it must never
+    drift from ``render_slice`` because both call ``_frame_plan`` +
+    ``_compose_output_frame``.
+
+    Captions are deliberately refused: the production path burns them with
+    libass *after* encoding, so returning the un-captioned base here would be
+    a silent visual omission. Callers fall back to the v1 preview path when
+    captions are present.
+    """
+    _ = settings  # accepted for call-site symmetry; decode uses the shared pool
+    if spec.captions:
+        raise err("UNSUPPORTED",
+                  "single-frame v2 compose does not burn captions; use the v1 "
+                  "preview fallback",
+                  location={"captions": len(spec.captions)},
+                  suggestions=[{"hint": "preview.evaluator falls back to v1 "
+                                        "when captions are present"}])
+    total = ensure_supported(spec)
+    if out_frame < 0 or out_frame >= total:
+        raise err("SCHEMA",
+                  f"frame {out_frame} outside rendered timeline [0,{total})",
+                  location={"frame": out_frame, "frames": total})
+    schedule = plan if plan is not None else _frame_plan(spec)
+    return _compose_output_frame(spec, out_frame, schedule[out_frame])
 
 
 def compose_frame(base: Image.Image, spec: VideoSliceSpec,
