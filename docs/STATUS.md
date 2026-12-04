@@ -1,7 +1,8 @@
 # Status matrix — evidence-based, 2026-12-04 (Wave 8 consolidated, local)
 
-> Wave 8 consolidated tree (local branch `feat/wave8-consolidated`; master
-> untouched): honest xfade `offset=0` inside the trimmed overlap windows +
+> Wave 8 merged to master as squash commit `c0678a2` and pushed to
+> `origin/master` (2026-12-04, explicit user authorization). Honest xfade
+> `offset=0` inside the trimmed overlap windows +
 > chained `A>B>C` folds; advisory Brief->Plan->EDL + thin `edit_plan` MCP tool
 > (38 tools) + brief-from-SRT; v2 duck/loudness/static-caption stages (V1
 > delivery preserved); VCM styled sides + sequential styled folds; 1080p

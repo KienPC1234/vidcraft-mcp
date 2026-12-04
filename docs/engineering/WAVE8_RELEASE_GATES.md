@@ -36,10 +36,12 @@ GPU/4K numbers.
 
 # Consolidated Wave 8 gate — 2026-12-04 (branch `feat/wave8-consolidated`)
 
-Base `14af989` (master, untouched). This tree = squash integration of
-`feat/wave8-integrate` (`c20c9f7`) + merge of `feat/wave8-streaming`
-(`f25f7cc`) + Batch A correctness (streaming decode/VFR/cache/audio). No
-push and no merge to master happened.
+Base `14af989`. This tree = squash integration of `feat/wave8-integrate`
+(`c20c9f7`) + merge of `feat/wave8-streaming` (`f25f7cc`) + Batch A
+correctness (streaming decode/VFR/cache/audio). Merged to `master` as
+squash commit `c0678a2` and pushed to `origin/master` on explicit user
+authorization (2026-12-04); review branch `feat/wave8-consolidated`
+(`76b811f`) is retained locally.
 
 | Gate | Criterion | Verdict |
 |---|---|---|

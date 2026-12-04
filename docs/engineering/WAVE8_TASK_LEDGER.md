@@ -146,17 +146,18 @@ duplication, no `ir_v2`/lowering/executor/`plan_to_slice`/mcp/`edit_plan`/
 # WAVE 8 Batch A + integration checkpoint (2026-12-04)
 
 Base: `14af989` (master, GTCRN speed curves). Local branches:
-`feat/wave8-streaming` (`f25f7cc`) and `feat/wave8-consolidated` (squash of
-`feat/wave8-integrate` `c20c9f7` + merge of streaming). **Master was not
-modified or pushed.** Every row below ran on this Linux host; Windows/macOS
-remain NOT_VERIFIED.
+`feat/wave8-streaming` (`f25f7cc`) and `feat/wave8-consolidated`
+(`76b811f`, squash of `feat/wave8-integrate` `c20c9f7` + merge of
+streaming). Merged to `master` as squash commit `c0678a2` and pushed to
+`origin/master` on explicit user authorization (2026-12-04). Every row
+below ran on this Linux host; Windows/macOS remain NOT_VERIFIED.
 
 ## Task board
 
 | ID | Task | Status | Evidence |
 |---|---|---|---|
 | W8-01 | Streaming RenderIR v2 video (bounded frame memory, backpressure, cancel, atomic publish) | VERIFIED | `executor_v2_video.render_slice` writes one composed frame at a time to encoder stdin; no whole-timeline list and no 2 GiB length cap (per-frame 512 MiB canvas cap only). Cleanup now covers compose/encode/mux failures: a private work dir per render, late-cancel removal tested at frame 20, and a 50 ms-sliced write wait so a stalled encoder can be cancelled/killed. `tests/test_wave8_streaming.py`: live-frame spy ≤2, 5 s vs 30 s RSS growth <160 MiB, late cancel leaves no `silent-*`, dying encoder raises and publishes nothing, 30 s 1080p opt-in test. Bench numbers in `WAVE8_BENCHMARKS.md` |
-| W8-02 | Persistent source decoder | VERIFIED | `SourceDecoder`: one capture per source, sequential `read` (no seek), `grab` for ≤12-frame gaps, explicit seek for random/reverse, LRU frame cache + explicit eviction, pooled by path+mtime+size (max 4). `tests/test_wave8_decode.py`: one capture for 5 calls, zero seeks on 20 sequential reads, shuffled+reverse pixels equal sequential decode, cache/eviction, MEDIA/SCHEMA/NOT_FOUND preserved, file change reopens |
+| W8-02 | Persistent source decoder | VERIFIED | `SourceDecoder`: one capture per source, sequential `read` (no seek), `grab` for ≤12-frame gaps, explicit seek for random/reverse, LRU frame cache + explicit eviction, pooled by path+mtime+ctime+size (max 4). `tests/test_wave8_decode.py`: one capture for 5 calls, zero seeks on 20 sequential reads, shuffled+reverse pixels equal sequential decode, cache/eviction, MEDIA/SCHEMA/NOT_FOUND preserved, file change reopens |
 | W8-03 | Real VFR PTS tables (scan + cache + frame selection, production bridge) | VERIFIED | `media/pts.py`: ffprobe `-show_frames` with integer ticks × rational time_base, `start_time` in SECONDS converted exactly, duplicate timestamps KEPT so table indices equal decoded frame indices (last duplicate selected), non-monotonic input sorted, missing PTS refused, 1M-frame cap, source-change-during-scan guard, content+ffprobe-version keyed JSON cache (atomic, corrupt=miss). `read_vfr` uses a frame-index seek verified against the exact PTS with a full sequential fallback (`CAP_PROP_POS_MSEC` was proven unreliable); speed ≠1 refused. The production `plan_to_slice` bridge now probes `vfr_suspect` and attaches a cached table automatically. `tests/test_wave8_vfr.py`: 12 tests incl. a real irregular-colour fixture, seconds-based start_time, duplicate index mapping, no-fallback seek, and a plan→slice→mp4 colour-mapped render |
 | W8-04 | Crossfade frame-by-frame correctness | VERIFIED | V1 `offset=0` fix (integrated `e554597`) pinned by `test_wave8_correctness`; v2 progress corrected to `k/d` (was `(k+1)/(d+1)`); `tests/test_wave8_xfade.py` asserts first/interior/last overlap frames on real V1 and v2 renders, chained `A>B>C` folds (70–71 frames, both interiors blend), short-middle refused with `SCHEMA` before render |
 | W8-05 | Cache correctness / mutation tests | PARTIALLY_VERIFIED | v2: source+audio identity now SHA-256 content (in-place edit with restored mtime misses), canvas + frame-scaled duration validated on hit, unique work/staging + atomic publish, concurrent same-key test checks pixels. V1: source content SHA-256 (hashed once per path per render) + `pix_fmt` + `SEG_RENDER_VERSION` in the segment key; decodable-but-wrong duration/canvas rejected with frame-scale tolerance (gaps included). Preview sidecar reuse probes media decodability. `tests/test_wave8_cache.py` 8 tests. Still open: `CacheStore.get` payload verification, manifest `manifest_key` omission, H1/H3 rate stamps, loudness-bed key, scene-frame integrity, embeddings options |

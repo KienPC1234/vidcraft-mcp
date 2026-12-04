@@ -2,9 +2,11 @@
 
 ## State
 
-- **master is untouched** at `14af989` (GTCRN speed curves). Nothing was
-  pushed or merged to master from this work.
-- Local branch `feat/wave8-consolidated` carries:
+- **master** was merged from `feat/wave8-consolidated` as squash commit
+  `c0678a2` and pushed to `origin/master` on explicit user authorization
+  (2026-12-04). Baseline was `14af989` (GTCRN speed curves). The review
+  branch `feat/wave8-consolidated` (`76b811f`) is retained locally.
+- The consolidated work carried:
   1. squash-integration of `feat/wave8-integrate` (`c20c9f7`, aggregating
      the reviewed xfade fix, V2 duck/loudness/static captions, director
      Brief→EDL + `edit_plan` tool, VCM styled sides, 1080p bench, docs);
