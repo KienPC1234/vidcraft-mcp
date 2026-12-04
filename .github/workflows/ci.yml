@@ -10,7 +10,11 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest]
+        # Windows is TEMPORARILY disabled (user order 2026-12-04): Linux
+        # first while the Windows-only failures are investigated. Re-enable
+        # by adding `windows-latest` back to `os`; the Windows setup steps
+        # below stay in place and are simply skipped.
+        os: [ubuntu-latest]
         python-version: ["3.11", "3.12"]
     runs-on: ${{ matrix.os }}
     steps:
