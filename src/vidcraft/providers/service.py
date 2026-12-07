@@ -50,6 +50,7 @@ from vidcraft.providers.contracts import (
 )
 from vidcraft.providers.http import safe_fetch, validate_download_url
 from vidcraft.providers.registry import PROVIDERS
+from vidcraft.media.glb import GLB_MIME, MAX_MODEL_BYTES, inspect_glb
 from vidcraft.settings import Settings, is_path_allowed
 from vidcraft.storage.locks import project_lock
 from vidcraft.storage.store import load_project, sha256_file, write_json
@@ -108,6 +109,7 @@ _MIME_SUFFIX = {
     "font/ttf": ".ttf",
     "font/otf": ".otf",
     "audio/opus": ".opus",
+    GLB_MIME: ".glb",
 }
 
 
@@ -429,6 +431,7 @@ def search(
     role_media = {
         "sound_effect": "audio", "music": "audio", "video_effect": "video",
         "footage": "video", "font": "font",
+        "model_3d": "model_3d",
     }
     media = role_media.get(request.asset_role, request.media_type.strip().lower())
     request = request.model_copy(update={"media_type": media})
@@ -620,13 +623,18 @@ def _default_mime(media_type: str) -> str:
 def _suffix_for(mime: str, media_type: str) -> str:
     if mime in _MIME_SUFFIX:
         return _MIME_SUFFIX[mime]
-    return {"image": ".jpg", "video": ".mp4", "audio": ".mp3", "font": ".ttf"}.get(media_type, ".bin")
+    return {"image": ".jpg", "video": ".mp4", "audio": ".mp3", "font": ".ttf",
+            "model_3d": ".glb"}.get(media_type, ".bin")
 
 
 def _check_content_type(content_type: str, media_type: str) -> None:
     mime = _clean_mime(content_type)
     if media_type == "font" and mime in ("text/plain", "font/ttf", "font/otf", "application/x-font-ttf"):
         return
+    if media_type == "model_3d":
+        if mime in ("", GLB_MIME, "application/octet-stream", "text/plain"):
+            return  # Some raw GitHub downloads use text/plain; verify the GLB bytes.
+        raise provider_media_error("Provider returned an unexpected content type for GLB")
     if not mime or mime == "application/octet-stream":
         return
     if mime in (
@@ -694,6 +702,8 @@ def _verify_media(
     data: bytes,
 ) -> dict[str, Any]:
     _check_content_type(content_type, media_type)
+    if media_type == "model_3d":
+        return inspect_glb(data).model_dump()
     family = _magic_family(data)
     if media_type == "font":
         if not data.startswith((b"\x00\x01\x00\x00", b"OTTO")):
@@ -1013,6 +1023,8 @@ def acquire(
         max_bytes = min(max_bytes, int(request.max_bytes))
     # Align with ingest_local's per-file cap so we fail before downloading.
     max_bytes = min(max_bytes, int(settings.max_file_mb) * 1024 * 1024)
+    if candidate.media_type == "model_3d":
+        max_bytes = min(max_bytes, MAX_MODEL_BYTES)
     if max_bytes <= 0:
         raise provider_policy_error(
             "No acquisition byte budget remains",
@@ -1078,6 +1090,8 @@ def acquire(
     )
     if candidate.media_type == "font":
         mime = "font/otf" if body.startswith(b"OTTO") else "font/ttf"
+    elif candidate.media_type == "model_3d":
+        mime = GLB_MIME
     staging = _staging_path(settings, request.project_id, mime, candidate.media_type)
     approved_at = _now_iso()
     try:

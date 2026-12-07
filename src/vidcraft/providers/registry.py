@@ -9,6 +9,7 @@ from typing import Protocol
 from vidcraft.providers import (
     google_fonts,
     internet_archive,
+    khronos_models,
     openverse,
     pexels,
     pixabay,
@@ -62,5 +63,9 @@ PROVIDERS = {
     google_fonts.PROVIDER: Provider(
         google_fonts, frozenset({"font"}), google_fonts.ASSET_ID, local_catalog=True,
         license_notice=google_fonts.license_notice, roles=frozenset({"font"}),
+    ),
+    khronos_models.PROVIDER: Provider(
+        khronos_models, frozenset({"model_3d"}), _slug, local_catalog=True,
+        roles=frozenset({"model_3d"}), default_for=frozenset({"model_3d"}),
     ),
 }

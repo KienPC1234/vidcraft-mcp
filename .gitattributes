@@ -10,3 +10,4 @@
 *.jpg binary
 *.cube binary
 *.ttf binary
+src/vidcraft/resources/model_scene/three-gltf.min.js text eol=lf -whitespace linguist-vendored

@@ -206,7 +206,8 @@ def preflight(project: Project, assets: dict, asset_meta: dict | None = None,
         blocks.append("EMPTY_TIMELINE: duration is 0")
     _check_multicam(project, blocks, warns)
     _check_sequences(project, seq, blocks, warns)
-    _check_vcm(project, seq, blocks, warns, settings, trust_store)
+    _check_vcm(project, seq, blocks, warns, settings, trust_store,
+               asset_paths=assets, asset_meta=meta)
     _check_hdr_delivery(project, meta, blocks, warns)
     duck = project.audio_duck or {}
     if duck:
@@ -277,13 +278,14 @@ def _vcm_ignored_features(clip) -> list[str]:
 
 def _check_vcm(project: Project, seq: dict | None, blocks: list[str],
                warns: list[str], settings: object | None = None,
-               trust_store: TrustStore | None = None) -> None:
+               trust_store: TrustStore | None = None, *,
+               asset_paths: dict, asset_meta: dict) -> None:
     """Hybrid VCM gate: trust + browser + supported feature set.
 
     A flat, trusted VCM overlay with a configured browser is rendered by
     ``render.codevideo_render`` during the job; it must not block.  An
-    unapproved hash, media bindings/video slots, a missing managed Chromium, or
-    a clip property the alpha-overlay path cannot apply still blocks honestly
+    unapproved hash, unsupported media bindings, a missing managed Chromium,
+    or a clip property the alpha-overlay path cannot apply blocks export
     (never a black placeholder or a silently ignored effect).  The trust gate
     is reported first so a security failure is never masked by a feature gate.
     Mounted sequences remain unsupported because the v1 compiler flattens their
@@ -294,6 +296,10 @@ def _check_vcm(project: Project, seq: dict | None, blocks: list[str],
     seen: set[tuple[str, str]] = set()
 
     def _vcm_block(clip, track_id: str, label: str) -> str | None:
+        from vidcraft.codevideo.model_scene import MODEL_SCENE_ID
+        from vidcraft.domain.errors import DomainError
+        from vidcraft.settings import Settings
+
         nonlocal probe
         ref = clip.vcm
         head = f"{label} on {track_id} ({ref.module_id}#{ref.entrypoint})"
@@ -301,10 +307,19 @@ def _check_vcm(project: Project, seq: dict | None, blocks: list[str],
             return (f"VCM_UNTRUSTED: {head} — module hash "
                     f"{ref.module_hash} is not approved in the trust store; "
                     "hybrid overlay rendering only executes trusted packages")
-        if ref.bindings:
+        uses_models = ref.module_id == MODEL_SCENE_ID or any(
+            asset_meta.get(aid, {}).get("kind") == "model_3d" for aid in ref.bindings.values())
+        if uses_models and isinstance(settings, Settings):
+            from vidcraft.render.codevideo_render import preflight_model_bindings
+
+            try:
+                preflight_model_bindings(settings, project, clip, store, asset_paths, asset_meta)
+            except DomainError as exc:
+                return f"{exc.payload['code']}: {head} — {exc}"
+        elif ref.bindings:
             ports = ", ".join(sorted(ref.bindings))
-            return (f"UNSUPPORTED: {head} uses media bindings ({ports}); VCM "
-                    "video slots are not implemented in the hybrid render path")
+            return (f"UNSUPPORTED: {head} uses media bindings ({ports}); "
+                    "this binding combination is outside the verified export path")
         ignored = _vcm_ignored_features(clip)
         if ignored:
             return (f"UNSUPPORTED: {head} sets {', '.join(ignored)}; H1 renders "

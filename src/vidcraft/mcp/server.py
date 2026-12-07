@@ -108,6 +108,8 @@ def codevideo(inp: CodeVideoIn) -> dict:
     """Validate/describe `.vcm` packages, list project modules, build plain
     HTML/JS/CSS module sources, and render one preview frame. Build compiles
     nothing: packages that need a JS toolchain return NEEDS_EXTRA.
+    model_scene creates a Product Orbit module with a typed model slot.
+    After trust approval, use preview with project_id, bindings and props.
 
     ``preview`` runs package JavaScript, so it requires an already-approved
     package hash; a pending trust request is not enough. ``trust_request`` only
@@ -144,6 +146,7 @@ def asset_provider(inp: AssetProviderIn) -> dict:
     configuration status. Production Library has checksum-pinned audio
     SFX, music, video effects and fonts. Choose ``google_fonts`` with
     ``asset_role="font"`` for the pinned multilingual catalog.
+    Use ``asset_role="model_3d"`` for license-reviewed Khronos GLBs.
     ``search`` is read-only: normalized candidates with license status,
     creator, dimensions, page URL and provider-returned download options;
     nothing is downloaded. ``resolve`` fetches one provider item. ``approve``

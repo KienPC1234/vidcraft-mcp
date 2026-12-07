@@ -138,13 +138,13 @@ def test_trust_request_never_grants_and_revoke_removes(tmp_path: Path) -> None:
 
 def test_mcp_codevideo_action_set_has_no_approve_path() -> None:
     """The MCP contract literally cannot express approval: the action enum
-    is validate/describe/library/build/trust_request/trust_status/preview,
+    is validate/describe/library/build/trust_request/trust_status/preview/model_scene,
     the tool handler serves exactly those, and neither the tool nor the
     server ever calls ``TrustStore.approve`` (CLI/GUI-only)."""
     action_ann = CodeVideoIn.model_fields["action"].annotation
     assert set(typing.get_args(action_ann)) == {
         "validate", "describe", "library", "build",
-        "trust_request", "trust_status", "preview",
+        "trust_request", "trust_status", "preview", "model_scene",
     }
     tool_src = (SRC / "mcp" / "tools" / "codevideo.py").read_text(encoding="utf-8")
     handled = set(__import__("re").findall(r'inp\.action\s*==\s*"([^"]+)"', tool_src))

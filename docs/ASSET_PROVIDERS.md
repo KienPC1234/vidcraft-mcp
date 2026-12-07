@@ -7,6 +7,7 @@ catalog roles and whether a required key is configured.
 |---|---|---|
 | `production_library` | Sound effects, music, video effects, fonts | Local curated catalog, pinned file checksums |
 | `google_fonts` | Fonts | Local curated catalog from a pinned upstream revision, OFL 1.1 |
+| `khronos_models` | 3D GLB models | Keyless curated catalog of five CC0 models, pinned SHA-256 |
 | `wikimedia` | Images, audio, video | Keyless, license checked per file. SVG is discovery only |
 | `internet_archive` | Images, audio, video | Keyless, approved items resolved to compatible file variants |
 | `openverse` | Images, audio | Keyless discovery. Allowed downloads are limited to supported Wikimedia and Flickr hosts |
@@ -16,6 +17,7 @@ An unspecified provider uses the Production Library for `sound_effect`,
 `music`, `video_effect` and `font`. For generic image or video search,
 configured stock providers have priority. Openverse is the keyless image
 default and Internet Archive is the keyless video and audio default.
+Khronos Models is the default for `model_3d`.
 Use an explicit provider to search another source.
 
 ## Search and acquire
@@ -70,6 +72,18 @@ To update the curated index, verify the upstream `METADATA.pb` and
 byte count, SHA-256, designer and subsets in `google_fonts_catalog.json`,
 and keep the matching notice in `notices/google_fonts/`. Verify the
 font family with FreeType before publishing a changed entry.
+
+## Khronos 3D models
+
+Use `asset_provider(action="search", asset_role="model_3d", query="bottle")`.
+Search and resolve are offline. Acquisition downloads the pinned binary
+from the Khronos repository and stores its creator, CC0 license, source
+revision and checksum with the project asset. The catalog covers Avocado,
+Boom Box, Lantern, Water Bottle and Barramundi Fish. Use the project
+`asset_id` in the `model` slot of Product Orbit. Local
+`asset_ingest` also accepts supported self-contained GLBs.
+[Khronos Sample Assets](https://github.khronos.org/glTF-Assets/) ·
+[Product Orbit workflow](engineering/VIDEO_3D.md#product-orbit-workflow)
 
 ## Add another provider
 

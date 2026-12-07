@@ -192,6 +192,7 @@ class SlotBinding(BaseModel):
 _SLOT_ASSET_KIND: dict[str, str] = {
     "video_slot": "video",
     "image_slot": "image",
+    "model_slot": "model_3d",
 }
 
 

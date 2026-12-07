@@ -472,6 +472,8 @@ def validate_entrypoint_contract(
         )
     frame_ports = _required_frame_ports(entrypoint)
     if role in FRAME_FX_ROLES:
+        if any(slot.type == "model_slot" for slot in getattr(manifest, "media_bindings", ())):
+            raise _unsupported_fx_contract(clip_id, "3D model slots require an overlay entrypoint")
         need = _frame_fx_arity(role)
         if len(frame_ports) != need:
             raise _unsupported_fx_contract(
@@ -804,6 +806,7 @@ def _render_alpha_overlay(
     props: dict,
     out_dir: Path,
     media_frames: dict[str, list[Path]] | None = None,
+    models: dict[str, bytes] | None = None,
 ) -> Path:
     """Render local frames sequentially and encode them to QTRLE alpha.
 
@@ -823,6 +826,10 @@ def _render_alpha_overlay(
     )
     try:
         executor.start()
+        if models:
+            from vidcraft.render.model_slots import inject_models
+
+            inject_models(executor, models)
         for index, local_frame in enumerate(frames):
             media = {}
             if media_frames:
@@ -2022,11 +2029,38 @@ def _verified_module(
             raise _entrypoint_missing(ref.module_id, ref.entrypoint, sorted(entrypoints))
         validate_entrypoint_contract(manifest, entrypoint, clip_id=clip.id)
         check_required_props(entrypoint, ref.props, clip_id=clip.id)
+        from vidcraft.codevideo.model_scene import validate_orbit_props
+
+        validate_orbit_props(entrypoint, ref.props)
         role = str(getattr(entrypoint.role, "value", entrypoint.role))
         yield package, package_sha, manifest, entrypoint, role
     finally:
         if temp is not None:
             temp.cleanup()
+
+
+def preflight_model_bindings(
+    s: Settings, project: Project, clip: Clip, trust_store: TrustStore,
+    assets: dict, meta: dict,
+) -> None:
+    from vidcraft.render.videoslot import bind_slots
+
+    ref = clip.vcm
+    assert ref is not None
+    with _verified_module(s, project, clip, trust_store) as (_, _, manifest, _, _):
+        slots = [slot for slot in manifest.media_bindings if slot.type == "model_slot"]
+        if not slots:
+            raise err("PORT_MISMATCH", "The module has no model slot")
+        bindings = bind_slots(slots, ref.bindings, {aid: info.get("kind", "") for aid, info in meta.items()},
+                              clip_id=clip.id)
+        if len(bindings) > 2:
+            raise err("MEDIA", "A module can bind at most two GLBs")
+        for binding in bindings:
+            path = assets.get(binding.asset_id)
+            if (meta.get(binding.asset_id, {}).get("kind") != "model_3d"
+                    or not path or not Path(path).is_file()):
+                raise err("MEDIA", "Bound project GLB is missing or offline",
+                          location={"asset_id": binding.asset_id, "port": binding.name})
 
 
 def capture_overlay_frame(
@@ -2161,6 +2195,7 @@ def prepare_codevideo_project(
 
             # Typed media bindings (H2): validate ports/kinds, then decode on
             # the host. Frame data reaches the page as data URIs only.
+            from vidcraft.render.model_slots import load_model_slot
             from vidcraft.render.videoslot import bind_slots
 
             slot_bindings = bind_slots(
@@ -2206,8 +2241,18 @@ def prepare_codevideo_project(
 
             media_digest: dict[str, tuple[str, str]] = {}
             bound_media: dict[str, tuple[Path, Fraction | None]] = {}
+            bound_models: dict[str, bytes] = {}
+            model_names = {slot.name for slot in manifest.media_bindings if slot.type == "model_slot"}
+            if sum(slot.name in model_names for slot in slot_bindings) > 2:
+                raise err("MEDIA", "A module can bind at most two GLBs",
+                          location={"clip_id": original.id})
             for slot in slot_bindings:
                 asset_path = assets.get(slot.asset_id)
+                if slot.name in model_names:
+                    payload, digest = load_model_slot(s, asset_path, meta.get(slot.asset_id) or {}, slot.asset_id)
+                    bound_models[slot.name] = payload
+                    media_digest[slot.name] = (digest, "model_3d")
+                    continue
                 if asset_path is None or not Path(asset_path).exists():
                     raise err(
                         "MEDIA",
@@ -2270,6 +2315,7 @@ def prepare_codevideo_project(
                         props=dict(ref.props or {}),
                         out_dir=staging,
                         media_frames=media_frames or None,
+                        **({"models": bound_models} if bound_models else {}),
                     )
                     _write_meta(
                         staging / _META_FILE,

@@ -18,8 +18,8 @@ from pydantic import BaseModel, Field
 from vidcraft.domain.errors import DomainError, err, scrub_secrets
 
 LicenseStatus = Literal["ALLOWED", "REVIEW_REQUIRED", "DENIED", "UNKNOWN"]
-MediaType = Literal["image", "video", "audio", "font"]
-ProductionRole = Literal["", "sound_effect", "music", "video_effect", "footage", "font"]
+MediaType = Literal["image", "video", "audio", "font", "model_3d"]
+ProductionRole = Literal["", "sound_effect", "music", "video_effect", "footage", "font", "model_3d"]
 
 
 def restricted_cc_license(text: str) -> bool:

@@ -40,7 +40,7 @@ class MaintainIn(BaseModel):
 class CodeVideoIn(BaseModel):
     action: Literal[
         "validate", "describe", "library", "build", "trust_request", "trust_status",
-        "preview",
+        "preview", "model_scene",
     ] = "validate"
     project_id: str = ""
     path: str = ""
@@ -51,6 +51,9 @@ class CodeVideoIn(BaseModel):
     level: str = "third_party"  # reserved label; approval is CLI-only
     frame: int = 0  # preview: non-negative integer local frame
     entrypoint: str = ""  # preview: entrypoint id (default: scene, else first)
+    duration_frames: int | None = Field(default=None, ge=1, le=900)
+    bindings: dict[str, str] = Field(default_factory=dict, max_length=2)
+    props: dict = Field(default_factory=dict)
 
 
 

@@ -159,10 +159,16 @@ class MediaBinding(BaseModel):
     model_config = ConfigDict(extra="allow")
 
     name: str = Field(min_length=1)
-    type: Literal["video_slot", "image_slot"]
+    type: Literal["video_slot", "image_slot", "model_slot"]
     required: bool = False
     source: Literal["project_asset_id"] = "project_asset_id"
-    render_mode: Literal["host_composite"] = "host_composite"
+    render_mode: Literal["host_composite", "browser_model"] = "host_composite"
+
+    @model_validator(mode="after")
+    def _mode_matches_slot(self) -> MediaBinding:
+        if (self.type == "model_slot") != (self.render_mode == "browser_model"):
+            raise ValueError("model_slot requires browser_model; image and video slots require host_composite")
+        return self
 
 
 class CompositionManifest(BaseModel):

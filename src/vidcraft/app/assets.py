@@ -8,11 +8,12 @@ from pathlib import Path
 from pydantic import BaseModel
 
 from vidcraft.domain.errors import err
+from vidcraft.media.glb import inspect_glb, read_glb
 from vidcraft.media.probe import probe
 from vidcraft.media.proxy import make_thumb
 from vidcraft.providers.contracts import AcquisitionRecord, MediaType
 from vidcraft.settings import Settings, is_path_allowed
-from vidcraft.storage.atomic import copy_file, write_text
+from vidcraft.storage.atomic import copy_file, write_bytes, write_text
 from vidcraft.storage.locks import project_lock
 from vidcraft.storage.store import (
     assets_manifest_path,
@@ -383,7 +384,7 @@ def ingest_local(s: Settings, project_id: str, src: Path,
             location={"path": str(src)},
             suggestions=[{"hint": "copy file vào workspace hoặc set VIDCRAFT_ALLOWED_ROOTS"}],
         )
-    if not rp.exists():
+    if not rp.is_file():
         raise err("NOT_FOUND", f"File not found: {src}", location={"path": str(src)})
     size_mb = rp.stat().st_size / (1024 * 1024)
     if size_mb > s.max_file_mb:
@@ -398,17 +399,29 @@ def ingest_local(s: Settings, project_id: str, src: Path,
         kind = "font"
     elif ext in (".cube",):
         kind = "lut"
+    elif ext == ".glb":
+        kind = "model_3d"
+    elif ext == ".gltf":
+        raise err("UNSUPPORTED", "Ingest requires a self-contained .glb for 3D models")
     else:
         kind = "image"
     if verified is not None and (kind != verified.media_type or mode != "copy"):
         raise err("MEDIA", "Verified download type does not match its file extension")
+    model_meta = {}
+    model_payload = None
+    if kind == "model_3d" and verified is None:
+        model_payload = read_glb(rp)
+        model_meta = inspect_glb(model_payload).model_dump()
     prefix = {"video": "vid", "audio": "aud", "image": "img",
-              "font": "fnt", "lut": "lut"}[kind]
+              "font": "fnt", "lut": "lut", "model_3d": "model"}[kind]
     aid = f"{prefix}_{uuid.uuid4().hex[:8]}{ext}"
     root = s.project_dir(project_id)
     if mode == "copy":
         dest = root / "source" / aid
-        copy_file(rp, dest)
+        if model_payload is None:
+            copy_file(rp, dest)
+        else:
+            write_bytes(dest, model_payload)
         rel = f"source/{aid}"
         record_path = str(dest)
     else:  # link: keep footage in place, store reference + hash for relink
@@ -416,6 +429,11 @@ def ingest_local(s: Settings, project_id: str, src: Path,
         rel = ""
         record_path = str(dest)
     digest = sha256_file(dest)
+    if model_payload is not None and mode == "link":
+        from hashlib import sha256
+
+        if digest != sha256(model_payload).hexdigest():
+            raise err("CONFLICT", "GLB changed while ingesting it")
     if verified is not None and digest != verified.record.sha256:
         dest.unlink(missing_ok=True)
         raise err("MEDIA", "Ingest hash does not match the verified download")
@@ -455,6 +473,8 @@ def ingest_local(s: Settings, project_id: str, src: Path,
                       suggestions=[{"hint": "ingest a .cube file with a LUT_3D_SIZE header"}]) from e
     elif kind == "font":
         meta.update({"duration": 0})  # family declared via font_attach; verified there
+    elif kind == "model_3d":
+        meta.update(model_meta)
     else:
         try:
             from PIL import Image
@@ -464,7 +484,7 @@ def ingest_local(s: Settings, project_id: str, src: Path,
         except Exception as e:  # noqa: BLE001
             meta["probe_error"] = str(e)[:300]
     try:
-        if kind not in ("audio", "font", "lut"):
+        if kind not in ("audio", "font", "lut", "model_3d"):
             make_thumb(s, dest, root / "renders" / "thumbs" / f"{aid}.jpg")
     except Exception:  # noqa: BLE001, S110 — best effort
         pass

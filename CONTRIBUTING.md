@@ -71,7 +71,7 @@ uv run ruff check src tests
 uv run pytest -q
 ```
 
-CI runs the core checks on Linux, Windows, and macOS on Python 3.12.
+CI runs the core checks on Linux and Windows on Python 3.12.
 The full regression suite runs in four Linux shards on Python 3.11.
 Manual CI dispatch runs the full suite with managed Chromium per OS.
 
