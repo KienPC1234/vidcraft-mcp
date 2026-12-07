@@ -3,21 +3,49 @@ from __future__ import annotations
 
 from pydantic import TypeAdapter, ValidationError
 
-from .common import fail, fail_code, ok
+from .common import fail, fail_code, load_edit_revision, ok
 
 
-def timeline_get_impl(settings, project_id: str, summary: bool = True) -> dict:
-    from vidcraft.storage.store import load_project
-
+def timeline_get_impl(settings, project_id: str, summary: bool = True, *,
+                      track_id: str = "", clip_offset: int = 0, clip_limit: int = 200,
+                      revision: int | None = None, clip_id: str = "") -> dict:
     try:
-        p = load_project(settings, project_id)
+        p = load_edit_revision(settings, project_id, revision)
+        if clip_id:
+            if not summary or clip_offset or clip_limit != 200:
+                return fail_code("SCHEMA", "clip_id selects one clip without pagination")
+            try:
+                track, clip = p.find_clip(clip_id)
+            except KeyError:
+                return fail_code("NOT_FOUND", "Clip does not exist", location={"clip_id": clip_id})
+            if track_id and track_id != track.id:
+                return fail_code("NOT_FOUND", "Clip does not belong to this track",
+                                 location={"clip_id": clip_id, "track_id": track_id},
+                                 details={"actual_track_id": track.id})
+            return ok({"clip": clip.model_dump(), "timebase": p.timebase.model_dump(),
+                       "track": {"id": track.id, "type": track.type,
+                                 "locked": track.locked, "muted": track.muted}}, p.revision)
+        if not summary and (track_id or clip_offset or clip_limit != 200):
+            return fail_code("SCHEMA", "Track selection and clip pagination require summary=true")
         if summary:
+            selected = p.tracks if not track_id else [t for t in p.tracks if t.id == track_id]
+            if not selected and track_id:
+                return fail_code("NOT_FOUND", "Track does not exist",
+                                 location={"track_id": track_id},
+                                 details={"track_ids": [t.id for t in p.tracks]})
             tracks = []
-            for t in p.tracks:
+            for t in selected:
                 spans = []
-                for c in t.clips[:200]:
+                for c in t.clips[clip_offset:clip_offset + clip_limit]:
                     span = {"id": c.id, "start": c.start_frame,
                             "dur": c.duration_frames, "enabled": c.enabled}
+                    if c.asset_id:
+                        span["asset_id"] = c.asset_id
+                    if c.sequence_id:
+                        span["sequence_id"] = c.sequence_id
+                    if c.asset_id or c.sequence_id:
+                        span.update(src_in=c.src_in, src_out=c.src_out,
+                                    src_rate_num=c.src_rate_num, src_rate_den=c.src_rate_den)
                     if c.vcm is not None:
                         span["vcm"] = {
                             "module_id": c.vcm.module_id,
@@ -25,16 +53,24 @@ def timeline_get_impl(settings, project_id: str, summary: bool = True) -> dict:
                             "entrypoint": c.vcm.entrypoint,
                         }
                     spans.append(span)
+                next_offset = clip_offset + len(spans)
+                has_more = next_offset < len(t.clips)
                 tracks.append({"id": t.id, "type": t.type, "clips": len(t.clips),
-                               "clip_list": spans, "truncated": len(t.clips) > 200})
+                               "locked": t.locked, "muted": t.muted,
+                               "clip_list": spans, "truncated": has_more,
+                               "next_clip_offset": next_offset if has_more else None})
             return ok({"project_id": p.project_id, "revision": p.revision,
                         "duration_frames": p.duration_frames(),
+                        "canvas": p.canvas.model_dump(), "profile": p.profile_id,
+                        "timebase": p.timebase.model_dump(),
                         "tracks": tracks,
                         "transitions": [{"id": tr.id, "left": tr.left_clip_id,
                                          "right": tr.right_clip_id,
                                          "dur": tr.duration_frames}
                                         for tr in p.transitions[:100]],
+                        "transition_count": len(p.transitions),
                         "markers": (p.markers or [])[:50],
+                        "marker_count": len(p.markers),
                         "multicam_groups": len(p.multicam_groups or [])}, p.revision)
         return ok(p.model_dump(), p.revision)
     except Exception as e:  # noqa: BLE001
@@ -173,11 +209,7 @@ def timeline_patch_impl(settings, trust_store, inp) -> dict:
                             "request_id already used with different ops",
                             suggestions=[{"action": "use a fresh request_id for new ops"}])
 
-            p = load_project(settings, inp.project_id)
-            if inp.base_revision != p.revision:
-                return fail_code("CONFLICT", "Stale base_revision",
-                    details={"current_revision": p.revision, "base_revision": inp.base_revision},
-                    suggestions=[{"action": "timeline_get then retry with fresh base_revision"}])
+            p = load_edit_revision(settings, inp.project_id, inp.base_revision)
             raw_ops: list[dict] = []
             srt_cues = 0
             for op in inp.ops:
@@ -226,8 +258,9 @@ def timeline_patch_impl(settings, trust_store, inp) -> dict:
             _seq.check_project(settings, nxt)
             impact["sequence_refs"] = sorted(_collect_refs(nxt))
             if inp.dry_run:
+                apply_asset_edits(settings, inp.project_id, impact["asset_edits"], dry_run=True)
                 return ok({"dry_run": True, "impact": impact, "would_be_revision": p.revision + 1}, p.revision,
-                           next_actions=["timeline_patch(commit)", "render_storyboard"])
+                           next_actions=["timeline_patch"])
             manifest_touched: list[str] = []
             # A2: the commit touches TWO durable files (live assets.json via
             # apply_asset_edits, then timeline snapshots via save_revision).
@@ -346,7 +379,9 @@ def timeline_patch_impl(settings, trust_store, inp) -> dict:
 
 
 def timeline_history_impl(settings, inp) -> dict:
-    from vidcraft.storage.store import branch_project, list_revisions, load_project, revert_project
+    import json
+
+    from vidcraft.storage.store import branch_project, list_revisions, revert_project
 
     # NOTE (A4): branch/revert hold the cross-process project_lock inside
     # store.branch_project / store.revert_project for the whole
@@ -356,28 +391,30 @@ def timeline_history_impl(settings, inp) -> dict:
     # same process would self-deadlock on timeout.
     try:
         if inp.action == "list":
-            revs = list_revisions(settings, inp.project_id)
-            cur = load_project(settings, inp.project_id).revision
+            cur = load_edit_revision(settings, inp.project_id).revision
+            revs = [rev for rev in list_revisions(settings, inp.project_id) if rev <= cur]
             return ok({"revisions": revs, "current": cur}, cur)
         if inp.action == "branch":
             if not inp.name:
                 return fail_code("SCHEMA", "branch needs a name",
                     suggestions=[{"action": "pass a branch name"}])
-            out = branch_project(settings, inp.project_id, inp.name)
-            cur = load_project(settings, inp.project_id).revision
-            return ok({"branch": inp.name, "snapshot": str(out)}, cur)
+            out = branch_project(settings, inp.project_id, inp.name, inp.base_revision)
+            revision = json.loads(out.read_text(encoding="utf-8"))["revision"]
+            return ok({"branch": inp.name, "snapshot": str(out), "branch_revision": revision},
+                      revision)
         if inp.action == "revert":
             if not inp.revision:
                 return fail_code("SCHEMA", "revert needs a revision",
                     suggestions=[{"action": "pass a revision number"}])
-            p, report = revert_project(settings, inp.project_id, inp.revision)
-            return ok({"reverted_to": p.revision,
+            p, report = revert_project(settings, inp.project_id, inp.revision, inp.base_revision)
+            return ok({"reverted_to": report["restored_from"],
                         "new_revision": report.get("new_revision", p.revision),
                         "restored_from": report.get("restored_from", inp.revision),
                         "previous_revision": report.get("previous_revision"),
                         "duration_frames": p.duration_frames(),
                         "manifest_restored": report["manifest_restored"],
-                        "note": report["note"]}, p.revision)
+                        "note": report["note"]}, p.revision,
+                      next_actions=["render_storyboard", "render_preview"])
         return fail_code("SCHEMA", f"unknown action {inp.action}",
             suggestions=[{"action": "use action list|branch|revert"}])
     except Exception as e:  # noqa: BLE001

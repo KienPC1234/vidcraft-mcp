@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from .common import fail, fail_code, ok
+from .common import fail, fail_code, load_edit_revision, ok
 
 
 def project_create_impl(settings, inp) -> dict:
@@ -12,17 +12,18 @@ def project_create_impl(settings, inp) -> dict:
     try:
         p = create_project(settings, inp.name, inp.profile, media_mode=inp.media_mode)
         return ok({"project_id": p.project_id, "profile": p.profile_id,
-                   "canvas": p.canvas.model_dump(), "revision": 1}, 1,
-                  next_actions=["asset_ingest", "timeline_patch"])
+                   "canvas": p.canvas.model_dump(), "timebase": p.timebase.model_dump(),
+                   "revision": p.revision}, p.revision,
+                  next_actions=["asset_ingest", "timeline_get"])
     except Exception as e:  # noqa: BLE001
         return fail(e)
 
 
 def project_list_impl(settings) -> dict:
-    from vidcraft.app.service import list_projects
+    from vidcraft.app.projects import list_profiles, list_projects
 
     try:
-        return ok({"projects": list_projects(settings)})
+        return ok({"projects": list_projects(settings), "profiles": list_profiles()})
     except Exception as e:  # noqa: BLE001
         return fail(e)
 
@@ -31,7 +32,9 @@ def project_open_impl(settings, project_id: str) -> dict:
     from vidcraft.app.service import open_project
 
     try:
-        return ok(open_project(settings, project_id))
+        info = open_project(settings, project_id)
+        return ok(info, info["revision"], next_actions=["timeline_get", "project_maintain"]
+                  if info["missing"] else ["timeline_get"])
     except Exception as e:  # noqa: BLE001
         return fail(e)
 
@@ -49,16 +52,25 @@ def project_maintain_impl(settings, inp) -> dict:
     )
 
     try:
+        if inp.action != "retarget" and (inp.base_revision is not None or inp.dry_run):
+            return fail_code("SCHEMA", "base_revision and dry_run apply only to retarget")
         if inp.action == "relink":
             return ok(relink_project(settings, inp.project_id, inp.search_roots or None))
         if inp.action == "package":
-            return ok(package_project(settings, inp.project_id, inp.dest))
+            report = package_project(settings, inp.project_id, inp.dest)
+            return ok(report, report["revision"])
         if inp.action == "cleanup":
             return ok(cleanup_project(settings, inp.project_id))
         if inp.action == "health":
-            return ok(project_health(settings, inp.project_id))
+            report = project_health(settings, inp.project_id)
+            return ok(report, report["revision"])
         if inp.action == "retarget":
-            return ok(retarget_project(settings, inp.project_id, inp.dest))
+            if inp.profile and inp.dest and inp.profile != inp.dest:
+                return fail_code("SCHEMA", "retarget profile and dest disagree")
+            report = retarget_project(settings, inp.project_id, inp.profile or inp.dest,
+                                      base_revision=inp.base_revision, dry_run=inp.dry_run)
+            actions = ["project_maintain"] if inp.dry_run else ["render_storyboard", "render_preview"]
+            return ok(report, report["revision"], next_actions=actions if report["changed"] else [])
         if inp.action == "export_images":
             aids = inp.asset_ids or [aid for aid, info in
                                      get_assets_manifest(settings, inp.project_id).items()
@@ -74,7 +86,7 @@ def project_maintain_impl(settings, inp) -> dict:
         if inp.action == "transcript_attach":
             from vidcraft.media import transcripts as _tr
 
-            if not inp.asset_ids:
+            if len(inp.asset_ids) != 1:
                 return fail_code("SCHEMA", "transcript_attach needs asset_ids=[one asset]",
                     suggestions=[{"action": "pass asset_ids with one audio/video asset"}])
             return ok(_tr.attach_transcript(settings, inp.project_id,
@@ -108,16 +120,27 @@ def asset_ingest_impl(settings, inp) -> dict:
         return fail(e)
 
 
-def asset_inspect_impl(settings, project_id: str, kind: str = "") -> dict:
+def asset_inspect_impl(settings, project_id: str, kind: str = "", *,
+                       asset_ids: list[str] | None = None,
+                       offset: int = 0, limit: int | None = None) -> dict:
     from vidcraft.app.service import get_assets_manifest
-    from vidcraft.storage.store import load_project
 
     try:
+        p = load_edit_revision(settings, project_id)
         m = get_assets_manifest(settings, project_id)
         if kind:
             kinds = {k.strip().lower() for k in kind.split(",") if k.strip()}
             m = {aid: info for aid, info in m.items()
                  if str(info.get("kind", "")).lower() in kinds}
-        return ok({"assets": list(m.values())}, load_project(settings, project_id).revision)
+        missing = []
+        if asset_ids is not None:
+            missing = [aid for aid in asset_ids if aid not in m]
+            selected = [m[aid] for aid in dict.fromkeys(asset_ids) if aid in m]
+        else:
+            selected = list(m.values())
+        end = len(selected) if limit is None else offset + limit
+        return ok({"assets": selected[offset:end], "total": len(selected),
+                   "next_offset": end if end < len(selected) else None,
+                   "missing_asset_ids": missing}, p.revision)
     except Exception as e:  # noqa: BLE001
         return fail(e)

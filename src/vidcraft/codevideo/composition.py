@@ -143,71 +143,54 @@ def flatten(composition: Composition,
     Cycles raise ``SCHEMA``. Output is sorted by (start_frame, layer id) —
     deterministic across runs and processes.
     """
-    if composition.stateful:
-        raise err("UNSUPPORTED",
-                  f"composition {composition.id!r} declares stateful "
-                  "simulation; deterministic frame evaluation is required",
-                  location={"composition_id": composition.id},
-                  suggestions=[{"hint": "set stateful=false or provide a "
-                                        "checkpointed replay contract"}])
-    lib = dict(library or {})
-    lib[composition.id] = composition
+    lib = {**(library or {}), composition.id: composition}
     out: list[SceneWindow] = []
-    cursor = 0
-    for scene in composition.scenes:
-        for layer in sorted(scene.layers,
-                           key=lambda lay: (lay.start_frame, lay.id)):
-            if layer.kind == "precomp":
+
+    def visit(comp: Composition, offset: int, prefix: str,
+              inherited: dict[str, Any], stack: tuple[str, ...]) -> None:
+        if comp.id in stack:
+            raise _schema(
+                f"composition cycle: {' -> '.join((*stack, comp.id))}",
+                {"ref": comp.id, "stack": list(stack)},
+                "nested compositions must form a DAG")
+        if comp.stateful:
+            raise err("UNSUPPORTED",
+                      f"composition {comp.id!r} declares stateful simulation",
+                      location={"composition_id": comp.id},
+                      suggestions=[{"hint": "use deterministic frame evaluation"}])
+        start = offset
+        for scene in comp.scenes:
+            for layer in scene.layers:
+                layer_start = start + layer.start_frame
+                layer_path = f"{prefix}{layer.id}"
+                params = {**layer.params, **inherited}
+                if layer.kind != "precomp":
+                    out.append(SceneWindow(
+                        composition_id=comp.id, scene_id=scene.id,
+                        start_frame=layer_start, duration_frames=layer.duration_frames,
+                        layer_id=layer_path, layer_kind=layer.kind,
+                        layer_ref=layer.ref, params=params))
+                    continue
                 nested = lib.get(layer.ref)
                 if nested is None:
                     raise _schema(
-                        f"precomp layer {layer.id!r} references unknown "
-                        f"composition {layer.ref!r}",
+                        f"precomp layer {layer.id!r} references unknown composition {layer.ref!r}",
                         {"layer_id": layer.id, "ref": layer.ref},
-                        "add the nested composition to `library`")
-                _assert_acyclic(nested, lib, stack=[composition.id])
-                total = nested.total_frames()
-                if total != layer.duration_frames:
+                        "add the nested composition to library")
+                if nested.total_frames() != layer.duration_frames:
                     raise _schema(
-                        f"precomp {layer.ref!r} total {total} != layer window "
+                        f"precomp {layer.ref!r} total {nested.total_frames()} != layer window "
                         f"{layer.duration_frames} (no implicit retime)",
                         {"layer_id": layer.id, "ref": layer.ref},
                         "size the layer window to the nested total")
-                sub = flatten(nested, lib)
-                for win in sub:
-                    out.append(SceneWindow(
-                        composition_id=win.composition_id,
-                        scene_id=win.scene_id,
-                        start_frame=cursor + layer.start_frame
-                        + win.start_frame,
-                        duration_frames=win.duration_frames,
-                        layer_id=f"{layer.id}/{win.layer_id or win.scene_id}",
-                        layer_kind=win.layer_kind or "scene",
-                        layer_ref=win.layer_ref,
-                        params={**win.params, **layer.params}))
-            else:
-                out.append(SceneWindow(
-                    composition_id=composition.id, scene_id=scene.id,
-                    start_frame=cursor + layer.start_frame,
-                    duration_frames=layer.duration_frames,
-                    layer_id=layer.id, layer_kind=layer.kind,
-                    layer_ref=layer.ref, params=dict(layer.params)))
-        cursor += scene.duration_frames
-    out.sort(key=lambda w: (w.start_frame, w.layer_id))
+                left, right = comp.timebase, nested.timebase
+                if left.fps_num * right.fps_den != right.fps_num * left.fps_den:
+                    raise _schema("precomp frame rate differs from the parent",
+                                  {"layer_id": layer.id, "ref": layer.ref},
+                                  "use the parent composition frame rate")
+                visit(nested, layer_start, f"{layer_path}/", params, (*stack, comp.id))
+            start += scene.duration_frames
+
+    visit(composition, 0, "", {}, ())
+    out.sort(key=lambda window: (window.start_frame, window.layer_id))
     return out
-
-
-def _assert_acyclic(comp: Composition, lib: dict[str, Composition],
-                    stack: list[str]) -> None:
-    for scene in comp.scenes:
-        for layer in scene.layers:
-            if layer.kind != "precomp":
-                continue
-            if layer.ref in stack:
-                raise _schema(
-                    f"composition cycle: {' -> '.join([*stack, layer.ref])}",
-                    {"ref": layer.ref, "stack": stack},
-                    "nested compositions must form a DAG")
-            nested = lib.get(layer.ref)
-            if nested is not None:
-                _assert_acyclic(nested, lib, [*stack, layer.ref])

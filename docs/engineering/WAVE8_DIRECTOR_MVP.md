@@ -1,5 +1,7 @@
 # Wave 8 Batch B — Video Director MVP (advisory Brief → EDL)
 
+> Checkpoint record. See [current status](../STATUS.md) for supported behavior.
+
 Date: 2026-12-04 · Branch: `feat/wave8-director` · Scope: priority 3+4.
 
 ## What landed

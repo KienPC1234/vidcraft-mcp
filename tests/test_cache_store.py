@@ -251,3 +251,15 @@ def test_gc_never_follows_symlinks_out_of_root(tmp_path):
 
     assert marker.read_bytes() == b"do not delete"
     assert link.is_symlink()
+
+
+def test_truncated_or_corrupt_payload_is_a_cache_miss(tmp_path):
+    store = CacheStore(tmp_path / "render")
+    out = store.put(KEY, {"frames/frame.bin": b"good"})
+    frame = out / "frames" / "frame.bin"
+    frame.write_bytes(b"evil")  # same size, different checksum
+    assert store.get(KEY) is None
+    frame.write_bytes(b"")
+    assert store.get(KEY) is None
+    assert store.put(KEY, {"frames/frame.bin": b"good"}) == out
+    assert store.has(KEY)

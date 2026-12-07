@@ -370,10 +370,7 @@ def test_slip_edit_invalidates_neighbor_cache(tmp_path, monkeypatch):
 
 
 @needs_browser
-def test_audible_side_refuses(tmp_path, monkeypatch):
-    # The opaque H3 output is silent: consuming a fold whose side carries
-    # an audio stream would drop its mix (v1 mixes side audio via the
-    # overlay bed rule). Refuse with a typed reason.
+def test_neighbor_transition_preserves_explicit_audio(tmp_path, monkeypatch):
     s = _settings(tmp_path)
     sha, store = _install(s, tmp_path, "nbaud")
     _prepared_gate(monkeypatch)
@@ -389,14 +386,28 @@ def test_audible_side_refuses(tmp_path, monkeypatch):
     blue = tmp_path / "blue.mp4"
     _solid(s, blue, "blue", frames=30)
     project = _neighbor_project(sha)
-    with pytest.raises(DomainError) as exc:
-        codevideo_render.prepare_codevideo_project(
-            s, project, {"red": av, "blue": blue},
-            {"red": {"kind": "video", "fps_num": 30, "fps_den": 1},
-             "blue": {"kind": "video", "fps_num": 30, "fps_den": 1}},
-            trust_store=store)
-    assert exc.value.payload["code"] == "UNSUPPORTED"
-    assert "audio stream" in exc.value.payload["message"]
+    project.tracks.append(Track(id="A1", type="audio", clips=[
+        Clip(id="bed", asset_id="red", track_id="A1", start_frame=30,
+             duration_frames=18, src_in=0, src_out=18)
+    ]))
+    assets = {"red": av, "blue": blue}
+    meta = {name: {"kind": "video", "fps_num": 30, "fps_den": 1,
+                   "has_audio": name == "red"} for name in assets}
+    prepared, out_assets, out_meta, report = codevideo_render.prepare_codevideo_project(
+        s, project, assets, meta, trust_store=store)
+    assert report["rendered"] == 1
+    assert prepared.track("A1").clips[0].start_frame == 20
+
+    from vidcraft.render import ffmpeg_backend
+    output = tmp_path / "hybrid.mp4"
+    ffmpeg_backend.render_project(s, prepared, out_assets, output, asset_meta=out_meta)
+    pcm = subprocess.run(
+        [s.ffmpeg_bin, "-v", "error", "-i", str(output), "-vn", "-f", "f32le",
+         "-ac", "1", "-ar", "48000", "pipe:1"], capture_output=True, check=True, timeout=60,
+    ).stdout
+    samples = np.frombuffer(pcm, dtype="<f4")
+    assert np.abs(samples[1000:28_000]).max() < 0.001
+    assert np.abs(samples[35_000:48_000]).mean() > 0.025
 
 
 @needs_browser
@@ -617,8 +628,7 @@ def test_second_neighbor_prepare_is_cache_hit(tmp_path, monkeypatch):
     def _no_browser(*args, **kwargs):
         raise AssertionError("cache hit must not render frames")
 
-    monkeypatch.setattr(codevideo_render, "render_frame_transition",
-                        _no_browser)
+    monkeypatch.setattr(codevideo_render, "frame_fx_sequence", _no_browser)
     _, again_assets, _, second = codevideo_render.prepare_codevideo_project(
         s, project, assets, meta, trust_store=store)
     assert second["rendered"] == 0 and second["cached"] == 1

@@ -461,12 +461,7 @@ def _map_audio(leaf: IRNodeV2, asset_paths: dict[str, Any],
 
 
 def _consume_caption(node: IRNodeV2, plan_len: int) -> SliceCaption:
-    """Map one caption node to the static full-plan burn subset.
-
-    Karaoke words, motion and partial windows stay v1 features — each
-    refuses with its own reason (never silently dropped, never
-    approximated).
-    """
+    """Map static text on the authored timeline to the libass burn."""
     params = dict(node.params or {})
     text = params.get("text", "")
     if not isinstance(text, str) or not text.strip():
@@ -491,11 +486,10 @@ def _consume_caption(node: IRNodeV2, plan_len: int) -> SliceCaption:
                node=node.id)
         raise AssertionError("unreachable")
     start, duration = int(node.start_frame), int(node.duration_frames)
-    if start != 0 or duration != plan_len:
+    if start < 0 or duration <= 0 or start + duration > plan_len:
         _unsup("captions",
                f"caption clip {node.id} covers plan frames {start}.."
-               f"{start + duration} of {plan_len}; only full-plan static "
-               "captions are bridged (partial windows stay v1)",
+               f"{start + duration} outside the authored {plan_len}-frame plan",
                node=node.id)
         raise AssertionError("unreachable")
     return SliceCaption(text=text, style_id=style_id,
@@ -559,7 +553,8 @@ def _map_overlay(blend: IRNodeV2, by_id: dict[str, IRNodeV2],
 
 def plan_to_slice(plan: RenderPlanV2, diagnostics: list[dict] | None,
                   asset_paths: dict[str, Any], *,
-                  settings: Settings | None = None) -> VideoSliceSpec:
+                  settings: Settings | None = None,
+                  asset_meta: dict[str, Any] | None = None) -> VideoSliceSpec:
     """Convert a lowered plan to an executable slice spec.
 
     Raises ``UNSUPPORTED`` naming the first unconsumable node (never a
@@ -671,14 +666,11 @@ def plan_to_slice(plan: RenderPlanV2, diagnostics: list[dict] | None,
             _unsup("motion-masks-fx", "grades stay a v1 feature",
                    node=node.id)
         if node.kind == "caption":
-            # Not consumed by the walk (off-chain or outside the static
-            # full-plan subset): diagnose the subset reason first so a
-            # partial/karaoke/motion caption names its gap; a mapped but
-            # off-chain caption is still refused (never silently dropped).
+            # Report the caption constraint before reporting a disconnected node.
             _consume_caption(node, plan_len)
             _unsup("captions",
                    f"caption {node.id} is off the encode chain; only "
-                   "chain-composited full-plan static captions burn",
+                   "chain-composited static captions burn",
                    node=node.id)
         if node.kind in ("code_scene", "code_overlay"):
             _unsup("vcm-render", "VCM nodes need the v1 browser stage",
@@ -780,6 +772,15 @@ def plan_to_slice(plan: RenderPlanV2, diagnostics: list[dict] | None,
                                               "duration_frames": out_end
                                               - out_start + 1}))
 
+    families = {caption.font_family.strip().casefold() for caption in captions
+                if caption.font_family.strip()}
+    font_paths = [
+        Path(asset_paths[asset_id])
+        for asset_id, info in sorted((asset_meta or {}).items())
+        if isinstance(info, dict) and info.get("kind") == "font"
+        and str(info.get("font_family") or "").strip().casefold() in families
+        and asset_id in asset_paths
+    ]
     spec = VideoSliceSpec(width=int(plan.width),
                           height=int(plan.height),
                           fps_num=fps_num, fps_den=fps_den,
@@ -787,7 +788,7 @@ def plan_to_slice(plan: RenderPlanV2, diagnostics: list[dict] | None,
                           transitions=spec_transitions,
                           transition_durations=spec_durations,
                           duck=duck_pol, loudness=loud_pol,
-                          captions=captions)
+                          captions=captions, caption_font_paths=font_paths)
     total = v2v.ensure_supported(spec)
     expected = int(encode.duration_frames) - sum(
         d for _, d in bounds.values())
@@ -804,11 +805,12 @@ def plan_to_slice(plan: RenderPlanV2, diagnostics: list[dict] | None,
 def render_plan_slice(plan: RenderPlanV2, diagnostics: list[dict] | None,
                       out: Path, *, settings: Settings | None = None,
                       asset_paths: dict[str, Any],
+                      asset_meta: dict[str, Any] | None = None,
                       cancel: Callable[[], bool] | None = None,
                       work_dir: Path | None = None,
                       ) -> Any:
     """Convert a lowered plan and render it through the v2 video slice."""
     s = settings or Settings()
-    spec = plan_to_slice(plan, diagnostics, asset_paths, settings=s)
+    spec = plan_to_slice(plan, diagnostics, asset_paths, settings=s, asset_meta=asset_meta)
     return v2v.render_slice(spec, out, settings=s, cancel=cancel,
                             work_dir=work_dir)

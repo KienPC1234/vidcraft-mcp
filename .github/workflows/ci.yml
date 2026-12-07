@@ -4,76 +4,77 @@ on:
   push:
     branches: ["**"]
   pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name != 'workflow_dispatch' }}
 
 jobs:
-  test:
+  core:
     strategy:
       fail-fast: false
       matrix:
-        # Windows is TEMPORARILY disabled (user order 2026-12-04): Linux
-        # first while the Windows-only failures are investigated. Re-enable
-        # by adding `windows-latest` back to `os`; the Windows setup steps
-        # below stay in place and are simply skipped.
-        os: [ubuntu-latest]
-        python-version: ["3.11", "3.12"]
+        os: [ubuntu-latest, windows-latest, macos-latest]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v4
         with:
           enable-cache: true
-      - name: Install FFmpeg (Ubuntu)
+      - run: uv sync --frozen --extra dev --python 3.12
+      - run: uv run --no-sync pytest tests/core
+      - if: runner.os == 'Linux'
+        run: |
+          uv lock --check
+          uv run --no-sync ruff check src tests
+          uv run --no-sync mypy src
+
+  integration:
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(github.event_name == 'workflow_dispatch' && '[{"os":"ubuntu-latest","shard":0},{"os":"windows-latest","shard":0},{"os":"macos-latest","shard":0}]' || '[{"os":"ubuntu-latest","shard":0},{"os":"ubuntu-latest","shard":1},{"os":"ubuntu-latest","shard":2},{"os":"ubuntu-latest","shard":3}]') }}
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v4
+        with:
+          enable-cache: true
+      - name: Install FFmpeg (Linux)
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
           sudo apt-get install -y ffmpeg
-          # Ubuntu's ffmpeg build bundles libass, required for ASS subtitle burn-in.
-          ffmpeg -version
       - name: Install FFmpeg (Windows)
         if: runner.os == 'Windows'
-        run: |
-          choco install ffmpeg --no-progress -y
-          # Chocolatey's ffmpeg package is a full build with libass enabled.
-          ffmpeg -version
-      - name: Exclude CI paths from Defender scans (Windows)
-        if: runner.os == 'Windows'
-        # Rationale (environmental, not suppression): the strict
-        # test_concurrent_write_json_never_torn hammers os.replace() from 8
-        # threads; Defender/indexer holds on Temp then block replaces for
-        # seconds (WinError 5), failing the test with an external cause.
-        # The test, its assertions, and the bounded retry are unchanged —
-        # this removes the external saboteur so CI measures our code, not
-        # the scanner. Non-fatal by design: if exclusion is unavailable the
-        # suite runs exactly as before.
-        run: |
-          try {
-            Add-MpPreference -ExclusionPath "${{ github.workspace }}", "${{ runner.temp }}" -ErrorAction Stop
-          } catch {
-            Write-Warning "Defender exclusion unavailable: $($_.Exception.Message)"
-          }
-          exit 0
-      - name: Check lockfile freshness
-        run: uv lock --check
-      - name: Sync dev dependencies
-        run: uv sync --frozen --extra dev
-      - name: Lint
-        run: uv run ruff check src tests
-      - name: FFmpeg + doctor preflight
+        run: choco install ffmpeg --no-progress -y
+      - name: Install FFmpeg (macOS)
+        if: runner.os == 'macOS'
+        run: brew install ffmpeg
+      - name: Sync integration dependencies
+        run: uv sync --frozen --extra dev --extra codevideo-render --python 3.11
+      - name: Check FFmpeg and local prerequisites
+        if: matrix.shard == 0
         run: |
           ffmpeg -version
-          uv run vidcraft-doctor
-      - name: Unit tests (offline)
-        timeout-minutes: 45  # cap runaway minutes: suite is ~15 min even with
-        # bounded hang diagnostics; without this a stuck job burns 6h default
-        run: uv run pytest -q
+          uv run --no-sync vidcraft-doctor
+      - name: Install managed Chromium (Linux)
+        if: runner.os == 'Linux'
+        run: uv run --no-sync playwright install --with-deps chromium
+      - name: Install managed Chromium (Windows and macOS)
+        if: runner.os != 'Linux'
+        run: uv run --no-sync playwright install chromium
+      - name: Verify managed Chromium is discoverable
+        run: uv run --no-sync python -c "from vidcraft.codevideo.runtime import probe_render; assert probe_render()['configured']"
+      - name: Run regression suite
+        timeout-minutes: 30
+        run: uv run --no-sync python .github/scripts/test_shard.py ${{ matrix.shard }} ${{ github.event_name == 'workflow_dispatch' && 1 || 4 }}
         env:
           UV_OFFLINE: "1"
-          VIDCRAFT_DUMP_ARGV: "1"
-      - name: Wheel smoke install
-        # pwsh does not expand globs for native commands (uv got the literal
-        # "./dist/*.whl"); Git Bash is present on windows-latest and expands.
+      - name: Smoke installed wheel
+        if: matrix.shard == 0
         shell: bash
         run: |
           uv build --wheel
-          uv run --isolated --with ./dist/*.whl python -c "from vidcraft.resources import packaged_yaml; p1 = packaged_yaml('formats.yaml'); p2 = packaged_yaml('effects.yaml'); assert p1 and p1.exists() and p1.read_bytes(); assert p2 and p2.exists() and p2.read_bytes(); print('resources ok')"
-          uv run --isolated --with ./dist/*.whl python -c "from pathlib import Path; from vidcraft.app.projects import create_project; from vidcraft.settings import Settings; import os, tempfile; os.chdir(tempfile.gettempdir()); s=Settings(data_dir=Path('smoke_ws').resolve()); p=create_project(s,'smoke','square_social'); print('smoke project', p.project_id)"
+          uv run --isolated --no-project --with ./dist/*.whl python -c "from vidcraft.resources import packaged_yaml; assert all(packaged_yaml(name).read_bytes() for name in ('formats.yaml','effects.yaml'))"

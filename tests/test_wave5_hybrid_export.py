@@ -29,11 +29,13 @@ from __future__ import annotations
 
 import json
 import subprocess
+import time
 from pathlib import Path
 
 import cv2
 import numpy as np
 import pytest
+from PIL import Image
 
 from vidcraft.app.assets import asset_paths, get_assets_manifest, ingest_local
 from vidcraft.app.projects import create_project
@@ -43,6 +45,10 @@ from vidcraft.codevideo.trust import TrustStore
 from vidcraft.domain.errors import DomainError
 from vidcraft.domain.models import Project
 from vidcraft.media import audio_dsp as _dsp
+from vidcraft.mcp.contracts import PatchIn, PreviewIn
+from vidcraft.mcp.tools import preview as preview_tool
+from vidcraft.mcp.tools import render as render_tool
+from vidcraft.mcp.tools import timeline as timeline_tool
 from vidcraft.render import codevideo_render, ffmpeg_backend
 from vidcraft.render import frames as _frames
 from vidcraft.render import qa as QA
@@ -247,6 +253,94 @@ def _red_dominant(bgr: np.ndarray) -> np.ndarray:
 def _green_dominant(bgr: np.ndarray) -> np.ndarray:
     blue, green, red = (bgr[:, :, i].astype(np.int16) for i in range(3))
     return (green > 140) & ((green - red) > 50) & ((green - blue) > 50)
+
+
+@needs_browser
+def test_vcm_preview_tracks_edit_and_matches_delivery(tmp_path, record_property):
+    s = _settings(tmp_path)
+    p = create_project(s, "live_vcm", "youtube_landscape")
+    photo = tmp_path / "backdrop.png"
+    Image.new("RGB", (W, H), "#18233c").save(photo)
+    aid = ingest_local(s, p.project_id, photo)["asset_id"]
+    module_hash, store = _install_module(s, p.project_id, tmp_path)
+
+    def patch(revision, ops, request_id):
+        request = PatchIn(project_id=p.project_id, base_revision=revision, ops=ops,
+                          request_id=request_id, dry_run=True)
+        dry = timeline_tool.timeline_patch_impl(s, store, request)
+        assert dry["ok"], dry
+        result = timeline_tool.timeline_patch_impl(
+            s, store, request.model_copy(update={"dry_run": False}))
+        assert result["ok"], result
+        return result["revision"]
+
+    before = patch(p.revision, [
+        {"op": "insert_clip", "track_id": "V1", "asset_id": aid,
+         "at_frame": 0, "duration_frames": 12},
+        {"op": "add_track", "track_id": "O1", "type": "overlay"},
+        {"op": "add_vcm_clip", "track_id": "O1", "module_id": MODULE_ID,
+         "module_hash": module_hash, "entrypoint": ENTRYPOINT,
+         "at_frame": 0, "duration_frames": 6,
+         "props": {"headline": "", "box_color": "#00ff00"}},
+        {"op": "add_vcm_clip", "track_id": "O1", "module_id": MODULE_ID,
+         "module_hash": module_hash, "entrypoint": ENTRYPOINT,
+         "at_frame": 8, "duration_frames": 3,
+         "props": {"headline": "", "box_color": "#0000ff"}},
+    ], "mount-vcm")
+    request = PreviewIn(project_id=p.project_id, revision=before, frame=3,
+                        quality="full", inline=False)
+    settings_delivery = {"resolution": f"{W}x{H}", "preset": "veryfast"}
+
+    def frame(req, sample):
+        started = time.perf_counter()
+        result = preview_tool.preview_impl(s, store, req)
+        record_property(f"preview_{sample}_ms", round(1000 * (time.perf_counter() - started), 2))
+        assert result["ok"], result
+        info = result["data"]
+        assert info["revision"] == req.revision and not info["stale"]
+        assert info["render_backend"] == "v2-vcm-overlay"
+        return info, cv2.imread(info["path"])
+
+    def export_frame():
+        result = render_tool.render_export_impl(
+            s, store, p.project_id, strict=True, **settings_delivery)
+        assert result["ok"], result
+        data = result["data"]
+        deadline = time.monotonic() + 90
+        while time.monotonic() < deadline:
+            job = timeline_tool.job_get_impl(s, p.project_id, data["job_id"])["data"]["job"]
+            if job["status"] == "completed":
+                return _frame_at_index(Path(job["artifacts"]["export"]), request.frame)
+            assert job["status"] in {"queued", "running"}, job
+            time.sleep(data["poll_interval_ms"] / 1000)
+        pytest.fail("VCM export did not finish")
+
+    old_info, old_frame = frame(request, "cold_before")
+    assert not old_info["cache_hit"]
+    old_delivery = export_frame()
+
+    clip = load_project(s, p.project_id).track("O1").clips[0]
+    after = patch(before, [{"op": "set_vcm_props", "clip_id": clip.id,
+                            "props": {"box_color": "#ff0000"}}], "update-vcm")
+    stale = preview_tool.preview_impl(s, store, request)
+    assert not stale["ok"] and stale["error"]["code"] == "CONFLICT"
+    updated = request.model_copy(update={"revision": after})
+    new_info, new_frame = frame(updated, "cold_after")
+    assert not new_info["cache_hit"] and new_info["cache_key"] != old_info["cache_key"]
+    assert frame(updated, "warm_after")[0]["cache_hit"]
+    new_delivery = export_frame()
+
+    for image, delivery, dominant in (
+        (old_frame, old_delivery, _green_dominant),
+        (new_frame, new_delivery, _red_dominant),
+    ):
+        # Preview uses the native 1920x1080 raster, delivery is 640x360.
+        scaled = cv2.resize(image, (W, H), interpolation=cv2.INTER_AREA)
+        region = np.s_[17:36, 17:36]  # CSS box at 40..120 on the native canvas.
+        assert dominant(scaled[region]).mean() > 0.9
+        assert dominant(delivery[region]).mean() > 0.9
+        difference = np.abs(scaled.astype(np.int16) - delivery.astype(np.int16))
+        assert difference.mean() < 12
 
 
 def _build_timeline(s: Settings, project_id: str, footage_id: str,

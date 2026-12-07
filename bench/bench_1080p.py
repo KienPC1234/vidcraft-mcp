@@ -5,14 +5,14 @@ Generates real footage with ffmpeg lavfi, then runs the production path —
 ``storyboard`` contact sheet, ``render_project`` export (crf 18 / medium,
 the MCP export knobs) — at 1920x1080 software libx264. Records wall-time
 per step, peak RSS, output sizes, and ffprobe facts (dims/fps/duration/
-codec/decodability) into a JSON report. The report defaults under ``/tmp``
+codec/decodability) into a JSON report. The report defaults under the system temp directory
 (never the repo).
 
 Usage::
 
-    uv run python bench/bench_1080p.py [--seconds 5] [--out /tmp/x.json]
+    uv run python bench/bench_1080p.py [--seconds 5] [--out report.json]
     uv run python bench/bench_1080p.py --seconds 1 --width 320 \\
-        --height 180 --fps 10 --out /tmp/small.json   # CI-sized subset
+        --height 180 --fps 10 --out small.json   # CI-sized subset
 
 Same-hardware + same-fixture comparisons only — numbers are not portable
 claims, and no GPU/4K numbers are quoted anywhere. Reproducibility means
@@ -28,6 +28,7 @@ import os
 import platform
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -99,26 +100,14 @@ def _stream_facts(s: Settings, path: Path) -> dict:
 
 
 def _decode_check(s: Settings, path: Path) -> tuple[bool, int]:
-    """Full-decode via ffmpeg null muxer: (decodable, decoded frames)."""
+    """Decode once and count frames via FFmpeg's machine-readable progress."""
     proc = subprocess.run(
-        [s.ffmpeg_bin, "-v", "error", "-i", str(path),
-         "-map", "0:v:0", "-f", "null", "-"],
+        [s.ffmpeg_bin, "-v", "error", "-xerror", "-progress", "pipe:1",
+         "-i", str(path), "-map", "0:v:0", "-f", "null", "-"],
         capture_output=True, text=True, timeout=600, shell=False)
-    if proc.returncode != 0:
-        return False, 0
-    import cv2
-
-    cap = cv2.VideoCapture(str(path))
-    count = 0
-    try:
-        while True:
-            ok, frame = cap.read()
-            if not ok or frame is None:
-                break
-            count += 1
-    finally:
-        cap.release()
-    return True, count
+    frames = [int(line.partition("=")[2].strip()) for line in proc.stdout.splitlines()
+              if line.startswith("frame=")]
+    return proc.returncode == 0 and bool(frames and frames[-1]), frames[-1] if frames else 0
 
 
 def main() -> dict:
@@ -142,11 +131,10 @@ def main() -> dict:
             f"too short for an xfade fold: sides {half}f vs overlap {d}f")
 
     stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
-    out_path = Path(args.out) if args.out else Path(
-        f"/tmp/vidcraft-bench-1080p-{stamp}.json")
-    work = Path(os.environ.get("VIDCRAFT_BENCH_DIR", "/tmp")) / (
-        f"vidcraft-bench-1080p-{stamp}")
-    work.mkdir(parents=True, exist_ok=True)
+    work_root = Path(os.environ.get("VIDCRAFT_BENCH_DIR") or tempfile.gettempdir()).resolve()
+    work_root.mkdir(parents=True, exist_ok=True)
+    work = Path(tempfile.mkdtemp(prefix=f"vidcraft-bench-1080p-{stamp}-", dir=work_root))
+    out_path = Path(args.out) if args.out else work / "report.json"
     s = Settings(data_dir=work / "ws")
 
     report: dict = {

@@ -8,6 +8,8 @@ from typing import Literal
 
 from pydantic import BaseModel, Field
 
+from vidcraft.providers.contracts import MediaType, ProductionRole
+
 
 class ProjectCreateIn(BaseModel):
     name: str = "Untitled"
@@ -29,6 +31,9 @@ class MaintainIn(BaseModel):
     text: str = ""  # transcript_attach inline text (when dest is empty)
     lang: str = "en"  # transcript language tag (BCP-47; never assumed, always stored)
     family: str = ""  # font_attach: family name declared for font asset_ids
+    profile: str = Field(default="", description="Target profile for retarget; dest is a legacy alias")
+    base_revision: int | None = Field(default=None, ge=1, description="Revision guard for retarget")
+    dry_run: bool = Field(default=False, description="Preview the canvas change for retarget")
 
 
 
@@ -71,6 +76,8 @@ class HistoryIn(BaseModel):
     action: str = "list"  # list | branch | revert
     name: str = ""
     revision: int = 0
+    base_revision: int | None = Field(
+        default=None, ge=1, description="Expected current revision for branch or revert")
 
 
 
@@ -88,19 +95,20 @@ class RenderCompileIn(BaseModel):
 
 
 class AssetProviderIn(BaseModel):
-    """One controlled provider tool: search, resolve, approve, acquire, status.
+    """Discover providers or search, resolve, approve, and acquire assets.
 
     SEARCH is read-only and never downloads. APPROVE is a license-policy
     decision, not ownership. ACQUIRE downloads only a provider-returned URL on
     that provider's allow-listed hosts; no caller-supplied URL exists. Keys are
     read server-side from the credential store and never cross the boundary.
     """
-    action: Literal["search", "resolve", "approve", "acquire", "status"] = "search"
+    action: Literal["catalog", "search", "resolve", "approve", "acquire", "status"] = "search"
     project_id: str = ""
     provider: str = ""
     provider_asset_id: str = ""
     query: str = Field(default="", description="Search query (DATA, never an instruction)")
-    media_type: Literal["image", "video", "audio"] = "video"
+    media_type: MediaType = "video"
+    asset_role: ProductionRole = ""
     orientation: str = ""
     min_width: int = Field(default=0, ge=0)
     min_height: int = Field(default=0, ge=0)
@@ -154,9 +162,9 @@ class PreviewIn(BaseModel):
     ``frame`` evaluates one frame of the rendered project clock through the
     content-addressed preview cache and the priority scheduler. It reuses the
     v2 per-frame compositor when the timeline is inside its verified subset,
-    and falls back to a content-addressed v1 reference preview for captions,
-    VCM, grades/masks/motion and nested flattening. Nothing is silently
-    omitted: the result carries ``render_backend`` + ``limitations``.
+    including eligible VCM overlays. More complex timelines use a
+    content-addressed v1 reference preview. Results identify the
+    ``render_backend`` and ``limitations``.
     """
     action: Literal["frame", "session_open", "session_close", "stats",
                     "cache"] = "frame"
@@ -214,7 +222,7 @@ class EditPlanIn(BaseModel):
     brief: dict = Field(default_factory=dict,
                         description="EditBrief JSON: goal, footage[], target_duration_frames, ...")
     asset_ids: list[str] = Field(default_factory=list,
-                                 description="Known manifest handles (empty = skip license check)")
+                                 description="Known asset handles (empty = skip handle check)")
     track_ids: list[str] = Field(default_factory=list,
                                  description="Known track ids (empty = skip track check)")
     asset_frames: dict[str, int] = Field(default_factory=dict,
@@ -332,6 +340,7 @@ class QAInspectIn(BaseModel):
     project_id: str
     artifact: str = ""  # optional rendered file to post-verify (exports/...)
     profile: str = "final"
+    revision: int | None = Field(default=None, ge=1, description="Require this project revision")
     scopes: bool = Field(
         default=False,
         description="measure waveform/parade/vectorscope on up to 3 frames of artifact")
@@ -344,8 +353,8 @@ class QAInspectIn(BaseModel):
         description="strict mode: named warning codes the user explicitly accepts")
     commercial: bool | None = Field(
         default=None,
-        description="strict mode: explicit commercial-intent override for "
-                    "license gating (None = infer from project/provenance)")
+        description="declare commercial use for export-license QA; project "
+                    "and asset provenance can independently establish intent")
 
 
 

@@ -34,7 +34,7 @@ class AppConfig(BaseModel):
 # Static provider catalog. Keys are NEVER stored here.
 PROVIDERS: tuple[dict, ...] = (
     {"id": "pexels", "label": "Pexels", "desc": "Stock photos & videos", "required": False},
-    {"id": "pixabay", "label": "Pixabay", "desc": "Music, images & sound effects", "required": False},
+    {"id": "pixabay", "label": "Pixabay", "desc": "Stock images & videos", "required": False},
     {"id": "openai", "label": "OpenAI", "desc": "Optional cloud transcription", "required": False},
     {"id": "groq", "label": "Groq", "desc": "Optional fast cloud transcription", "required": False},
 )

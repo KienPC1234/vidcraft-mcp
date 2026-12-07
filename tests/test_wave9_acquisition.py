@@ -319,7 +319,9 @@ def test_request_max_bytes_rejects_oversize_payload(
     png_bytes: bytes,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    _install_resolve(monkeypatch, _candidate(png_bytes, status="ALLOWED"))
+    candidate = _candidate(png_bytes, status="ALLOWED")
+    candidate.download_options[0]["size_bytes"] = 0
+    _install_resolve(monkeypatch, candidate)
     calls: list[dict[str, Any]] = []
     monkeypatch.setattr(service, "safe_fetch", _fake_fetch(png_bytes, calls=calls))
     with pytest.raises(DomainError) as exc:

@@ -7,6 +7,7 @@ from vidcraft.domain.models import Clip, Track, VcmRef
 from .context import (
     OpCtx,
     cid,
+    create_clip_id,
     ensure_unlocked,
     must_find_unlocked,
     new_id,
@@ -155,7 +156,7 @@ def handle_add_vcm_clip(ctx: OpCtx, op) -> None:
                                     "applied": fixed, "snapped_to": to})
             at = fixed
     clip = Clip(
-        id=new_id("clip"),
+        id=create_clip_id(nxt, op, "clip"),
         asset_id="",
         track_id=track.id,
         src_in=src_in,

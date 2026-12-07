@@ -1,5 +1,7 @@
 # WAVE 7 release gates
 
+> Checkpoint record. See [current status](../STATUS.md) for supported behavior.
+
 Base SHA: `238539f`. Verdict scale: IMPLEMENTED / VERIFIED /
 PARTIALLY_VERIFIED / BLOCKED / NOT_IMPLEMENTED / NOT_VERIFIED.
 Only VERIFIED counts toward release.

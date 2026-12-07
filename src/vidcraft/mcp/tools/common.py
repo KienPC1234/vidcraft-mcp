@@ -5,6 +5,21 @@ import hashlib
 from pathlib import Path
 
 from vidcraft.domain.errors import DomainError
+from vidcraft.render.provenance import ExportProvenance
+
+
+def load_edit_revision(settings, project_id: str, revision: int | None = None):
+    from vidcraft.domain.errors import err, require_revision
+    from vidcraft.storage.store import load_project
+
+    try:
+        p = load_project(settings, project_id)
+    except FileNotFoundError:
+        raise err("NOT_FOUND", "Project does not exist in this workspace",
+                  location={"project_id": project_id},
+                  suggestions=[{"action": "project_list"}]) from None
+    require_revision(project_id, p.revision, revision)
+    return p
 
 
 def ok(data: dict, revision: int = 0, warnings: list | None = None,
@@ -148,7 +163,15 @@ def _media_usable(settings, path: Path) -> bool:
         return False
 
 
-def find_existing_preview(settings, project_id: str, p, meta: dict) -> Path | None:
+def _sequence_tag(seq: dict) -> str:
+    if not seq:
+        return ""
+    revisions = sorted(f"{pid}@r{project.revision}" for pid, project in seq["projects"].items())
+    return "seq:" + ",".join(revisions)
+
+
+def find_existing_preview(settings, project_id: str, p, meta: dict,
+                          seq: dict | None = None) -> Path | None:
     """Newest preview file for this revision whose sidecar matches content.
 
     The default render writes ``preview_r{N}.mp4``; explicit delivery
@@ -162,7 +185,9 @@ def find_existing_preview(settings, project_id: str, p, meta: dict) -> Path | No
     import json as _json
 
     renders = settings.project_dir(project_id) / "renders"
-    timeline_sha, assets_sha = timeline_assets_sha(p, meta)
+    seq = seq or {}
+    timeline_sha, assets_sha = timeline_assets_sha(p, {**meta, **seq.get("meta", {})})
+    seq_tag = _sequence_tag(seq)
 
     def _matches(sidecar: Path) -> bool:
         try:
@@ -172,6 +197,8 @@ def find_existing_preview(settings, project_id: str, p, meta: dict) -> Path | No
         parts = str(recorded.get("key", "")).split("|")
         return (len(parts) >= 3 and parts[0] == "preview"
                 and parts[1] == project_id and parts[2] == f"r{p.revision}"
+                and (seq_tag in parts if seq_tag else
+                     not any(part.startswith("seq:") for part in parts))
                 and recorded.get("timeline_sha") == timeline_sha
                 and recorded.get("assets_sha") == assets_sha)
 
@@ -190,23 +217,22 @@ def find_existing_preview(settings, project_id: str, p, meta: dict) -> Path | No
 
 
 def queue_render(settings, trust_store, project_id: str, p, assets: dict, meta: dict,
-                 out: Path, crf: int, preset: str, kind: str, delivery=None) -> dict:
+                 out: Path, crf: int, preset: str, kind: str, delivery=None, *,
+                 provenance: ExportProvenance | None = None,
+                 sequence_context: dict | None = None, subtitles: bool = False) -> dict:
     """Shared submit path: preflight already passed by the caller."""
     from vidcraft.render import ffmpeg_backend as _fb
     from vidcraft.render import ffmpeg_backend
     from vidcraft.storage import jobs as _jm
     from vidcraft.storage.jobs import estimate_render, submit
 
-    seq = seq_context(settings, p)
-    seq_tag = ""
+    seq = seq_context(settings, p) if sequence_context is None else sequence_context
     if seq:
         merged_assets = dict(assets)
         merged_assets.update(seq["assets"])
         merged_meta = dict(meta)
         merged_meta.update(seq["meta"])
         assets, meta = merged_assets, merged_meta
-        seq_tag = "|seq:" + ",".join(sorted(f"{pid}@r{pr.revision}"
-                                            for pid, pr in seq["projects"].items()))
 
     req = delivery or _fb.DeliveryRequest()
     caps = None
@@ -220,7 +246,9 @@ def queue_render(settings, trust_store, project_id: str, p, assets: dict, meta: 
     if explicit:
         out = out.with_name(f"{out.stem}_{plan['tag']}.{plan['container']}")
 
-    key = f"{kind}|{project_id}|r{p.revision}|{preset}|{crf}{seq_tag}"
+    key = f"{kind}|{project_id}|r{p.revision}|{preset}|{crf}"
+    if seq:
+        key += f"|{_sequence_tag(seq)}"
     import json as _json
 
     vcm_tags = []
@@ -266,16 +294,27 @@ def queue_render(settings, trust_store, project_id: str, p, assets: dict, meta: 
                 and recorded.get("delivery_signature") == sig["delivery_signature"])
 
     sig = _content_signature()
+    job_key = f"{key}|{sig['assets_sha']}|srt:{subtitles}"
+    if provenance is not None:
+        provenance_sha = hashlib.sha256(provenance.model_dump_json().encode("utf-8")).hexdigest()
+        job_key = f"{job_key}|{provenance_sha}"
     sidecar = out.with_name(out.name + ".sig.json")
     if out.exists() and _media_usable(settings, out) \
             and _sidecar_matches(sidecar, sig):
         note = ("output already existed for this content signature; no re-encode"
                 if not seq else
                 "output already existed for these nested revisions; no re-encode")
+        def _cached(ctx):
+            artifacts = {"preview" if kind == "preview" else "export":
+                         str(out), "revision": p.revision, "cached": True}
+            if provenance is not None:
+                artifacts.update(provenance.publish(out))
+            if subtitles:
+                artifacts["subtitles"] = _write_export_subtitles(p, out)
+            return artifacts
+
         rec = submit(settings, project_id, f"render.{kind}", p.revision,
-                     f"{key}|cached",
-                     0.1, lambda ctx: {"preview" if kind == "preview" else "export":
-                                       str(out), "revision": p.revision, "cached": True})
+                     f"{job_key}|cached", 0.1, _cached)
         rec = dict(rec)
         rec["delivery"] = delivery_meta
         rec["note"] = note
@@ -309,14 +348,6 @@ def queue_render(settings, trust_store, project_id: str, p, assets: dict, meta: 
             sequences=seq["projects"] if seq else None,
             delivery=plan if explicit else None,
             record=render_record)
-        try:
-            out.with_name(out.name + ".sig.json").write_text(
-                _json.dumps(sig, ensure_ascii=False), encoding="utf-8")
-            if seq:
-                out.with_suffix(".seqrev.json").write_text(
-                    _json.dumps({"key": key}, ensure_ascii=False), encoding="utf-8")
-        except Exception:  # noqa: BLE001
-            pass
         # Post-render delivery verification against the requested profile.
         # A decodable file with the wrong codec/size/fps is a failed export,
         # not a success: blocks fail the job; warns ride along.
@@ -350,11 +381,24 @@ def queue_render(settings, trust_store, project_id: str, p, assets: dict, meta: 
                        details={"checks": delivery_qa.get("checks", [])[:10]},
                        suggestions=[{"action": "render_export",
                                      "hint": "fix the delivery mismatch, then retry"}])
-        return {"preview" if kind == "preview" else "export": str(out_path),
+        artifacts = {"preview" if kind == "preview" else "export": str(out_path),
                 "revision": p.revision, "delivery": delivery_meta,
                 "codevideo": cv_report, "delivery_qa": delivery_qa}
+        ctx.check()
+        if provenance is not None:
+            artifacts.update(provenance.publish(out_path))
+        if subtitles:
+            artifacts["subtitles"] = _write_export_subtitles(p, out_path)
+        try:
+            sidecar.write_text(_json.dumps(sig, ensure_ascii=False), encoding="utf-8")
+            if seq:
+                out.with_suffix(".seqrev.json").write_text(
+                    _json.dumps({"key": key}, ensure_ascii=False), encoding="utf-8")
+        except OSError:
+            pass
+        return artifacts
 
-    rec = submit(settings, project_id, f"render.{kind}", p.revision, key,
+    rec = submit(settings, project_id, f"render.{kind}", p.revision, job_key,
                  estimate_render(total_sec * float(plan["estimate_factor"]),
                                  n_seg, preset), _work)
     rec = dict(rec)
@@ -367,7 +411,7 @@ def queue_render(settings, trust_store, project_id: str, p, assets: dict, meta: 
 
 def queue_audio_export(settings, project_id: str, p, assets: dict, seq: dict,
                        exports: Path, audio_bitrate: str, channels: int,
-                       srt_path) -> dict:
+                       subtitles: bool, *, provenance: ExportProvenance) -> dict:
     """Audio-only delivery on the same single worker, distinct dedupe key."""
     from vidcraft.render import audio_export
     from vidcraft.storage import jobs as _jm
@@ -389,6 +433,8 @@ def queue_audio_export(settings, project_id: str, p, assets: dict, seq: dict,
                                             for pid, pr in seq["projects"].items()))
     key = (f"audio|{project_id}|r{p.revision}|{audio_bitrate}"
            f"|ch{channels}{seq_tag}")
+    provenance_sha = hashlib.sha256(provenance.model_dump_json().encode("utf-8")).hexdigest()
+    key = f"{key}|{provenance_sha}|srt:{subtitles}"
     fps = p.timebase.fps_num / max(p.timebase.fps_den, 1)
     total_sec = max(0.1, p.duration_frames() / fps)
     out = exports / f"audio_r{p.revision}.m4a"
@@ -402,19 +448,28 @@ def queue_audio_export(settings, project_id: str, p, assets: dict, seq: dict,
             on_proc=lambda proc: mgr.register_proc(ctx.job_id, proc),
             is_cancelled=lambda: ctx.cancelled, sequences=sequences)
         artifacts = {"audio": str(path), "revision": p.revision}
-        if srt_path is not None:
-            artifacts["subtitles"] = str(srt_path)
+        ctx.check()
+        artifacts.update(provenance.publish(path))
+        if subtitles:
+            artifacts["subtitles"] = _write_export_subtitles(p, path)
         return artifacts
 
     rec = submit(settings, project_id, "render.audio", p.revision, key,
                  estimate_render(total_sec * 0.25, 1, "veryfast"), _work)
     rec = dict(rec)
-    if srt_path is not None:
-        rec["subtitles"] = str(srt_path)
     rec["poll_hint"] = (f"poll job_get no faster than every "
                         f"{rec.get('poll_interval_ms', 2000)}ms")
     rec["next_actions"] = ["job_get (poll)", "render_export"]
     return ok(rec, p.revision)
+
+
+def _write_export_subtitles(project, output: Path) -> str:
+    from fractions import Fraction
+
+    from vidcraft.render.subtitles import write_srt
+
+    rate = Fraction(project.timebase.fps_num, project.timebase.fps_den)
+    return str(write_srt(project, rate, output.with_suffix(".srt")))
 
 
 def artifact_scopes(art: Path, samples: int = 3) -> list[dict]:

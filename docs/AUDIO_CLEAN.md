@@ -109,8 +109,8 @@ sha in this file and in the NOTICE, and re-run `tests/test_audio_clean.py`.
 - Rendering is deterministic on one host/build for the same inputs, but
   output bytes may differ across ffmpeg builds (filter implementation).
 - Bundled models add ~1.7 MB to the wheel (RNNoise 300 KB + GTCRN 1.38 MB).
-- Windows CI is currently disabled (Linux-first); the ONNX/ffmpeg paths
-  are platform-neutral but not verified on Windows in this pipeline.
+- See [current platform coverage](STATUS.md#isolation-and-platform-coverage)
+  for native CI evidence.
 
 ## Long recordings and cache integrity (Wave 8)
 

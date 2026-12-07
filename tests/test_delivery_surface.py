@@ -15,7 +15,7 @@ def _flat_params(fn) -> dict:
     sig = inspect.signature(fn)
     out = {}
     for name, p in sig.parameters.items():
-        if name == "project_id":
+        if name in {"project_id", "revision"}:
             continue
         assert p.default is not inspect.Parameter.empty, name
         out[name] = p.default

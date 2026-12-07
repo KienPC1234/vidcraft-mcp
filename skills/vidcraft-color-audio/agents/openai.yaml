@@ -1,8 +1,4 @@
-name: vidcraft-color-audio
-description: >-
-  Color grading and audio finishing in VIDCraft - correction, matching, EQ, ducking, loudness.
-compatibility:
-  - claude-code
-  - codex
-  - cursor
-  - opencode
+interface:
+  display_name: "VIDCraft Color & Audio"
+  short_description: "Grade shots and finish the audio mix"
+  default_prompt: "Use $vidcraft-color-audio to match the shots and balance dialogue with music."

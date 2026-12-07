@@ -1,22 +1,20 @@
 # GPU / CUDA setup — VIDCraft-MCP
 
-This page holds the long-form GPU notes. The [README](../README.md) keeps
-only the 2-line quickstart.
+Install the optional local model toolchains after the
+[editor quickstart](../README.md#quickstart). CPU operation is supported.
 
 ## Quickstart (explicit opt-in, never automatic)
 
 ```bash
-uv sync --extra stt --extra vision
+uv sync --frozen --extra stt --extra vision
 uv run vidcraft models fetch --stt tiny --clip
 ```
 
 ## CLIP semantic search (torch CUDA)
 
-CLIP semantic search uses torch CUDA automatically when
-`torch.cuda.is_available()`. CPU is the default; CUDA/MPS only when seen.
-`device` selects `cpu | cuda`. `settings_capabilities` reports `clip_cuda`
-and `stt_cuda` separately so "has an NVIDIA card" is never confused with
-"this stack can use it".
+CLIP semantic search accepts `device=auto|cpu|cuda`. Auto selects CUDA
+when torch sees it, then MPS when available, then CPU.
+`settings_capabilities` reports `clip_cuda` and `stt_cuda` separately.
 
 ## Speech-to-text (faster-whisper / ctranslate2)
 

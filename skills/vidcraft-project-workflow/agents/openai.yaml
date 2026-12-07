@@ -1,8 +1,4 @@
-name: vidcraft-project-workflow
-description: >-
-  End-to-end VIDCraft production workflows - from brief to validated export, repeatable and portable.
-compatibility:
-  - claude-code
-  - codex
-  - cursor
-  - opencode
+interface:
+  display_name: "VIDCraft Project Workflow"
+  short_description: "Deliver an editable project and verified export"
+  default_prompt: "Use $vidcraft-project-workflow to prepare a verified export and an editable project handoff."

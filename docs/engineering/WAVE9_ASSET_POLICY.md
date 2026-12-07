@@ -1,5 +1,7 @@
 # WAVE 9 asset provider policy (Pexels / Pixabay)
 
+> Checkpoint record. See [current status](../STATUS.md) for supported behavior.
+
 Status: contract and implementation on the asset branch; **live provider
 verification is NOT_VERIFIED** until a real key is used against the live API.
 Mocked contract tests are not a live claim.

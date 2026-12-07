@@ -3,7 +3,9 @@ from __future__ import annotations
 
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+
+from vidcraft.domain.language import DEFAULT_LANG, LanguageTag
 
 SCHEMA_VERSION = "3.1"
 
@@ -91,6 +93,7 @@ class Clip(BaseModel):
     transform: dict = Field(default_factory=dict)  # fit/fill, x/y, scale, rotation, flip
     effects: list[EffectInstance] = Field(default_factory=list)
     text: str = ""  # only for text track
+    lang: LanguageTag = DEFAULT_LANG
     style_id: str = ""
     font_family: str = ""  # per-clip caption face; "" = project/global stack
     words: list = Field(default_factory=list)  # [{text,start_ms,end_ms}] karaoke, clip-relative
@@ -137,6 +140,11 @@ class Project(BaseModel):
     # project-level audio policy (P1): duck voice-over-music, loudness target
     audio_duck: dict = Field(default_factory=dict)  # {voice_track, music_tracks[], threshold_db, ratio, attack_ms, release_ms}
     audio_loudness: dict = Field(default_factory=dict)  # {target_lufs, true_peak}
+
+    @field_validator("markers")
+    @classmethod
+    def _tag_legacy_markers(cls, markers: list[dict]) -> list[dict]:
+        return [{"lang": DEFAULT_LANG, **marker} for marker in markers]
 
     @model_validator(mode="before")
     @classmethod

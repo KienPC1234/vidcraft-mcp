@@ -1,57 +1,31 @@
 ---
 name: vidcraft-core-editing
-description: Basic VIDCraft timeline editing - create projects, ingest media, patch timelines, manage revisions.
+description: Apply explicit clip edits to a VIDCraft timeline, including cuts, trims, arrangement, revision history and local ingest.
 ---
 
 # VIDCraft Core Editing
 
-Use when the user wants to create a project, add media, cut/arrange clips, or
-manage timeline revisions. For code-generated video see `vidcraft-code-video`;
-for thumbnails see `vidcraft-html-thumbnail`.
+1. Open or create the project with `project_open` or `project_create`. Import
+   approved local media through `asset_ingest`. Use `asset_inspect` for asset
+   handles and `timeline_get` for current clip IDs, track IDs and revision.
+   For long tracks use the track's `next_clip_offset` with the same
+   `revision`. Pass `clip_id` to read the full state of one clip.
+2. Resolve operation parameters through `op_inspect` and effect requirements
+   through `effect_inspect`. Use integer frames in the project timebase. Pass
+   a unique `clip_id` on new asset, caption, and Code Video clips to refer to
+   them from later operations in the same patch.
+3. Preview the intended ops with `timeline_patch`, `dry_run=true` and the current
+   `base_revision`. Review the impact, then submit the same ops and revision
+   with `dry_run=false` and a request ID for this commit.
+4. On an uncertain commit retry the same request ID and payload. On
+   `CONFLICT`, reload and rebase the edit before another dry run. On
+   `IDEMPOTENCY_CONFLICT`, reconcile the existing request before making any new
+   commit. Use `timeline_history` to branch or revert with the current
+   `base_revision`. Revert creates a new revision.
+5. Inspect a storyboard and preview before export. Pass the accepted
+   `revision` to preview, `qa_inspect`, and export. Respect named preflight
+   blocks. A storyboard may queue a preview job.
+   Poll with `job_get` at its returned `poll_interval_ms`.
 
-## Trigger conditions
-
-- "Create a project / import footage / trim this clip / reorder scenes"
-- Any request that ends with a playable timeline (not a still image).
-
-## Tool map (real MCP tools only)
-
-| Goal | Tool | Notes |
-|---|---|---|
-| New project | `project_create` | Seeds canvas from `resources/formats.yaml` profiles |
-| List / resume work | `project_list`, `project_open` | `project_open` returns revision + summary |
-| Add media | `asset_ingest` | Copy mode default; originals never modified |
-| Inspect assets | `asset_inspect` | Check kind, hash, dimensions before use |
-| Read timeline | `timeline_get` | `summary=true` first; full JSON only when needed |
-| Edit | `timeline_patch` | Typed ops, `dry_run` first, `base_revision` required |
-| VCM graphics clips | `timeline_patch` (add_vcm_clip, set_vcm_props, set_layout) | See `vidcraft-code-video` hybrid workflow |
-| Undo / branch | `timeline_history` | Revert never deletes assets |
-| Look up looks | `effect_catalog`, `effect_inspect` | Only `status: tested` effects are advertised |
-| Look up op schema | `op_catalog`, `op_inspect` | Generated from the Pydantic schema; never guess params |
-
-## Workflow
-
-1. `project_create` (or `project_open`), then `asset_ingest` each source.
-2. `timeline_get` to learn clip ids and the current revision.
-3. `timeline_patch` with `dry_run=true`; read diagnostics; resend with
-   `dry_run=false`, the same `base_revision`, and a fresh `request_id`.
-4. On `CONFLICT`, re-read `timeline_get` and rebase the op. On
-   `IDEMPOTENCY_CONFLICT`, reuse the original `request_id`, do not invent a
-   new edit.
-5. Preview before export: `render_storyboard` → `render_preview` → `qa_inspect`
-   → `render_export`. Export without preflight is a bug.
-
-## Error recovery
-
-- `SCHEMA`: fix op params (integer frames, valid effect ids — check with
-  `op_inspect`), retry dry-run.
-- `PREFLIGHT`/`UNSUPPORTED`: the effect or role is not implemented; say so,
-  never fake success with a substitute look. VCM clips take no effects,
-  transitions, or speed curves; `effect`/`transition` VCM roles stay
-  unsupported.
-- Never write `timeline.json` directly; never expose shell/ffmpeg access.
-
-## Quality check
-
-- Durations, resolution, fps, audio presence verified via `qa_inspect`.
-- Originals untouched (`asset_inspect` hashes unchanged).
+Make changes through typed patches. Preserve asset files and keep revision
+checks in place. For plan-driven assembly use the Video Director workflow.

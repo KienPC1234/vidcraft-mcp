@@ -30,7 +30,7 @@ Guarantees
   the same bytes under the same address.  Different content must use a
   different key; the store does not merge files from two payloads.
 * **No host state in metadata.**  ``meta.json`` contains ``key``, per-file
-  sizes, ``total_bytes`` and caller metadata.  Absolute paths, timestamp
+  sizes and checksums, ``total_bytes`` and caller metadata.  Absolute paths, timestamp
   inputs and secret-looking fields are rejected; no host path is stored or
   returned by :meth:`CacheStore.stats` / :meth:`CacheStore.gc`.
 * **GC is conservative.**  Only whole key directories are removed, oldest
@@ -43,6 +43,7 @@ which segments are worth keeping.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -53,7 +54,8 @@ from collections.abc import Iterable, Mapping
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any
 
-from vidcraft.domain.errors import err
+from vidcraft.domain.errors import DomainError, err
+from vidcraft.storage.locks import file_lock
 
 _KEY_RE = re.compile(r"^[0-9a-f]{64}$")
 _FANOUT_RE = re.compile(r"^[0-9a-f]{2}$")
@@ -126,7 +128,7 @@ def _validate_file_name(name: str) -> str:
     if PurePosixPath(name).parts != tuple(parts):
         raise _schema("cache file name is not a normalized POSIX path",
                       {"file": name}, "use a relative POSIX path")
-    if parts[-1] == META_NAME:
+    if parts[-1].casefold() == META_NAME:
         raise _schema(f"'{META_NAME}' is reserved for cache metadata",
                       {"file": name},
                       "rename the payload file; the store writes meta.json")
@@ -296,6 +298,7 @@ class CacheStore:
             document.update({
                 "key": validated_key,
                 "files": sizes,
+                "sha256": {name: hashlib.sha256(data).hexdigest() for name, data in payload.items()},
                 "total_bytes": sum(sizes.values()),
             })
             meta_path = temp_dir / META_NAME
@@ -309,8 +312,11 @@ class CacheStore:
                 ))
                 handle.write("\n")
 
-            destination.parent.mkdir(parents=True, exist_ok=True)
-            self._publish(temp_dir, destination)
+            with file_lock(root / ".publish.lock"):
+                destination.parent.mkdir(parents=True, exist_ok=True)
+                if destination.parent.resolve() != root.resolve() / validated_key[:2]:
+                    raise OSError("cache fanout resolves outside its expected path")
+                self._publish(temp_dir, destination)
             return destination
         except OSError as exc:
             raise _schema("cache write failed",
@@ -322,6 +328,8 @@ class CacheStore:
 
     def _publish(self, temp_dir: Path, destination: Path) -> None:
         """Move a complete temp tree into place, preserving the old tree on failure."""
+        if destination.resolve() != destination.parent.resolve() / destination.name:
+            raise OSError("cache target resolves outside its expected path")
         if destination.is_symlink() or (destination.exists()
                                         and not destination.is_dir()):
             destination.unlink()
@@ -359,13 +367,36 @@ class CacheStore:
         return document if isinstance(document, dict) else None
 
     def get(self, key: str) -> Path | None:
-        """Return the key directory only when it is real and its meta matches."""
+        """Return a complete, validated entry or treat it as a cache miss."""
         validated = _validate_key(key)
         directory = self.key_path(validated)
-        if not _is_real_dir(directory):
-            return None
-        document = self._read_meta(directory)
-        if document is None or document.get("key") != validated:
+        try:
+            expected = self.root.resolve() / validated[:2] / validated[2:]
+            if not _is_real_dir(directory) or directory.resolve() != expected:
+                return None
+            document = self._read_meta(directory)
+            if document is None or document.get("key") != validated:
+                return None
+            sizes, digests = document.get("files"), document.get("sha256")
+            if not isinstance(sizes, dict) or (
+                digests is not None and (not isinstance(digests, dict) or digests.keys() != sizes.keys())
+            ):
+                return None
+            for name, size in sizes.items():
+                relative = PurePosixPath(_validate_file_name(name))
+                path = directory.joinpath(*relative.parts)
+                if path.resolve() != expected.joinpath(*relative.parts):
+                    return None
+                info = path.lstat()
+                if type(size) is not int or not stat.S_ISREG(info.st_mode) or info.st_size != size:
+                    return None
+                if digests is not None:
+                    with path.open("rb") as handle:
+                        if hashlib.file_digest(handle, "sha256").hexdigest() != digests[name]:
+                            return None
+            if sum(sizes.values()) != document.get("total_bytes"):
+                return None
+        except (OSError, RuntimeError, ValueError, DomainError):
             return None
         return directory
 

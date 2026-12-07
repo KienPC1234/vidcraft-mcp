@@ -117,7 +117,6 @@ def to_srt(project: Project, fps: FpsLike) -> str:
 
 def write_srt(project: Project, fps: FpsLike, path: Path) -> Path:
     """Write UTF-8 SRT with deterministic ``\\n`` newlines. Returns the path."""
-    target = Path(path)
-    target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_text(to_srt(project, fps), encoding="utf-8", newline="\n")
-    return target
+    from vidcraft.storage.atomic import write_bytes
+
+    return write_bytes(path, to_srt(project, fps).encode("utf-8"))

@@ -157,6 +157,10 @@ def test_director_brief_to_export(tmp_path):
                            request_id="wave8-director-layout"))
     assert got.get("ok"), got
 
+    committed = load_project(s, p.project_id)
+    assert [clip.lang for clip in committed.track("T1").clips] == ["vi", "en"]
+    assert committed.markers[0]["lang"] == "ko"
+
     summary = _t_timeline.timeline_get_impl(s, p.project_id, summary=True)
     assert summary.get("ok"), summary
     v1 = next(t for t in summary["data"]["tracks"] if t["id"] == "V1")

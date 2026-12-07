@@ -50,6 +50,19 @@ def must_find(project: Project, clip_id: str):
         raise E.err("NOT_FOUND", f"Clip {clip_id} not found", location={"clip_id": clip_id})
 
 
+def create_clip_id(project: Project, op, prefix: str) -> str:
+    selected = op_get(op, "clip_id")
+    if selected is None:
+        return new_id(prefix)
+    try:
+        project.find_clip(selected)
+    except KeyError:
+        return selected
+    raise E.err("CONFLICT", "Clip ID already exists",
+                location={"clip_id": selected},
+                suggestions=[{"action": "choose an unused clip_id"}])
+
+
 def ensure_unlocked(nxt: Project, track_id: str, op_name: str) -> Track:
     try:
         track = nxt.track(track_id)

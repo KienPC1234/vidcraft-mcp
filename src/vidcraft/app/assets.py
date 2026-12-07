@@ -2,14 +2,18 @@
 from __future__ import annotations
 
 import json
-import shutil
 import uuid
 from pathlib import Path
+
+from pydantic import BaseModel
 
 from vidcraft.domain.errors import err
 from vidcraft.media.probe import probe
 from vidcraft.media.proxy import make_thumb
+from vidcraft.providers.contracts import AcquisitionRecord, MediaType
 from vidcraft.settings import Settings, is_path_allowed
+from vidcraft.storage.atomic import copy_file, write_text
+from vidcraft.storage.locks import project_lock
 from vidcraft.storage.store import (
     assets_manifest_path,
     dot_dir,
@@ -25,9 +29,14 @@ def get_assets_manifest(s: Settings, project_id: str) -> dict:
     if not p.exists():
         return {}
     try:
-        return json.loads(p.read_text(encoding="utf-8"))
-    except Exception:  # noqa: BLE001
-        return {}
+        manifest = json.loads(p.read_text(encoding="utf-8"))
+        if isinstance(manifest, dict) and all(isinstance(info, dict) for info in manifest.values()):
+            return manifest
+        raise ValueError("expected an object of asset records")
+    except (OSError, ValueError) as exc:
+        raise err("MEDIA", "Project asset manifest is unreadable",
+                  location={"project_id": project_id},
+                  suggestions=[{"action": "restore the asset manifest from a backup"}]) from exc
 
 
 def save_assets_manifest(s: Settings, project_id: str, manifest: dict) -> None:
@@ -80,7 +89,6 @@ def register_font_family(s: Settings, project_id: str, asset_ids: list[str],
                 scanned = ((r.stdout or "").strip().splitlines() or [""])[0].strip() if r.returncode == 0 else ""
             except Exception:  # noqa: BLE001
                 scanned = ""
-        info["font_family"] = fam
         if scanned is None:
             pass  # no scanner on this machine: accept, render falls back if wrong
         elif not scanned:
@@ -90,32 +98,44 @@ def register_font_family(s: Settings, project_id: str, asset_ids: list[str],
             warnings.append(f"FONT_NAME_MISMATCH: {aid} declares '{fam}' but the file "
                             f"reports '{scanned}'; libass matches by declared name")
         done.append(aid)
-    save_assets_manifest(s, project_id, manifest)
+    with project_lock(s, project_id):
+        current = get_assets_manifest(s, project_id)
+        for aid in done:
+            if aid not in current or current[aid].get("sha256") != manifest[aid].get("sha256"):
+                raise err("CONFLICT", "Font asset changed during registration",
+                          location={"asset_id": aid})
+            current[aid]["font_family"] = fam
+        save_assets_manifest(s, project_id, current)
     out: dict = {"registered": done, "family": fam}
     if warnings:
         out["warnings"] = warnings
     return out
 
 
-def apply_asset_edits(s: Settings, project_id: str, asset_edits: list[dict]) -> list[str]:
+def apply_asset_edits(s: Settings, project_id: str, asset_edits: list[dict], *,
+                      dry_run: bool = False) -> list[str]:
     """Persist validated image.edit stacks from a committed timeline.patch.
 
-    Called AFTER the timeline transaction validates (dry-run never reaches
-    here). Each asset keeps an edit_stack_version for cache invalidation.
+    The same checks run for preview and commit. Only commits publish the
+    manifest. Each asset keeps an edit_stack_version for cache invalidation.
     """
     from vidcraft.domain.image_edits import normalize_stack, validate_image_ops
 
+    if not asset_edits:
+        return []
     manifest = get_assets_manifest(s, project_id)
     touched = []
     for ae in asset_edits:
         aid = ae["asset_id"]
         info = manifest.get(aid)
         if info is None:
-            from vidcraft.domain.errors import err as _err
-
-            raise _err("NOT_FOUND", f"Asset {aid} has no manifest entry "
+            raise err("NOT_FOUND", f"Asset {aid} has no manifest entry "
                                     "(ingest it before image_adjust)",
-                       location={"asset_id": aid})
+                       location={"asset_id": aid},
+                       suggestions=[{"action": "asset_inspect"}])
+        if info.get("kind") != "image":
+            raise err("SCHEMA", "image_adjust requires an image asset",
+                      location={"asset_id": aid})
         stack = validate_image_ops(ae["stack"])  # re-validate at commit boundary
         if ae.get("mode", "append") == "replace":
             info["edit_stack"] = stack
@@ -124,7 +144,7 @@ def apply_asset_edits(s: Settings, project_id: str, asset_edits: list[dict]) -> 
                 (info.get("edit_stack", []) or []) + stack)
         info["edit_stack_version"] = int(info.get("edit_stack_version", 0)) + 1
         touched.append(aid)
-    if touched:
+    if touched and not dry_run:
         save_assets_manifest(s, project_id, manifest)
     return touched
 
@@ -232,7 +252,8 @@ def expand_import_srt(s: Settings, project_id: str, op: dict) -> tuple[list[dict
                    location={"path": raw})
     project = load_project(s, project_id)
     ops = cues_to_ops(cues, op.get("track_id", "T1"), project.timebase.fps_num,
-                      project.timebase.fps_den, op.get("style_id", "caption.punchy_vi"))
+                      project.timebase.fps_den, op.get("style_id", "caption.punchy_vi"),
+                      lang=op.get("lang", "en"))
     return ops, skipped
 
 
@@ -320,8 +341,18 @@ def collage_grids(s: Settings, project_id: str, asset_ids: list[str],
     return {"collage": str(out), "images": len(cells), "cols": cols}
 
 
+class VerifiedProviderImport(BaseModel):
+    """Verified download handed off by the provider service under the project lock."""
+
+    media_type: MediaType
+    record: AcquisitionRecord
+    metadata: dict
+    license_notice: str | None = None
+
+
 def ingest_local(s: Settings, project_id: str, src: Path,
-                 mode: str = "copy") -> dict:
+                 mode: str = "copy", *,
+                 verified: VerifiedProviderImport | None = None) -> dict:
     try:
         project = load_project(s, project_id)
     except FileNotFoundError:
@@ -369,13 +400,15 @@ def ingest_local(s: Settings, project_id: str, src: Path,
         kind = "lut"
     else:
         kind = "image"
+    if verified is not None and (kind != verified.media_type or mode != "copy"):
+        raise err("MEDIA", "Verified download type does not match its file extension")
     prefix = {"video": "vid", "audio": "aud", "image": "img",
               "font": "fnt", "lut": "lut"}[kind]
     aid = f"{prefix}_{uuid.uuid4().hex[:8]}{ext}"
     root = s.project_dir(project_id)
     if mode == "copy":
         dest = root / "source" / aid
-        shutil.copyfile(rp, dest)
+        copy_file(rp, dest)
         rel = f"source/{aid}"
         record_path = str(dest)
     else:  # link: keep footage in place, store reference + hash for relink
@@ -383,10 +416,22 @@ def ingest_local(s: Settings, project_id: str, src: Path,
         rel = ""
         record_path = str(dest)
     digest = sha256_file(dest)
+    if verified is not None and digest != verified.record.sha256:
+        dest.unlink(missing_ok=True)
+        raise err("MEDIA", "Ingest hash does not match the verified download")
     meta: dict = {"asset_id": aid, "path": record_path, "rel": rel, "kind": kind,
                   "sha256": digest, "origin": f"local_{mode}", "media_mode": mode,
                   "source_path": str(rp.resolve()), "size": dest.stat().st_size}
-    if kind in ("video", "audio"):
+    if verified is not None:
+        meta.update(verified.metadata)
+        meta["origin"] = "provider"
+        record = verified.record.model_copy(update={"asset_id": aid}, deep=True)
+        if verified.license_notice:
+            relative = Path("licenses") / f"{aid}.OFL.txt"
+            write_text(root / relative, verified.license_notice)
+            record.source_metadata["license_file"] = relative.as_posix()
+        meta["provenance"] = record.model_dump()
+    elif kind in ("video", "audio"):
         try:
             meta.update(probe(s, dest))
         except Exception as e:  # noqa: BLE001
@@ -432,7 +477,16 @@ def ingest_local(s: Settings, project_id: str, src: Path,
                 meta["waves"] = str(wv)
         except Exception:  # noqa: BLE001 — best effort
             pass
-    saved = get_assets_manifest(s, project_id)
-    saved[aid] = meta
-    save_assets_manifest(s, project_id, saved)
+    if verified is None:
+        with project_lock(s, project_id):
+            _record_asset(s, project_id, aid, meta)
+    else:
+        # The provider holds the same lock across its quota and ingest update.
+        _record_asset(s, project_id, aid, meta)
     return meta
+
+
+def _record_asset(s: Settings, project_id: str, asset_id: str, meta: dict) -> None:
+    manifest = get_assets_manifest(s, project_id)
+    manifest[asset_id] = meta
+    save_assets_manifest(s, project_id, manifest)

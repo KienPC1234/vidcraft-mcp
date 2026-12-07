@@ -27,6 +27,7 @@ from PIL import Image
 from vidcraft.codevideo import runtime
 from vidcraft.domain.errors import DomainError
 from vidcraft.render import frames as _frames
+from vidcraft.render.browser_executor import BrowserExecutor, Rational
 from vidcraft.render.vcm_frame_fx import (
     FrameEffectSpec,
     FrameInput,
@@ -34,6 +35,7 @@ from vidcraft.render.vcm_frame_fx import (
     clear_frame_fx_cache,
     cpu_effect_fallback,
     cpu_transition_fallback,
+    frame_fx_sequence,
     render_frame_effect,
     render_frame_transition,
 )
@@ -288,3 +290,29 @@ def test_output_png_decodes(two_frames: tuple[FrameInput, FrameInput]):
         a=frame_a, b=frame_b, progress=0.5, author_js=TRANSITION_JS))
     img = Image.open(io.BytesIO(out.png)).convert("RGBA")
     assert img.size == (W, H)
+
+
+def test_frame_fx_sequence_reuses_browser_and_resets_author_state(monkeypatch):
+    starts = 0
+    original = BrowserExecutor.start
+
+    def start(executor):
+        nonlocal starts
+        starts += 1
+        return original(executor)
+
+    monkeypatch.setattr(BrowserExecutor, "start", start)
+    js = '''
+let calls = 0;
+window.VidCraftFx = { render(progress) {
+    const ctx = document.getElementById('vc-fx').getContext('2d');
+    ctx.fillStyle = (++calls === 1 && !localStorage.getItem('seen')) ? '#00ff00' : '#ff0000';
+    localStorage.setItem('seen', 'yes');
+    ctx.fillRect(0, 0, 8, 8);
+}};
+'''
+    with frame_fx_sequence(8, 8, Rational(num=30, den=1), js, ("a",), {}) as render:
+        pixels = bytes(8 * 8 * 4)
+        assert render((pixels,), 0).rgba[:4] == bytes((0, 255, 0, 255))
+        assert render((pixels,), 1).rgba[:4] == bytes((0, 255, 0, 255))
+    assert starts == 1

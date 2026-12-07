@@ -1,5 +1,7 @@
 # WAVE 9 capability matrix — evidence-based checkpoint
 
+> Checkpoint record. See [current status](../STATUS.md) for supported behavior.
+
 Host: Linux 7.0.0-43-generic x86_64, Python 3.14.6, ffmpeg 8.0.1-3ubuntu2,
 56 logical CPUs. "tested" = a test in `tests/` exercises it on this host.
 "refused" = typed error, never faked. Windows/macOS NOT_VERIFIED.

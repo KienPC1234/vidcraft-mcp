@@ -1,5 +1,7 @@
 # WAVE 7 task ledger — Public Beta Candidate
 
+> Checkpoint record. See [current status](../STATUS.md) for supported behavior.
+
 > **Status (2026-12-04):** this file is the historical execution log. The
 > work was squash-merged at `723c03a` (follow-ups `f7a5493`, `b96a03d`,
 > `32e7925`, `0394ae7`, `f428923`). For the final state read the "Task board

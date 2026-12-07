@@ -1,5 +1,7 @@
 # WAVE 9 Video Director workflow (assembled from existing tools)
 
+> Checkpoint record. See [current status](../STATUS.md) for supported behavior.
+
 This is the honest end-to-end workflow an external AI agent can run. The engine
 is deterministic; creative selection stays with the agent/human. `edit_plan`
 never writes the timeline and never calls a provider or LLM.

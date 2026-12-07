@@ -235,7 +235,11 @@ def test_openverse_audio_duration_ms_and_resolve_from_cache(tmp_path, monkeypatc
     item["filetype"] = "mp3"
     item["duration"] = 62000
     payload = {"result_count": 1, "page": 1, "page_size": 10, "results": [item]}
-    monkeypatch.setattr(openverse, "safe_fetch", _json_response(payload))
+    def mock_audio(url, **kwargs):
+        assert url.startswith("https://api.openverse.org/v1/audio/?")
+        return _json_response(payload)(url, **kwargs)
+
+    monkeypatch.setattr(openverse, "safe_fetch", mock_audio)
     result = openverse.search(s, SearchRequest(
         query="music", media_type="audio", provider="openverse"), "")
     candidate = result.candidates[0]
@@ -249,6 +253,23 @@ def test_openverse_audio_duration_ms_and_resolve_from_cache(tmp_path, monkeypatc
     assert resolved.provider_asset_id == candidate.provider_asset_id
 
 
+@pytest.mark.parametrize("license_path", ["by-nc", "by-nd", "by-nc-sa"])
+def test_restricted_cc_is_refused_in_providers_and_stale_search_items(license_path):
+    url = f"https://creativecommons.org/licenses/{license_path}/4.0/"
+    assert internet_archive._license({"licenseurl": url})[0] == "DENIED"
+    assert wikimedia._license({"LicenseUrl": {"value": url}})[0] == "DENIED"
+    old_item = {"license_status": "ALLOWED", "license_id": "CC-BY", "license_url": url}
+    assert service.approve(old_item)["license_status"] == "DENIED"
+
+
+def test_acquisition_variant_fits_budget():
+    large = {"width": 1920, "size_bytes": 1000}
+    small = {"width": 640, "size_bytes": 250}
+    assert service._choose_option([large, small], 1920, 500) == small
+    with pytest.raises(DomainError, match="byte budget"):
+        service._choose_option([large, small], 1920, 100)
+
+
 def test_service_keyless_search_does_not_touch_secrets(tmp_path, monkeypatch):
     s = _settings(tmp_path)
     candidate = AssetCandidate(
@@ -258,7 +279,7 @@ def test_service_keyless_search_does_not_touch_secrets(tmp_path, monkeypatch):
         license_status="ALLOWED", acquisition_eligible=False,
         cached_at=time.time())
     monkeypatch.setattr(
-        service.internet_archive, "search",
+        internet_archive, "search",
         lambda settings, request, key: SearchResult(
             provider="internet_archive", query=request.query,
             candidates=[candidate], page=1, per_page=10, total_results=1))
@@ -282,8 +303,8 @@ def test_service_default_picks_keyless_provider_without_keys(tmp_path, monkeypat
                                 total_results=0)
         return inner
 
-    monkeypatch.setattr(service.openverse, "search", fake_search("openverse"))
-    monkeypatch.setattr(service.internet_archive, "search",
+    monkeypatch.setattr(openverse, "search", fake_search("openverse"))
+    monkeypatch.setattr(internet_archive, "search",
                         fake_search("internet_archive"))
     service.search(s, SearchRequest(query="x", media_type="image"),
                    secrets=FakeSecrets({}))
@@ -318,7 +339,7 @@ def test_service_acquire_resolves_missing_search_options(tmp_path, monkeypatch):
     })
     monkeypatch.setattr(service, "SecretsStore", lambda: FakeSecrets({}))
     monkeypatch.setattr(
-        service.internet_archive, "search",
+        internet_archive, "search",
         lambda settings, request, key: SearchResult(
             provider="internet_archive", query=request.query,
             candidates=[search_candidate], page=1, per_page=10,

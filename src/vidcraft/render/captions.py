@@ -60,7 +60,7 @@ def read_srt_file(path: Path, max_kb: int = 1024) -> str:
 
 
 def cues_to_ops(cues: list[dict], track_id: str, fps_num: int, fps_den: int,
-                style_id: str = "caption.punchy_vi") -> list[dict]:
+                style_id: str = "caption.punchy_vi", *, lang: str = "en") -> list[dict]:
     """Cue timings (ms) -> add_text ops in project frames. No word guessing."""
     fps = fps_num / max(fps_den, 1)
     ops = []
@@ -69,5 +69,5 @@ def cues_to_ops(cues: list[dict], track_id: str, fps_num: int, fps_den: int,
         dur = max(1, int(round((c["end_ms"] - c["start_ms"]) / 1000.0 * fps)))
         ops.append({"op": "add_text", "track_id": track_id, "text": c["text"],
                     "start_frame": start_frame, "duration_frames": dur,
-                    "style_id": style_id})
+                    "style_id": style_id, "lang": c.get("lang") or lang})
     return ops

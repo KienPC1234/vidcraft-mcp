@@ -1,10 +1,11 @@
 # Benchmarks — reproducible inputs, real hardware
 
 > Wave 8 adds decoder, streaming-render and GTCRN measurements plus scripts:
-> see `docs/engineering/WAVE8_BENCHMARKS.md`. Numbers below are the earlier
+> see [Wave 8 benchmarks](engineering/WAVE8_BENCHMARKS.md). For interactive
+> latency see [preview benchmarks](engineering/WAVE9_PREVIEW_BENCHMARKS.md). Numbers below are the earlier
 > Wave 1/M1 production run, kept as history.
 
-Method: `uv run python /tmp/opencode/bench.py` (script inlined below).
+The historical measurements used a local harness. Reproduce its input and workflow below.
 Inputs are synthetic and reproducible: `testsrc=rate=30:size=1280x720:duration=6`
 bars (libx264 ultrafast) + one 640x360 PNG. Timeline: 180f video + 30f image
 on V1, canvas 1920x1080 (`youtube_landscape`, upscale), default delivery

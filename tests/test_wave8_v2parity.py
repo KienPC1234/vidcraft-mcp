@@ -348,7 +348,7 @@ def test_refusals_name_node_and_feature(tmp_path: Path) -> None:
     hit = _refusal(moved, assets, meta)
     assert hit["code"] == "UNSUPPORTED"
     assert hit["location"]["feature"] == "captions"
-    # partial-window captions stay v1.
+    # A partial static window survives lowering without widening it.
     partial = _project([
         Track(id="V1", type="video", clips=[
             _clip("c1", "V1", duration=60, asset_id="img_a")]),
@@ -356,10 +356,9 @@ def test_refusals_name_node_and_feature(tmp_path: Path) -> None:
             _clip("cap", "T1", start=10, duration=20, asset_id="",
                   text="Hello")]),
     ])
-    hit = _refusal(partial, assets, meta)
-    assert hit["code"] == "UNSUPPORTED"
-    assert hit["location"]["feature"] == "captions"
-    assert hit["location"]["node"] == "cap"
+    lowered, diagnostics = lower_project(partial, asset_meta=meta)
+    timing = plan_to_slice(lowered, diagnostics, assets).captions[0]
+    assert (timing.start_frame, timing.duration_frames) == (10, 20)
     # ducking under a folded transition stays v1 (clock semantics).
     timed = _project([
         Track(id="V1", type="video", clips=[
@@ -546,14 +545,14 @@ def test_differential_loudness_two_pass(tmp_path: Path) -> None:
 
 
 @needs_ffmpeg
-def test_differential_caption_static_full(tmp_path: Path) -> None:
+def test_differential_caption_static_window(tmp_path: Path) -> None:
     s = _settings(tmp_path)
     a = _png(tmp_path / "a.png", color=(200, 60, 60))
     project = _project([
         Track(id="V1", type="video", clips=[
             _clip("c1", "V1", duration=60, asset_id="img_a")]),
         Track(id="T1", type="text", clips=[
-            _clip("cap", "T1", duration=60, asset_id="",
+            _clip("cap", "T1", start=15, duration=30, asset_id="",
                   text="Hello thế giới", style_id="Punchy"),
         ]),
     ])
@@ -575,7 +574,9 @@ def test_differential_caption_static_full(tmp_path: Path) -> None:
 
     import numpy as np
 
-    (f1,) = _frames.grab_frames(v1_out, [1.0])
-    (f2,) = _frames.grab_frames(v2_out, [1.0])
-    diff = np.abs(np.asarray(f1).astype(int) - np.asarray(f2).astype(int))
-    assert diff.mean() < 8.0
+    before, active, after = _frames.grab_frames(v2_out, [0.25, 1.0, 1.75])
+    (reference,) = _frames.grab_frames(v1_out, [1.0])
+    delta = np.abs(active.astype(int) - before.astype(int))
+    assert delta.mean() > 1
+    assert np.abs(after.astype(int) - before.astype(int)).mean() < 1
+    assert np.abs(reference.astype(int) - active.astype(int)).mean() < 8

@@ -5,7 +5,7 @@ this module owns pixels. All scenes of a (possibly nested) composition are
 staged into **one** entry page as hidden sections; ``seek(frame)`` shows
 exactly the section covering that global frame and reports the
 ``(scene_id, local_frame)`` address. One browser session therefore serves
-non-sequential frames with O(1) seeks — rendering frame N never requires
+non-sequential frames with direct seeks — rendering frame N never requires
 frames 0..N-1.
 
 Layer mapping (no invented geometry — the model carries no x/y):
@@ -27,10 +27,8 @@ from __future__ import annotations
 
 import base64
 import hashlib
-import html
 import io
 import json
-import re
 import tempfile
 from pathlib import Path
 from typing import Any
@@ -38,11 +36,11 @@ from typing import Any
 from PIL import Image
 from pydantic import BaseModel, Field
 
-from vidcraft.codevideo import components as _components
-from vidcraft.codevideo import composition as _composition
 from vidcraft.codevideo.composition import Composition
+from vidcraft.codevideo.scene_staging import stage_composition as stage_composition
 from vidcraft.domain.errors import DomainError, err
 from vidcraft.render.browser_executor import BrowserExecutor, FrameResult, Rational
+from vidcraft.storage.atomic import write_bytes
 
 __all__ = [
     "CompositionSession",
@@ -54,7 +52,7 @@ __all__ = [
 ]
 
 #: Bump when staging/seek/capture changes invalidate cached frames.
-RENDERER_VERSION = "vidcraft-scene-runtime/1"
+RENDERER_VERSION = "vidcraft-scene-runtime/2"
 
 
 class SceneRenderContext(BaseModel):
@@ -108,196 +106,6 @@ def composition_cache_key(composition: Composition,
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
-def _motion_attrs(params: dict) -> str:
-    """Constrained deterministic animation primitive (no arbitrary JS).
-
-    ``layer.params["motion"]`` may carry ``rotate_deg_per_frame`` and/or
-    ``translate_x_px_per_frame`` (finite numbers, bounded). The staged seek
-    script applies ``transform: translateX(local*tx) rotate(local*rot)`` to
-    the layer wrapper, so animation is a pure function of the local frame:
-    deterministic, random-access, wall-clock free.
-    """
-    motion = params.get("motion")
-    if not isinstance(motion, dict):
-        return ""
-    try:
-        rot = float(motion.get("rotate_deg_per_frame", 0.0))
-        tx = float(motion.get("translate_x_px_per_frame", 0.0))
-    except (TypeError, ValueError):
-        raise _schema("layer motion values must be numbers",
-                      {"motion": motion},
-                      "use finite rotate_deg_per_frame / "
-                      "translate_x_px_per_frame") from None
-    for value in (rot, tx):
-        if value != value or value in (float("inf"), float("-inf")):
-            raise _schema("layer motion values must be finite",
-                          {"motion": motion},
-                          "use finite numbers")
-    if abs(rot) > 360 or abs(tx) > 4096:
-        raise _schema("layer motion exceeds bounds (|rot|<=360, |tx|<=4096)",
-                      {"motion": motion},
-                      "keep per-frame motion within bounds")
-    if rot == 0.0 and tx == 0.0:
-        return ""
-    return f' data-motion="1" data-rot="{rot}" data-tx="{tx}"'
-
-
-#: Scene background allow-list: strict hex (staged into an attribute/style).
-_HEX_BG = re.compile(r"#[0-9a-fA-F]{6}(?:[0-9a-fA-F]{2})?")
-
-
-def _attr(value: object) -> str:
-    """Escape one interpolated value for a double-quoted HTML attribute."""
-    return html.escape(str(value), quote=True)
-
-
-def _safe_background(raw: object, *, scene_id: str) -> str:
-    """Scene backgrounds must be #RRGGBB[AA] (or the keyword transparent).
-
-    Anything else is SCHEMA: an unvalidated string would land inside a
-    ``style``/attribute context in the staged page.
-    """
-    bg = str(raw or "#000000")
-    if bg == "transparent":
-        return bg
-    if _HEX_BG.fullmatch(bg):
-        return bg
-    raise _schema(f"scene {scene_id!r} background {bg!r} is not "
-                  "#RRGGBB[AA] or transparent",
-                  {"scene_id": scene_id, "background": bg},
-                  "use a hex color such as #101828")
-
-
-def _scene_section(comp_id: str,
-                   scene: _composition.Scene,
-                   media_slots: dict[str, str]) -> str:
-    """Render one scene to a hidden section (components server-side)."""
-    parts: list[str] = []
-    for layer in scene.layers:
-        opacity = f"opacity:{layer.opacity};" if layer.opacity < 1.0 else ""
-        motion = _motion_attrs(dict(layer.params or {}))
-        if layer.kind == "media":
-            slot = f"layer:{layer.id}"
-            media_slots[slot] = layer.ref
-            parts.append(
-                f'<img data-vc-slot="{_attr(slot)}" class="lyr" '
-                f'style="{opacity}"{motion}/>')
-        elif layer.kind == "component":
-            try:
-                snippet = _components.render_component(layer.ref,
-                                                       dict(layer.params))
-            except Exception as exc:  # noqa: BLE001 - typed below
-                raise _schema(
-                    f"unknown component {layer.ref!r} in scene {scene.id!r}: "
-                    + " ".join(str(exc).split())[:200],
-                    {"scene_id": scene.id, "layer_id": layer.id},
-                    "use one of the names in codevideo.components.COMPONENTS"
-                ) from exc
-            parts.append(f'<div class="lyr" style="{opacity}"{motion}>'
-                         f"{snippet}</div>")
-        elif layer.kind == "precomp":
-            parts.append(
-                f'<div class="lyr nested" data-precomp="{_attr(layer.ref)}" '
-                f'data-window="{layer.start_frame}:{layer.duration_frames}" '
-                f'style="{opacity}"{motion}></div>')
-        else:  # audio_cue: no pixels, listed in result metadata.
-            parts.append(f"<!-- audio:{_attr(layer.ref)} -->")
-    bg = _safe_background(scene.background, scene_id=scene.id)
-    inner = "\n".join(parts)
-    return (f'<section class="scene" data-comp="{_attr(comp_id)}" '
-            f'data-scene="{_attr(scene.id)}" data-bg="{_attr(bg)}" '
-            f'style="display:none">{inner}</section>')
-
-
-_SEEK_JS = """
-window.VidCraft = {
-  seek: function (frame) {
-    frame = frame | 0;
-    var sections = document.querySelectorAll("section.scene");
-    var shown = null;
-    for (var i = 0; i < sections.length; i++) {
-      var el = sections[i];
-      var start = parseInt(el.getAttribute("data-start") || "0", 10);
-      var dur = parseInt(el.getAttribute("data-dur") || "0", 10);
-      if (frame >= start && frame < start + dur) {
-        el.style.display = "block";
-        shown = el;
-      } else {
-        el.style.display = "none";
-      }
-    }
-    if (shown) {
-      var start = parseInt(shown.getAttribute("data-start") || "0", 10);
-      var local = (frame - start) | 0;
-      window.__VCM_FRAME__ = local;
-      document.body.style.background =
-        shown.getAttribute("data-bg") || "#000000";
-      var movers = shown.querySelectorAll("[data-motion]");
-      for (var j = 0; j < movers.length; j++) {
-        var m = movers[j];
-        var rot = parseFloat(m.getAttribute("data-rot") || "0") * local;
-        var tx = parseFloat(m.getAttribute("data-tx") || "0") * local;
-        m.style.transform =
-          "translateX(" + tx + "px) rotate(" + rot + "deg)";
-      }
-    }
-    return frame;
-  }
-};
-"""
-
-
-def stage_composition(stage: Path, composition: Composition,
-                      library: dict[str, Composition]) -> dict:
-    """Write ``entry.html`` with every scene; return the frame address table.
-
-    Returns ``{"windows": [{"start", "dur", "comp", "scene", "cues"}]}``
-    used by tests to assert timing without a browser.
-    """
-    lib = dict(library)
-    lib[composition.id] = composition
-    flat = _composition.flatten(composition, lib)  # rejects stateful/cycles
-    _ = flat  # timing authority stays in composition.scene_windows()
-    sections: list[str] = []
-    media_slots: dict[str, str] = {}
-    windows: list[dict] = []
-    cursor = 0
-    for scene in composition.scenes:
-        sections.append(_scene_section(composition.id, scene, media_slots))
-        cues = [lay.ref for lay in scene.layers if lay.kind == "audio_cue"]
-        windows.append({"start": cursor, "dur": scene.duration_frames,
-                        "comp": composition.id, "scene": scene.id,
-                        "cues": cues})
-        cursor += scene.duration_frames
-    nested_sections: list[str] = []
-    for cid, comp in sorted(lib.items()):
-        if cid == composition.id:
-            continue
-        for scene in comp.scenes:
-            nested_sections.append(_scene_section(cid, scene, media_slots))
-    table = {"windows": windows, "media_slots": media_slots,
-             "total": cursor}
-    # Annotate sections with absolute windows (document order = scene order).
-    annotated: list[str] = []
-    for section, window in zip(sections, windows):
-        marker = (f'data-scene="{window["scene"]}"')
-        annotated.append(section.replace(
-            marker,
-            f'{marker} data-start="{window["start"]}" '
-            f'data-dur="{window["dur"]}"', 1))
-    page = ("<!doctype html><html><head><meta charset=\"utf-8\">"
-            "<style>html,body{margin:0;width:100%;height:100%;overflow:hidden}"
-            ".scene{position:absolute;inset:0}.lyr{position:absolute;inset:0;"
-            "width:100%;height:100%}</style>"
-            f"<script>{_SEEK_JS}</script></head><body>"
-            + "".join(annotated) + "".join(nested_sections)
-            + "<script>window.VidCraft.seek(0);</script></body></html>")
-    (stage / "entry.html").write_text(page, encoding="utf-8")
-    (stage / "table.json").write_text(
-        json.dumps(table, sort_keys=True, ensure_ascii=False), encoding="utf-8")
-    return table
-
-
 def _address(table: dict, frame: int) -> dict:
     for window in table["windows"]:
         if window["start"] <= frame < window["start"] + window["dur"]:
@@ -346,24 +154,28 @@ class CompositionSession:
                           "give every scene a positive duration")
         self._composition = composition
         self._ctx = ctx
-        self._owned = work_dir is None
-        if work_dir is not None:
+        self._cache_dir = _caller_dir(ctx.cache_dir, "cache_dir") if ctx.cache_dir else None
+        self._temporary = None
+        if work_dir is None:
+            self._temporary = tempfile.TemporaryDirectory(prefix="vidcraft-scene-")
+            self._work = Path(self._temporary.name)
+        else:
             self._work = _caller_dir(work_dir, "work_dir")
-        else:
-            self._work = Path(tempfile.mkdtemp(prefix="vidcraft-scene-"))
-        if ctx.cache_dir is not None:
-            # Canonicalize early so cache hits/misses share one identity.
-            self._cache_dir: Path | None = _caller_dir(ctx.cache_dir,
-                                                       "cache_dir")
-        else:
-            self._cache_dir = None
-        self._table = stage_composition(self._work, composition,
-                                       dict(ctx.library))
-        self._key = composition_cache_key(composition, ctx)
         self._executor: BrowserExecutor | None = None
-        self._media_uris: dict[str, str] = {}
+        self._active = False
+        self._closed = False
+        try:
+            self._table = stage_composition(self._work, composition, dict(ctx.library))
+            self._key = composition_cache_key(composition, ctx)
+            self._media_uris = self._prepare_media()
+        except BaseException:
+            self.close()
+            raise
+
+    def _prepare_media(self) -> dict[str, str]:
+        media_uris: dict[str, str] = {}
         for slot, ref in self._table["media_slots"].items():
-            raw = ctx.media_frames.get(ref)
+            raw = self._ctx.media_frames.get(ref)
             if raw is None:
                 raise _schema(
                     f"media layer {slot!r} references {ref!r} with no "
@@ -378,8 +190,8 @@ class CompositionSession:
                     f"media {ref!r} is not a decodable image",
                     {"slot": slot, "ref": ref},
                     "provide caller-decoded PNG bytes") from exc
-            self._media_uris[slot] = ("data:image/png;base64,"
-                                      + base64.b64encode(raw).decode("ascii"))
+            media_uris[slot] = "data:image/png;base64," + base64.b64encode(raw).decode("ascii")
+        return media_uris
 
     @property
     def total_frames(self) -> int:
@@ -390,25 +202,32 @@ class CompositionSession:
         return self._key
 
     def start(self) -> CompositionSession:
-        from vidcraft.codevideo import runtime as _runtime
-
-        if not _runtime.probe_render().get("configured"):
-            raise err("NEEDS_EXTRA",
-                      "scene runtime needs the managed Chromium browser",
-                      location={"stage": "scene-runtime"})
-        width = self._composition.width
-        height = self._composition.height
-        self._executor = BrowserExecutor(
-            self._work, "entry.html", width=width, height=height,
-            fps=Rational(num=self._ctx.fps_num, den=self._ctx.fps_den),
-            seed=self._ctx.seed, timeout_ms=self._ctx.timeout_ms)
-        self._executor.start()
+        if self._closed:
+            raise err("BROWSER_START_FAILED", "composition session is closed")
+        self._active = True
         return self
 
+    def _browser(self) -> BrowserExecutor:
+        if self._executor is None:
+            executor = BrowserExecutor(
+                self._work, "entry.html",
+                width=self._composition.width, height=self._composition.height,
+                fps=Rational(num=self._ctx.fps_num, den=self._ctx.fps_den),
+                seed=self._ctx.seed, timeout_ms=self._ctx.timeout_ms)
+            executor.start()
+            self._executor = executor
+        return self._executor
+
     def close(self) -> None:
-        if self._executor is not None:
-            self._executor.close()
-            self._executor = None
+        self._active = False
+        self._closed = True
+        try:
+            if self._executor is not None:
+                self._executor.close()
+                self._executor = None
+        finally:
+            if self._temporary is not None:
+                self._temporary.cleanup()
 
     def __enter__(self) -> CompositionSession:
         return self.start()
@@ -416,26 +235,32 @@ class CompositionSession:
     def __exit__(self, *exc: Any) -> None:
         self.close()
 
-    def _cached(self, frame: int) -> bytes | None:
+    def _cached(self, frame: int) -> FrameResult | None:
         if self._cache_dir is None:
             return None
         candidate = self._cache_dir / self._key / f"frame_{frame:06d}.png"
         try:
-            if candidate.is_file() and not candidate.is_symlink():
-                return candidate.read_bytes()
-        except OSError:
+            if candidate.is_symlink() or candidate.parent.is_symlink():
+                return None
+            png = candidate.read_bytes()
+            with Image.open(io.BytesIO(png)) as image:
+                if image.format != "PNG" or image.size != (
+                    self._composition.width, self._composition.height
+                ):
+                    return None
+                rgba = image.convert("RGBA").tobytes("raw", "RGBA")
+            return FrameResult(frame=frame, width=self._composition.width,
+                               height=self._composition.height, rgba=rgba, png=png)
+        except (OSError, ValueError, Image.DecompressionBombError):
             return None
-        return None
 
     def _store(self, frame: int, png: bytes) -> None:
-        if self._cache_dir is None or png is None:
+        if self._cache_dir is None:
             return
         target = self._cache_dir / self._key / f"frame_{frame:06d}.png"
         try:
-            target.parent.mkdir(parents=True, exist_ok=True)
-            tmp = target.with_suffix(".tmp")
-            tmp.write_bytes(png)
-            tmp.replace(target)
+            if not target.parent.is_symlink():
+                write_bytes(target, png, durable=False)
         except OSError:
             pass  # cache is best-effort; the frame itself is returned
 
@@ -446,21 +271,12 @@ class CompositionSession:
                           {"frame": frame},
                           "seek with integer project frames only")
         window = _address(self._table, frame)
-        cached = self._cached(frame)
-        if cached is not None:
-            rgba = Image.open(io.BytesIO(cached)).convert("RGBA").tobytes(
-                "raw", "RGBA")
-            result = FrameResult(frame=frame,
-                                 width=self._composition.width,
-                                 height=self._composition.height,
-                                 rgba=rgba, png=cached)
-        else:
-            if self._executor is None:
-                raise err("BROWSER_START_FAILED",
-                          "composition session is not started",
-                          location={"composition_id": self._composition.id})
-            result = self._executor.render(frame, media=self._media_uris
-                                           or None)
+        if not self._active:
+            raise err("BROWSER_START_FAILED", "composition session is not started",
+                      location={"composition_id": self._composition.id})
+        result = self._cached(frame)
+        if result is None:
+            result = self._browser().render(frame, media=self._media_uris or None)
             if result.png is not None:
                 self._store(frame, result.png)
         return SceneFrameResult(
@@ -468,7 +284,8 @@ class CompositionSession:
             composition_id=window["comp"],
             scene_id=window["scene"],
             local_frame=frame - window["start"],
-            audio_cues=list(window["cues"]))
+            audio_cues=[cue.layer_ref for cue in self._table["audio_windows"]
+                        if cue.start_frame <= frame < cue.start_frame + cue.duration_frames])
 
 
 def render_composition_frame(composition: Composition, frame_index: int,

@@ -24,20 +24,20 @@ from typing import Any
 from pydantic import ValidationError
 
 from vidcraft.app.assets import (
+    VerifiedProviderImport,
     get_assets_manifest,
     ingest_local,
-    save_assets_manifest,
 )
 from vidcraft.config.secrets import SecretsStore
 from vidcraft.domain.errors import DomainError, scrub_secrets
 from vidcraft.media.probe import probe
-from vidcraft.providers import internet_archive, openverse, pexels, pixabay, wikimedia
 from vidcraft.providers.cache import ProviderCache, cache_key
 from vidcraft.providers.contracts import (
     AcquireRequest,
     AcquisitionRecord,
     AssetCandidate,
     LicensePolicy,
+    ProviderCapability,
     SearchRequest,
     SearchResult,
     provider_media_error,
@@ -46,8 +46,10 @@ from vidcraft.providers.contracts import (
     provider_schema_error,
     provider_unsupported,
     rate_limit_from_headers,
+    restricted_cc_license,
 )
 from vidcraft.providers.http import safe_fetch, validate_download_url
+from vidcraft.providers.registry import PROVIDERS
 from vidcraft.settings import Settings, is_path_allowed
 from vidcraft.storage.locks import project_lock
 from vidcraft.storage.store import load_project, sha256_file, write_json
@@ -58,36 +60,10 @@ ITEM_MAX_ENTRIES = 4096
 MIN_DOWNLOAD_BYTES = 16
 _TOKEN_RE = re.compile(r"[^\W_]+", re.UNICODE)
 
-_MODULES = {
-    "pexels": pexels,
-    "pixabay": pixabay,
-    "wikimedia": wikimedia,
-    "internet_archive": internet_archive,
-    "openverse": openverse,
-}
-_DOWNLOAD_HOSTS = {
-    "pexels": pexels.DOWNLOAD_HOSTS,
-    "pixabay": pixabay.DOWNLOAD_HOSTS,
-    "wikimedia": wikimedia.DOWNLOAD_HOSTS,
-    "internet_archive": internet_archive.DOWNLOAD_HOSTS,
-    "openverse": openverse.DOWNLOAD_HOSTS,
-}
-#: Providers that work without an API key.  ``_get_key`` returns an empty
-#: string for them; the adapters never read a credential.
-_KEYLESS = frozenset({"wikimedia", "internet_archive", "openverse"})
-_ASSET_ID_PATTERNS = {
-    "pexels": re.compile(r"^[0-9]{1,20}$"),
-    "pixabay": re.compile(r"^[0-9]{1,20}$"),
-    "wikimedia": re.compile(r"^[0-9]{1,20}$"),
-    "internet_archive": re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$"),
-    "openverse": re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{7,127}$"),
-}
-
-
 def _validate_asset_id(provider: str, aid: Any) -> str:
     text = str(aid or "").strip()
-    pattern = _ASSET_ID_PATTERNS.get(provider)
-    if pattern is None or not pattern.fullmatch(text):
+    spec = PROVIDERS.get(provider)
+    if spec is None or len(text) > 128 or not spec.ids.fullmatch(text):
         raise provider_schema_error(
             f"{provider} asset id has an invalid shape",
             provider=provider,
@@ -128,6 +104,9 @@ _MIME_SUFFIX = {
     "audio/x-m4a": ".m4a",
     "audio/flac": ".flac",
     "audio/ogg": ".ogg",
+    "application/ogg": ".ogg",
+    "font/ttf": ".ttf",
+    "font/otf": ".otf",
     "audio/opus": ".opus",
 }
 
@@ -141,14 +120,19 @@ def _secrets_store(secrets: Any | None) -> Any:
     return secrets if secrets is not None else SecretsStore()
 
 
-def _get_key(store: Any, provider: str) -> str:
-    if provider in _KEYLESS:
-        return ""
+def _configured_key(store: Any, provider: str) -> str:
     try:
         raw = store.get(provider)
     except Exception:  # noqa: BLE001 — a broken keychain is "not configured"
         raw = None
-    if not (isinstance(raw, str) and raw.strip()):
+    return raw.strip() if isinstance(raw, str) else ""
+
+
+def _get_key(store: Any, provider: str) -> str:
+    if not PROVIDERS[provider].keyed:
+        return ""
+    key = _configured_key(store, provider)
+    if not key:
         raise provider_policy_error(
             f"{provider} API key is not configured",
             provider=provider,
@@ -164,15 +148,15 @@ def _get_key(store: Any, provider: str) -> str:
                  "hint": "Openverse search needs no key."},
             ],
         )
-    return raw.strip()
+    return key
 
 
 def _validate_provider(provider: str) -> str:
     name = str(provider or "").strip().lower()
-    if name not in _MODULES:
+    if name not in PROVIDERS:
         raise provider_unsupported(
             "Unsupported asset provider",
-            suggestions=[{"provider": p} for p in sorted(_MODULES)],
+            suggestions=[{"provider": p} for p in sorted(PROVIDERS)],
         )
     return name
 
@@ -181,17 +165,26 @@ def _resolve_provider_name(request: SearchRequest, store: Any) -> str:
     explicit = str(request.provider or "").strip().lower()
     if explicit:
         return _validate_provider(explicit)
-    for candidate in ("pexels", "pixabay"):
-        try:
-            if store.get(candidate):
-                return candidate
-        except Exception:  # noqa: BLE001
-            continue
-    # No key configured: keyless sources are the useful default.  Openverse
-    # aggregates images; Internet Archive has the broadest audio/video files
-    # with resolvable download options.
-    media = str(request.media_type or "video").strip().lower()
-    return "openverse" if media == "image" else "internet_archive"
+    media = request.media_type
+    for name, spec in PROVIDERS.items():
+        if spec.default_for_roles and request.asset_role in spec.roles and media in spec.media:
+            return name
+    for name, spec in PROVIDERS.items():
+        if media in spec.default_for and (not spec.keyed or _configured_key(store, name)):
+            return name
+    raise provider_unsupported(f"No default provider for {media} search")
+
+
+def catalog(secrets: Any | None = None) -> list[ProviderCapability]:
+    store = _secrets_store(secrets)
+    return [
+        ProviderCapability(
+            provider=name, media_types=sorted(spec.media), catalog_roles=sorted(spec.roles),
+            local_catalog=spec.local_catalog, needs_api_key=spec.keyed,
+            configured=not spec.keyed or bool(_configured_key(store, name)),
+        )
+        for name, spec in PROVIDERS.items()
+    ]
 
 
 # ---------------------------------------------------------------------------
@@ -433,9 +426,22 @@ def search(
     settings: Settings, request: SearchRequest, secrets: Any | None = None
 ) -> dict[str, Any]:
     """Search the chosen provider, rank deterministically, and cache the result."""
+    role_media = {
+        "sound_effect": "audio", "music": "audio", "video_effect": "video",
+        "footage": "video", "font": "font",
+    }
+    media = role_media.get(request.asset_role, request.media_type.strip().lower())
+    request = request.model_copy(update={"media_type": media})
     store = _secrets_store(secrets)
     provider = _resolve_provider_name(request, store)
+    if media not in PROVIDERS[provider].media:
+        raise provider_unsupported(
+            f"{provider} does not support {media} search", provider=provider,
+            suggestions=[{"provider": name} for name, spec in PROVIDERS.items() if media in spec.media])
+    spec = PROVIDERS[provider]
     key = _get_key(store, provider)
+    if spec.local_catalog:
+        return _sanitize(spec.adapter.search(settings, request, key).model_dump())
 
     params = request.model_dump(exclude={"query", "provider"})
     ckey = cache_key(provider, request.query, params)
@@ -457,7 +463,7 @@ def search(
                     pass
             return _sanitize(res.model_dump())
 
-    result = _MODULES[provider].search(settings, request, key)
+    result = PROVIDERS[provider].adapter.search(settings, request, key)
     ranked, rank_warnings = _rank_candidates(request, result.candidates)
     result.candidates = ranked
     result.warnings = list(result.warnings) + rank_warnings
@@ -488,7 +494,9 @@ def resolve(
     aid = _validate_asset_id(name, provider_asset_id)
     store = _secrets_store(secrets)
     key = _get_key(store, name)
-    candidate = _MODULES[name].resolve(settings, aid, key)
+    candidate = PROVIDERS[name].adapter.resolve(settings, aid, key)
+    if PROVIDERS[name].local_catalog:
+        return _sanitize(candidate.model_dump())
     try:
         _write_item(settings, candidate)
     except OSError:
@@ -500,6 +508,8 @@ def approve(candidate: AssetCandidate | dict[str, Any], policy: Any | None = Non
     """License gate.  ``REVIEW_REQUIRED`` needs an explicit opt-in."""
     data = candidate if isinstance(candidate, dict) else candidate.model_dump()
     status = str(data.get("license_status") or "UNKNOWN")
+    if restricted_cc_license(f"{data.get('license_id', '')} {data.get('license_url', '')}"):
+        status = "DENIED"
     if isinstance(policy, LicensePolicy):
         pol = policy
     elif isinstance(policy, dict):
@@ -552,7 +562,7 @@ def approve(candidate: AssetCandidate | dict[str, Any], policy: Any | None = Non
 
 
 def _allowed_options(candidate: AssetCandidate) -> list[dict[str, Any]]:
-    allowed_hosts = _DOWNLOAD_HOSTS[candidate.provider]
+    allowed_hosts = PROVIDERS[candidate.provider].adapter.DOWNLOAD_HOSTS
     out: list[dict[str, Any]] = []
     for option in candidate.download_options:
         if not isinstance(option, dict):
@@ -567,7 +577,7 @@ def _allowed_options(candidate: AssetCandidate) -> list[dict[str, Any]]:
 
 
 def _choose_option(
-    options: list[dict[str, Any]], preferred_width: int
+    options: list[dict[str, Any]], preferred_width: int, max_bytes: int
 ) -> dict[str, Any]:
     def width(option: dict[str, Any]) -> int:
         try:
@@ -581,6 +591,11 @@ def _choose_option(
         except (TypeError, ValueError):
             return 0
 
+    options = [option for option in options if size(option) <= max_bytes]
+    if not options:
+        raise provider_policy_error(
+            "No download variant fits the acquisition byte budget",
+            details={"max_bytes": max_bytes})
     if preferred_width > 0:
         eligible = [o for o in options if width(o) > 0 and width(o) <= preferred_width]
         if eligible:
@@ -597,7 +612,7 @@ def _clean_mime(value: Any) -> str:
 
 
 def _default_mime(media_type: str) -> str:
-    return {"image": "image/jpeg", "video": "video/mp4", "audio": "audio/mpeg"}.get(
+    return {"image": "image/jpeg", "video": "video/mp4", "audio": "audio/mpeg", "font": "font/ttf"}.get(
         media_type, "application/octet-stream"
     )
 
@@ -605,11 +620,13 @@ def _default_mime(media_type: str) -> str:
 def _suffix_for(mime: str, media_type: str) -> str:
     if mime in _MIME_SUFFIX:
         return _MIME_SUFFIX[mime]
-    return {"image": ".jpg", "video": ".mp4", "audio": ".mp3"}.get(media_type, ".bin")
+    return {"image": ".jpg", "video": ".mp4", "audio": ".mp3", "font": ".ttf"}.get(media_type, ".bin")
 
 
 def _check_content_type(content_type: str, media_type: str) -> None:
     mime = _clean_mime(content_type)
+    if media_type == "font" and mime in ("text/plain", "font/ttf", "font/otf", "application/x-font-ttf"):
+        return
     if not mime or mime == "application/octet-stream":
         return
     if mime in (
@@ -678,6 +695,18 @@ def _verify_media(
 ) -> dict[str, Any]:
     _check_content_type(content_type, media_type)
     family = _magic_family(data)
+    if media_type == "font":
+        if not data.startswith((b"\x00\x01\x00\x00", b"OTTO")):
+            raise provider_media_error("Downloaded asset is not a supported SFNT font")
+        try:
+            from PIL import ImageFont
+
+            family_name, _ = ImageFont.truetype(str(staged), size=16).getname()
+        except (OSError, ValueError):
+            raise provider_media_error("Downloaded font failed FreeType verification") from None
+        if not family_name or len(family_name) > 64 or not family_name.isprintable():
+            raise provider_media_error("Downloaded font has an invalid family name")
+        return {"font_family": family_name, "duration": 0}
     if media_type == "image":
         if family != "image":
             raise provider_media_error(
@@ -721,6 +750,7 @@ def _verify_media(
             "height": int(height),
             "format": fmt,
             "mime": pillow_mime or "",
+            "duration": 0,
         }
 
     if media_type in ("video", "audio"):
@@ -771,6 +801,7 @@ def _verify_media(
                 },
             )
         return {
+            **meta,
             "width": width,
             "height": height,
             "duration_sec": duration,
@@ -825,6 +856,50 @@ def _read_acquisition(settings: Settings, project_id: str) -> dict[str, Any]:
     return data
 
 
+def _bytes_used(journal: dict, assets: dict) -> int:
+    # A completed manifest publish can survive a failed quota-journal write.
+    # Reserve the bytes from either record before allowing another download.
+    total = 0
+    for info in assets.values():
+        provenance = info.get("provenance") if isinstance(info, dict) else None
+        size = provenance.get("bytes") if isinstance(provenance, dict) else None
+        if type(size) is int and size > 0:
+            total += size
+    return max(total, int(journal.get("total_bytes") or 0))
+
+
+def _existing_import(settings: Settings, request: AcquireRequest, candidate: AssetCandidate,
+                     options: list[dict[str, Any]]) -> AcquisitionRecord | None:
+    """Reuse a single pinned variant for the same use case and workspace."""
+    if len(options) != 1 or not (digest := options[0].get("sha256")):
+        return None
+    root = settings.project_dir(request.project_id).resolve()
+    for info in get_assets_manifest(settings, request.project_id).values():
+        if not isinstance(info, dict) or info.get("sha256") != digest:
+            continue
+        record = info.get("provenance")
+        if (not isinstance(record, dict) or record.get("provider") != candidate.provider
+                or record.get("provider_asset_id") != candidate.provider_asset_id
+                or record.get("intended_use") != request.intended_use
+                or record.get("license_status") != candidate.license_status):
+            continue
+        try:
+            existing = AcquisitionRecord.model_validate(record)
+            path = (root / str(info.get("rel") or "")).resolve()
+            if not path.is_relative_to(root / "source") or not path.is_file():
+                continue
+            license_file = existing.source_metadata.get("license_file")
+            if license_file:
+                notice = (root / str(license_file)).resolve()
+                if not notice.is_relative_to(root / "licenses") or not notice.is_file():
+                    continue
+            if path.stat().st_size == existing.bytes and sha256_file(path) == digest:
+                return existing
+        except (OSError, ValueError, RuntimeError):
+            continue
+    return None
+
+
 def _now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
 
@@ -860,6 +935,8 @@ def acquire(
             location={"intended_use": request.intended_use},
         )
 
+    provider_notice = PROVIDERS[provider].license_notice
+    notice = provider_notice(aid) if provider_notice else None
     root = settings.project_dir(request.project_id)  # validates project id
     if not root.exists():
         raise provider_not_found(
@@ -874,7 +951,7 @@ def acquire(
             location={"project_id": request.project_id},
         ) from None
 
-    candidate = _load_item(settings, provider, aid)
+    candidate = None if PROVIDERS[provider].local_catalog else _load_item(settings, provider, aid)
     if candidate is None or not candidate.download_options:
         # Search may intentionally return metadata without file URLs (Internet
         # Archive search does); resolve fetches the item's file list.
@@ -919,12 +996,11 @@ def acquire(
             provider=provider,
             suggestions=[{"hint": "Choose another candidate from the search results."}],
         )
-    option = _choose_option(options, int(request.preferred_width or 0))
-    chosen_url = str(option.get("url") or "")
-
+    if existing := _existing_import(settings, request, candidate, options):
+        return existing
     acq = _read_acquisition(settings, request.project_id)
     cap = int(acq.get("cap_bytes") or DEFAULT_QUOTA_BYTES)
-    used = int(acq.get("total_bytes") or 0)
+    used = _bytes_used(acq, get_assets_manifest(settings, request.project_id))
     remaining = max(0, cap - used)
     if remaining <= 0:
         raise provider_policy_error(
@@ -943,9 +1019,10 @@ def acquire(
             location={"project_id": request.project_id},
         )
 
+    option = _choose_option(options, int(request.preferred_width or 0), max_bytes)
     status, headers, body, _final_url = safe_fetch(
-        chosen_url,
-        allowed_hosts=_DOWNLOAD_HOSTS[provider],
+        str(option.get("url") or ""),
+        allowed_hosts=PROVIDERS[provider].adapter.DOWNLOAD_HOSTS,
         headers={"Accept": "*/*"},
         max_bytes=max_bytes,
         timeout=60,
@@ -985,6 +1062,13 @@ def acquire(
             details={"bytes": len(body)},
         )
 
+    from hashlib import sha256
+
+    digest = sha256(body).hexdigest()
+    pinned = str(option.get("sha256") or "")
+    if pinned and digest != pinned:
+        raise provider_media_error("Downloaded asset does not match its published checksum",
+                                   provider=provider)
     content_type = _clean_mime(headers.get("content-type", ""))
     option_mime = _clean_mime(option.get("mime", ""))
     mime = (
@@ -992,6 +1076,8 @@ def acquire(
         if content_type and content_type != "application/octet-stream"
         else (option_mime or _default_mime(candidate.media_type))
     )
+    if candidate.media_type == "font":
+        mime = "font/otf" if body.startswith(b"OTTO") else "font/ttf"
     staging = _staging_path(settings, request.project_id, mime, candidate.media_type)
     approved_at = _now_iso()
     try:
@@ -1005,7 +1091,6 @@ def acquire(
             content_type or option_mime,
             body,
         )
-        digest = sha256_file(staging)
         if candidate.media_type == "image" and verified.get("mime"):
             mime = str(verified["mime"])
         record = AcquisitionRecord(
@@ -1026,13 +1111,17 @@ def acquire(
             bytes=len(body),
             mime=mime,
             asset_id="",
-            source_metadata=dict(candidate.source_metadata),
+            source_metadata={**candidate.source_metadata,
+                             **({"download_url": str(option["url"])} if pinned else {})},
+            asset_role=candidate.asset_role,
         )
 
         with _project_lock_typed(settings, request.project_id):
+            if existing := _existing_import(settings, request, candidate, options):
+                return existing
             acq2 = _read_acquisition(settings, request.project_id)
             cap2 = int(acq2.get("cap_bytes") or DEFAULT_QUOTA_BYTES)
-            used2 = int(acq2.get("total_bytes") or 0)
+            used2 = _bytes_used(acq2, get_assets_manifest(settings, request.project_id))
             if used2 + len(body) > cap2:
                 raise provider_policy_error(
                     "Project acquisition quota would be exceeded",
@@ -1045,23 +1134,11 @@ def acquire(
                     details={"max_bytes": int(request.max_bytes), "bytes": len(body)},
                 )
 
-            meta = ingest_local(
-                settings, request.project_id, staging, mode="copy"
-            )
-            if str(meta.get("sha256") or "") != digest:
-                raise provider_media_error(
-                    "Ingest hash does not match the verified download"
-                )
-            asset_id = str(meta.get("asset_id") or "")
-            if not asset_id:
-                raise provider_media_error("Ingest did not return an asset id")
-            record.asset_id = asset_id
-
-            assets = get_assets_manifest(settings, request.project_id)
-            info = assets.get(asset_id) or {}
-            info["provenance"] = record.model_dump()
-            assets[asset_id] = info
-            save_assets_manifest(settings, request.project_id, assets)
+            meta = ingest_local(settings, request.project_id, staging, mode="copy",
+                                verified=VerifiedProviderImport(
+                                    media_type=candidate.media_type, record=record,
+                                    metadata=verified, license_notice=notice))
+            record = AcquisitionRecord.model_validate(meta["provenance"])
 
             acq2["total_bytes"] = used2 + len(body)
             acq2["cap_bytes"] = cap2
@@ -1104,9 +1181,7 @@ def status(settings: Settings, project_id: str) -> dict[str, Any]:
         record.setdefault("asset_id", asset_id)
         records.append(_sanitize(record))
 
-    used = int(acq.get("total_bytes") or 0)
-    if not used:
-        used = sum(int(r.get("bytes") or 0) for r in records)
+    used = _bytes_used(acq, assets)
     remaining = max(0, cap - used)
     return {
         "project_id": project_id,
@@ -1128,6 +1203,7 @@ __all__ = [
     "DEFAULT_QUOTA_BYTES",
     "acquire",
     "approve",
+    "catalog",
     "resolve",
     "search",
     "status",

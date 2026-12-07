@@ -18,6 +18,8 @@ from typing import Iterable
 
 from pydantic import BaseModel, Field
 
+from vidcraft.render.provenance import ExportProvenance, export_provenance
+
 #: Warning codes that are silent feature loss in a strict production export.
 STRICT_BLOCK_CODES: dict[str, str] = {
     "EFFECT_NOT_RENDERED": "an effect would render as a no-op",
@@ -44,11 +46,6 @@ STRICT_BLOCK_CODES: dict[str, str] = {
     "FONT_MISSING": "libass would silently substitute a missing font",
 }
 
-#: License states that are never evidence of permission.
-_LICENSE_BAD = frozenset({"DENIED"})
-_LICENSE_REVIEW = frozenset({"REVIEW_REQUIRED", "UNKNOWN", ""})
-
-
 class StrictPreflightPolicy(BaseModel):
     """Explicit strict-mode policy; every escape hatch is named."""
 
@@ -57,75 +54,33 @@ class StrictPreflightPolicy(BaseModel):
         description="Warning codes the user explicitly accepts as fallbacks")
     commercial: bool | None = Field(
         default=None,
-        description="Override commercial-intent detection for license gating")
+        description="Declare commercial use in addition to project and asset intent")
 
 
 def _warn_code(warning: str) -> str:
     return warning.split(":", 1)[0].strip()
 
 
-def _referenced_asset_ids(project) -> set[str]:
-    ids: set[str] = set()
-    for track in project.tracks:
-        for clip in track.clips:
-            if clip.asset_id:
-                ids.add(clip.asset_id)
-            if clip.vcm is not None:
-                ids.update(aid for aid in (clip.vcm.bindings or {}).values()
-                           if aid)
-    return ids
-
-
-def _license_verdict(project, meta: dict, policy: StrictPreflightPolicy,
-                     blocks: list[str], warns: list[str],
-                     seq: dict | None = None) -> None:
-    projects = [project]
-    all_meta = dict(meta)
-    if seq:
-        projects.extend((seq.get("projects") or {}).values())
-        all_meta.update(seq.get("meta") or {})
-    asset_ids: set[str] = set()
-    for proj in projects:
-        asset_ids.update(_referenced_asset_ids(proj))
-
-    commercial = policy.commercial
-    if commercial is None:
-        def _is_commercial_policy(pid: str) -> bool:
-            text = str(pid or "").lower()
-            return ("commercial" in text
-                    and "noncommercial" not in text
-                    and "non_commercial" not in text
-                    and not text.startswith("personal"))
-        commercial = any(_is_commercial_policy(getattr(p, "policy_id", ""))
-                         for p in projects)
-        if not commercial:
-            # An asset acquired for a commercial intended use is evidence of
-            # commercial intent even when the project default says otherwise.
-            for aid in asset_ids:
-                prov = (all_meta.get(aid, {}) or {}).get("provenance", {}) or {}
-                if "commercial" in str(prov.get("intended_use", "")).lower():
-                    commercial = True
-                    break
-
-    for aid in sorted(asset_ids):
-        info = all_meta.get(aid, {}) or {}
-        provenance = info.get("provenance", {}) or {}
-        status = str(provenance.get("license_status")
-                     or info.get("license_status") or "UNKNOWN").upper()
-        if status in _LICENSE_BAD:
-            blocks.append(f"LICENSE_DENIED: {aid} is marked {status}")
-        elif commercial and status in _LICENSE_REVIEW:
-            blocks.append(
-                f"LICENSE_NOT_APPROVED: {aid} is {status or 'UNKNOWN'} but the "
-                "project is commercial; acquire/approve a licensed asset first")
-        elif status in _LICENSE_REVIEW:
-            warns.append(f"LICENSE_UNVERIFIED: {aid} is {status or 'UNKNOWN'}")
+def _license_verdict(provenance: ExportProvenance, blocks: list[str],
+                     warns: list[str]) -> None:
+    for asset in provenance.assets:
+        status = asset.license_status
+        if status == "DENIED":
+            blocks.append(f"LICENSE_DENIED: {asset.asset_id} is marked {status}")
+        elif status in {"REVIEW_REQUIRED", "UNKNOWN"}:
+            if provenance.commercial:
+                blocks.append(
+                    f"LICENSE_NOT_APPROVED: {asset.asset_id} is {status} but the "
+                    "project is commercial; acquire/approve a licensed asset first")
+            else:
+                warns.append(f"LICENSE_UNVERIFIED: {asset.asset_id} is {status}")
 
 
 def evaluate(project, assets: dict, meta: dict, settings, *,
              seq: dict | None = None, trust_store=None,
-             policy: StrictPreflightPolicy | None = None) -> dict:
-    """Run the normal preflight, then promote named silent-loss warnings.
+             policy: StrictPreflightPolicy | None = None, strict: bool = True,
+             provenance: ExportProvenance | None = None) -> dict:
+    """Run export preflight and optionally promote named silent-loss warnings.
 
     Returns ``{ok, blocks, warns, codes, base}``. ``base`` is the unchanged
     legacy QA report so callers can surface both views.
@@ -141,12 +96,16 @@ def evaluate(project, assets: dict, meta: dict, settings, *,
     codes: list[str] = []
     for warning in base.get("warns", []):
         code = _warn_code(warning)
-        if code in STRICT_BLOCK_CODES and code not in allowed:
+        if strict and code in STRICT_BLOCK_CODES and code not in allowed:
             blocks.append(f"{warning} [{STRICT_BLOCK_CODES[code]}]")
             codes.append(code)
         else:
             warns.append(warning)
-    _license_verdict(project, meta, policy, blocks, warns, seq=seq)
+    if provenance is None:
+        provenance = export_provenance(
+            project, meta, seq=seq, commercial=policy.commercial,
+            caption_fonts=tuple(getattr(settings, "caption_fonts", ()) or ()))
+    _license_verdict(provenance, blocks, warns)
     return {
         "ok": not blocks,
         "blocks": blocks,

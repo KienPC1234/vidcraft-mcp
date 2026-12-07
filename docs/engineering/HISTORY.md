@@ -1,8 +1,8 @@
-# Engineering history — consolidated (waves A–6)
+# Engineering history
 
-One-page record of earlier milestones. The authoritative current state is
-`docs/STATUS.md` plus the `WAVE7_*` files; per-wave ledgers, demos, evals and
-expansion notes were removed on 2026-12-04 (git history keeps every byte).
+This page indexes past checkpoints. For supported behavior, see
+[current status](../STATUS.md). For planned work, see
+[engineering priorities](NEXT_ACTIONS.md).
 
 ## Wave A — CI repair (2026-12-02, base `e4b4c0b`, shipped via PRs #1–#2)
 
@@ -69,3 +69,12 @@ expansion notes were removed on 2026-12-04 (git history keeps every byte).
   +5.00 dB at 5 dB input.
 - Evidence: `docs/AUDIO_CLEAN.md`, `tests/test_audio_clean.py`,
   `tests/test_audio_clean_gtcrn.py`, `bench/bench_audio_clean.py`.
+
+## Wave reports
+
+| Checkpoint | Recorded evidence |
+|---|---|
+| Wave 7 | [Capabilities](WAVE7_CAPABILITY_MATRIX.md), [parity](WAVE7_PARITY_REPORT.md), [release gates](WAVE7_RELEASE_GATES.md), [ledger](WAVE7_TASK_LEDGER.md) |
+| Wave 8 | [Capabilities](WAVE8_CAPABILITY_MATRIX.md), [render parity](WAVE8_RENDER_PARITY.md), [V2 parity](WAVE8_V2_PARITY.md), [correctness](WAVE8_CORRECTNESS.md), [Director MVP](WAVE8_DIRECTOR_MVP.md), [benchmarks](WAVE8_BENCHMARKS.md), [release gates](WAVE8_RELEASE_GATES.md), [ledger](WAVE8_TASK_LEDGER.md) |
+| Wave 9 | [Capabilities](WAVE9_CAPABILITY_MATRIX.md), [contracts](WAVE9_CONTRACTS.md), [Director workflow](WAVE9_DIRECTOR_WORKFLOW.md), [asset policy](WAVE9_ASSET_POLICY.md), [preview benchmarks](WAVE9_PREVIEW_BENCHMARKS.md), [security review](WAVE9_SECURITY_REVIEW.md), [final report](WAVE9_FINAL_REPORT.md), [release gates](WAVE9_RELEASE_GATES.md), [ledger](WAVE9_TASK_LEDGER.md) |
+| Wave 10 and Production Library | [Provider verification](WAVE10_KEYLESS_ASSETS.md) |

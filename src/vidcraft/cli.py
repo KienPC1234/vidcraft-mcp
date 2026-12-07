@@ -525,9 +525,9 @@ def models_remove_cmd(name: str) -> None:
 
 
 @main.command("demo")
-@click.option("--out", default="", help="Output mp4 path (default: ./projects/demo.mp4)")
+@click.option("--out", default="", help="Output mp4 path (default: demo project's renders directory)")
 def demo(out: str) -> None:
-    """Offline slideshow demo: 3 generated color images + tone -> 3s 9:16 mp4."""
+    """Render three generated color images as a three-second vertical MP4."""
     from PIL import Image
 
     from vidcraft.app.service import asset_paths, create_project

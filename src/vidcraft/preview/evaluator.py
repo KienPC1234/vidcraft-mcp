@@ -1,14 +1,16 @@
 """Unified project-frame evaluator (Wave 9A).
 
 Given a project revision and an output-frame index, return the visible frame
-with an explicit backend and provenance. Two proven paths only:
+with an explicit backend and provenance.
 
 1. **v2-slice** — lower the project to RenderIR v2, adapt the supported
    subset to a ``VideoSliceSpec``, and compose *one* frame through the exact
    per-frame compositor the v2 renderer uses. No video is encoded; the
    ``SourceDecoder`` pool is reused. Captions and every node the adapter
    refuses are deliberately NOT composed here (no silent omission).
-2. **v1-preview** — prepare VCM modules (trust-gated), render one
+2. **v2-vcm-overlay** — compose one source frame and seek a trusted, simple
+   overlay directly in Chromium, without encoding the timeline.
+3. **v1-preview** — prepare VCM modules (trust-gated), render one
    content-addressed full v1 reference preview through the production
    ``ffmpeg_backend.render_project``, and extract the requested frame with
    the pinned ffmpeg. This is the correct fallback for captions, VCM,
@@ -40,7 +42,7 @@ from typing import Any, Callable
 from PIL import Image
 
 from vidcraft.domain.errors import DomainError, err
-from vidcraft.domain.models import Project
+from vidcraft.domain.models import Clip, Project
 from vidcraft.preview.cache import PreviewFrameCache
 from vidcraft.preview.contracts import (
     QUALITY_MAX_EDGE,
@@ -492,6 +494,25 @@ def _current_revision(settings: Settings, project_id: str,
         return int(fallback)
 
 
+def _single_vcm_overlay(project: Project, frame: int) -> Clip | None:
+    """Select one visible VCM overlay that can use the authored frame clock."""
+    if project.transitions:
+        return None
+    overlays = [(track, clip) for track in project.tracks for clip in track.clips
+                if clip.enabled and (track.type == "overlay" or clip.vcm is not None)]
+    if any(track.type != "overlay" or clip.vcm is None for track, clip in overlays):
+        return None
+    visible = [(track, clip) for track, clip in overlays
+               if clip.start_frame <= frame < clip.start_frame + clip.duration_frames]
+    if len(visible) != 1:
+        return None
+    track, clip = visible[0]
+    if not (track.muted or clip.transform or clip.effects or clip.motion or clip.masks
+            or clip.speed_curve or clip.speed != 1.0):
+        return clip
+    return None
+
+
 def render_project_frame(
     settings: Settings,
     project: Project,
@@ -544,18 +565,34 @@ def render_project_frame(
     # ---- v2 single-frame path ------------------------------------------
     v2_refusal: _V2Refusal | None = None
     try:
-        spec, total, schedule, refusal = _compiled_v2(
-            settings, current, assets, meta, sequences)
+        overlay = _single_vcm_overlay(current, frame_index) if not sequences else None
+        backend = "v2-slice"
+        base = current
+        if overlay is not None:
+            base = current.model_copy(update={
+                "tracks": [track for track in current.tracks if track.type != "overlay"],
+            })
+            if base.duration_frames() != current.duration_frames():
+                raise _V2Refusal("overlay extends the base timeline")
+            backend = "v2-vcm-overlay"
+        spec, total, schedule, refusal = _compiled_v2(settings, base, assets, meta, sequences)
         if refusal is not None:
             raise refusal
         assert spec is not None  # refusal handled above
+        if overlay is not None and (
+            any(source.vfr_pts for source in spec.sources)
+            or any(meta.get(clip.asset_id, {}).get("edit_stack")
+                   for track in base.tracks for clip in track.clips if clip.enabled)
+        ):
+            raise _V2Refusal("VCM over VFR footage or asset edits uses the reference preview")
         if frame_index >= total:
             raise err("SCHEMA",
                       f"frame {frame_index} outside rendered timeline "
                       f"[0,{total})",
                       location={"frame": frame_index, "frames": total})
         content_signature = (
-            f"{current.project_id}|{base_signature}|v2|{quality}|"
+            f"{current.project_id}|{base_signature}|"
+            f"{'v2' if overlay is None else 'v2-vcm-overlay/1'}|{quality}|"
             f"{V2_RENDERER_VERSION}")
         key = _cache_key(content_signature, quality)
         hit = cache.get(key, expected_signature=content_signature,
@@ -575,7 +612,7 @@ def render_project_frame(
                         frame_index * int(current.timebase.fps_den),
                         int(current.timebase.fps_num))), 6),
                     width=hit.width, height=hit.height,
-                    render_backend="v2-slice", cache_hit=True, cache_key=key,
+                    render_backend=backend, cache_hit=True, cache_key=key,
                     quality=quality, content_signature=content_signature,
                     warnings=warnings, limitations=limitations,
                     render_ms=round((time.perf_counter() - started) * 1000, 2),
@@ -584,6 +621,12 @@ def render_project_frame(
         try:
             image = compose_slice_frame(spec, frame_index, settings=settings,
                                         plan=schedule)
+            if overlay is not None:
+                from vidcraft.render.codevideo_render import capture_overlay_frame
+
+                layer = capture_overlay_frame(settings, current, overlay, frame_index,
+                                              trust_store=trust_store)
+                image = Image.alpha_composite(image.convert("RGBA"), layer)
         except DomainError as exc:
             payload = exc.payload
             raise _V2Refusal(str(payload.get("message", "v2 compose failed")),
@@ -594,7 +637,7 @@ def render_project_frame(
                                         int(spec.height), quality)
         cache.put(key, png, project_id=current.project_id,
                   revision=current.revision, frame_index=frame_index,
-                  quality=quality, render_backend="v2-slice",
+                  quality=quality, render_backend=backend,
                   content_signature=content_signature)
         current_rev = _current_revision(settings, current.project_id,
                                         current.revision)
@@ -606,7 +649,7 @@ def render_project_frame(
             timestamp_sec=round(float(Fraction(
                 frame_index * int(current.timebase.fps_den),
                 int(current.timebase.fps_num))), 6),
-            width=width, height=height, render_backend="v2-slice",
+            width=width, height=height, render_backend=backend,
             cache_hit=False, cache_key=key, quality=quality,
             content_signature=content_signature, warnings=warnings,
             limitations=limitations,

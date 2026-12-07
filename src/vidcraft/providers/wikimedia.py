@@ -23,6 +23,7 @@ from vidcraft.providers.contracts import (
     provider_policy_error,
     provider_schema_error,
     rate_limit_from_headers,
+    restricted_cc_license,
 )
 from vidcraft.providers.http import safe_fetch
 from vidcraft.settings import Settings
@@ -70,6 +71,8 @@ def _license(ext: dict[str, Any]) -> tuple[str, str, bool, str]:
     usage = _ext_value(ext, "UsageTerms")
     blob = f"{short} {usage} {url}".lower()
     attribution_flag = _ext_value(ext, "AttributionRequired").lower()
+    if restricted_cc_license(blob):
+        return "DENIED", short or usage or "CC restricted", True, ""
     if "cc0" in blob or "public domain" in blob or "pd-" in blob or "pd " in blob:
         return "ALLOWED", short or "PD/CC0", False, ""
     if "fair use" in blob or "non-free" in blob or "nonfree" in blob:

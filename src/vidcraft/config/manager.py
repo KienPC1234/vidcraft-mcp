@@ -6,19 +6,10 @@ import tomllib
 from pathlib import Path
 
 from vidcraft.config.schema import AppConfig
+from vidcraft.platforms import user_config_dir as user_config_dir
+from vidcraft.storage.atomic import write_text
 
 CONFIG_FILENAME = "config.toml"
-
-
-def user_config_dir() -> Path:
-    """OS-appropriate per-user config dir (multi-platform, no new dependency)."""
-    if os.name == "nt":
-        base = os.environ.get("APPDATA", str(Path.home() / "AppData" / "Roaming"))
-        return Path(base) / "VIDCraft"
-    if __import__("sys").platform == "darwin":
-        return Path.home() / "Library" / "Application Support" / "VIDCraft"
-    base = os.environ.get("XDG_CONFIG_HOME", str(Path.home() / ".config"))
-    return Path(base) / "vidcraft"
 
 
 def config_path(config_dir: Path | None = None) -> Path:
@@ -56,13 +47,7 @@ def save(cfg: AppConfig, config_dir: Path | None = None) -> Path:
     import tomli_w
 
     p = config_path(config_dir)
-    p.parent.mkdir(parents=True, exist_ok=True)
-    data = cfg.model_dump()
-    text = tomli_w.dumps(data)
-    tmp = p.with_suffix(".toml.tmp")
-    tmp.write_text(text, encoding="utf-8")
-    tmp.replace(p)
-    return p
+    return write_text(p, tomli_w.dumps(cfg.model_dump()))
 
 
 def _import_env_once(cfg: AppConfig) -> None:

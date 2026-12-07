@@ -2,8 +2,6 @@
 from __future__ import annotations
 
 import hashlib
-from fractions import Fraction
-
 from .common import (
     BACKEND_BY_KIND,
     artifact_scopes,
@@ -11,11 +9,23 @@ from .common import (
     fail,
     fail_code,
     find_existing_preview,
+    load_edit_revision,
     ok,
     queue_audio_export,
     queue_render,
     seq_context,
 )
+
+
+def _render_inputs(settings, project_id: str, revision: int | None):
+    from vidcraft.app.assets import _resolve_asset, get_assets_manifest
+    from vidcraft.storage.locks import project_lock
+
+    with project_lock(settings, project_id):
+        p = load_edit_revision(settings, project_id, revision)
+        meta = get_assets_manifest(settings, project_id)
+    paths = {aid: _resolve_asset(settings, project_id, info) for aid, info in meta.items()}
+    return p, {aid: path for aid, path in paths.items() if path.is_file()}, meta
 
 
 def render_compile_impl(settings, inp) -> dict:
@@ -72,15 +82,12 @@ def render_compile_impl(settings, inp) -> dict:
         return fail(e)
 
 
-def render_storyboard_impl(settings, trust_store, project_id: str, n: int = 6) -> dict:
-    from vidcraft.app.service import asset_paths, get_assets_manifest
+def render_storyboard_impl(settings, trust_store, project_id: str, n: int = 6,
+                           revision: int | None = None) -> dict:
     from vidcraft.render import ffmpeg_backend, qa
-    from vidcraft.storage.store import load_project
 
     try:
-        p = load_project(settings, project_id)
-        assets = asset_paths(settings, project_id)
-        meta = get_assets_manifest(settings, project_id)
+        p, assets, meta = _render_inputs(settings, project_id, revision)
         seq = seq_context(settings, p)
         pre = qa.preflight(p, {k: str(v) for k, v in assets.items()}, meta, settings,
                            seq=seq or None, trust_store=trust_store)
@@ -88,33 +95,31 @@ def render_storyboard_impl(settings, trust_store, project_id: str, n: int = 6) -
             return fail_code("PREFLIGHT", "; ".join(pre["blocks"]),
                 location={"project_id": project_id},
                 suggestions=[{"action": "fix the preflight blocks, then retry"}])
-        preview = find_existing_preview(settings, project_id, p, meta)
+        preview = find_existing_preview(settings, project_id, p, meta, seq)
         if preview is None:
             queued = queue_render(settings, trust_store, project_id, p, assets, meta,
                                    settings.project_dir(project_id) / "renders" / f"preview_r{p.revision}.mp4",
-                                   crf=30, preset="veryfast", kind="preview")
+                                   crf=30, preset="veryfast", kind="preview",
+                                   sequence_context=seq)
             queued["note"] = ("no verifiable preview for this revision yet; storyboard queued "
                               "behind it — poll job_get, then call render_storyboard again")
             return queued
         sheet = settings.project_dir(project_id) / "renders" / f"storyboard_r{p.revision}.jpg"
         ffmpeg_backend.storyboard(settings, preview, sheet, n=min(max(n, 1), 12))
         return ok({"sheet": str(sheet), "video": str(preview)}, p.revision,
-                   warnings=pre["warns"], next_actions=["render_preview", "render_export"])
+                   warnings=pre["warns"], next_actions=["render_preview", "qa_inspect"])
     except Exception as e:  # noqa: BLE001
         return fail(e)
 
 
-def render_preview_impl(settings, trust_store, project_id: str, **delivery_kwargs) -> dict:
-    from vidcraft.app.service import asset_paths, get_assets_manifest
+def render_preview_impl(settings, trust_store, project_id: str, *,
+                        revision: int | None = None, **delivery_kwargs) -> dict:
     from vidcraft.render import qa
-    from vidcraft.storage.store import load_project
 
     from vidcraft.mcp.contracts import DeliveryIn
 
     try:
-        p = load_project(settings, project_id)
-        assets = asset_paths(settings, project_id)
-        meta = get_assets_manifest(settings, project_id)
+        p, assets, meta = _render_inputs(settings, project_id, revision)
         seq = seq_context(settings, p)
         pre = qa.preflight(p, {k: str(v) for k, v in assets.items()}, meta, settings,
                            seq=seq or None, trust_store=trust_store)
@@ -125,7 +130,8 @@ def render_preview_impl(settings, trust_store, project_id: str, **delivery_kwarg
         out = settings.project_dir(project_id) / "renders" / f"preview_r{p.revision}.mp4"
         rec = queue_render(settings, trust_store, project_id, p, assets, meta, out,
                             crf=30, preset="veryfast", kind="preview",
-                            delivery=delivery_request(DeliveryIn(**delivery_kwargs)))
+                            delivery=delivery_request(DeliveryIn(**delivery_kwargs)),
+                            sequence_context=seq)
         if rec.get("ok"):
             rec.setdefault("data", {}).setdefault("warnings", pre["warns"])
         return rec
@@ -136,75 +142,51 @@ def render_preview_impl(settings, trust_store, project_id: str, **delivery_kwarg
 def render_export_impl(settings, trust_store, project_id: str, audio_only: bool = False,
                        subtitles: bool = False, strict: bool = False,
                        allow_fallbacks: list[str] | None = None,
-                       commercial: bool | None = None,
+                       commercial: bool | None = None, *, revision: int | None = None,
                        **delivery_kwargs) -> dict:
-    from vidcraft.app.service import asset_paths, get_assets_manifest
-    from vidcraft.render import qa
-    from vidcraft.render import subtitles as subtitle_export
-    from vidcraft.storage.store import load_project
+    from vidcraft.render.preflight_strict import StrictPreflightPolicy, evaluate, format_message
+    from vidcraft.render.provenance import export_provenance
 
     from vidcraft.mcp.contracts import DeliveryIn
 
     try:
-        p = load_project(settings, project_id)
-        assets = asset_paths(settings, project_id)
-        meta = get_assets_manifest(settings, project_id)
+        p, assets, meta = _render_inputs(settings, project_id, revision)
         seq = seq_context(settings, p)
-        strict_report = None
-        if strict:
-            from vidcraft.render.preflight_strict import (
-                StrictPreflightPolicy,
-                evaluate as strict_evaluate,
-                format_message,
-            )
-
-            strict_report = strict_evaluate(
-                p, {k: str(v) for k, v in assets.items()}, meta, settings,
-                seq=seq or None, trust_store=trust_store,
-                policy=StrictPreflightPolicy(
-                    allow_fallbacks=list(allow_fallbacks or []),
-                    commercial=commercial))
-            pre = strict_report["base"]
-            if not strict_report["ok"]:
-                return fail_code(
-                    "PREFLIGHT", format_message(strict_report),
-                    location={"project_id": project_id},
-                    details={"strict": strict_report},
-                    suggestions=[{"action": "qa_inspect",
-                                  "params": {"strict": True}},
-                                 {"hint": "fix the named timeline feature, or "
-                                            "pass allow_fallbacks=[code] after review"}])
-        else:
-            pre = qa.preflight(p, {k: str(v) for k, v in assets.items()}, meta,
-                               settings, seq=seq or None,
-                               trust_store=trust_store)
+        provenance = export_provenance(
+            p, meta, seq=seq, commercial=commercial,
+            caption_fonts=tuple(settings.caption_fonts))
+        pre = evaluate(
+            p, {k: str(v) for k, v in assets.items()}, meta, settings,
+            seq=seq or None, trust_store=trust_store, strict=strict,
+            policy=StrictPreflightPolicy(allow_fallbacks=allow_fallbacks or [],
+                                         commercial=commercial),
+            provenance=provenance)
         if not pre["ok"]:
-            return fail_code("PREFLIGHT", "; ".join(pre["blocks"]),
+            params = {"strict": strict, "commercial": commercial}
+            return fail_code(
+                "PREFLIGHT", format_message(pre) if strict else "; ".join(pre["blocks"]),
                 location={"project_id": project_id},
-                suggestions=[{"action": "fix the preflight blocks, then retry"}])
+                details={"strict" if strict else "preflight": pre},
+                suggestions=[{"action": "qa_inspect", "params": params}])
         exports = settings.project_dir(project_id) / "exports"
-        srt_path = None
-        if subtitles:
-            rate = Fraction(p.timebase.fps_num, max(p.timebase.fps_den, 1))
-            srt_path = subtitle_export.write_srt(
-                p, rate, exports / f"export_r{p.revision}.srt")
         if audio_only:
-            rec = queue_audio_export(settings, project_id, p, assets, seq, exports,
+            rec = queue_audio_export(settings, project_id, p,
+                                      {**assets, **seq.get("assets", {})}, seq, exports,
                                       delivery_kwargs.get("audio_bitrate", "192k"),
-                                      delivery_kwargs.get("channels", 0), srt_path)
+                                      delivery_kwargs.get("channels", 0), subtitles,
+                                      provenance=provenance)
             if rec.get("ok"):
                 rec.setdefault("data", {}).setdefault("warnings", pre["warns"])
             return rec
         out = exports / f"export_r{p.revision}.mp4"
         rec = queue_render(settings, trust_store, project_id, p, assets, meta, out,
                             crf=18, preset="medium", kind="export",
+                            provenance=provenance, sequence_context=seq, subtitles=subtitles,
                             delivery=delivery_request(DeliveryIn(
                                 **{k: v for k, v in delivery_kwargs.items()
                                    if k in DeliveryIn.model_fields})))
         if rec.get("ok"):
             rec.setdefault("data", {}).setdefault("warnings", pre["warns"])
-            if srt_path is not None:
-                rec["data"]["subtitles"] = str(srt_path)
         return rec
     except Exception as e:  # noqa: BLE001
         return fail(e)
@@ -213,38 +195,33 @@ def render_export_impl(settings, trust_store, project_id: str, audio_only: bool 
 def qa_inspect_impl(settings, trust_store, inp) -> dict:
     from pathlib import Path as _Path
 
-    from vidcraft.app.service import asset_paths, get_assets_manifest
-    from vidcraft.storage.store import load_project
+    from vidcraft.render.preflight_strict import StrictPreflightPolicy, evaluate
+    from vidcraft.settings import is_path_allowed
 
     try:
         from vidcraft.render import qa as _qa
 
-        p = load_project(settings, inp.project_id)
-        assets = asset_paths(settings, inp.project_id)
-        meta = get_assets_manifest(settings, inp.project_id)
+        p, assets, meta = _render_inputs(settings, inp.project_id, getattr(inp, "revision", None))
         seq = seq_context(settings, p)
-        if getattr(inp, "strict", False):
-            from vidcraft.render.preflight_strict import (
-                StrictPreflightPolicy,
-                evaluate as strict_evaluate,
-            )
-
-            pre = strict_evaluate(
-                p, {k: str(v) for k, v in assets.items()}, meta, settings,
-                seq=seq or None, trust_store=trust_store,
-                policy=StrictPreflightPolicy(
-                    allow_fallbacks=list(getattr(inp, "allow_fallbacks", []) or []),
-                    commercial=getattr(inp, "commercial", None)))
+        strict = getattr(inp, "strict", False)
+        pre = evaluate(
+            p, {k: str(v) for k, v in assets.items()}, meta, settings,
+            seq=seq or None, trust_store=trust_store, strict=strict,
+            policy=StrictPreflightPolicy(
+                allow_fallbacks=getattr(inp, "allow_fallbacks", []) or [],
+                commercial=getattr(inp, "commercial", None)))
+        if strict:
             out: dict = {"preflight": pre, "strict": True,
                          "legacy_preflight": pre["base"]}
         else:
-            pre = _qa.preflight(p, {k: str(v) for k, v in assets.items()}, meta,
-                                settings, seq=seq or None,
-                                trust_store=trust_store)
-            out = {"preflight": pre}
+            out = {"preflight": {**pre["base"], "ok": pre["ok"],
+                                 "blocks": pre["blocks"], "warns": pre["warns"]}}
         if inp.artifact:
             art = _Path(inp.artifact).expanduser()
-            if not art.exists():
+            if not is_path_allowed(settings, art) and not art.resolve().is_relative_to(
+                    settings.project_dir(inp.project_id).resolve()):
+                return fail_code("POLICY", "Artifact is outside approved roots")
+            if not art.is_file():
                 return fail_code("NOT_FOUND", f"Artifact not found: {inp.artifact}",
                     location={"artifact": inp.artifact},
                     suggestions=[{"action": "render an export first, then inspect it"}])

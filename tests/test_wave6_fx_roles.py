@@ -47,7 +47,7 @@ from vidcraft.domain.models import (
     Transition,
     VcmRef,
 )
-from vidcraft.render import codevideo_render
+from vidcraft.render import codevideo_render, ffmpeg_backend
 from vidcraft.render.vcm_frame_fx import clear_frame_fx_cache
 from vidcraft.settings import Settings
 
@@ -644,7 +644,7 @@ def test_encode_opaque_png_sequence_decodes(tmp_path):
     for index, color in enumerate(((255, 0, 0), (0, 0, 255))):
         Image.new("RGB", (160, 120), color).save(
             frames_dir / f"frame_{index:06d}.png")
-    out = codevideo_render._encode_opaque_png_sequence(
+    out = ffmpeg_backend.encode_opaque_png_sequence(
         s, frames_dir, "frame_%06d.png", 30, 1, tmp_path / "fx.mp4")
     stream = _probe_stream(s, out)
     assert stream["codec_name"] == "h264"
@@ -658,7 +658,7 @@ def test_encode_opaque_png_sequence_decodes(tmp_path):
     odd_dir.mkdir()
     Image.new("RGB", (161, 120), (0, 255, 0)).save(odd_dir / "frame_000000.png")
     with pytest.raises(DomainError) as exc:
-        codevideo_render._encode_opaque_png_sequence(
+        ffmpeg_backend.encode_opaque_png_sequence(
             s, odd_dir, "frame_%06d.png", 30, 1, tmp_path / "odd.mp4")
     assert exc.value.payload["code"] == "MEDIA"
 
@@ -735,43 +735,7 @@ def test_transition_endpoints_and_midpoint(tmp_path):
 
 
 @needs_browser
-def test_second_prepare_is_cache_hit_without_browser(tmp_path, monkeypatch):
-    s = _settings(tmp_path)
-    sha, store = _install(s, "prj_fx", tmp_path, "fxhit",
-                          _effect_manifest(), EFFECT_HTML)
-    blue = tmp_path / "blue.mp4"
-    _solid(s, blue, "blue", frames=DURATION)
-    project = _project(EFFECT_MODULE_ID, sha, EFFECT_ENTRYPOINT,
-                       bindings={"src": "blue"}, props={"strength": 0.75})
-    assets = {"blue": blue}
-    meta = {"blue": _video_meta()}
-
-    prepared, out_assets, _, first = \
-        codevideo_render.prepare_codevideo_project(
-            s, project, assets, meta, trust_store=store)
-    assert first["rendered"] == 1
-    fx = out_assets[prepared.track("V1").clips[0].asset_id]
-    before = fx.stat().st_mtime_ns
-
-    def _no_browser(*args, **kwargs):
-        raise AssertionError("cache hit must not render frames")
-
-    monkeypatch.setattr(codevideo_render, "render_frame_effect", _no_browser)
-    monkeypatch.setattr(codevideo_render, "render_frame_transition",
-                        _no_browser)
-    again, again_assets, again_meta, second = \
-        codevideo_render.prepare_codevideo_project(
-            s, project, assets, meta, trust_store=store)
-    assert second["rendered"] == 0 and second["cached"] == 1
-    assert second["cache_keys"] == first["cache_keys"]
-    cached_clip = again.track("V1").clips[0]
-    assert again_assets[cached_clip.asset_id] == fx
-    assert again_assets[cached_clip.asset_id].stat().st_mtime_ns == before
-    assert again_meta[cached_clip.asset_id]["alpha"] is False
-
-
-@needs_browser
-def test_frame_fx_rerender_is_byte_identical(tmp_path):
+def test_frame_fx_cache_hit_and_cold_rerender_match(tmp_path, monkeypatch):
     s = _settings(tmp_path)
     sha, store = _install(s, "prj_fx", tmp_path, "fxdet",
                           _effect_manifest(), EFFECT_HTML)
@@ -782,9 +746,26 @@ def test_frame_fx_rerender_is_byte_identical(tmp_path):
     assets = {"blue": blue}
     meta = {"blue": _video_meta()}
 
-    prepared, out_assets, _, _ = codevideo_render.prepare_codevideo_project(
+    prepared, out_assets, _, first_report = codevideo_render.prepare_codevideo_project(
         s, project, assets, meta, trust_store=store)
-    first = out_assets[prepared.track("V1").clips[0].asset_id].read_bytes()
+    assert first_report["rendered"] == 1
+    fx = out_assets[prepared.track("V1").clips[0].asset_id]
+    before = fx.stat().st_mtime_ns
+
+    def _no_browser(*args, **kwargs):
+        raise AssertionError("cache hit must not render frames")
+
+    with monkeypatch.context() as cold_only:
+        cold_only.setattr(codevideo_render, "frame_fx_sequence", _no_browser)
+        again, again_assets, again_meta, second = codevideo_render.prepare_codevideo_project(
+            s, project, assets, meta, trust_store=store)
+    assert second["rendered"] == 0 and second["cached"] == 1
+    assert second["cache_keys"] == first_report["cache_keys"]
+    cached_clip = again.track("V1").clips[0]
+    assert again_assets[cached_clip.asset_id] == fx
+    assert again_assets[cached_clip.asset_id].stat().st_mtime_ns == before
+    assert again_meta[cached_clip.asset_id]["alpha"] is False
+    first = fx.read_bytes()
 
     shutil.rmtree(s.shared_cache_dir / "render" / "vcm", ignore_errors=True)
     clear_frame_fx_cache()

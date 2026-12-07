@@ -191,7 +191,7 @@ def test_parity_full_plan_caption_matches_clip_semantics() -> None:
     assert (cap.start_frame, cap.duration_frames) == (0, 60)
 
 
-def test_parity_partial_caption_stays_captured() -> None:
+def test_parity_partial_caption_preserves_base_span() -> None:
     project = _project([
         Track(id="V1", type="video", clips=[_clip("v1", "V1", duration=120)]),
         Track(id="T1", type="text", clips=[
@@ -199,9 +199,11 @@ def test_parity_partial_caption_stays_captured() -> None:
                   text="Hello"),
         ]),
     ])
-    assert PARITY["captions_partial_window"] == "captured"
+    assert PARITY["captions_partial_window"] == "promoted"
     nodes, diagnostics = _v2_nodes(project)
-    assert "CAPTION_WINDOW_NOT_LOWERED" in _codes(diagnostics, "block")
+    assert _executable(diagnostics)
+    assert nodes["blend_cap_mid"].duration_frames == 120
+    assert "CAPTION_WINDOW_NOT_LOWERED" not in _codes(diagnostics, "block")
     assert nodes["cap_mid"].params["text"] == "Hello"
     assert (nodes["cap_mid"].start_frame,
             nodes["cap_mid"].duration_frames) == (20, 60)

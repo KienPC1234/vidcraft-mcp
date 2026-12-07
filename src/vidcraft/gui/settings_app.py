@@ -7,9 +7,10 @@ Requires the `dearpygui` package (`uv pip install dearpygui`; re-run after
 """
 from __future__ import annotations
 
-import os
 import subprocess
 import sys
+
+from vidcraft.platforms import detached_process_options, has_desktop_display
 
 TABS = ("providers", "ai", "render", "storage", "diagnostics")
 
@@ -18,10 +19,8 @@ class HeadlessError(RuntimeError):
     pass
 
 
-def has_display() -> bool:
-    if sys.platform == "win32" or sys.platform == "darwin":
-        return True  # still guarded by viewport creation errors below
-    return bool(os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY"))
+# Kept as a module-level hook for GUI callers.
+has_display = has_desktop_display
 
 
 def launch(tab: str = "providers") -> int:
@@ -37,15 +36,9 @@ def launch(tab: str = "providers") -> int:
     proc = subprocess.Popen(  # noqa: S603 — fixed argv, sys.executable, no shell
         [sys.executable, "-m", "vidcraft.gui.settings_app", "--tab", tab],
         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL,
-        **_detach_kwargs(),
+        **detached_process_options(),
     )
     return proc.pid
-
-
-def _detach_kwargs() -> dict:
-    if sys.platform == "win32":
-        return {"creationflags": getattr(subprocess, "DETACHED_PROCESS", 0)}
-    return {"start_new_session": True}
 
 
 def main(argv: list[str] | None = None) -> int:

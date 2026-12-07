@@ -60,14 +60,16 @@ def preflight(project: Project, assets: dict, asset_meta: dict | None = None,
     blocks: list[str] = []
     warns: list[str] = []
     meta = asset_meta or {}
-    if not project.tracks:
-        blocks.append("EMPTY_PROJECT: no tracks")
+    if not project.duration_frames():
+        blocks.append("EMPTY_PROJECT: no enabled clips with a positive duration")
     fps = project.timebase.fps_num / max(project.timebase.fps_den, 1)
     for t in project.tracks:
         for c in t.clips:
+            if not c.enabled:
+                continue
             if c.duration_frames <= 0:
                 blocks.append(f"EMPTY_CLIP: {c.id}")
-            if t.type == "video" and c.asset_id and c.asset_id not in assets:
+            if t.type in ("video", "overlay", "audio") and c.asset_id and c.asset_id not in assets:
                 blocks.append(f"MISSING_ASSET: {c.id} -> {c.asset_id}")
             motion = c.motion or {}
             if t.type == "adjustment" and (c.transform or {}):

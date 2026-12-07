@@ -1,84 +1,92 @@
-"""EXP-18: Agent Skills packages reference real MCP contracts (Batch 1)."""
+"""Keep active guides and packaged skill examples aligned with MCP."""
+import ast
+import json
 import re
 from pathlib import Path
+from typing import get_args
 
+import pytest
 import yaml
 
-SKILLS_DIR = Path(__file__).resolve().parents[1] / "skills"
-SERVER = Path(__file__).resolve().parents[1] / "src" / "vidcraft" / "mcp" \
-    / "server.py"
+from vidcraft.codevideo.manifest import CompositionManifest
+from vidcraft.mcp import contracts
 
-EXPECTED = {
-    "vidcraft-core-editing", "vidcraft-code-video", "vidcraft-html-thumbnail",
-    "vidcraft-motion-design", "vidcraft-image-editing", "vidcraft-color-audio",
-    "vidcraft-quality-review", "vidcraft-project-workflow",
-}
-
+ROOT = Path(__file__).resolve().parents[1]
+SKILLS = sorted((ROOT / "skills").glob("*/SKILL.md"))
+GUIDES = sorted((ROOT / "docs").glob("*.md")) + [
+    ROOT / "README.md", ROOT / "CONTRIBUTING.md",
+    ROOT / "docs/architecture/README.md", ROOT / "docs/engineering/NEXT_ACTIONS.md",
+]
 FRONTMATTER = re.compile(r"^---\n(.*?)\n---\n", re.DOTALL)
-TOOL_TICK = re.compile(r"`([a-z_0-9]+)`")
+TOOL_CALL = re.compile(r'`([a-z][a-z0-9_]*)\((?:action="([^"]+)")?')
+LINK = re.compile(r"\]\(([^\s()]+)\)")
+MCP_DOCS = GUIDES + SKILLS + sorted((ROOT / "skills").glob("*/references/*.md"))
 
 
-def _real_tools():
-    names = set(re.findall(r"def\s+([a-z_0-9]+)\s*\(", SERVER.read_text()))
-    return names
+def _tool_models():
+    tree = ast.parse((ROOT / "src/vidcraft/mcp/server.py").read_text(encoding="utf-8"))
+    tools = {}
+    for node in tree.body:
+        if not isinstance(node, ast.FunctionDef):
+            continue
+        if any(isinstance(decorator, ast.Call) and ast.unparse(decorator.func) == "mcp.tool"
+               for decorator in node.decorator_list):
+            annotation = node.args.args[0].annotation if node.args.args else None
+            tools[node.name] = getattr(contracts, annotation.id, None) if isinstance(annotation, ast.Name) else None
+    return tools
 
 
-def test_all_eight_skills_present():
-    found = {p.name for p in SKILLS_DIR.iterdir() if p.is_dir()}
-    assert EXPECTED <= found, f"missing skills: {EXPECTED - found}"
+@pytest.mark.parametrize("skill", SKILLS, ids=lambda path: path.parent.name)
+def test_skill_discovery_metadata(skill):
+    text = skill.read_text(encoding="utf-8")
+    match = FRONTMATTER.match(text)
+    assert match
+    metadata = yaml.safe_load(match.group(1))
+    name = skill.parent.name
+    assert metadata["name"] == name
+    assert re.fullmatch(r"[a-z0-9]+(?:-[a-z0-9]+)*", name)
+    assert 20 <= len(metadata["description"]) <= 1024
+
+    interface_file = skill.parent / "agents/openai.yaml"
+    metadata = yaml.safe_load(interface_file.read_text(encoding="utf-8"))
+    interface = metadata["interface"]
+    assert interface["display_name"]
+    assert 25 <= len(interface["short_description"]) <= 64
+    assert f"${name}" in interface["default_prompt"]
+    assert name in (ROOT / "docs/SKILLS.md").read_text(encoding="utf-8")
 
 
-def test_skill_frontmatter_and_conventions():
-    for skill in sorted(EXPECTED):
-        text = (SKILLS_DIR / skill / "SKILL.md").read_text(encoding="utf-8")
-        match = FRONTMATTER.match(text)
-        assert match, f"{skill}: missing YAML frontmatter"
-        meta = yaml.safe_load(match.group(1))
-        assert meta["name"] == skill
-        assert meta["name"] == meta["name"].lower().replace("_", "-")
-        assert len(str(meta["description"])) >= 20
+def test_mcp_call_examples_use_registered_tools_and_literal_actions():
+    tools = _tool_models()
+    guides = [ROOT / "docs/MCP_WORKFLOW.md", ROOT / "docs/ASSET_PROVIDERS.md"]
+    for path in guides + [path for path in MCP_DOCS if (ROOT / "skills") in path.parents]:
+        for name, action in TOOL_CALL.findall(path.read_text(encoding="utf-8")):
+            assert name in tools, (path, name)
+            model = tools[name]
+            if action and model and (field := model.model_fields.get("action")):
+                choices = get_args(field.annotation)
+                if choices:
+                    assert action in choices, (path, name, action)
 
 
-#: Backticked terms that are NOT MCP tools (op names, IR node kinds, params).
-_NON_TOOL_TERMS = frozenset({
-    "dry_run", "base_revision", "request_id", "motion_add", "duck",
-    "loudnorm", "overlay", "title", "scene", "generator", "composition",
-    "audio_visualizer", "effect", "transition", "block", "fail", "warn",
-})
-
-
-def test_skills_reference_only_real_tools():
-    real = _real_tools()
-    for skill in sorted(EXPECTED):
-        text = (SKILLS_DIR / skill / "SKILL.md").read_text(encoding="utf-8")
-        for line in text.splitlines():
-            if not line.strip().startswith("|") or "`" not in line:
+def test_local_document_links():
+    for source in MCP_DOCS:
+        for href in LINK.findall(source.read_text(encoding="utf-8")):
+            if "://" in href or href.startswith("mailto:"):
                 continue
-            for ticked in TOOL_TICK.findall(line):
-                if ticked in real or ticked in _NON_TOOL_TERMS:
-                    continue
-                assert False, \
-                    f"{skill}: table references unknown tool {ticked!r}"
+            path, _, fragment = href.partition("#")
+            target = source.parent / path if path else source
+            assert target.exists(), (source, href)
+            if fragment and target.suffix == ".md":
+                headings = re.findall(r"^#{1,6} (.+)$", target.read_text(encoding="utf-8"), re.M)
+                slugs = {re.sub(r"[^\w -]", "", title.lower()).replace(" ", "-") for title in headings}
+                assert fragment in slugs, (source, href)
 
 
-def test_openai_metadata_present():
-    for skill in sorted(EXPECTED):
-        meta = SKILLS_DIR / skill / "agents" / "openai.yaml"
-        assert meta.is_file(), f"{skill}: missing agents/openai.yaml"
-        data = yaml.safe_load(meta.read_text(encoding="utf-8"))
-        assert data["name"] == skill
-
-
-def test_code_video_contract_matches_code():
-    from vidcraft.codevideo.manifest import Role
-    from vidcraft.render.codevideo_render import (
-        role_capability,
-        supported_roles,
-    )
-    advertised = set(supported_roles())
-    assert "effect" in advertised and "transition" in advertised
-    assert role_capability(Role.EFFECT)["advertised"] is True
-    assert role_capability(Role.EFFECT)["executor"] == "frame-fx"
-    contract = (SKILLS_DIR / "vidcraft-code-video" / "references"
-                / "vcm-contract.md").read_text(encoding="utf-8")
-    assert "`effect`" in contract and "frame-fx" in contract
+def test_documented_json_examples_match_runtime_models():
+    vcm_doc = ROOT / "skills/vidcraft-code-video/references/vcm-contract.md"
+    provider_doc = ROOT / "docs/ASSET_PROVIDERS.md"
+    for path, model in [(vcm_doc, CompositionManifest), (provider_doc, contracts.AssetProviderIn)]:
+        example = re.search(r"```json\n(.*?)\n```", path.read_text(encoding="utf-8"), re.S)
+        assert example, path
+        model.model_validate(json.loads(example.group(1)))

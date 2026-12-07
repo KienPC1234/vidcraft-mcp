@@ -619,9 +619,8 @@ def test_diff_transition_is_captured_never_faked() -> None:
     assert not _executable(wipe_diagnostics)
 
 
-def test_diff_partial_overlay_and_caption_stay_blocked() -> None:
-    """Partial-window overlay/caption keep exact timing on standalone nodes;
-    the block (not a re-time) is what stops execution."""
+def test_diff_partial_overlay_stays_blocked_with_caption() -> None:
+    """A caption can stack on a partial overlay without changing its block."""
     project = _project([
         Track(id="V1", type="video", clips=[_clip("v1", "V1", duration=120)]),
         Track(id="V2", type="overlay", clips=[_clip("ov_mid", "V2", start=20, duration=60)]),
@@ -632,7 +631,8 @@ def test_diff_partial_overlay_and_caption_stay_blocked() -> None:
     nodes, diagnostics = _lower(project)
     assert not _executable(diagnostics)
     assert "OVERLAY_WINDOW_NOT_LOWERED" in _codes(diagnostics, "block")
-    assert "CAPTION_WINDOW_NOT_LOWERED" in _codes(diagnostics, "block")
+    assert nodes["blend_cap_mid"].inputs["base"] == "blend_ov_mid"
+    assert "CAPTION_WINDOW_NOT_LOWERED" not in _codes(diagnostics, "block")
     assert (nodes["blend_ov_mid"].start_frame, nodes["blend_ov_mid"].duration_frames) == (20, 60)
     assert nodes["cap_mid"].params["text"] == "Hello"
 
