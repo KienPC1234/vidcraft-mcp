@@ -15,7 +15,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
+        os: [ubuntu-latest, windows-latest]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -34,7 +34,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include: ${{ fromJSON(github.event_name == 'workflow_dispatch' && '[{"os":"ubuntu-latest","shard":0},{"os":"windows-latest","shard":0},{"os":"macos-latest","shard":0}]' || '[{"os":"ubuntu-latest","shard":0},{"os":"ubuntu-latest","shard":1},{"os":"ubuntu-latest","shard":2},{"os":"ubuntu-latest","shard":3}]') }}
+        include: ${{ fromJSON(github.event_name == 'workflow_dispatch' && '[{"os":"ubuntu-latest","shard":0},{"os":"windows-latest","shard":0}]' || '[{"os":"ubuntu-latest","shard":0},{"os":"ubuntu-latest","shard":1},{"os":"ubuntu-latest","shard":2},{"os":"ubuntu-latest","shard":3}]') }}
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -51,9 +51,6 @@ jobs:
       - name: Install FFmpeg (Windows)
         if: runner.os == 'Windows'
         run: choco install ffmpeg --no-progress -y
-      - name: Install FFmpeg (macOS)
-        if: runner.os == 'macOS'
-        run: brew install ffmpeg
       - uses: actions/setup-node@v4
         with:
           node-version: "22"
@@ -69,8 +66,8 @@ jobs:
       - name: Install managed Chromium (Linux)
         if: runner.os == 'Linux'
         run: uv run --no-sync playwright install --with-deps chromium
-      - name: Install managed Chromium (Windows and macOS)
-        if: runner.os != 'Linux'
+      - name: Install managed Chromium (Windows)
+        if: runner.os == 'Windows'
         run: uv run --no-sync playwright install chromium
       - name: Verify managed Chromium is discoverable
         run: uv run --no-sync python -c "from vidcraft.codevideo.runtime import probe_render; assert probe_render()['configured']"

@@ -27,9 +27,9 @@ A browser request for an OS helper wrapper returns `SANDBOX_UNAVAILABLE`.
 `VIDCRAFT_CHROMIUM_SANDBOX=1` requests Chromium's native sandbox. The local
 Linux host refused launch in that mode, and the runtime stopped.
 
-CI includes core tests on Linux, Windows and macOS. The automatic integration
+CI includes core tests on Linux and Windows. The automatic integration
 suite is sharded on Linux with managed Chromium. Manual CI dispatch runs
-integration on all three systems. [CI workflow](../.github/workflows/ci.yml)
+integration on both systems. [CI workflow](../.github/workflows/ci.yml)
 
 ## Evidence
 
