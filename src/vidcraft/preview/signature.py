@@ -29,7 +29,7 @@ from typing import Any
 from vidcraft.domain.models import Clip, Project
 
 #: Bump when the composition semantics for a frame change.
-FRAME_SIGNATURE_VERSION = "preview-frame/1"
+FRAME_SIGNATURE_VERSION = "preview-frame/2"
 
 _AUDIO_ONLY_CLIP_KEYS = frozenset({
     "gain_db", "fade_in_frames", "fade_out_frames", "audio_layout", "eq",
@@ -121,7 +121,9 @@ def _visible_payload(project: Project, frame: int, meta: dict) -> dict:
     for track in project.tracks:
         if track.type not in _VISUAL_TRACK_TYPES:
             continue
-        for clip in sorted(track.clips, key=lambda c: (c.start_frame, c.id)):
+        # V1 preserves list order for same-start overlay clips on a track.
+        # Reversing this tie changes the composited frame and must miss cache.
+        for clip in sorted(track.clips, key=lambda c: (c.start_frame, "" if track.type == "overlay" else c.id)):
             active = _is_active(clip, frame)
             if not active and clip.id not in transition_ids:
                 continue

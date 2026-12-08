@@ -308,6 +308,32 @@ def test_random_and_clock_reseed_per_frame(deterministic_executor):
     assert later_crypto == first_crypto
 
 
+def test_seek_receives_rational_frame_context_without_mutating_legacy_props(tmp_path):
+    (tmp_path / "index.html").write_text(
+        """<!doctype html><body><script>
+        window.VidCraft = {seek(frame) {
+            const context = window.__VCM_CONTEXT__;
+            document.body.dataset.valid = String(
+                context.frame === frame && Object.isFrozen(context) &&
+                Object.isFrozen(context.fps) && window.__VCM_PROPS__.enabled
+            );
+        }};
+        </script></body>""",
+        encoding="utf-8",
+    )
+    with _new_executor(tmp_path, "index.html", fps=Rational(num=30000, den=1001),
+                       seed=(1 << 53) + 37) as browser:
+        for frame in (300, 5, 300):
+            browser.render(frame, props={"enabled": True})
+            assert browser.evaluate("document.body.dataset.valid") == "true"
+            assert browser.evaluate("window.__vcmSeed") == 37
+            assert browser.evaluate("window.__VCM_CONTEXT__") == {
+                "version": 1, "frame": frame, "fps": {"num": 30000, "den": 1001},
+                "timeSeconds": frame * 1001 / 30000, "width": VIEWPORT_WIDTH,
+                "height": VIEWPORT_HEIGHT, "seed": 37,
+            }
+
+
 def test_request_animation_frame_is_virtual(deterministic_executor):
     deterministic_executor.evaluate(
         """
@@ -391,6 +417,10 @@ def test_render_failure_closes_the_browser(composition):
     with pytest.raises(DomainError) as caught:
         executor.render(0)
     assert caught.value.payload["code"] == "BROWSER_RENDER_FAILED"
+    assert caught.value.payload["location"] == {
+        "stage": "seek", "entry": "failing.html", "frame": 0,
+    }
+    assert "package seek exploded" not in str(caught.value.envelope())
 
     with pytest.raises(DomainError) as closed:
         executor.render(1)

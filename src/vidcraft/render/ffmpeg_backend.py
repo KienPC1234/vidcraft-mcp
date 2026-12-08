@@ -1812,7 +1812,12 @@ def render_project(s: Settings, project: Project, assets: dict[str, Path], out: 
         # mapping. Image inputs share the branch: a single still shifted to
         # `start` keeps repeating through the window (verified by
         # test_image_overlay_starting_past_zero_is_visible).
-        if start > 0:
+        exact_vcm_clock = full_frame_vcm and not xfade_spans
+        if exact_vcm_clock and ov.start_frame > 0:
+            # The fps filter above establishes one timestamp tick per project
+            # frame. An integer offset keeps the initial frame on its mark.
+            pip = pip.filter("setpts", f"PTS+{ov.start_frame}")
+        elif start > 0:
             pip = pip.filter("setpts", f"PTS+{start:.6f}/TB")
         # A code-video overlay is rendered at the full project canvas. Unless
         # the clip author supplies an explicit scale/motion, place it 1:1 at
@@ -1846,7 +1851,11 @@ def render_project(s: Settings, project: Project, assets: dict[str, Path], out: 
             ox, oy = _overlay_xy(om, start, end, fps, vcm_tf)
         else:
             ox, oy = _overlay_xy(om, start, end, fps, tf)
-        en = f"between(t,{start:.3f},{end:.3f})"
+        if exact_vcm_clock:
+            last_frame = ov.start_frame + ov.duration_frames - 1
+            en = f"between(n,{ov.start_frame},{last_frame})"
+        else:
+            en = f"between(t,{start:.3f},{end:.3f})"
         if blend == "normal":
             if alpha:
                 v = ffmpeg.overlay(v, pip, x=ox, y=oy, enable=en, format="auto")

@@ -52,7 +52,7 @@ __all__ = [
 ]
 
 #: Bump when staging/seek/capture changes invalidate cached frames.
-RENDERER_VERSION = "vidcraft-scene-runtime/2"
+RENDERER_VERSION = "vidcraft-scene-runtime/3"
 
 
 class SceneRenderContext(BaseModel):

@@ -49,7 +49,7 @@ __all__ = [
 
 #: Bump when the staging/compile/capture pipeline changes enough to
 #: invalidate reproducibility comparisons.
-RENDERER_VERSION = "vidcraft-browser-thumbnail/1"
+RENDERER_VERSION = "vidcraft-browser-thumbnail/2"
 
 #: Hard caps (security rule: bounded work before decode/compose).
 MAX_DIMENSION = 4096

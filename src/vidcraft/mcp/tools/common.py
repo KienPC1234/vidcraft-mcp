@@ -5,6 +5,7 @@ import hashlib
 from pathlib import Path
 
 from vidcraft.domain.errors import DomainError
+from vidcraft.domain.models import Project
 from vidcraft.render.provenance import ExportProvenance
 
 
@@ -170,6 +171,16 @@ def _sequence_tag(seq: dict) -> str:
     return "seq:" + ",".join(revisions)
 
 
+def _vcm_render_tag(project: Project, seq: dict) -> str:
+    if any(clip.enabled and clip.vcm is not None
+           for timeline in (project, *seq.get("projects", {}).values())
+           for track in timeline.tracks for clip in track.clips):
+        from vidcraft.render.codevideo_render import FX_RENDERER_VERSION, RENDERER_VERSION
+
+        return f"vcm_runtime:{RENDERER_VERSION},{FX_RENDERER_VERSION}"
+    return ""
+
+
 def find_existing_preview(settings, project_id: str, p, meta: dict,
                           seq: dict | None = None) -> Path | None:
     """Newest preview file for this revision whose sidecar matches content.
@@ -188,6 +199,7 @@ def find_existing_preview(settings, project_id: str, p, meta: dict,
     seq = seq or {}
     timeline_sha, assets_sha = timeline_assets_sha(p, {**meta, **seq.get("meta", {})})
     seq_tag = _sequence_tag(seq)
+    vcm_render_tag = _vcm_render_tag(p, seq)
     caption_timing_sensitive = bool(p.transitions and any(
         clip.enabled for track in p.tracks if track.type == "text" for clip in track.clips))
 
@@ -201,6 +213,7 @@ def find_existing_preview(settings, project_id: str, p, meta: dict,
         parts = str(recorded.get("key", "")).split("|")
         return (len(parts) >= 3 and parts[0] == "preview"
                 and parts[1] == project_id and parts[2] == f"r{p.revision}"
+                and (not vcm_render_tag or vcm_render_tag in parts)
                 and (seq_tag in parts if seq_tag else
                      not any(part.startswith("seq:") for part in parts))
                 and recorded.get("timeline_sha") == timeline_sha
@@ -266,6 +279,9 @@ def queue_render(settings, trust_store, project_id: str, p, assets: dict, meta: 
                 vcm_tags.append(f"{_c.id}:{_c.vcm.module_hash}:{props_hash}")
     if vcm_tags:
         key = f"{key}|vcm:" + ",".join(sorted(vcm_tags))
+    vcm_render_tag = _vcm_render_tag(p, seq)
+    if vcm_render_tag:
+        key += f"|{vcm_render_tag}"
     if explicit:
         key = f"{key}|{plan['signature']}"
     delivery_meta = {

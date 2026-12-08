@@ -8,8 +8,8 @@ with an explicit backend and provenance.
    per-frame compositor the v2 renderer uses. No video is encoded; the
    ``SourceDecoder`` pool is reused. Captions and every node the adapter
    refuses are deliberately NOT composed here (no silent omission).
-2. **v2-vcm-overlay** — compose one source frame and seek a trusted, simple
-   overlay directly in Chromium, without encoding the timeline.
+2. **v2-vcm-overlay** — compose one source frame and seek simple, trusted
+   overlays directly in Chromium, without encoding the timeline.
 3. **v1-preview** — prepare VCM modules (trust-gated), render one
    content-addressed full v1 reference preview through the production
    ``ffmpeg_backend.render_project``, and extract the requested frame with
@@ -50,11 +50,13 @@ from vidcraft.preview.contracts import (
     PreviewQuality,
     ProjectFrameResult,
 )
+from vidcraft.preview.scheduler import PreviewCancelled
 from vidcraft.preview.signature import (
     frame_dependency_signature,
     project_content_signature,
     reference_preview_signature,
 )
+from vidcraft.render.browser_executor import FRAME_CONTEXT_VERSION
 from vidcraft.render.executor_v2_video import (
     RENDERER_VERSION as V2_RENDERER_VERSION,
     VideoSliceSpec,
@@ -68,8 +70,11 @@ from vidcraft.settings import Settings
 from vidcraft.storage.store import timeline_path
 
 #: Bump when the v1 reference preview semantics change.
-V1_REFERENCE_VERSION = "preview-reference-render/2"
+V1_REFERENCE_VERSION = f"preview-reference-render/3|frame-context/{FRAME_CONTEXT_VERSION}"
 CACHE_HASH_LEN = 40
+# Each layer has its own Chromium capture. Bound the interactive path to the
+# pair covered by preview/delivery parity tests.
+_MAX_DIRECT_VCM_OVERLAYS = 2
 
 
 class _V2Refusal(Exception):
@@ -483,23 +488,54 @@ def _current_revision(settings: Settings, project_id: str,
         return int(fallback)
 
 
-def _single_vcm_overlay(project: Project, frame: int) -> Clip | None:
-    """Select one visible VCM overlay that can use the authored frame clock."""
+def _direct_vcm_overlays(project: Project, frame: int) -> list[Clip]:
+    """Select simple VCM layers in the order used by the v1 compiler."""
     if project.transitions:
-        return None
-    overlays = [(track, clip) for track in project.tracks if not track.muted for clip in track.clips
-                if clip.enabled and (track.type == "overlay" or clip.vcm is not None)]
-    if any(track.type != "overlay" or clip.vcm is None for track, clip in overlays):
-        return None
-    visible = [(track, clip) for track, clip in overlays
-               if clip.start_frame <= frame < clip.start_frame + clip.duration_frames]
-    if len(visible) != 1:
-        return None
-    track, clip = visible[0]
-    if not (track.muted or clip.transform or clip.effects or clip.motion or clip.masks
-            or clip.speed_curve or clip.speed != 1.0):
-        return clip
-    return None
+        return []
+    visible: list[Clip] = []
+    for track in project.tracks:
+        if track.muted:
+            continue
+        clips = (sorted(track.clips, key=lambda item: item.start_frame)
+                 if track.type == "overlay" else track.clips)
+        for clip in clips:
+            if not clip.enabled:
+                continue
+            if track.type != "overlay" and clip.vcm is None:
+                continue
+            if track.type != "overlay" or clip.vcm is None:
+                return []
+            if clip.start_frame <= frame < clip.start_frame + clip.duration_frames:
+                if (clip.transform or clip.effects or clip.motion or clip.masks
+                        or clip.speed_curve or clip.speed != 1.0):
+                    return []
+                visible.append(clip)
+    if len(visible) > _MAX_DIRECT_VCM_OVERLAYS:
+        raise _V2Refusal(f"more than {_MAX_DIRECT_VCM_OVERLAYS} overlapping VCM layers "
+                         "use the reference preview")
+    return visible
+
+
+def _bound_model_hashes(settings: Settings, overlays: list[Clip],
+                        assets: dict[str, Any], meta: dict) -> list[tuple[str, str]]:
+    from vidcraft.settings import is_path_allowed
+    from vidcraft.storage.store import sha256_file
+
+    model_ids = {aid for clip in overlays if clip.vcm is not None
+                 for aid in clip.vcm.bindings.values()
+                 if meta.get(aid, {}).get("kind") == "model_3d"}
+    fingerprints: list[tuple[str, str]] = []
+    for aid in sorted(model_ids):
+        raw = assets.get(aid)
+        fingerprint = "offline"
+        if raw:
+            path = Path(raw)
+            try:
+                fingerprint = sha256_file(path) if is_path_allowed(settings, path) else "blocked"
+            except OSError:
+                pass
+        fingerprints.append((aid, fingerprint))
+    return fingerprints
 
 
 def render_project_frame(
@@ -554,10 +590,10 @@ def render_project_frame(
     # ---- v2 single-frame path ------------------------------------------
     v2_refusal: _V2Refusal | None = None
     try:
-        overlay = _single_vcm_overlay(current, frame_index) if not sequences else None
+        overlays = _direct_vcm_overlays(current, frame_index) if not sequences else []
         backend = "v2-slice"
         base = current
-        if overlay is not None:
+        if overlays:
             base = current.model_copy(update={
                 "tracks": [track for track in current.tracks if track.type != "overlay"],
             })
@@ -568,7 +604,7 @@ def render_project_frame(
         if refusal is not None:
             raise refusal
         assert spec is not None  # refusal handled above
-        if overlay is not None and (
+        if overlays and (
             any(source.vfr_pts for source in spec.sources)
             or any(meta.get(clip.asset_id, {}).get("edit_stack")
                    for track in base.tracks for clip in track.clips if clip.enabled)
@@ -579,22 +615,11 @@ def render_project_frame(
                       f"frame {frame_index} outside rendered timeline "
                       f"[0,{total})",
                       location={"frame": frame_index, "frames": total})
-        model_hashes = []
-        if overlay is not None and overlay.vcm is not None:
-            from vidcraft.settings import is_path_allowed
-            from vidcraft.storage.store import sha256_file
-
-            for aid in overlay.vcm.bindings.values():
-                path = assets.get(aid)
-                if path and meta.get(aid, {}).get("kind") == "model_3d":
-                    try:
-                        fingerprint = sha256_file(Path(path)) if is_path_allowed(settings, Path(path)) else "blocked"
-                        model_hashes.append((aid, fingerprint))
-                    except OSError:
-                        model_hashes.append((aid, "offline"))
+        model_hashes = _bound_model_hashes(settings, overlays, assets, meta) if overlays else []
+        picture_path = f"v2-vcm-overlay/2|frame-context/{FRAME_CONTEXT_VERSION}" if overlays else "v2"
         content_signature = (
             f"{current.project_id}|{base_signature}|"
-            f"{'v2' if overlay is None else 'v2-vcm-overlay/1'}|{quality}|"
+            f"{picture_path}|{quality}|"
             f"{V2_RENDERER_VERSION}|{model_hashes!r}")
         key = _cache_key(content_signature, quality)
         hit = cache.get(key, expected_signature=content_signature,
@@ -623,12 +648,20 @@ def render_project_frame(
         try:
             image = compose_slice_frame(spec, frame_index, settings=settings,
                                         plan=schedule)
-            if overlay is not None:
+            if overlays:
                 from vidcraft.render.codevideo_render import capture_overlay_frame
 
-                layer = capture_overlay_frame(settings, current, overlay, frame_index,
-                                              trust_store=trust_store, assets=assets, meta=meta)
-                image = Image.alpha_composite(image.convert("RGBA"), layer)
+                image = image.convert("RGBA")
+                for overlay in overlays:
+                    if cancel is not None and cancel():
+                        raise PreviewCancelled("overlay preview was cancelled")
+                    layer = capture_overlay_frame(settings, current, overlay, frame_index,
+                                                  trust_store=trust_store, assets=assets, meta=meta)
+                    image = Image.alpha_composite(image, layer)
+                if cancel is not None and cancel():
+                    raise PreviewCancelled("overlay preview was cancelled")
+        except PreviewCancelled:
+            raise
         except DomainError as exc:
             payload = exc.payload
             raise _V2Refusal(str(payload.get("message", "v2 compose failed")),
