@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import os
 import subprocess
+import unicodedata
 from pathlib import Path
 
 from vidcraft.ai.tts import TtsCapabilities, TtsRequest, TtsSpan, TtsVoice
@@ -142,6 +143,19 @@ def _sdk_available(python: Path) -> bool:
     return True
 
 
+def _join_spans(spans: tuple[TtsSpan, ...]) -> str:
+    """Prevent the automatic G2P frontend joining words across a language change."""
+    pieces = [spans[0].text]
+    for before, after in zip(spans, spans[1:]):
+        left, right = before.text[-1], after.text[0]
+        if (before.lang.split("-", 1)[0] != after.lang.split("-", 1)[0]
+                and (left.isalnum() or unicodedata.category(left).startswith("M"))
+                and right.isalnum()):
+            pieces.append(" ")
+        pieces.append(after.text)
+    return "".join(pieces)
+
+
 class VieneuTurboTts:
     capabilities = _CAPABILITIES
 
@@ -174,7 +188,7 @@ class VieneuTurboTts:
             subprocess.run(
                 [str(python), "-I", "-c", _WORKER, _SDK_VERSION, str(model), str(codec),
                  json.dumps(tuple(_CODEC_HASHES)), str(destination)],
-                input=json.dumps("".join(span.text for span in spans)).encode("ascii"),
+                input=json.dumps(_join_spans(spans)).encode("ascii"),
                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=env,
                 cwd=destination.parent, timeout=180, check=True,
             )

@@ -74,6 +74,17 @@ def test_changed_weights_are_refused_before_worker_launch(tmp_path, local_fixtur
     assert output.read_bytes() == b"preserved"
 
 
+def test_adjacent_language_spans_do_not_merge_words():
+    spans = (
+        TtsSpan(lang="vi-VN", text="Tìm hiểu"),
+        TtsSpan(lang="en-US", text="machine"),
+        TtsSpan(lang="en", text=" learning"),
+        TtsSpan(lang="vi", text=", cùng xem "),
+        TtsSpan(lang="en", text="results."),
+    )
+    assert tts_vieneu._join_spans(spans) == "Tìm hiểu machine learning, cùng xem results."
+
+
 def test_worker_gets_only_offline_env_and_text_via_stdin(tmp_path, local_fixture, monkeypatch):
     request = _request()
     monkeypatch.setenv("HF_TOKEN", "unchecked-test-token")
