@@ -678,6 +678,42 @@ def test_xfade_audio_bed_starts_on_shrunk_clock(tmp_path):
 
 
 @needs_ffmpeg
+def test_reused_audio_asset_keeps_independent_source_windows(tmp_path):
+    import wave
+
+    import numpy as np
+
+    from vidcraft.media import audio_dsp
+
+    s = _settings(tmp_path)
+    image = _png(tmp_path / "background.png")
+    source = tmp_path / "two-tones.wav"
+    clock = np.arange(48000) / 48000
+    samples = np.concatenate([np.sin(2 * np.pi * hz * clock) for hz in (440, 880)])
+    with wave.open(str(source), "wb") as wav:
+        wav.setparams((1, 2, 48000, 0, "NONE", "not compressed"))
+        wav.writeframes((samples * 8000).astype("<i2").tobytes())
+
+    clips = [
+        Clip(id=f"audio{index}", track_id="A1", asset_id="aud", start_frame=index * 30,
+             duration_frames=30, src_in=start, src_out=start + 30)
+        for index, start in enumerate((0, 30, 0))
+    ]
+    project = _project([
+        Track(id="V1", type="video", clips=[_clip("base", "V1", duration=90)]),
+        Track(id="A1", type="audio", clips=clips),
+    ])
+    out = tmp_path / "reuse.mp4"
+    _be.render_project(s, project, {"img_a": image, "aud": source}, out, preset="ultrafast")
+    decoded, rate = audio_dsp.decode_mono(s, out)
+    assert abs(len(decoded) - 3 * rate) < rate / 20
+    for index, frequency in enumerate((440, 880, 440)):
+        segment = decoded[index * rate + rate // 4:index * rate + 3 * rate // 4]
+        peak = np.fft.rfftfreq(len(segment), d=1 / rate)[np.argmax(np.abs(np.fft.rfft(segment)))]
+        assert peak == pytest.approx(frequency, abs=2)
+
+
+@needs_ffmpeg
 def test_bed_combinations_render_bounded(tmp_path):
     """Bisect guard for the Windows joint-render hang: every bed combination
     (V1 / +overlay / +adjustment / +audio / full joint) must finish inside a

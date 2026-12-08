@@ -15,6 +15,7 @@ import tempfile
 import time
 import uuid
 from fractions import Fraction
+from itertools import count
 from pathlib import Path
 from typing import Any, cast
 
@@ -2335,9 +2336,17 @@ def _mix_audio_bed(s: Settings, plan, assets: dict[str, Path],
     # authored clip starts after a folded transition sit earlier in the mix.
     _bend = {n.id: n.start_frame + n.duration_frames
              for n in (getattr(plan, "nodes", []) or [])}
+    audio_inputs = count()
 
     def _ashift(frame: int) -> float:
         return _xfade_shift(frame, _bend, xfade_spans)
+
+    def _audio_input(path: Path, **window: str) -> Any:
+        # ffmpeg-python merges identical inputs and infers the asplit output
+        # count from its used labels. Each clip/window gets an independent
+        # edge before tempo and trim even when its input options match.
+        split = ffmpeg.input(str(path), **window).audio.filter_multi_output("asplit")
+        return split.stream(next(audio_inputs))
 
     def _chain(a) -> Any:
         asrc = assets.get(a.params["asset_id"])
@@ -2376,7 +2385,7 @@ def _mix_audio_bed(s: Settings, plan, assets: dict[str, Path],
                     gpo: dict[str, Any] = {"t": f"{pc['read_sec']:.3f}"}
                     if in_off > 0:
                         gpo["ss"] = f"{in_off:.3f}"
-                    part = ffmpeg.input(str(cleaned), **gpo).audio
+                    part = _audio_input(cleaned, **gpo)
                     part = _atempo_chain(part, pc["rate"])
                     parts.append(part)
                     in_off += float(pc["read_sec"])
@@ -2388,7 +2397,7 @@ def _mix_audio_bed(s: Settings, plan, assets: dict[str, Path],
                     s, Path(asrc), a_seek_base, source_sec, clean,
                     asset_sha=str(ameta.get("sha256", "") or ""),
                     where=f"audio {a.id}")
-                au = ffmpeg.input(str(cleaned)).audio
+                au = _audio_input(cleaned)
                 au = _atempo_chain(au, arate)
             au = au.filter("atrim", start=0,
                            duration=round(duration_sec, 4))
@@ -2406,7 +2415,7 @@ def _mix_audio_bed(s: Settings, plan, assets: dict[str, Path],
                 po: dict[str, Any] = {"t": f"{pc['read_sec']:.3f}"}
                 if src_base + in_off > 0:
                     po["ss"] = f"{src_base + in_off:.3f}"
-                part = ffmpeg.input(str(asrc), **po).audio
+                part = _audio_input(asrc, **po)
                 part = _atempo_chain(part, pc["rate"])
                 parts.append(part)
                 in_off += pc["read_sec"]
@@ -2416,7 +2425,7 @@ def _mix_audio_bed(s: Settings, plan, assets: dict[str, Path],
             # timeline duration enforced). Previously the full source played
             # from the clip start and leaked past the clip end — fixed here.
             rate = arate
-            au = ffmpeg.input(str(asrc)).audio
+            au = _audio_input(asrc)
             au = _atempo_chain(au, rate)
             start = a_seek_base / max(rate, 1e-6)
             au = au.filter("atrim", start=round(start, 4),
