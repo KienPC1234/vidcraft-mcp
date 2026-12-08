@@ -1,0 +1,31 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>From rainfall to river flow</title>
+<style>
+  html,body{margin:0;width:100%;height:100%;overflow:hidden;background:#f3f0e9;color:#171d20}
+  main{position:absolute;inset:0;display:grid;grid-template-columns:42% 58%;font-family:DejaVu Sans,sans-serif}
+  section{padding:clamp(15px,5vw,70px);z-index:1;align-self:center}
+  h1{font-family:DejaVu Serif,serif;font-size:clamp(21px,5.85vw,112px);line-height:1.05;margin:.26em 0}
+  p{font-size:clamp(10px,2.2vw,32px);line-height:1.4;margin:.6em 0}
+  small{font:700 clamp(9px,1.4vw,21px) DejaVu Sans,sans-serif;letter-spacing:.13em}
+  #value{font-size:clamp(19px,5vw,100px);font-variant-numeric:tabular-nums}
+  canvas{height:100%;width:100%;min-width:0;position:absolute;inset:0}
+  svg{width:100%;height:12%;position:absolute;bottom:0}
+</style>
+<main>
+  <canvas id="chart" aria-hidden="true"></canvas>
+  <section>
+    <small>WATERSHED FIELD NOTES</small>
+    <h1 id="title"></h1>
+    <p id="description"></p>
+    <p id="value"></p>
+  </section>
+  <svg viewBox="0 0 640 40" preserveAspectRatio="none" aria-hidden="true">
+    <path fill="#dce1d8" d="M0,36 C130,3 185,45 308,16 S502,7 640,20 V40 H0Z"/>
+    <path id="progress" stroke="#477f81" stroke-width="3" d="M30 31 H610"
+      pathLength="100" fill="none" stroke-dasharray="0 100"/>
+  </svg>
+</main>
+<script src="scene.js"></script>
+</html>

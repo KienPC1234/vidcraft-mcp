@@ -1,0 +1,16 @@
+{
+  "format": "vidcraft.composition",
+  "format_version": "1.1.0-draft",
+  "id": "org.vidcraft.bench.watershed",
+  "version": "1.0.0",
+  "runtime": {"type": "browser-html", "entry": "index.html"},
+  "canvas": {"width": 640, "height": 360, "fps": {"num": 24, "den": 1}, "duration_frames": 360},
+  "entrypoints": [
+    {"id": "scene", "role": "scene", "entry": "index.html", "output_ports": [{"name": "rgba", "type": "video_frame"}]}
+  ],
+  "media_bindings": [],
+  "dependencies": [],
+  "assets": [],
+  "capabilities": ["rgba-output"],
+  "license": "AGPL-3.0-only"
+}
