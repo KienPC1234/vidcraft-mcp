@@ -85,6 +85,9 @@ window.VidCraft = {
       ? sample(keys, "yaw", frame, props.start_yaw)
       : props.start_yaw + props.orbit_degrees * progress;
     pivot.rotation.y = radians(yaw);
+    pivot.position.set(sample(keys, "object_x", frame, props.object_x),
+      sample(keys, "object_y", frame, props.object_y), 0);
+    pivot.scale.setScalar(sample(keys, "object_scale", frame, props.object_scale));
     const pitch = radians(sample(keys, "camera_pitch", frame, props.camera_pitch));
     const aspectFit = Math.max(1, innerHeight / innerWidth);
     const distance = sample(keys, "camera_distance", frame, props.camera_distance) * aspectFit;

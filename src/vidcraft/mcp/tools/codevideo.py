@@ -73,7 +73,8 @@ def codevideo_impl(settings, trust_store, inp) -> dict:
             data = build_module(settings, path,
                                 out_path=inp.out_path or None,
                                 project_id=inp.project_id,
-                                force=inp.force)
+                                force=inp.force,
+                                retain_source=inp.retain_source)
             return ok(data, 0)
         if inp.action == "validate":
             path = inp.path.strip()

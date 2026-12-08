@@ -14,6 +14,7 @@ import math
 from fractions import Fraction
 from typing import cast
 
+from vidcraft.domain import timemap
 from vidcraft.domain.models import Clip, Project
 from vidcraft.domain.sequences import (
     MAX_SEQUENCE_DEPTH,
@@ -54,7 +55,20 @@ def _remap_curve(curve: list, interp: str, cs: int, a: int, b: int,
     return out
 
 
-def compile_project(p: Project, sequences: dict[str, Project] | None = None) -> RenderPlan:
+def direct_audio_source_rate(clip: Clip, media: dict) -> Fraction | None:
+    """Recognize a video source stamp without mistaking the legacy 30/1 default for audio."""
+    if media.get("kind") != "video" or media.get("has_video") is False:
+        return None
+    rate = timemap.clip_src_rate(clip)
+    try:
+        probed = timemap.fraction_rate(media.get("fps_num"), media.get("fps_den"))
+    except (TypeError, ValueError):
+        return None
+    return rate if rate == probed else None
+
+
+def compile_project(p: Project, sequences: dict[str, Project] | None = None,
+                    *, asset_meta: dict | None = None) -> RenderPlan:
     seqs = sequences or {}
     nodes: list[IRNode] = []
     overlays: list[IRNode] = []
@@ -122,6 +136,8 @@ def compile_project(p: Project, sequences: dict[str, Project] | None = None) -> 
                 ))
         elif t.type == "audio":
             for c in sorted([c for c in t.clips if c.enabled], key=lambda c: c.start_frame):
+                source_rate = direct_audio_source_rate(c, (asset_meta or {}).get(c.asset_id, {}))
+                seek = timemap.seek_for_node(c, _fps(p)) if source_rate is not None else {}
                 audio.append(IRNode(
                     id=c.id, kind="audio",
                     params={"asset_id": c.asset_id, "gain_db": c.gain_db,
@@ -134,7 +150,8 @@ def compile_project(p: Project, sequences: dict[str, Project] | None = None) -> 
                             "audio_space": dict(c.audio_space or {}),
                             "audio_clean": dict(c.audio_clean or {}),
                             "fade_in_frames": c.fade_in_frames,
-                            "fade_out_frames": c.fade_out_frames},
+                            "fade_out_frames": c.fade_out_frames,
+                            **seek},
                     start_frame=c.start_frame, duration_frames=c.duration_frames,
                 ))
         elif t.type == "text":

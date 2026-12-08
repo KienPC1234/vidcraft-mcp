@@ -70,7 +70,7 @@ __all__ = [
 ]
 
 #: Bump when staging/contract/capture changes invalidate cached frames.
-RENDERER_VERSION = "vidcraft-frame-fx/1"
+RENDERER_VERSION = "vidcraft-frame-fx/2"
 CACHE_KEY_VERSION = RENDERER_VERSION
 
 #: Hard caps (bounded work before decode/capture).

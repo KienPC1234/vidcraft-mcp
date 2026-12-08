@@ -11,6 +11,7 @@ from PIL import Image
 
 from vidcraft.app.assets import get_assets_manifest, ingest_local
 from vidcraft.app.projects import create_project
+from vidcraft.domain.models import Clip, Track, VcmRef
 from vidcraft.mcp import server
 from vidcraft.mcp.tools.common import find_existing_preview, timeline_assets_sha
 from vidcraft.settings import Settings
@@ -181,12 +182,44 @@ def test_storyboard_reuses_only_preview_from_current_nested_revision(editor, mon
     preview.with_name(preview.name + ".sig.json").write_text(json.dumps({
         "key": f"preview|{pid}|r1|veryfast|30|seq:{child.project_id}@r1",
         "timeline_sha": timeline_sha, "assets_sha": assets_sha,
+        "frame_clock": 1,
     }), encoding="utf-8")
     monkeypatch.setattr("vidcraft.mcp.tools.common._media_usable",
                         lambda settings, path: Path(path) == preview)
     assert find_existing_preview(s, pid, p, {}, seq) == preview
     child.revision = 2
     assert find_existing_preview(s, pid, p, {}, seq) is None
+
+
+def test_storyboard_ignores_preview_from_old_nested_vcm_runtime(editor, monkeypatch):
+    from vidcraft.render.codevideo_render import FX_RENDERER_VERSION, RENDERER_VERSION
+
+    s, pid = editor
+    p = load_project(s, pid)
+    child = create_project(s, "Nested VCM")
+    child.tracks.append(Track(id="vc", type="overlay", clips=[
+        Clip(id="vcm", asset_id="", track_id="vc", start_frame=0, duration_frames=1,
+             src_in=0, src_out=1, vcm=VcmRef(module_id="org.example", module_hash="a" * 64)),
+    ]))
+    seq = {"projects": {child.project_id: child}, "meta": {}}
+    preview = s.project_dir(pid) / "renders" / "preview_r1.mp4"
+    preview.touch()
+    sidecar = preview.with_name(preview.name + ".sig.json")
+    timeline_sha, assets_sha = timeline_assets_sha(p, {})
+    signature = {
+        "key": f"preview|{pid}|r1|veryfast|30|seq:{child.project_id}@r1",
+        "timeline_sha": timeline_sha,
+        "assets_sha": assets_sha,
+        "frame_clock": 1,
+    }
+    sidecar.write_text(json.dumps(signature), encoding="utf-8")
+    monkeypatch.setattr("vidcraft.mcp.tools.common._media_usable",
+                        lambda settings, path: Path(path) == preview)
+
+    assert find_existing_preview(s, pid, p, {}, seq) is None
+    signature["key"] += f"|vcm_runtime:{RENDERER_VERSION},{FX_RENDERER_VERSION}"
+    sidecar.write_text(json.dumps(signature), encoding="utf-8")
+    assert find_existing_preview(s, pid, p, {}, seq) == preview
 
 
 def test_export_rejects_qa_token_from_an_older_mounted_sequence(editor, tmp_path, monkeypatch):

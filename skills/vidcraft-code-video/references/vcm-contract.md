@@ -35,6 +35,12 @@ needs input props. The overlay renderer supports `scene`, `video_source`,
 Use straight alpha and sRGB for transparent output. Declare project
 media slots in `media_bindings`.
 
+Inside `window.VidCraft.seek(frame)`, read `window.__VCM_CONTEXT__` for the versioned frame
+clock. Version 1 provides `frame`, `fps: {num, den}`, `timeSeconds`, `width`,
+`height`, and the unsigned 32-bit runtime `seed`. Use the integer frame and
+rational rate for scheduling. The display value `timeSeconds` is derived
+from them. Author idempotent seeks for out-of-order frame previews.
+
 The frame-fx executor handles `effect` and `transition` with required
 `video_frame` inputs and an opaque output. Read [frame input](frame-fx.md)
 before writing either role. The manifest accepts more port types than
@@ -42,6 +48,22 @@ individual renderers implement.
 
 Use `codevideo(action="build")` with the source `path`. Plain HTML can be
 packed directly. TSX compilation uses the fixed Node/esbuild toolchain.
+For a compiler error, inspect `details.diagnostic_code` and
+`location.source_file`. If the compiler reports a position, the one-based
+`location.line` and `location.column` identify it. The `column_encoding`
+field identifies UTF-8 bytes for esbuild or UTF-16 code units for Tailwind.
 Inspect or validate the built package, then request trust for its exact
 `hash`. A person approves it locally with `vidcraft codevideo trust <hash>`.
 Capture uses managed Chromium with network disabled.
+
+For a portable editable build, set `retain_source=true` with `project_id`
+on `codevideo(action="build")`. The result names an immutable project
+module by its package digest. Project handoff includes that file.
+`codevideo(action="library")` reports which packages retain source.
+
+To revise a received module, run `vidcraft codevideo restore-source MODULE.vcm NEW_DIRECTORY`.
+Edit the restored files and build with `retain_source=true` again. Request
+approval for the new digest, preview frames, and use `set_vcm_module` in a
+revision-pinned dry-run and commit. To revert, use timeline history. Retained
+source is omitted from the browser working directory. Share a retained module
+only when you intend to share its source and assets.

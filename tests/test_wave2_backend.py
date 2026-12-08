@@ -678,6 +678,95 @@ def test_xfade_audio_bed_starts_on_shrunk_clock(tmp_path):
 
 
 @needs_ffmpeg
+@pytest.mark.parametrize(("fps_num", "fps_den"), [(30, 1), (30000, 1001)])
+def test_fractional_millisecond_gap_keeps_exact_frame_count(tmp_path, fps_num, fps_den):
+    import cv2
+
+    s = _settings(tmp_path)
+    red = _png(tmp_path / "red.png", color=(255, 0, 0))
+    blue = _png(tmp_path / "blue.png", color=(0, 0, 255))
+    project = _project([Track(id="V1", type="video", clips=[
+        _clip("left", "V1", start=0, duration=8, asset="red"),
+        _clip("right", "V1", start=16, duration=8, asset="blue"),
+    ])])
+    project.timebase = Timebase(fps_num=fps_num, fps_den=fps_den)
+    output = tmp_path / "exact-gap.mp4"
+    _be.render_project(s, project, {"red": red, "blue": blue}, output, preset="ultrafast")
+    video = cv2.VideoCapture(str(output))
+    frames = []
+    try:
+        while True:
+            present, frame = video.read()
+            if not present:
+                break
+            frames.append(tuple(int(channel) for channel in frame[32, 32]))
+    finally:
+        video.release()
+    assert len(frames) == 24
+    assert all(r > 200 and b < 20 and g < 20 for b, g, r in frames[:8])
+    assert all(max(pixel) < 20 for pixel in frames[8:16])
+    assert all(b > 200 and g < 20 and r < 20 for b, g, r in frames[16:])
+
+
+@needs_ffmpeg
+@pytest.mark.parametrize("source_kind", ["video", "audio", "audio-only-mp4"])
+def test_reused_audio_asset_keeps_independent_source_windows(tmp_path, source_kind):
+    import wave
+
+    import ffmpeg as graph
+    import numpy as np
+
+    from vidcraft.media import audio_dsp
+
+    s = _settings(tmp_path)
+    image = _png(tmp_path / "background.png")
+    source = tmp_path / "two-tones.wav"
+    clock = np.arange(48000) / 48000
+    samples = np.concatenate([np.sin(2 * np.pi * hz * clock) for hz in (440, 880)])
+    with wave.open(str(source), "wb") as wav:
+        wav.setparams((1, 2, 48000, 0, "NONE", "not compressed"))
+        wav.writeframes((samples * 8000).astype("<i2").tobytes())
+
+    meta = {"kind": "audio", "fps_num": 30, "fps_den": 1}
+    project_rate, clip_rate = 24, 30
+    if source_kind == "video":
+        video = tmp_path / "two-tones.mp4"
+        picture = graph.input(str(image), loop=1, framerate=24).video
+        sound = graph.input(str(source)).audio
+        _be._run_graph(graph.output(picture, sound, str(video), t=2, vcodec="libx264",
+                                    pix_fmt="yuv420p", acodec="aac"), s)
+        source = video
+        meta = {"kind": "video", "fps_num": 24, "fps_den": 1, "has_audio": True}
+        project_rate, clip_rate = 30, 24
+    elif source_kind == "audio-only-mp4":
+        container = tmp_path / "audio-only.mp4"
+        _be._run_graph(graph.output(graph.input(str(source)).audio, str(container), acodec="aac"), s)
+        source = container
+        meta = {"kind": "video", "fps_num": 30, "fps_den": 1, "has_video": False}
+    clips = [
+        Clip(id=f"audio{index}", track_id="A1", asset_id="aud", start_frame=index * project_rate,
+             duration_frames=project_rate, src_in=start, src_out=start + 24,
+             src_rate_num=clip_rate, src_rate_den=1)
+        for index, start in enumerate((0, 24, 0))
+    ]
+    project = _project([
+        Track(id="V1", type="video", clips=[_clip("base", "V1", duration=3 * project_rate)]),
+        Track(id="A1", type="audio", clips=clips),
+    ])
+    project.timebase.fps_num = project_rate
+    project = Project.model_validate_json(project.model_dump_json())
+    out = tmp_path / "reuse.mp4"
+    _be.render_project(s, project, {"img_a": image, "aud": source}, out,
+                       preset="ultrafast", asset_meta={"aud": meta})
+    decoded, rate = audio_dsp.decode_mono(s, out)
+    assert abs(len(decoded) - 3 * rate) < rate / 20
+    for index, frequency in enumerate((440, 880, 440)):
+        segment = decoded[index * rate + rate // 12:index * rate + rate // 6]
+        peak = np.fft.rfftfreq(len(segment), d=1 / rate)[np.argmax(np.abs(np.fft.rfft(segment)))]
+        assert peak == pytest.approx(frequency, abs=10)
+
+
+@needs_ffmpeg
 def test_bed_combinations_render_bounded(tmp_path):
     """Bisect guard for the Windows joint-render hang: every bed combination
     (V1 / +overlay / +adjustment / +audio / full joint) must finish inside a

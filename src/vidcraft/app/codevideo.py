@@ -115,6 +115,7 @@ def inspect_codevideo(s: Settings, path: str | Path) -> dict:
         "sha256": info["sha256"],
         "file_count": len(info["files"]),
         "total_bytes": info["total_bytes"],
+        "source_retained": kind == "package" and info["source_retained"],
         "manifest": dump_manifest(info["manifest"]),
         "warnings": list(info["warnings"]),
     }
@@ -303,7 +304,7 @@ def _render_package_preview(
         verified = staging / "verified.vcm"
         copy_verified_package(package_path, verified, sha256)
         composition_dir = staging / "composition"
-        extract_package(verified, composition_dir)
+        extract_package(verified, composition_dir, include_authoring=False)
         with _PREVIEW_LOCK:
             executor = BrowserExecutor(
                 composition_dir,
@@ -463,6 +464,7 @@ def _summary(info: dict[str, Any], *, kind: str, name: str) -> dict[str, Any]:
         "roles": roles,
         "sha256": info["sha256"],
         "ok": True,
+        **({"source_retained": bool(info.get("source_retained"))} if kind == "package" else {}),
     }
 
 

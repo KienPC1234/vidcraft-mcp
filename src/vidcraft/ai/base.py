@@ -8,7 +8,11 @@ model) drop in without touching the MCP layer or the timeline.
 """
 from __future__ import annotations
 
-from typing import Any, Protocol, runtime_checkable
+from pathlib import Path
+from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
+
+if TYPE_CHECKING:
+    from vidcraft.ai.tts import TtsCapabilities, TtsRequest, TtsSpan
 
 
 @runtime_checkable
@@ -76,3 +80,16 @@ class DetectBackend(Protocol):
     def load(self, settings: Any, opts: Any) -> Any: ...
 
     def detect(self, bundle: Any, images: list, opts: Any) -> list: ...
+
+
+@runtime_checkable
+class TtsBackend(Protocol):
+    """Synthesize prepared speech to a private PCM WAV and return the engine version."""
+
+    @property
+    def capabilities(self) -> TtsCapabilities: ...
+
+    def available(self) -> bool: ...
+
+    def synthesize(self, request: TtsRequest, spans: tuple[TtsSpan, ...],
+                   destination: Path) -> str: ...

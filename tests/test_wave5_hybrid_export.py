@@ -116,7 +116,8 @@ HTML = """<!doctype html>
       const props = window.__VCM_PROPS__ || {};
       const box = document.getElementById("box");
       box.style.background = props.box_color || "#ff0000";
-      box.style.left = (frame % 2 === 0 ? 420 : 40) + "px";
+      const tick = Math.round(window.__VCM_CONTEXT__.timeSeconds * 30);
+      box.style.left = (tick % 2 === 0 ? 420 : 40) + "px";
       document.getElementById("head").textContent = props.headline || "";
     }
   };
@@ -341,6 +342,97 @@ def test_vcm_preview_tracks_edit_and_matches_delivery(tmp_path, record_property)
         assert dominant(delivery[region]).mean() > 0.9
         difference = np.abs(scaled.astype(np.int16) - delivery.astype(np.int16))
         assert difference.mean() < 12
+
+
+@needs_browser
+def test_two_vcm_layers_match_delivery_in_track_order(tmp_path, record_property):
+    s = _settings(tmp_path)
+    project = create_project(s, "layered", "youtube_landscape")
+    project.canvas.width, project.canvas.height = W, H
+    save_revision(s, project)
+    footage = _lavfi(s, tmp_path / "footage.mp4", [f"color=0x18233c:s={W}x{H}:r=30:d=1"],
+                     ["-c:v", "libx264", "-pix_fmt", "yuv420p"])
+    aid = ingest_local(s, project.project_id, footage)["asset_id"]
+    manifest = _manifest()
+    manifest["canvas"]["fps"] = {"num": 60, "den": 1}
+    module_hash, store = _install_module(s, project.project_id, tmp_path, manifest=manifest)
+
+    def patch(revision, ops, request_id):
+        request = PatchIn(project_id=project.project_id, base_revision=revision, ops=ops,
+                          request_id=request_id, dry_run=True)
+        dry = timeline_tool.timeline_patch_impl(s, store, request)
+        assert dry["ok"], dry
+        result = timeline_tool.timeline_patch_impl(
+            s, store, request.model_copy(update={"dry_run": False}))
+        assert result["ok"], result
+        return result["revision"]
+
+    revision = patch(project.revision, [
+        {"op": "insert_clip", "track_id": "V1", "asset_id": aid,
+         "at_frame": 0, "duration_frames": 12},
+        {"op": "add_track", "track_id": "O1", "type": "overlay"},
+        {"op": "add_track", "track_id": "O2", "type": "overlay"},
+        {"op": "add_vcm_clip", "track_id": "O1", "module_id": MODULE_ID,
+         "module_hash": module_hash, "entrypoint": ENTRYPOINT,
+         "at_frame": 0, "duration_frames": 10,
+         "props": {"headline": "", "box_color": "#00ff00"}},
+        {"op": "add_vcm_clip", "track_id": "O2", "module_id": MODULE_ID,
+         "module_hash": module_hash, "entrypoint": ENTRYPOINT,
+         "at_frame": 2, "duration_frames": 4,
+         "props": {"headline": "", "box_color": "#ff000080"}},
+    ], "mount-layers")
+
+    def preview(fr, rev=revision):
+        result = preview_tool.preview_impl(s, store, PreviewIn(
+            project_id=project.project_id, revision=rev, frame=fr,
+            quality="full", inline=False, allow_v1_fallback=False))
+        assert result["ok"], result
+        info = result["data"]
+        assert info["render_backend"] == "v2-vcm-overlay"
+        temperature = "warm" if info["cache_hit"] else "cold"
+        record_property(f"preview_f{fr}_r{rev}_{temperature}_ms", info["render_ms"])
+        return info, cv2.imread(info["path"])
+
+    export = render_tool.render_export_impl(
+        s, store, project.project_id, strict=True, resolution=f"{W}x{H}", preset="veryfast")
+    assert export["ok"], export
+    deadline = time.monotonic() + 90
+    while True:
+        job = timeline_tool.job_get_impl(
+            s, project.project_id, export["data"]["job_id"])["data"]["job"]
+        if job["status"] == "completed":
+            video = Path(job["artifacts"]["export"])
+            break
+        assert job["status"] in {"queued", "running"}, job
+        assert time.monotonic() < deadline, job
+        time.sleep(export["data"]["poll_interval_ms"] / 1000)
+    assert _decoded_frame_count(video) == 12
+
+    # Inspect both box sites at layer boundaries and an interior frame.
+    # The tolerance accommodates the RGB to YUV420p delivery conversion.
+    for fr in (1, 2, 5, 6):
+        info, image = preview(fr)
+        assert not info["cache_hit"]
+        delivery = _frame_at_index(video, fr)
+        for x in (65, 445):
+            active = x == (65 if fr % 2 else 445)
+            expected = (0, 127, 128) if active and 2 <= fr < 6 else (
+                (0, 255, 0) if active else (60, 35, 24))
+            for actual in (image, delivery):
+                sample = actual[65:95, x:x + 30].mean(axis=(0, 1))
+                assert np.allclose(sample, expected, atol=18), (fr, x, sample, expected)
+
+    unaffected, _ = preview(1)
+    before, _ = preview(5)
+    assert unaffected["cache_hit"] and before["cache_hit"]
+    upper = load_project(s, project.project_id).track("O2").clips[0]
+    updated = patch(revision, [{"op": "set_vcm_props", "clip_id": upper.id,
+                                "props": {"box_color": "#0000ff80"}}], "edit-top-layer")
+    unaffected_after, _ = preview(1, updated)
+    changed, edited = preview(5, updated)
+    assert unaffected_after["cache_hit"] and unaffected_after["cache_key"] == unaffected["cache_key"]
+    assert not changed["cache_hit"] and changed["cache_key"] != before["cache_key"]
+    assert np.allclose(edited[65:95, 65:95].mean(axis=(0, 1)), (128, 127, 0), atol=3)
 
 
 def _build_timeline(s: Settings, project_id: str, footage_id: str,
@@ -568,6 +660,40 @@ def test_vcm_clip_effect_and_speed_stay_blocked(tmp_path):
     block = next(b for b in rep["blocks"] if b.startswith("UNSUPPORTED"))
     assert "speed 2" in block
     assert "look.saturation" in block
+
+
+@pytest.mark.parametrize("fps_den", [1000, 1001])
+def test_prepared_vcm_delivery_uses_half_open_overlay_window(tmp_path, fps_den):
+    s = _settings(tmp_path)
+    project = create_project(s, "vcm_clock", "youtube_landscape")
+    project.canvas.width, project.canvas.height = W, H
+    project.timebase.fps_num, project.timebase.fps_den = 30000, fps_den
+    base = tmp_path / "base.png"
+    Image.new("RGB", (W, H), "#18233c").save(base)
+    fps = f"30000/{fps_den}"
+    overlay = _lavfi(s, tmp_path / "prepared.mov",
+                     [f"color=red:s={W}x{H}:r={fps},format=argb"],
+                     ["-frames:v", "4", "-c:v", "qtrle"])
+    base_id = ingest_local(s, project.project_id, base)["asset_id"]
+    overlay_id = ingest_local(s, project.project_id, overlay)["asset_id"]
+    timeline, _ = apply_ops(project, [
+        {"op": "add_track", "track_id": "O1", "type": "overlay"},
+        {"op": "insert_clip", "track_id": "V1", "asset_id": base_id,
+         "at_frame": 0, "duration_frames": 34},
+        {"op": "insert_clip", "track_id": "O1", "asset_id": overlay_id,
+         "at_frame": 26, "duration_frames": 4},
+    ])
+    meta = get_assets_manifest(s, project.project_id)
+    # The generated QTRLE and metadata match the VCM preparation boundary.
+    meta[overlay_id] = {"kind": "video", "alpha": True, "vcm": True}
+    video = ffmpeg_backend.render_project(
+        s, timeline, asset_paths(s, project.project_id), tmp_path / "out.mp4",
+        crf=18, preset="ultrafast", asset_meta=meta)
+    assert _decoded_frame_count(video) == 34
+    for frame in (25, 26, 29, 30):
+        image = _frame_at_index(video, frame)
+        expected = (0, 0, 255) if 26 <= frame < 30 else (60, 35, 24)
+        assert np.allclose(image[50:80, 50:80].mean(axis=(0, 1)), expected, atol=12), frame
 
 
 def test_video_overlay_starting_past_zero_animates(tmp_path):

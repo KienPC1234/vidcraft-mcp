@@ -8,7 +8,9 @@ Chromium per fixture and always close it.
 from __future__ import annotations
 
 import io
+import os
 from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
 from PIL import Image
@@ -308,6 +310,32 @@ def test_random_and_clock_reseed_per_frame(deterministic_executor):
     assert later_crypto == first_crypto
 
 
+def test_seek_receives_rational_frame_context_without_mutating_legacy_props(tmp_path):
+    (tmp_path / "index.html").write_text(
+        """<!doctype html><body><script>
+        window.VidCraft = {seek(frame) {
+            const context = window.__VCM_CONTEXT__;
+            document.body.dataset.valid = String(
+                context.frame === frame && Object.isFrozen(context) &&
+                Object.isFrozen(context.fps) && window.__VCM_PROPS__.enabled
+            );
+        }};
+        </script></body>""",
+        encoding="utf-8",
+    )
+    with _new_executor(tmp_path, "index.html", fps=Rational(num=30000, den=1001),
+                       seed=(1 << 53) + 37) as browser:
+        for frame in (300, 5, 300):
+            browser.render(frame, props={"enabled": True})
+            assert browser.evaluate("document.body.dataset.valid") == "true"
+            assert browser.evaluate("window.__vcmSeed") == 37
+            assert browser.evaluate("window.__VCM_CONTEXT__") == {
+                "version": 1, "frame": frame, "fps": {"num": 30000, "den": 1001},
+                "timeSeconds": frame * 1001 / 30000, "width": VIEWPORT_WIDTH,
+                "height": VIEWPORT_HEIGHT, "seed": 37,
+            }
+
+
 def test_request_animation_frame_is_virtual(deterministic_executor):
     deterministic_executor.evaluate(
         """
@@ -354,6 +382,34 @@ def test_network_is_blocked_by_default(network_executor):
 # --- paths and failures ----------------------------------------------------
 
 
+def test_chromium_launch_receives_only_allowed_host_variables(monkeypatch, composition):
+    from playwright import sync_api
+
+    driver = Mock()
+    manager = Mock(start=lambda: driver)
+    monkeypatch.setattr(sync_api, "sync_playwright", lambda: manager)
+    monkeypatch.setattr(BrowserExecutor, "_open_context", lambda _: None)
+    monkeypatch.setenv("VIDCRAFT_PRIVATE_MATERIAL", "fixture-private-value")
+    monkeypatch.setenv("https_proxy", "http://invalid.example")
+    monkeypatch.setenv("NODE_OPTIONS", "--fixture-flag")
+    monkeypatch.setenv("TMPDIR", str(composition))
+    monkeypatch.setenv("LC_CTYPE", "C")
+    monkeypatch.setenv("FONTCONFIG_PATH", str(composition))
+    monkeypatch.setenv("SystemRoot", "fixture-system-root")
+
+    with _new_executor(composition, "index.html"):
+        env = driver.chromium.launch.call_args.kwargs["env"]
+        assert env["PATH"] == os.environ["PATH"]
+        assert env["TMPDIR"] == str(composition)
+        assert env["LC_CTYPE"] == "C"
+        assert env["FONTCONFIG_PATH"] == str(composition)
+        assert {key.upper() for key in env}.isdisjoint({
+            "VIDCRAFT_PRIVATE_MATERIAL", "HTTPS_PROXY", "NODE_OPTIONS",
+        })
+        system_root = next((value for key, value in env.items() if key.upper() == "SYSTEMROOT"), None)
+        assert system_root == ("fixture-system-root" if os.name == "nt" else None)
+
+
 def test_entry_outside_composition_dir_is_rejected_before_launch(composition):
     with pytest.raises(DomainError) as caught:
         _new_executor(composition, "../outside.html")
@@ -384,6 +440,24 @@ def test_needs_extra_when_managed_chromium_is_missing(monkeypatch, composition):
     executor.close()
 
 
+def test_offline_launch_fails_when_websocket_guard_cannot_install(monkeypatch, composition):
+    from playwright.sync_api import BrowserContext
+
+    def unavailable(*args, **kwargs):
+        raise RuntimeError("fixture request guard failure")
+
+    monkeypatch.setattr(BrowserContext, "route_web_socket", unavailable)
+    executor = _new_executor(composition, "index.html")
+    with pytest.raises(DomainError) as caught:
+        executor.start()
+    assert caught.value.payload["code"] == "SANDBOX_UNAVAILABLE"
+    assert caught.value.payload["location"] == {"stage": "request_guard"}
+    assert "fixture request guard failure" not in str(caught.value.envelope())
+    with pytest.raises(DomainError) as closed:
+        executor.render(0)
+    assert closed.value.payload["code"] == "BROWSER_START_FAILED"
+
+
 def test_render_failure_closes_the_browser(composition):
     executor = _new_executor(composition, "failing.html")
     executor.start()
@@ -391,6 +465,10 @@ def test_render_failure_closes_the_browser(composition):
     with pytest.raises(DomainError) as caught:
         executor.render(0)
     assert caught.value.payload["code"] == "BROWSER_RENDER_FAILED"
+    assert caught.value.payload["location"] == {
+        "stage": "seek", "entry": "failing.html", "frame": 0,
+    }
+    assert "package seek exploded" not in str(caught.value.envelope())
 
     with pytest.raises(DomainError) as closed:
         executor.render(1)

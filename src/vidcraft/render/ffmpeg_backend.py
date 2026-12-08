@@ -15,6 +15,7 @@ import tempfile
 import time
 import uuid
 from fractions import Fraction
+from itertools import count
 from pathlib import Path
 from typing import Any, cast
 
@@ -133,10 +134,21 @@ def _run(cmd: list[str], timeout: int = 600, cwd: Path | None = None,
 
 
 def extract_analysis_audio(s: Settings, source: Path, out: Path, max_sec: float,
-                           ctx: JobContext | None = None) -> None:
-    """Decode the first audio stream on the source clock for local speech analysis."""
+                           ctx: JobContext | None = None, *,
+                           source_range_ms: tuple[int, int] | None = None) -> None:
+    """Decode first-stream PCM, preserving source-relative audio delay."""
+    seek: list[str] = []
+    duration = f"{max_sec:.3f}"
+    if source_range_ms is not None:
+        start, end = source_range_ms
+        if start < 0 or end <= start:
+            raise err("SCHEMA", "Invalid source audio range")
+        seconds, milliseconds = divmod(start, 1000)
+        seek = ["-ss", f"{seconds}.{milliseconds:03d}"]
+        seconds, milliseconds = divmod(end - start, 1000)
+        duration = f"{seconds}.{milliseconds:03d}"
     cmd = [s.ffmpeg_bin, "-hide_banner", "-loglevel", "error", "-nostdin", "-y",
-           "-i", str(source), "-map", "0:a:0", "-t", f"{max_sec:.3f}",
+           *seek, "-i", str(source), "-map", "0:a:0", "-t", duration,
            "-af", "aresample=async=1:first_pts=0", "-ac", "1", "-ar", "16000",
            "-c:a", "pcm_s16le", "-f", "wav", str(out)]
     _run(cmd, timeout=300, on_proc=ctx.on_proc if ctx is not None else None,
@@ -281,8 +293,8 @@ def _seg_hash(asset_key: str, src_in: int, dur: int, W: int, H: int,
 def _stamped_src_rate(params: dict, fps_n: int, fps_d: int) -> tuple[int, int]:
     """Source rate for seek math: stamped ``src_rate_num/den`` when usable.
 
-    The compiler stamps V1 nodes rationally (``timemap.seek_for_node``);
-    overlay/audio nodes predate the stamp and carry no rate. Missing or
+    The compiler stamps primary video and direct audio nodes rationally
+    with ``timemap.seek_for_node``. Missing or
     invalid stamps fall back to the PROJECT rate — byte-identical to the
     legacy ``src_in / project_fps`` seek (AGENTS.md §0.3 fallback rule).
     """
@@ -1445,7 +1457,7 @@ def render_project(s: Settings, project: Project, assets: dict[str, Path], out: 
                 pass
 
     meta = asset_meta or {}
-    plan = compiler.compile_project(project, sequences)
+    plan = compiler.compile_project(project, sequences, asset_meta=meta)
     # Overlay-audio bed nodes survive only with manifest proof of a sounding
     # video asset; otherwise the overlay stays picture-only (images, silent
     # clips, or manifest-less direct calls keep the old behavior exactly).
@@ -1513,11 +1525,12 @@ def render_project(s: Settings, project: Project, assets: dict[str, Path], out: 
         _report("segments", i, total_units)
         if n.kind == "gap":
             gap_dur = n.duration_frames / fps
-            gap = cache / f"gap_{n.duration_frames}_{W}x{H}{'_10' if ten_bit else ''}.mp4"
+            gap = cache / (f"gap_v2_{n.duration_frames}_{plan.fps_num}-{plan.fps_den}_"
+                           f"{W}x{H}{'_10' if ten_bit else ''}.mp4")
             if not _seg_usable(s, gap, expect_duration=gap_dur,
                                width=W, height=H):
-                color = ffmpeg.input(
-                    f"color=c=black:s={W}x{H}:r={plan_fps}:d={gap_dur:.3f}", f="lavfi")
+                color = ffmpeg.input(f"color=c=black:s={W}x{H}:r={plan_fps}", f="lavfi").filter(
+                    "trim", end_frame=n.duration_frames)
                 with _atomic_path(gap) as _gap_tmp:
                     _run_graph(ffmpeg.output(color, str(_gap_tmp),
                                              vcodec="libx264", pix_fmt=pix_fmt), s,
@@ -1812,7 +1825,12 @@ def render_project(s: Settings, project: Project, assets: dict[str, Path], out: 
         # mapping. Image inputs share the branch: a single still shifted to
         # `start` keeps repeating through the window (verified by
         # test_image_overlay_starting_past_zero_is_visible).
-        if start > 0:
+        exact_vcm_clock = full_frame_vcm and not xfade_spans
+        if exact_vcm_clock and ov.start_frame > 0:
+            # The fps filter above establishes one timestamp tick per project
+            # frame. An integer offset keeps the initial frame on its mark.
+            pip = pip.filter("setpts", f"PTS+{ov.start_frame}")
+        elif start > 0:
             pip = pip.filter("setpts", f"PTS+{start:.6f}/TB")
         # A code-video overlay is rendered at the full project canvas. Unless
         # the clip author supplies an explicit scale/motion, place it 1:1 at
@@ -1846,7 +1864,11 @@ def render_project(s: Settings, project: Project, assets: dict[str, Path], out: 
             ox, oy = _overlay_xy(om, start, end, fps, vcm_tf)
         else:
             ox, oy = _overlay_xy(om, start, end, fps, tf)
-        en = f"between(t,{start:.3f},{end:.3f})"
+        if exact_vcm_clock:
+            last_frame = ov.start_frame + ov.duration_frames - 1
+            en = f"between(n,{ov.start_frame},{last_frame})"
+        else:
+            en = f"between(t,{start:.3f},{end:.3f})"
         if blend == "normal":
             if alpha:
                 v = ffmpeg.overlay(v, pip, x=ox, y=oy, enable=en, format="auto")
@@ -1877,10 +1899,19 @@ def render_project(s: Settings, project: Project, assets: dict[str, Path], out: 
 
     total = project.duration_frames() / fps
     out_dur = max(0.1, total - xfade_applied)  # overlap transitions shrink output
+    same_rate = out_fps_num * plan.fps_den == plan.fps_num * out_fps_den
+    if same_rate:
+        folded_frames = sum(overlap_frames[left, right] for left, right, _ in xfade_spans)
+        output_frames = max(1, project.duration_frames() - folded_frames)
+        out_dur = output_frames / fps
     v = v.filter("tpad", stop=-1, stop_mode="clone", stop_duration=f"{out_dur:.3f}")
+    if same_rate:
+        # Millisecond mux durations round up for some frame counts. End the
+        # picture by integer index before the muxer cutoff can emit another frame.
+        v = v.filter("trim", end_frame=output_frames)
     if (out_w, out_h) != (W, H):
         v = v.filter("scale", out_w, out_h, flags="lanczos")
-    if (out_fps_num, out_fps_den) != (plan.fps_num, plan.fps_den):
+    if not same_rate:
         # rational resample; the timeline itself stays on its timebase
         v = v.filter("fps", fps=f"{out_fps_num}/{out_fps_den}")
 
@@ -2326,9 +2357,17 @@ def _mix_audio_bed(s: Settings, plan, assets: dict[str, Path],
     # authored clip starts after a folded transition sit earlier in the mix.
     _bend = {n.id: n.start_frame + n.duration_frames
              for n in (getattr(plan, "nodes", []) or [])}
+    audio_inputs = count()
 
     def _ashift(frame: int) -> float:
         return _xfade_shift(frame, _bend, xfade_spans)
+
+    def _audio_input(path: Path, **window: str) -> Any:
+        # ffmpeg-python merges identical inputs and infers the asplit output
+        # count from its used labels. Each clip/window gets an independent
+        # edge before tempo and trim even when its input options match.
+        split = ffmpeg.input(str(path), **window).audio.filter_multi_output("asplit")
+        return split.stream(next(audio_inputs))
 
     def _chain(a) -> Any:
         asrc = assets.get(a.params["asset_id"])
@@ -2338,8 +2377,8 @@ def _mix_audio_bed(s: Settings, plan, assets: dict[str, Path],
         curve = a.params.get("speed_curve", []) or []
         interp = a.params.get("speed_interp", "linear") or "linear"
         arate = float(a.params.get("speed", 1.0) or 1.0)
-        # Audio source clock: stamped rate when present, project rate
-        # otherwise (legacy, byte-identical — audio nodes predate stamps).
+        # The node carries a source rate for direct audio clips. Older
+        # unstamped nodes retain the project-rate seek.
         arn, ard = _stamped_src_rate(a.params, plan.fps_num, plan.fps_den)
         a_src_in = int(a.params.get("src_in", 0) or 0)
         a_seek_base = float(_seek_sec(a_src_in, arn, ard))
@@ -2367,7 +2406,7 @@ def _mix_audio_bed(s: Settings, plan, assets: dict[str, Path],
                     gpo: dict[str, Any] = {"t": f"{pc['read_sec']:.3f}"}
                     if in_off > 0:
                         gpo["ss"] = f"{in_off:.3f}"
-                    part = ffmpeg.input(str(cleaned), **gpo).audio
+                    part = _audio_input(cleaned, **gpo)
                     part = _atempo_chain(part, pc["rate"])
                     parts.append(part)
                     in_off += float(pc["read_sec"])
@@ -2379,7 +2418,7 @@ def _mix_audio_bed(s: Settings, plan, assets: dict[str, Path],
                     s, Path(asrc), a_seek_base, source_sec, clean,
                     asset_sha=str(ameta.get("sha256", "") or ""),
                     where=f"audio {a.id}")
-                au = ffmpeg.input(str(cleaned)).audio
+                au = _audio_input(cleaned)
                 au = _atempo_chain(au, arate)
             au = au.filter("atrim", start=0,
                            duration=round(duration_sec, 4))
@@ -2397,7 +2436,7 @@ def _mix_audio_bed(s: Settings, plan, assets: dict[str, Path],
                 po: dict[str, Any] = {"t": f"{pc['read_sec']:.3f}"}
                 if src_base + in_off > 0:
                     po["ss"] = f"{src_base + in_off:.3f}"
-                part = ffmpeg.input(str(asrc), **po).audio
+                part = _audio_input(asrc, **po)
                 part = _atempo_chain(part, pc["rate"])
                 parts.append(part)
                 in_off += pc["read_sec"]
@@ -2407,7 +2446,7 @@ def _mix_audio_bed(s: Settings, plan, assets: dict[str, Path],
             # timeline duration enforced). Previously the full source played
             # from the clip start and leaked past the clip end — fixed here.
             rate = arate
-            au = ffmpeg.input(str(asrc)).audio
+            au = _audio_input(asrc)
             au = _atempo_chain(au, rate)
             start = a_seek_base / max(rate, 1e-6)
             au = au.filter("atrim", start=round(start, 4),

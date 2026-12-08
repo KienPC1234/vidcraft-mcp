@@ -106,8 +106,9 @@ def project_maintain(inp: MaintainIn) -> dict:
 @mcp.tool()
 def codevideo(inp: CodeVideoIn) -> dict:
     """Validate/describe `.vcm` packages, list project modules, build plain
-    HTML/JS/CSS module sources, and render one preview frame. Build compiles
-    nothing: packages that need a JS toolchain return NEEDS_EXTRA.
+    HTML/JS/CSS sources, compile supported TypeScript/TSX and Tailwind sources,
+    and render one preview frame. Toolchain-dependent builds return NEEDS_EXTRA
+    when a required local compiler is unavailable.
     model_scene creates a Product Orbit module with a typed model slot.
     After trust approval, use preview with project_id, bindings and props.
 
@@ -518,8 +519,9 @@ def footage_search(inp: FootageSearchIn) -> dict:
 def transcript_transcribe(inp: TranscriptTranscribeIn) -> dict:
     """Transcribe an asset locally (optional engines, never downloads
     weights) in a background job. Review attached cues via
-    footage_search(mode=transcript). Existing transcripts require explicit
-    replacement. faster-whisper runs
+    footage_search(mode=transcript). A source_range returns up to 60 seconds
+    of source-clock cues in job artifacts without attaching them. Whole-asset
+    replacement requires explicit authorization. faster-whisper runs
     CPU int8 (CUDA float16 when available), supports mixed-language decoding
     and hotwords, and returns word timings
     the agent can feed to caption_words for karaoke; whisper.cpp runs

@@ -142,14 +142,14 @@ __all__ = ["capture_overlay_frame", "prepare_codevideo_project"]
 
 #: Bump when the browser/encoder pipeline changes enough to invalidate cached
 #: alpha movies.  Part of every H1/H2 overlay cache key.
-RENDERER_VERSION = "vidcraft-codevideo-render/2"
+RENDERER_VERSION = "vidcraft-codevideo-render/3"
 
 #: Bump when the frame-input staging/encode pipeline changes enough to
 #: invalidate cached H3 outputs.  Part of every H3 cache key; separate from
 #: RENDERER_VERSION so opaque H.264 caches never collide with alpha movies.
 #: /2 adds neighbor-consumed timeline transitions (auto-bound A/B windows
 #: keyed separately from manually bound ports).
-FX_RENDERER_VERSION = "vidcraft-codevideo-framefx/2"
+FX_RENDERER_VERSION = "vidcraft-codevideo-framefx/3"
 
 #: Executor advertised for pixel-input roles (managed Chromium frame loop,
 #: ``allow_network=False``; see :mod:`vidcraft.render.vcm_frame_fx`).
@@ -713,7 +713,7 @@ def _composition_dir(s: Settings, package: Path, package_sha: str) -> Path:
         verified = staging / "package.vcm"
         copy_verified_package(package, verified, package_sha)
         composition = staging / "composition"
-        extract_package(verified, composition)
+        extract_package(verified, composition, include_authoring=False)
         target.parent.mkdir(parents=True, exist_ok=True)
         try:
             composition.rename(target)
@@ -764,6 +764,7 @@ def _render_alpha_overlay(
     width: int,
     height: int,
     project_fps: Rational,
+    composition_fps: Rational,
     frames: list[int],
     props: dict,
     out_dir: Path,
@@ -783,7 +784,7 @@ def _render_alpha_overlay(
         entry,
         width=width,
         height=height,
-        fps=project_fps,
+        fps=composition_fps,
         seed=0,
     )
     try:
@@ -2074,7 +2075,8 @@ def capture_overlay_frame(
         composition = _composition_dir(s, package, package_sha)
         with BrowserExecutor(
             composition, entrypoint.entry, width=project.canvas.width,
-            height=project.canvas.height, fps=Rational(num=fps.numerator, den=fps.denominator),
+            height=project.canvas.height,
+            fps=Rational(num=manifest.canvas.fps.num, den=manifest.canvas.fps.den),
         ) as browser:
             if manifest.media_bindings:
                 from vidcraft.render.model_slots import inject_models, load_model_slot
@@ -2309,6 +2311,8 @@ def prepare_codevideo_project(
                         width=int(project.canvas.width),
                         height=int(project.canvas.height),
                         project_fps=project_fps,
+                        composition_fps=Rational(
+                            num=manifest.canvas.fps.num, den=manifest.canvas.fps.den),
                         frames=local_frames,
                         props=dict(ref.props or {}),
                         out_dir=staging,

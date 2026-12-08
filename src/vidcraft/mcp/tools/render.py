@@ -207,7 +207,7 @@ def render_export_impl(settings, trust_store, project_id: str, audio_only: bool 
                                       {**assets, **seq.get("assets", {})}, seq, exports,
                                       delivery_kwargs.get("audio_bitrate", "192k"),
                                       delivery_kwargs.get("channels", 0), subtitles,
-                                      provenance=provenance)
+                                      provenance=provenance, asset_meta={**meta, **seq.get("meta", {})})
             if rec.get("ok"):
                 rec.setdefault("data", {}).setdefault("warnings", pre["warns"])
             return rec

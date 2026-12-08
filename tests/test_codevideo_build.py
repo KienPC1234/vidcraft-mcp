@@ -2,7 +2,9 @@
 from __future__ import annotations
 
 import json
+import shutil
 import zipfile
+from pathlib import Path
 
 import pytest
 
@@ -324,6 +326,50 @@ def test_existing_output_requires_force(tmp_path):
     assert result["sha256"] == inspect_package(out)["sha256"]
 
 
+def test_restore_source_resolves_tilde_and_refuses_overwrite(tmp_path, monkeypatch):
+    from vidcraft.app.projects import create_project
+    from vidcraft.codevideo.authoring import restore_source
+
+    home = tmp_path / "home"
+    home.mkdir()
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))
+    monkeypatch.chdir(elsewhere)
+    settings = _settings(home)
+    project = create_project(settings, "Portable source")
+    source = _write_plain(home / "source")
+    (source / "asset.js").write_text("/* bundle */", encoding="utf-8")
+    (source / "asset.js.txt").mkdir()
+    (source / "asset.js.txt" / "part.js").write_text("/* part */", encoding="utf-8")
+    assert _build_error(settings, source, retain_source=True)["code"] == "SCHEMA"
+    saved = build_module(settings, source, project_id=project.project_id, retain_source=True)
+    module = (settings.project_dir(project.project_id) / ".vidcraft" / "modules" / saved["name"])
+    restored = restore_source(settings, Path("~") / module.relative_to(home), Path("~/draft"))
+    assert restored == home / "draft"
+    assert (restored / "src" / "scene.js").read_bytes() == (source / "src" / "scene.js").read_bytes()
+    assert (restored / "asset.js").read_text(encoding="utf-8") == "/* bundle */"
+    assert (restored / "asset.js.txt" / "part.js").read_text(encoding="utf-8") == "/* part */"
+    with pytest.raises(DomainError) as conflict:
+        restore_source(settings, module, restored)
+    assert conflict.value.payload["code"] == "CONFLICT"
+    assert not (elsewhere / "~").exists()
+
+
+def test_runtime_extraction_keeps_existing_files_with_legacy_authoring_name(tmp_path):
+    from vidcraft.codevideo.package import AUTHORING_MANIFEST, extract_package
+
+    settings = _settings(tmp_path)
+    source = _write_plain(tmp_path / "legacy")
+    legacy_file = source / AUTHORING_MANIFEST
+    legacy_file.parent.mkdir()
+    legacy_file.write_text("ordinary legacy resource", encoding="utf-8")
+    build_module(settings, source)
+    runtime = extract_package(tmp_path / "legacy.vcm", tmp_path / "runtime", include_authoring=False)
+    assert (runtime / AUTHORING_MANIFEST).read_text(encoding="utf-8") == "ordinary legacy resource"
+
+
 def test_tool_build_plain_ok_and_typescript_needs_extra(monkeypatch, tmp_path):
     monkeypatch.setattr("vidcraft.mcp.server.SETTINGS", _settings(tmp_path))
     plain = _write_plain(tmp_path / "plain")
@@ -348,3 +394,44 @@ def test_tool_build_plain_ok_and_typescript_needs_extra(monkeypatch, tmp_path):
     assert set(failed["error"]["details"]["probe"]) == {
         "configured", "missing", "reason"}
     assert not (tmp_path / "ts.vcm").exists()
+
+
+@pytest.mark.parametrize(
+    ("filename", "source_text", "compiler", "code", "line", "column", "encoding"),
+    [
+        ("app.tsx", "const scene = <div>\n</span>;", "esbuild", "JSX_MISMATCHED_TAG", 2, 3, "utf-8"),
+        ("app.ts", "const 日本語: = 1;", "esbuild", "SCRIPT_SYNTAX", 1, 18, "utf-8"),
+        ("style.css", "/* 🐍 */ .foo { color: red;\n", "tailwindcss", "CSS_SYNTAX", 1, 10, "utf-16"),
+    ],
+)
+def test_tool_reports_real_compiler_diagnostics(
+    monkeypatch, tmp_path, filename, source_text, compiler, code, line, column, encoding,
+):
+    from vidcraft.codevideo.worker.toolchain import probe_toolchain
+
+    try:
+        probe_toolchain()
+    except DomainError as exc:
+        pytest.skip(f"real JS toolchain unavailable: {exc}")
+    if compiler == "tailwindcss" and not shutil.which("tailwindcss"):
+        pytest.skip("real Tailwind CLI unavailable")
+    monkeypatch.setattr("vidcraft.mcp.server.SETTINGS", _settings(tmp_path))
+    source = _write_plain(tmp_path / "broken")
+    if compiler == "tailwindcss":
+        # The controlled build path handles CSS in packages with TS/TSX inputs.
+        (source / "src" / "app.ts").write_text("const x = 1;", encoding="utf-8")
+    (source / "src" / filename).write_text(source_text, encoding="utf-8")
+
+    result = server.codevideo(server.CodeVideoIn(action="build", path=str(source)))
+
+    assert result["ok"] is False
+    payload = result["error"]
+    assert payload["code"] == "POLICY"
+    assert payload["details"]["compiler"] == compiler
+    assert payload["details"]["diagnostic_code"] == code
+    assert payload["location"] == {"stage": "build", "source_file": f"src/{filename}",
+                                   "line": line, "column": column, "column_encoding": encoding}
+    serialized = json.dumps(result, ensure_ascii=False)
+    assert str(tmp_path) not in serialized
+    assert source_text.splitlines()[0] not in serialized
+    assert not (tmp_path / "broken.vcm").exists()

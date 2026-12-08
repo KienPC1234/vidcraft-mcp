@@ -16,8 +16,10 @@ Security posture
   ``composition_dir``, so a package cannot read arbitrary host files.  Service
   workers are blocked by the browser context.
 * The Playwright driver and Chromium are stopped on every failure and by
-  :meth:`BrowserExecutor.close` (idempotent).  Errors are domain envelopes with
-  truncated reasons; no raw traceback crosses the MCP boundary.
+  :meth:`BrowserExecutor.close` (idempotent). Runtime envelopes describe the
+  failure stage without embedding browser logs or composition exception text.
+* The Chromium child receives an explicit set of host variables for path,
+  temporary directories, fonts, locale and platform startup.
 * The process model stays one Chromium per executor (one browser per job), as
   required by master plan v3.6 §9/§38.  The executor is synchronous and must be
   driven by the thread/process that created it.
@@ -82,9 +84,10 @@ from vidcraft.codevideo import runtime
 from vidcraft.domain.errors import DomainError, err
 
 __all__ = ["BrowserExecutor", "FrameRequest", "FrameResult", "Rational",
-           "SandboxProfile", "sandbox_env", "sandbox_prefix",
+           "FRAME_CONTEXT_VERSION", "SandboxProfile", "sandbox_env", "sandbox_prefix",
            "sandbox_status"]
 
+FRAME_CONTEXT_VERSION = 1
 _MAX_REASON = 400
 
 #: Chromium flags favouring stable, non-adaptive rasterization.  Best effort:
@@ -101,6 +104,27 @@ _LAUNCH_ARGS: tuple[str, ...] = (
     "--disable-features=CalculateNativeWinOcclusion",
     "--disable-dev-shm-usage",
 )
+
+_CHROMIUM_ENV = frozenset({
+    "PATH", "HOME", "TEMP", "TMP", "TMPDIR",
+    "LANG", "LANGUAGE", "LC_ALL", "LC_ADDRESS", "LC_COLLATE", "LC_CTYPE",
+    "LC_IDENTIFICATION", "LC_MEASUREMENT", "LC_MESSAGES", "LC_MONETARY", "LC_NAME",
+    "LC_NUMERIC", "LC_PAPER", "LC_TELEPHONE", "LC_TIME", "TZ",
+    "FONTCONFIG_FILE", "FONTCONFIG_PATH", "XDG_CACHE_HOME", "XDG_CONFIG_DIRS",
+    "XDG_CONFIG_HOME", "XDG_DATA_DIRS", "XDG_DATA_HOME", "XDG_RUNTIME_DIR",
+})
+_CHROMIUM_WINDOWS_ENV = frozenset({
+    "SYSTEMROOT", "WINDIR", "SYSTEMDRIVE", "USERPROFILE", "LOCALAPPDATA", "APPDATA", "PROGRAMDATA",
+})
+
+
+def _chromium_env() -> dict[str, str | float | bool]:
+    """Build the environment Chromium inherits from Playwright's launch call."""
+    if os.name == "nt":
+        allowed = _CHROMIUM_ENV | _CHROMIUM_WINDOWS_ENV
+        return {key: value for key, value in os.environ.items() if key.upper() in allowed}
+    return {key: value for key, value in os.environ.items() if key in _CHROMIUM_ENV}
+
 
 _CONTRACT_JS = (
     "() => !!(window.VidCraft && typeof window.VidCraft.seek === 'function')"
@@ -689,7 +713,7 @@ class BrowserExecutor:
                     "BROWSER_START_FAILED",
                     "fps must be a positive rational such as {num: 30000, den: 1001}",
                 ) from exc
-        self.seed = int(seed)
+        self.seed = int(seed) & 0xFFFFFFFF
         self.timeout_ms = max(1, int(timeout_ms))
         self.allow_network = bool(allow_network)
         if sandbox is not None and not isinstance(sandbox, SandboxProfile):
@@ -756,7 +780,7 @@ class BrowserExecutor:
             from playwright.sync_api import sync_playwright
         except Exception as exc:  # noqa: BLE001 - optional dependency boundary
             raise _needs_extra(
-                "the playwright Python package is not importable: " + str(exc)
+                "the Playwright Python package is not importable"
             ) from exc
 
         try:
@@ -765,13 +789,15 @@ class BrowserExecutor:
             self._driver = None
             raise _browser_error(
                 "BROWSER_START_FAILED",
-                "could not start the Playwright driver: " + str(exc),
+                "could not start the Playwright driver",
+                location={"stage": "driver_start"},
             ) from exc
 
         try:
             self._browser = self._driver.chromium.launch(
                 headless=True,
                 executable_path=managed,
+                env=_chromium_env(),
                 chromium_sandbox=os.environ.get("VIDCRAFT_CHROMIUM_SANDBOX", "").strip().lower()
                 in {"1", "true", "yes", "on"},
                 args=list(_LAUNCH_ARGS),
@@ -781,7 +807,9 @@ class BrowserExecutor:
             self._shutdown()
             raise _browser_error(
                 "BROWSER_START_FAILED",
-                "could not launch the managed Chromium: " + str(exc),
+                "could not launch the managed Chromium",
+                location={"stage": "browser_launch"},
+                suggestions=[{"action": "run_vidcraft_doctor"}],
             ) from exc
 
         try:
@@ -825,10 +853,13 @@ class BrowserExecutor:
                 script=_INIT_SCRIPT.replace("__VCM_SEED__", str(self.seed))
             )
             self._page = self._context.new_page()
+        except DomainError:
+            raise
         except Exception as exc:  # noqa: BLE001
             raise _browser_error(
                 "BROWSER_START_FAILED",
-                "could not create the browser context: " + str(exc),
+                "could not create the browser context",
+                location={"stage": "context_setup"},
             ) from exc
 
         try:
@@ -836,8 +867,8 @@ class BrowserExecutor:
         except Exception as exc:  # noqa: BLE001
             raise _browser_error(
                 "BROWSER_LOAD_FAILED",
-                "could not load the composition entry: " + str(exc),
-                location={"entry": self.entry},
+                "could not load the composition entry",
+                location={"stage": "navigation", "entry": self.entry},
             ) from exc
 
         try:
@@ -850,8 +881,8 @@ class BrowserExecutor:
             raise _browser_error(
                 "BROWSER_CONTRACT_MISSING",
                 "the composition entry must expose window.VidCraft.seek(frame) "
-                "before rendering starts: " + str(exc),
-                location={"entry": self.entry},
+                "before rendering starts",
+                location={"stage": "seek_contract", "entry": self.entry},
             ) from exc
 
         try:
@@ -859,8 +890,8 @@ class BrowserExecutor:
         except Exception as exc:  # noqa: BLE001
             raise _browser_error(
                 "BROWSER_LOAD_FAILED",
-                "could not settle fonts, images and frame callbacks after load: "
-                + str(exc),
+                "could not settle fonts, images and frame callbacks after load",
+                location={"stage": "startup_settle", "entry": self.entry},
             ) from exc
 
     def close(self) -> None:
@@ -934,15 +965,18 @@ class BrowserExecutor:
 
         context.route("**/*", _route)
 
-        # WebSockets are not HTTP requests; close them through the dedicated
-        # router when the Playwright version exposes it.  An explicit
-        # ``allow_network=True`` opts out of this block as well.
-        route_web_socket = getattr(context, "route_web_socket", None)
-        if not self.allow_network and callable(route_web_socket):
+        # HTTP routing does not cover WebSockets. Fail before navigation
+        # unless both guards can be installed in the offline context.
+        if not self.allow_network:
             try:
-                route_web_socket("**/*", lambda ws: ws.close())
-            except Exception:  # noqa: BLE001 - HTTP blocking already applies
-                pass
+                context.route_web_socket("**/*", lambda ws: ws.close())
+            except Exception as exc:  # noqa: BLE001 - Playwright capability boundary
+                raise _browser_error(
+                    "SANDBOX_UNAVAILABLE",
+                    "could not install the offline Chromium WebSocket guard",
+                    location={"stage": "request_guard"},
+                    suggestions=[{"action": "check_managed_chromium_installation"}],
+                ) from exc
 
     # -- rendering ----------------------------------------------------------
 
@@ -998,6 +1032,8 @@ class BrowserExecutor:
         ``props`` is exposed to the page as ``window.__VCM_PROPS__`` (and is kept
         on the :class:`FrameRequest`); the required seek contract itself takes
         the integer frame, matching master plan v3.6 §3.1/§25.
+        ``window.__VCM_CONTEXT__`` exposes the versioned frame clock, dimensions
+        and seed before each seek. ``timeSeconds`` is derived display time.
 
         ``media`` maps a manifest slot port to a ``data:`` URI for this frame.
         It is exposed as ``window.__VCM_MEDIA__`` and auto-applied to
@@ -1031,14 +1067,26 @@ class BrowserExecutor:
             props=props or {},
         )
         page = self._require_page()
+        context = {
+            "version": FRAME_CONTEXT_VERSION,
+            "frame": request.frame,
+            "fps": request.fps.model_dump(),
+            "timeSeconds": request.fps.seconds(request.frame),
+            "width": request.width,
+            "height": request.height,
+            "seed": request.seed,
+        }
 
+        stage = "frame_setup"
         try:
             page.evaluate(
                 """
-                ([frame, props, media]) => {
+                ([context, props, media]) => {
+                    Object.freeze(context.fps);
+                    window.__VCM_CONTEXT__ = Object.freeze(context);
                     window.__VCM_PROPS__ = props;
                     window.__VCM_MEDIA__ = media || {};
-                    window.__VCM_FRAME__ = frame;
+                    window.__VCM_FRAME__ = context.frame;
                     for (const el of document.querySelectorAll('[data-vc-slot]')) {
                         const port = el.getAttribute('data-vc-slot');
                         const uri = (media || {})[port];
@@ -1051,13 +1099,16 @@ class BrowserExecutor:
                     if (typeof window.__vcmSetFrame !== "function") {
                         throw new Error("deterministic frame shim is missing");
                     }
-                    window.__vcmSetFrame(frame);
+                    window.__vcmSetFrame(context.frame);
                 }
                 """,
-                [request.frame, request.props, media or {}],
+                [context, request.props, media or {}],
             )
+            stage = "seek"
             page.evaluate("(frame) => window.VidCraft.seek(frame)", request.frame)
+            stage = "frame_settle"
             self._settle()
+            stage = "screenshot"
             png = self._screenshot(page)
         except DomainError:
             self._shutdown()
@@ -1066,8 +1117,9 @@ class BrowserExecutor:
             self._shutdown()
             raise _browser_error(
                 "BROWSER_RENDER_FAILED",
-                "frame " + str(request.frame) + " failed: " + str(exc),
-                location={"frame": request.frame},
+                "could not render the composition frame",
+                location={"stage": stage, "entry": self.entry, "frame": request.frame},
+                suggestions=[{"action": "inspect_composition_source"}],
             ) from exc
 
         try:
@@ -1076,9 +1128,9 @@ class BrowserExecutor:
             self._shutdown()
             raise _browser_error(
                 "BROWSER_RENDER_FAILED",
-                "frame " + str(request.frame) + " produced an invalid capture: "
-                + str(exc),
-                location={"frame": request.frame},
+                "the composition frame produced an invalid capture",
+                location={"stage": "capture_decode", "entry": self.entry,
+                          "frame": request.frame},
             ) from exc
 
         return FrameResult(

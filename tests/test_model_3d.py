@@ -7,17 +7,20 @@ import time
 from dataclasses import replace
 from hashlib import sha256
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
-from PIL import Image
+from PIL import Image, ImageChops, ImageStat
 
 from vidcraft.app.assets import get_assets_manifest, save_assets_manifest
+from vidcraft.codevideo.model_scene import KEYFRAME_CONTRACT, validate_orbit_props
 from vidcraft.codevideo.trust import TrustStore
 from vidcraft.domain.errors import DomainError
 from vidcraft.mcp import server
 from vidcraft.media.glb import GLB_MIME, inspect_glb
 from vidcraft.providers import khronos_models, service
 from vidcraft.render.browser_executor import BrowserExecutor
+from vidcraft.render.ffmpeg_backend import extract_numbered_frame
 from vidcraft.settings import Settings
 
 
@@ -136,6 +139,15 @@ def test_model_scene_proposes_valid_revision_pinned_patch_without_browser(projec
     assert server.timeline_get(pid)["data"]["duration_frames"] == 0
 
 
+def test_legacy_product_orbit_refuses_new_object_transforms():
+    entrypoint = SimpleNamespace(props_contract=KEYFRAME_CONTRACT)
+    validate_orbit_props(entrypoint, {"keyframes": [{"frame": 2, "camera_distance": 6}]}, 6)
+    for props in ({"object_scale": 1.2}, {"keyframes": [{"frame": 2, "object_x": 0.5}]}):
+        with pytest.raises(DomainError) as caught:
+            validate_orbit_props(entrypoint, props, 6)
+        assert caught.value.payload["code"] == "UNSUPPORTED"
+
+
 @pytest.mark.skipif(not BrowserExecutor.probe()["configured"], reason="managed Chromium unavailable")
 def test_product_orbit_preview_and_commercial_export(project, tmp_path, monkeypatch):
     settings, pid = project
@@ -145,9 +157,9 @@ def test_product_orbit_preview_and_commercial_export(project, tmp_path, monkeypa
     assert result["ok"], result
     scene = result["data"]
     assert server.codevideo(request)["data"]["sha256"] == scene["sha256"]
-    props = {"orbit_degrees": 65, "keyframes": [
-        {"frame": 0, "camera_distance": 6, "key_light": 0.5},
-        {"frame": 7, "camera_distance": 4, "key_light": 6},
+    props = {"orbit_degrees": 0, "keyframes": [
+        {"frame": 0, "object_x": -0.55, "object_scale": 0.65, "key_light": 0.5},
+        {"frame": 7, "object_x": 0.55, "object_scale": 1.15, "key_light": 6},
     ]}
     preview = server.CodeVideoIn(action="preview", project_id=pid, path=scene["path"],
                                  bindings={"model": aid}, props=props)
@@ -155,6 +167,7 @@ def test_product_orbit_preview_and_commercial_export(project, tmp_path, monkeypa
     server.TRUST_STORE.approve(scene["sha256"], package_id=scene["module_id"])
     assert server.codevideo(preview.model_copy(update={"bindings": {}}))["error"]["code"] == "MISSING_BINDING"
     assert server.codevideo(preview.model_copy(update={"props": {"camera_pitch": 90}}))["error"]["code"] == "SCHEMA"
+    assert server.codevideo(preview.model_copy(update={"props": {"object_scale": 0}}))["error"]["code"] == "SCHEMA"
     first = server.codevideo(preview)
     later = server.codevideo(preview.model_copy(update={"frame": 6}))
     assert first["ok"] and later["ok"], (first, later)
@@ -162,8 +175,14 @@ def test_product_orbit_preview_and_commercial_export(project, tmp_path, monkeypa
     assert first["data"]["sha256"] != later["data"]["sha256"]
     assert server.codevideo(preview)["data"]["sha256"] == first["data"]["sha256"]
     with Image.open(first["data"]["path"]) as frame:
-        lo, hi = frame.getchannel("A").getextrema()
-        assert (lo, hi) == (0, 255)
+        alpha = frame.getchannel("A")
+        assert alpha.getextrema() == (0, 255)
+        first_box = alpha.getbbox()
+    with Image.open(later["data"]["path"]) as frame:
+        later_box = frame.getchannel("A").getbbox()
+    assert first_box is not None and later_box is not None
+    assert later_box[0] + later_box[2] > first_box[0] + first_box[2] + 10
+    assert later_box[2] - later_box[0] > first_box[2] - first_box[0] + 10
     background = tmp_path / "background.png"
     Image.new("RGB", (64, 64), (60, 120, 190)).save(background)
     still = server.asset_ingest(server.AssetIngestIn(project_id=pid, path=str(background)))
@@ -202,3 +221,16 @@ def test_product_orbit_preview_and_commercial_export(project, tmp_path, monkeypa
     artifacts = job["artifacts"]
     assert Path(artifacts["export"]).is_file()
     assert aid in Path(artifacts["asset_provenance"]).read_text(encoding="utf-8")
+    for index, previewed in ((0, first), (6, later)):
+        exported_frame = tmp_path / f"delivery-{index}.png"
+        extract_numbered_frame(settings, Path(artifacts["export"]), index, exported_frame)
+        with Image.open(previewed["data"]["path"]) as rgba, Image.open(exported_frame) as png:
+            expected = Image.new("RGBA", rgba.size, (60, 120, 190, 255))
+            expected.alpha_composite(rgba.convert("RGBA"))
+            resized = expected.convert("RGB").resize(png.size, Image.Resampling.LANCZOS)
+            difference = ImageChops.difference(resized, png.convert("RGB"))
+            assert max(ImageStat.Stat(difference).mean) < 8, index
+            mask = rgba.getchannel("A").resize(png.size, Image.Resampling.LANCZOS)
+            foreground = ImageStat.Stat(difference, mask.point(lambda alpha: 255 if alpha >= 248 else 0))
+            assert foreground.count[0] > 50
+            assert max(foreground.mean) < 12, (index, foreground.mean)

@@ -8,6 +8,7 @@ behavior are exercised in the same file.
 from __future__ import annotations
 
 import subprocess
+from io import BytesIO
 from pathlib import Path
 
 import pytest
@@ -16,12 +17,15 @@ from PIL import Image
 from vidcraft.app.assets import get_assets_manifest, ingest_local
 from vidcraft.app.projects import create_project
 from vidcraft.codevideo.trust import TrustStore
-from vidcraft.domain.models import Clip
+from vidcraft.domain.models import Clip, Track, VcmRef
 from vidcraft.mcp.contracts import PreviewIn
 from vidcraft.mcp.tools import preview as _t_preview
 from vidcraft.preview.cache import PreviewFrameCache
+from vidcraft.preview.contracts import PreviewContext
 from vidcraft.preview.evaluator import render_project_frame
+from vidcraft.preview.scheduler import PreviewCancelled
 from vidcraft.preview.signature import frame_dependency_signature
+from vidcraft.render import codevideo_render
 from vidcraft.settings import Settings
 from vidcraft.storage.store import load_project, save_revision
 
@@ -363,6 +367,62 @@ def test_vcm_trust_is_checked_before_any_cache_hit(tmp_path):
                              cache=PreviewFrameCache(s, root=tmp_path / "c"),
                              trust_store=trust)
     assert getattr(exc.value, "payload", {}).get("code") == "VCM_UNTRUSTED"
+
+
+def test_same_start_overlay_order_changes_visible_signature(tmp_path):
+    s = _settings(tmp_path)
+    project = _project(s)
+    left, right = (Clip(id=clip_id, asset_id="", track_id="O1", start_frame=2,
+                        duration_frames=4, vcm=VcmRef(module_id="demo.mod", module_hash=clip_id))
+                   for clip_id in ("z", "a"))
+    track = Track(id="O1", type="overlay", clips=[left, right])
+    project.tracks.append(track)
+    visible = frame_dependency_signature(project, {}, 2)
+    outside = frame_dependency_signature(project, {}, 6)
+    track.clips.reverse()
+    assert frame_dependency_signature(project, {}, 2) != visible
+    assert frame_dependency_signature(project, {}, 6) == outside
+
+
+def test_direct_overlay_cancellation_discards_partial_composite(tmp_path, monkeypatch):
+    s = _settings(tmp_path)
+    project = _project(s)
+    red = _png(s, tmp_path / "red.png", "red")
+    aid = ingest_local(s, project.project_id, red)["asset_id"]
+    _clip(project, "base", aid, "V1", 0, 8)
+    trust = TrustStore(tmp_path / "trust.json")
+    digest = "a" * 64
+    trust.approve(digest, level="local", package_id="demo.mod")
+    ref = VcmRef(module_id="demo.mod", module_hash=f"sha256:{digest}")
+    ids = ("lower", "upper")
+    for clip_id in ids:
+        clip = Clip(id=clip_id, asset_id="", track_id=clip_id, start_frame=0,
+                    duration_frames=8, vcm=ref)
+        project.tracks.append(Track(id=clip_id, type="overlay", clips=[clip]))
+
+    colors = {"lower": (0, 255, 0, 255), "upper": (0, 0, 255, 128)}
+    captures = []
+
+    def capture(settings, project, clip, frame, **kwargs):
+        captures.append(clip.id)
+        return Image.new("RGBA", (W, H), colors[clip.id])
+
+    monkeypatch.setattr(codevideo_render, "capture_overlay_frame", capture)
+    cache = PreviewFrameCache(s, root=tmp_path / "frames")
+    meta = get_assets_manifest(s, project.project_id)
+    with pytest.raises(PreviewCancelled):
+        render_project_frame(s, project, {aid: red}, meta, 2, trust_store=trust, cache=cache,
+                             cancel=lambda: bool(captures))
+    assert captures == ["lower"]
+    assert cache.stats(project.project_id).entries == 0
+
+    captures.clear()
+    rendered = render_project_frame(s, project, {aid: red}, meta, 2, trust_store=trust, cache=cache,
+                                    context=PreviewContext(require_fast=True))
+    assert captures == list(ids)
+    assert rendered.render_backend == "v2-vcm-overlay" and not rendered.cache_hit
+    with Image.open(BytesIO(rendered.png_bytes)) as image:
+        assert image.getpixel((30, 30)) == (0, 127, 128)
 
 
 def test_mcp_preview_tool_and_revision_conflict(tmp_path):

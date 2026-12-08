@@ -8,7 +8,7 @@ from typing import Literal
 
 from pydantic import BaseModel, Field
 
-from vidcraft.ai.options import Hotword
+from vidcraft.ai.options import Hotword, SttSourceRange
 from vidcraft.domain.language import LanguageTag
 
 from vidcraft.providers.contracts import MediaType, ProductionRole
@@ -57,6 +57,7 @@ class CodeVideoIn(BaseModel):
     path: str = ""
     out_path: str = ""
     force: bool = False
+    retain_source: bool = Field(default=False, description="Preserve editable source in an immutable project VCM")
     hash: str = ""  # sha256 of a built .vcm (trust_request)
     package_id: str = ""  # module/package identity (trust_request)
     level: str = "third_party"  # reserved label; approval is CLI-only
@@ -399,6 +400,8 @@ class TranscriptTranscribeIn(BaseModel):
     hotwords: list[Hotword] | None = Field(default=None, max_length=24,
                                           description="faster-whisper: vocabulary hints such as names and places")
     max_sec: float = Field(default=600.0, ge=1, le=3600)
+    source_range: SttSourceRange | None = Field(
+        default=None, description="Source milliseconds; bounded cue preview in job artifacts without attachment")
     engine: str = Field(default="auto", description="auto|faster-whisper|whisper.cpp|<plugin> (Vulkan-capable builds exist)")
     device: str = Field(default="auto", description="auto|cpu|cuda (cpu never needs NVIDIA)")
     binary: str = Field(default="", description="Legacy field. Configure WHISPER_CPP_BIN on the host.")

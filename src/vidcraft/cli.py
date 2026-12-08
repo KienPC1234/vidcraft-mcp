@@ -321,6 +321,43 @@ def transcribe_cmd(project_id: str, asset_id: str, model: str, lang: str,
 
 
 
+@main.group("speech")
+def speech_grp() -> None:
+    """Synthesize speech with an installed local backend."""
+
+
+@speech_grp.command("synthesize")
+@click.argument("request_file", type=click.Path(exists=True, dir_okay=False, path_type=Path))
+@click.argument("output", type=click.Path(dir_okay=False, path_type=Path))
+@click.option("--backend", default="auto", help="Use vidcraft models backends to list engines.")
+def speech_synthesize_cmd(request_file: Path, output: Path, backend: str) -> None:
+    """Render an explicit language-span JSON request into a PCM WAV."""
+    from pydantic import ValidationError
+
+    from vidcraft.ai import TtsRequest, synthesize_speech
+    from vidcraft.domain.errors import DomainError
+
+    if output.suffix.lower() != ".wav":
+        raise click.ClickException("Speech output must have a .wav extension")
+    if request_file.resolve() == output.resolve():
+        raise click.ClickException("Speech output must differ from its request file")
+    try:
+        with request_file.open("rb") as handle:
+            data = handle.read(256 * 1024 + 1)
+    except OSError as exc:
+        raise click.ClickException("Speech request could not be read") from exc
+    if len(data) > 256 * 1024:
+        raise click.ClickException("Speech request exceeds 256 KiB")
+    try:
+        request = TtsRequest.model_validate_json(data)
+        result = synthesize_speech(request, output, backend=backend)
+    except ValidationError as exc:
+        raise click.ClickException(f"Invalid speech request ({exc.error_count()} validation errors)") from exc
+    except DomainError as exc:
+        raise click.ClickException(f"{exc.payload['code']}: {exc.payload['message']}") from exc
+    click.echo(result.model_dump_json(exclude={"spans": {"__all__": {"text"}}}))
+
+
 @main.command("font-attach")
 @click.argument("project_id")
 @click.argument("family")
@@ -410,6 +447,22 @@ def codevideo_trust_status_cmd() -> None:
     from vidcraft.codevideo.trust import TrustStore
 
     click.echo(json.dumps(TrustStore().status(), indent=2, ensure_ascii=False))
+
+
+@codevideo_grp.command("restore-source")
+@click.argument("package", type=click.Path(path_type=Path, exists=True, dir_okay=False))
+@click.argument("destination", type=click.Path(path_type=Path))
+def codevideo_restore_source_cmd(package: Path, destination: Path) -> None:
+    """Restore editable VCM files into a new local directory."""
+    from vidcraft.codevideo.authoring import restore_source
+    from vidcraft.domain.errors import DomainError
+    from vidcraft.settings import SETTINGS
+
+    try:
+        result = restore_source(SETTINGS, package, destination)
+    except DomainError as exc:
+        raise click.ClickException(exc.payload["message"]) from exc
+    click.echo(str(result))
 
 
 @main.command("diagnostics")
