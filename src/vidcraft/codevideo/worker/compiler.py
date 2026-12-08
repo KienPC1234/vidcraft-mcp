@@ -155,6 +155,10 @@ def module_root_for(binary: str | Path) -> str | None:
     for parent in real.parents:
         if parent.name == "node_modules":
             return str(parent)
+    # Windows global npm installs .cmd shims beside their node_modules.
+    sibling = real.parent / "node_modules"
+    if real.suffix.lower() in (".cmd", ".bat") and sibling.is_dir():
+        return str(sibling)
     return None
 
 
@@ -302,6 +306,19 @@ def tailwind_argv(tailwind_bin: str, src: Path, out: Path) -> list[str]:
     ]
 
 
+def child_argv(argv: list[str]) -> list[str]:
+    """Launch host npm tools without executing Windows batch wrappers."""
+    binary = Path(argv[0])
+    if binary.suffix.lower() not in (".cmd", ".bat"):
+        return argv
+    from vidcraft.platforms.windows import resolve_npm_tool
+
+    modules = module_root_for(binary)
+    if modules is None:
+        raise FileNotFoundError("npm module directory was not found next to the host tool")
+    return [*resolve_npm_tool(binary, Path(modules)), *argv[1:]]
+
+
 def run_version(binary: str, path: str) -> str:
     """Read ``<bin> --version`` without a shell (read-only, short timeout)."""
     if binary not in (*ALLOWED_BINARIES, "node"):
@@ -311,7 +328,7 @@ def run_version(binary: str, path: str) -> str:
         )
     try:
         proc = subprocess.run(
-            [path, "--version"],
+            child_argv([path, "--version"]),
             capture_output=True,
             text=True,
             timeout=30,
@@ -330,14 +347,15 @@ def run_version(binary: str, path: str) -> str:
 
 def _run_child(argv: list[str], *, cwd: Path) -> None:
     """Run one allow-listed build child (no shell, scrubbed env, timeout)."""
-    if not argv or argv[0].split("/")[-1] not in ALLOWED_BINARIES:
+    name = Path(argv[0]).name.lower() if argv else ""
+    if name.removesuffix(".exe").removesuffix(".cmd").removesuffix(".bat") not in ALLOWED_BINARIES:
         raise _policy(
             "build worker refuses to execute a binary outside the allow-list",
             reason="binary_not_allowlisted",
         )
     try:
         proc = subprocess.run(
-            argv,
+            child_argv(argv),
             capture_output=True,
             text=True,
             timeout=_RUN_TIMEOUT_SEC,

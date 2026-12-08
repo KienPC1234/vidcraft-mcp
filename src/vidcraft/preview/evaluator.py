@@ -30,7 +30,6 @@ import io
 import hashlib
 import json
 import os
-import subprocess
 import threading
 import time
 import uuid
@@ -385,21 +384,11 @@ def _ensure_reference_preview(
 
 
 def _extract_v1_frame(settings: Settings, video: Path, frame: int) -> Image.Image:
+    from vidcraft.render.ffmpeg_backend import extract_numbered_frame
+
     out = video.with_name(f".frame_{os.getpid()}_{uuid.uuid4().hex[:8]}.png")
     try:
-        cmd = [
-            settings.ffmpeg_bin, "-y", "-hide_banner", "-loglevel", "error",
-            "-i", str(video),
-            "-vf", f"select=eq(n\\,{int(frame)})",
-            "-vsync", "0", "-frames:v", "1", str(out),
-        ]
-        proc = subprocess.run(cmd, capture_output=True, text=True,
-                              timeout=180, shell=False)
-        if proc.returncode != 0:
-            raise err("PREFLIGHT",
-                      f"v1 reference frame extraction failed: "
-                      f"{(proc.stderr or '')[-400:]}",
-                      location={"frame": int(frame), "video": video.name})
+        extract_numbered_frame(settings, video, frame, out)
         if not out.is_file() or out.stat().st_size <= 0:
             raise err("SCHEMA",
                       f"frame {frame} is outside this project's rendered "

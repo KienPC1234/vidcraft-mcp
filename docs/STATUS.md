@@ -33,7 +33,7 @@ Linux host refused launch in that mode, and the runtime stopped.
 
 CI includes core tests on Linux and Windows. The automatic integration
 suite is sharded on Linux with managed Chromium. Manual CI dispatch runs
-integration on both systems. [CI workflow](../.github/workflows/ci.yml)
+the sharded integration suite on both systems. [CI workflow](../.github/workflows/ci.yml)
 
 ## Evidence
 

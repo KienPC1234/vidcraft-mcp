@@ -288,8 +288,6 @@ def test_identical_snapshot_rewrite_is_not_orphan(tmp_path):
 def test_concurrent_write_json_never_torn(tmp_path):
     """Many threads, one path: every observed state decodes and equals a
     fully-written payload (no fixed-tmp clobber, no torn JSON)."""
-    import random
-
     from vidcraft.storage.store import write_json
 
     target = tmp_path / "shared.json"
@@ -307,8 +305,7 @@ def test_concurrent_write_json_never_torn(tmp_path):
             writer_errors.append(f"{pl['writer']}: {e!r}")
 
     def reader():
-        rng = random.Random(7)
-        while not stop.is_set():
+        while not stop.wait(0.001):
             try:
                 raw = target.read_bytes()
             except OSError:
@@ -321,7 +318,6 @@ def test_concurrent_write_json_never_torn(tmp_path):
             if obj not in payloads:
                 seen_bad.append(f"mixed payload: {raw[:80]!r}")
                 return
-            rng.random()
 
     rs = [threading.Thread(target=reader) for _ in range(3)]
     ws = [threading.Thread(target=writer, args=(pl,)) for pl in payloads]

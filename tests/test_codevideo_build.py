@@ -233,9 +233,11 @@ def test_typescript_source_needs_extra_when_toolchain_is_absent(tmp_path, monkey
     assert not (tmp_path / "tsmod.vcm").exists()
 
 
-def test_tailwind_version_is_normalised_and_env_gets_node_path():
+def test_tailwind_version_is_normalised_and_env_gets_node_path(tmp_path, monkeypatch):
+    import shutil
+
     from vidcraft.codevideo.worker.toolchain import parse_tailwind_version
-    from vidcraft.codevideo.worker.compiler import module_root_for, scrubbed_env
+    from vidcraft.codevideo.worker.compiler import child_argv, module_root_for, scrubbed_env
 
     # v4 CLI prints a banner and/or a CSS bundle; never store the bundle.
     assert parse_tailwind_version("≈ tailwindcss v4.3.5\n") == "4.3.5"
@@ -247,6 +249,27 @@ def test_tailwind_version_is_normalised_and_env_gets_node_path():
     assert "API_KEY" not in env
     assert module_root_for("/usr/bin/tailwindcss") is None or "node_modules" in (
         module_root_for("/usr/bin/tailwindcss") or "")
+
+    prefix = tmp_path / "npm"
+    shim = prefix / "tailwindcss.cmd"
+    cli = prefix / "node_modules" / "@tailwindcss" / "cli" / "dist" / "index.mjs"
+    cli.parent.mkdir(parents=True)
+    cli.touch()
+    shim.touch()
+    node = tmp_path / "node.exe"
+    monkeypatch.setattr(shutil, "which", lambda name: str(node) if name == "node.exe" else None)
+    assert child_argv([str(shim), "--version"]) == [str(node), str(cli), "--version"]
+    assert scrubbed_env({}, binary=shim)["NODE_PATH"] == str(prefix / "node_modules")
+
+    from vidcraft.platforms import windows
+
+    native = prefix / "node_modules" / "esbuild" / "node_modules" / "@esbuild" / "win32-x64" / "esbuild.exe"
+    native.parent.mkdir(parents=True)
+    native.touch()
+    esbuild_shim = prefix / "esbuild.cmd"
+    esbuild_shim.touch()
+    monkeypatch.setattr(windows.platform, "machine", lambda: "AMD64")
+    assert child_argv([str(esbuild_shim), "--version"]) == [str(native), "--version"]
 
 
 def test_package_json_build_script_needs_extra(tmp_path):

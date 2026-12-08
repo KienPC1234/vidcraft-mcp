@@ -33,10 +33,7 @@ def _publish(path: Path, write: Callable[[Path], object], *, durable: bool = Tru
                     os.fsync(handle.fileno())
                 except OSError:
                     pass
-        if durable:
-            replace_file(staging, path)
-        else:
-            os.replace(staging, path)
+        replace_file(staging, path)
     except BaseException:
         try:
             staging.unlink(missing_ok=True)

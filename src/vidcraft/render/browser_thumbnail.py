@@ -191,7 +191,7 @@ def _compile_tsx(stage: Path, tsx: str) -> str:
     try:
         import subprocess as _sp
 
-        proc = _sp.run(argv, capture_output=True, text=True, timeout=120,
+        proc = _sp.run(_compiler.child_argv(argv), capture_output=True, text=True, timeout=120,
                        shell=False, cwd=str(stage),
                        env=_compiler.scrubbed_env(binary=argv[0]))
     except (OSError, _sp.SubprocessError) as exc:
@@ -224,7 +224,7 @@ def _compile_css(stage: Path, css: str, use_tailwind: bool) -> str:
 
     argv = _compiler.tailwind_argv(tailwind, src, out)
     try:
-        proc = _sp.run(argv, capture_output=True, text=True, timeout=180,
+        proc = _sp.run(_compiler.child_argv(argv), capture_output=True, text=True, timeout=180,
                        shell=False, cwd=str(stage),
                        env=_compiler.scrubbed_env(binary=argv[0]))
     except (OSError, _sp.SubprocessError):

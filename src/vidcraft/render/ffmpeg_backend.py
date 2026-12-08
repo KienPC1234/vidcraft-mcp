@@ -238,6 +238,17 @@ def extract_slot_frames(s: Settings, asset: Path, duration: int,
     return frames[:duration] + [frames[-1]] * max(0, duration - len(frames))
 
 
+def extract_numbered_frame(s: Settings, video: Path, frame: int, out: Path) -> None:
+    """Decode exactly one frame from a rendered video by its frame index."""
+    try:
+        _run([s.ffmpeg_bin, "-y", "-hide_banner", "-loglevel", "error",
+              "-i", str(video), "-vf", f"select=eq(n\\,{frame})",
+              "-fps_mode", "passthrough", "-frames:v", "1", str(out)], timeout=180)
+    except (OSError, RuntimeError) as exc:
+        raise err("PREFLIGHT", f"v1 reference frame extraction failed: {str(exc)[-400:]}",
+                  location={"frame": frame, "video": video.name}) from exc
+
+
 #: Bump when per-segment render semantics change. Part of every segment key
 #: so an upgrade never serves pixels produced by different code.
 SEG_RENDER_VERSION = "vidcraft-seg/2"

@@ -69,7 +69,7 @@ def _export_frame(s: Settings, video: Path, frame: int) -> np.ndarray:
     out = video.with_name(f"_export_{frame}.png")
     try:
         cmd = [s.ffmpeg_bin, "-y", "-v", "error", "-i", str(video),
-               "-vf", f"select=eq(n\\,{frame})", "-vsync", "0",
+               "-vf", f"select=eq(n\\,{frame})", "-fps_mode", "passthrough",
                "-frames:v", "1", str(out)]
         proc = subprocess.run(cmd, capture_output=True, text=True, timeout=60,
                               shell=False)

@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import errno
 import os
+import platform
+import shutil
 import subprocess
 import time
 from pathlib import Path
@@ -25,6 +27,25 @@ def font_dirs() -> tuple[Path, ...]:
 
 def detached_process_flags() -> int:
     return getattr(subprocess, "DETACHED_PROCESS", 0)
+
+
+def resolve_npm_tool(binary: Path, modules: Path) -> list[str]:
+    """Resolve an npm CLI shim to its installed executable or Node entry point."""
+    name = binary.stem.lower()
+    if name == "tailwindcss":
+        node = shutil.which("node.exe")
+        cli = modules / "@tailwindcss" / "cli" / "dist" / "index.mjs"
+        if node and cli.is_file():
+            return [node, str(cli)]
+    if name == "esbuild":
+        arch = {"amd64": "x64", "x86_64": "x64", "arm64": "arm64", "aarch64": "arm64",
+                "x86": "ia32", "i386": "ia32"}.get(platform.machine().lower())
+        if arch:
+            for root in (modules, modules / "esbuild" / "node_modules"):
+                exe = root / "@esbuild" / f"win32-{arch}" / "esbuild.exe"
+                if exe.is_file():
+                    return [str(exe)]
+    raise FileNotFoundError(f"Could not resolve the installed {name} npm tool")
 
 
 def replace_with_retry(source: Path, target: Path) -> None:
