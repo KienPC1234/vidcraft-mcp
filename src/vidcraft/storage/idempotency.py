@@ -41,12 +41,19 @@ def canonical_ops_hash(ops: list[Any]) -> str:
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
-def _journal_dir(s: Settings, project_id: str) -> Path:
+def _journal_dir(s: Settings, project_id: str, *, create: bool = True) -> Path:
     from vidcraft.storage.store import dot_dir
 
     d = dot_dir(s, project_id) / "idempotency"
-    d.mkdir(parents=True, exist_ok=True)
+    if create:
+        d.mkdir(parents=True, exist_ok=True)
     return d
+
+
+def has_entry(s: Settings, project_id: str, request_id: str) -> bool:
+    """Check whether the journal has an entry without writing or recovering it."""
+    path = _journal_dir(s, project_id, create=False) / f"{_safe_request_id(request_id)}.json"
+    return path.is_symlink() or path.exists()
 
 
 def _quarantine_corrupt(p: Path) -> None:

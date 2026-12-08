@@ -609,8 +609,12 @@ def director(inp: DirectorIn) -> dict:
     runs the normal approve/acquire/ingest/provenance path, and returns a copy
     of the brief whose footage entries carry real manifest asset ids. It never
     writes the timeline; continue with ``edit_plan`` + ``timeline_patch``.
+
+    ``revision_plan`` runs strict preflight on a pinned revision and validates
+    the agent's proposed operations by dry run. It returns the corresponding
+    timeline patch and the preflight findings for review.
     """
-    return _t_director.director_impl(SETTINGS, inp)
+    return _t_director.director_impl(SETTINGS, inp, trust_store=TRUST_STORE)
 
 
 @mcp.tool()

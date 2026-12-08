@@ -158,7 +158,7 @@ class DirectorIn(BaseModel):
     footage entries carry real manifest asset ids.  It never applies a timeline
     edit; the agent continues with ``edit_plan`` + ``timeline_patch``.
     """
-    action: Literal["plan_assets", "acquire_assets"] = "plan_assets"
+    action: Literal["plan_assets", "acquire_assets", "revision_plan"] = "plan_assets"
     project_id: str = ""
     brief: dict = Field(default_factory=dict)
     provider: str = ""
@@ -172,6 +172,9 @@ class DirectorIn(BaseModel):
         description="[{requirement_id, provider, provider_asset_id}]")
     preferred_width: int = Field(default=0, ge=0)
     max_bytes: int = Field(default=0, ge=0)
+    base_revision: int | None = Field(default=None, ge=1, description="Required for revision_plan")
+    request_id: str = Field(default="", max_length=128, description="Stable idempotency key for the proposed patch")
+    ops: list[dict] = Field(default_factory=list, max_length=200, description="Agent-proposed typed timeline operations")
 
 
 class PreviewIn(BaseModel):
