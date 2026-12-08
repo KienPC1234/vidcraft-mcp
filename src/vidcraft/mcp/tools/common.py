@@ -179,8 +179,9 @@ def _vcm_render_tag(project: Project, seq: dict) -> str:
            for timeline in (project, *seq.get("projects", {}).values())
            for track in timeline.tracks for clip in track.clips):
         from vidcraft.render.codevideo_render import FX_RENDERER_VERSION, RENDERER_VERSION
+        from vidcraft.render.ffmpeg_backend import VCM_OVERLAY_CLOCK_VERSION
 
-        return f"vcm_runtime:{RENDERER_VERSION},{FX_RENDERER_VERSION}"
+        return f"vcm_runtime:{RENDERER_VERSION},{FX_RENDERER_VERSION},{VCM_OVERLAY_CLOCK_VERSION}"
     return ""
 
 
