@@ -6,7 +6,7 @@ from .common import fail, ok
 
 def director_impl(settings, inp, *, trust_store=None) -> dict:
     from vidcraft.director_assets import acquire_assets, plan_assets
-    from vidcraft.domain.errors import err
+    from vidcraft.domain.errors import DomainError, err
 
     try:
         action = str(inp.action)
@@ -24,13 +24,13 @@ def director_impl(settings, inp, *, trust_store=None) -> dict:
                 project_id=inp.project_id, revision=inp.base_revision, strict=True,
             ))
             if not qa["ok"]:
-                return qa
+                raise DomainError(qa["error"])
             ops = prepare_proposal(settings, inp.project_id, inp.base_revision, inp.request_id, inp.ops)
             patch = PatchIn(project_id=inp.project_id, base_revision=inp.base_revision,
                             request_id=inp.request_id, ops=ops, dry_run=True)
             dry_run = timeline_patch_impl(settings, store, patch)
             if not dry_run["ok"]:
-                return dry_run
+                raise DomainError(dry_run["error"])
             data = revision_plan(patch.model_dump(mode="json"), dry_run["data"], qa["data"]["preflight"])
             return ok(data, inp.base_revision, next_actions=["timeline_patch", "preview", "qa_inspect"])
         if action == "plan_assets":
