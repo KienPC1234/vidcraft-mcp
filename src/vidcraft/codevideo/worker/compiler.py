@@ -19,9 +19,8 @@ deliberately cannot do anything else:
   the same pinned toolchain always yields the same bytes.
 * **Honest errors.** Every failure is a domain envelope (``NEEDS_EXTRA`` for
   a missing/old toolchain, ``POLICY`` for a refused script or an output that
-  escapes the build root). Reasons are truncated to 400 chars, carry relative
-  entry names only, and never echo absolute host paths, environment values,
-  or tracebacks.
+  escapes the build root). Compiler failures expose source-relative positions
+  and fixed explanations without echoing subprocess output or source excerpts.
 """
 
 from __future__ import annotations
@@ -29,11 +28,13 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import shutil
 import subprocess
 from pathlib import Path, PurePosixPath
 from typing import Any, Callable
 
+from vidcraft.codevideo.package import _canonical_entry
 from vidcraft.domain.errors import DomainError, err
 
 from .toolchain import ALLOWED_BINARIES, _check_esbuild_version, _check_node_version
@@ -59,6 +60,9 @@ _ESBUILD_LOADERS: dict[str, str] = {
 _TAILWIND_BASE_FLAGS: tuple[str, ...] = ("--minify",)
 
 _MAX_REASON = 400
+_ANSI_SGR = re.compile(r"\x1b\[[0-9;]*m")
+_ESBUILD_ERROR = re.compile(r"\[ERROR\] ([^\r\n]*)\r?\n(?:[ \t]*\r?\n)?[ \t]+([^\r\n]+)")
+_SOURCE_POSITION = re.compile(r"(.+?):([0-9]{1,9}):([0-9]{1,9}):")
 
 #: Env vars stripped before spawning a build child: proxies (offline must
 #: mean offline) and anything that looks like a credential.
@@ -194,7 +198,7 @@ def scrubbed_env(base: dict[str, str] | None = None, *,
 # ------------------------------------------------------------------ plan
 
 
-def plan_sources(source_dir: Path | str) -> dict[str, Any]:
+def plan_sources(source_dir: Path | str) -> dict[str, list[str]]:
     """List compilable inputs under ``source_dir`` (sorted, relative POSIX).
 
     Returns ``{"scripts": [...], "styles": [...]}`` where ``scripts`` are
@@ -345,10 +349,60 @@ def run_version(binary: str, path: str) -> str:
     return (proc.stdout or proc.stderr or "").strip()
 
 
-def _run_child(argv: list[str], *, cwd: Path) -> None:
+def _compiler_error(compiler: str, source_file: str, cwd: Path,
+                    stderr: str, exit_code: int) -> DomainError:
+    """Read positions from tool output without relaying source excerpts or raw errors."""
+    location: dict[str, Any] = {"stage": "build", "source_file": source_file}
+    message = f"{compiler} could not compile the source file."
+    diagnostic_code = "COMPILER_FAILED"
+    position: re.Match[str] | None = None
+    output = _ANSI_SGR.sub("", stderr)
+    if compiler == "esbuild":
+        match = _ESBUILD_ERROR.search(output)
+        if match:
+            reason, position_text = match.groups()
+            position = _SOURCE_POSITION.fullmatch(position_text.strip())
+            if reason.startswith("Unexpected closing "):
+                diagnostic_code = "JSX_MISMATCHED_TAG"
+                message = "The JSX closing tag does not match its opening tag."
+            elif reason.startswith('Unexpected end of file before a closing "'):
+                diagnostic_code = "JSX_UNCLOSED_TAG"
+                message = "The JSX element needs a closing tag before the end of the file."
+            elif reason == "Unterminated string literal":
+                diagnostic_code = "SCRIPT_UNTERMINATED_STRING"
+                message = "The string literal needs a closing quote."
+            elif position:
+                diagnostic_code = "SCRIPT_SYNTAX"
+                message = "esbuild reported a syntax error."
+    else:
+        match = re.search(r"CssSyntaxError: ([^\r\n]+)", output)
+        if match:
+            diagnostic_code = "CSS_SYNTAX"
+            message = "Tailwind reported a CSS syntax error."
+            position = _SOURCE_POSITION.match(match[1])
+    if position:
+        reported_path, line, column = position.groups()
+        path = reported_path.replace("\\", "/")
+        if path in {source_file, (cwd / source_file).as_posix()}:
+            # esbuild reports zero-based UTF-8 bytes. Tailwind reports one-based UTF-16 units.
+            script = compiler == "esbuild"
+            location.update(line=int(line), column=int(column) + script,
+                            column_encoding="utf-8" if script else "utf-16")
+    return err(
+        "POLICY",
+        message,
+        location=location,
+        details={"reason": "build_step_failed", "compiler": compiler,
+                 "diagnostic_code": diagnostic_code, "exit_code": exit_code},
+        suggestions=[{"action": "fix_source_tree"}],
+    )
+
+
+def _run_child(argv: list[str], *, cwd: Path, source_file: str) -> None:
     """Run one allow-listed build child (no shell, scrubbed env, timeout)."""
     name = Path(argv[0]).name.lower() if argv else ""
-    if name.removesuffix(".exe").removesuffix(".cmd").removesuffix(".bat") not in ALLOWED_BINARIES:
+    compiler = name.removesuffix(".exe").removesuffix(".cmd").removesuffix(".bat")
+    if compiler not in ALLOWED_BINARIES:
         raise _policy(
             "build worker refuses to execute a binary outside the allow-list",
             reason="binary_not_allowlisted",
@@ -357,7 +411,8 @@ def _run_child(argv: list[str], *, cwd: Path) -> None:
         proc = subprocess.run(
             child_argv(argv),
             capture_output=True,
-            text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=_RUN_TIMEOUT_SEC,
             shell=False,
             cwd=str(cwd),
@@ -374,13 +429,7 @@ def _run_child(argv: list[str], *, cwd: Path) -> None:
             missing=[],
         ) from None
     if proc.returncode != 0:
-        # Truncated stderr only: never absolute paths, never env dumps.
-        raise _policy(
-            "build step failed: " + (proc.stderr.strip().splitlines()[-1]
-                                     if proc.stderr.strip() else f"exit {proc.returncode}"),
-            reason="build_step_failed",
-            exit_code=proc.returncode,
-        )
+        raise _compiler_error(compiler, source_file, cwd, proc.stderr, proc.returncode)
 
 
 # ------------------------------------------------------------------ build
@@ -395,6 +444,23 @@ def _sha256_file(path: Path) -> str:
                 break
             digest.update(chunk)
     return digest.hexdigest()
+
+
+def _planned_targets(plan: dict[str, list[str]]) -> dict[str, str]:
+    """Keep the public dist/<stem> mapping and refuse ambiguous portable names."""
+    targets: dict[str, str] = {}
+    sources: dict[str, str] = {}
+    for group, suffix in (("scripts", ".js"), ("styles", ".css")):
+        for source in plan[group]:
+            target = f"dist/{PurePosixPath(source).stem}{suffix}"
+            key = _canonical_entry(target)
+            if key in sources:
+                raise _policy("Two build sources map to the same package output. Rename a source file.",
+                              entry=source, reason="build_output_collision",
+                              conflicting_source=sources[key], output=target)
+            sources[key] = source
+            targets[source] = target
+    return targets
 
 
 def compile_tree(
@@ -412,7 +478,7 @@ def compile_tree(
     is set and styles exist). Plain files are copied by the caller
     (:mod:`vidcraft.codevideo.build`); this function only adds compiled
     outputs. ``run`` injects the child runner for tests (defaults to the
-    sandboxed :func:`_run_child`).
+    fixed-argv :func:`_run_child`).
 
     Returns ``{"compiled": {rel: sha256}, "tools": {...}}`` for the lockfile.
     """
@@ -420,7 +486,13 @@ def compile_tree(
     out = Path(staged)
     refuse_lifecycle_scripts(root)
     plan = plan_sources(root)
-    runner = run if run is not None else (lambda argv: _run_child(argv, cwd=root))
+    targets = _planned_targets(plan)
+
+    def runner(argv: list[str], source_file: str) -> None:
+        if run is not None:
+            run(argv)
+        else:
+            _run_child(argv, cwd=root, source_file=source_file)
 
     if plan["scripts"] and not esbuild_bin:
         raise _needs_extra("TypeScript/JSX sources need the pinned esbuild binary",
@@ -440,20 +512,20 @@ def compile_tree(
     (out / "dist").mkdir(parents=True, exist_ok=True)
     for rel in plan["scripts"]:
         src = root.joinpath(*PurePosixPath(rel).parts)
-        target = out / "dist" / (PurePosixPath(rel).stem + ".js")
+        target = out / targets[rel]
         _assert_inside(root, src, rel)
-        _assert_inside(out, target, "dist/" + target.name)
-        runner(esbuild_argv(esbuild_bin, src, target))
-        compiled["dist/" + target.name] = _sha256_file(target)
+        _assert_inside(out, target, targets[rel])
+        runner(esbuild_argv(esbuild_bin, src, target), rel)
+        compiled[targets[rel]] = _sha256_file(target)
     for rel in plan["styles"]:
         if tailwind_bin is None:
             continue
         src = root.joinpath(*PurePosixPath(rel).parts)
-        target = out / "dist" / (PurePosixPath(rel).stem + ".css")
+        target = out / targets[rel]
         _assert_inside(root, src, rel)
-        _assert_inside(out, target, "dist/" + target.name)
-        runner(tailwind_argv(tailwind_bin, src, target))
-        compiled["dist/" + target.name] = _sha256_file(target)
+        _assert_inside(out, target, targets[rel])
+        runner(tailwind_argv(tailwind_bin, src, target), rel)
+        compiled[targets[rel]] = _sha256_file(target)
 
     tools: dict[str, str] = {"esbuild": esbuild_bin_version(esbuild_bin)}
     if tailwind_bin:

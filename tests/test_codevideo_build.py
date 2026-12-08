@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import shutil
 import zipfile
 
 import pytest
@@ -348,3 +349,44 @@ def test_tool_build_plain_ok_and_typescript_needs_extra(monkeypatch, tmp_path):
     assert set(failed["error"]["details"]["probe"]) == {
         "configured", "missing", "reason"}
     assert not (tmp_path / "ts.vcm").exists()
+
+
+@pytest.mark.parametrize(
+    ("filename", "source_text", "compiler", "code", "line", "column", "encoding"),
+    [
+        ("app.tsx", "const scene = <div>\n</span>;", "esbuild", "JSX_MISMATCHED_TAG", 2, 3, "utf-8"),
+        ("app.ts", "const 日本語: = 1;", "esbuild", "SCRIPT_SYNTAX", 1, 18, "utf-8"),
+        ("style.css", "/* 🐍 */ .foo { color: red;\n", "tailwindcss", "CSS_SYNTAX", 1, 10, "utf-16"),
+    ],
+)
+def test_tool_reports_real_compiler_diagnostics(
+    monkeypatch, tmp_path, filename, source_text, compiler, code, line, column, encoding,
+):
+    from vidcraft.codevideo.worker.toolchain import probe_toolchain
+
+    try:
+        probe_toolchain()
+    except DomainError as exc:
+        pytest.skip(f"real JS toolchain unavailable: {exc}")
+    if compiler == "tailwindcss" and not shutil.which("tailwindcss"):
+        pytest.skip("real Tailwind CLI unavailable")
+    monkeypatch.setattr("vidcraft.mcp.server.SETTINGS", _settings(tmp_path))
+    source = _write_plain(tmp_path / "broken")
+    if compiler == "tailwindcss":
+        # The controlled build path handles CSS in packages with TS/TSX inputs.
+        (source / "src" / "app.ts").write_text("const x = 1;", encoding="utf-8")
+    (source / "src" / filename).write_text(source_text, encoding="utf-8")
+
+    result = server.codevideo(server.CodeVideoIn(action="build", path=str(source)))
+
+    assert result["ok"] is False
+    payload = result["error"]
+    assert payload["code"] == "POLICY"
+    assert payload["details"]["compiler"] == compiler
+    assert payload["details"]["diagnostic_code"] == code
+    assert payload["location"] == {"stage": "build", "source_file": f"src/{filename}",
+                                   "line": line, "column": column, "column_encoding": encoding}
+    serialized = json.dumps(result, ensure_ascii=False)
+    assert str(tmp_path) not in serialized
+    assert source_text.splitlines()[0] not in serialized
+    assert not (tmp_path / "broken.vcm").exists()

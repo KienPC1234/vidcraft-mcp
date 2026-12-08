@@ -106,8 +106,9 @@ def project_maintain(inp: MaintainIn) -> dict:
 @mcp.tool()
 def codevideo(inp: CodeVideoIn) -> dict:
     """Validate/describe `.vcm` packages, list project modules, build plain
-    HTML/JS/CSS module sources, and render one preview frame. Build compiles
-    nothing: packages that need a JS toolchain return NEEDS_EXTRA.
+    HTML/JS/CSS sources, compile supported TypeScript/TSX and Tailwind sources,
+    and render one preview frame. Toolchain-dependent builds return NEEDS_EXTRA
+    when a required local compiler is unavailable.
     model_scene creates a Product Orbit module with a typed model slot.
     After trust approval, use preview with project_id, bindings and props.
 
