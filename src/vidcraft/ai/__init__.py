@@ -10,7 +10,7 @@
 from __future__ import annotations
 
 from vidcraft.ai import models
-from vidcraft.ai.base import DetectBackend, EmbeddingBackend, SttBackend
+from vidcraft.ai.base import DetectBackend, EmbeddingBackend, SttBackend, TtsBackend
 from vidcraft.ai.options import DetectOptions, EmbedOptions, SttOptions
 from vidcraft.ai.registry import (
     PLUGIN_ENV,
@@ -21,6 +21,15 @@ from vidcraft.ai.registry import (
     register,
     registry,
     resolve,
+)
+from vidcraft.ai.tts import (
+    PronunciationOverride,
+    TtsCapabilities,
+    TtsRequest,
+    TtsResult,
+    TtsSpan,
+    TtsVoice,
+    synthesize_speech,
 )
 
 
@@ -38,5 +47,7 @@ __all__ = [
     "Backend", "DetectBackend", "DetectOptions", "EmbedOptions",
     "EmbeddingBackend", "PLUGIN_ENV", "PLUGIN_GROUP", "Registry",
     "SttBackend", "SttOptions", "describe", "models", "register",
-    "registry", "resolve", "status",
+    "PronunciationOverride", "TtsBackend", "TtsCapabilities", "TtsRequest",
+    "TtsResult", "TtsSpan", "TtsVoice", "registry", "resolve", "status",
+    "synthesize_speech",
 ]

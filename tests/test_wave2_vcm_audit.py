@@ -308,12 +308,11 @@ def test_frame_inputs_premultiplied_and_non_srgb_are_unsupported() -> None:
     assert exc.value.payload.get("code") == "UNSUPPORTED"
 
 
-def test_no_tts_or_3d_backend_is_advertised() -> None:
-    """There are no TTS/3D adapters: resolving one is an honest
-    NEEDS_EXTRA/UNSUPPORTED (never a fake success). Effect/transition roles
-    are advertised with the real frame-fx executor; nothing else pixel-like
-    is advertised."""
-    from vidcraft.ai import registry as _registry
+def test_vcm_roles_and_optional_tts_advertise_only_backed_capabilities(monkeypatch) -> None:
+    """Browser roles use actual executors. The optional TTS adapter reports
+    its comparison tier and requires an installed engine."""
+    from vidcraft.ai.registry import Registry
+    from vidcraft.ai.tts_espeak import EspeakNgTts
     from vidcraft.render.codevideo_render import ROLE_EXECUTORS, supported_roles
 
     assert ROLE_EXECUTORS["effect"] == "frame-fx"
@@ -322,10 +321,17 @@ def test_no_tts_or_3d_backend_is_advertised() -> None:
         "scene", "video_source", "overlay", "title", "generator",
         "composition", "audio_visualizer", "effect", "transition",
     }
-    for kind in ("tts", "3d"):
-        with pytest.raises(DomainError) as exc:
-            _registry.resolve(kind)
-        assert exc.value.payload.get("code") in {"NEEDS_EXTRA", "UNSUPPORTED"}
+    monkeypatch.setattr(EspeakNgTts, "available", lambda _engine: False)
+    registry = Registry()
+    comparison = registry.get("tts", "espeak-ng")
+    assert comparison is not None
+    assert comparison.handler.capabilities.quality == "comparison"
+    with pytest.raises(DomainError) as exc:
+        registry.resolve("tts", "espeak-ng")
+    assert exc.value.payload.get("code") == "NEEDS_EXTRA"
+    with pytest.raises(DomainError) as exc:
+        registry.resolve("3d")
+    assert exc.value.payload.get("code") in {"NEEDS_EXTRA", "UNSUPPORTED"}
 
 
 def test_h2_media_slots_are_typed_and_execute_host_decoded() -> None:

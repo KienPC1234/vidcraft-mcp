@@ -27,7 +27,7 @@ PLUGIN_ENV = "VIDCRAFT_AI_PLUGINS"
 
 @dataclass(frozen=True)
 class Backend:
-    kind: str                     # "stt" | "embedding"
+    kind: str                     # "stt" | "embedding" | "detect" | "tts"
     name: str
     priority: int
     requires: tuple[str, ...]
@@ -194,6 +194,8 @@ class Registry:
 
     # -- introspection ------------------------------------------------
     def describe(self, kind: str | None = None) -> builtins.list[dict]:
+        from vidcraft.ai.base import TtsBackend
+
         return [{
             "kind": b.kind,
             "name": b.name,
@@ -202,6 +204,8 @@ class Registry:
             "available": self._usable(b),
             "source": b.source,
             "description": b.description,
+            **({"capabilities": b.handler.capabilities.model_dump(mode="json")}
+               if b.kind == "tts" and isinstance(b.handler, TtsBackend) else {}),
         } for b in self.list(kind)]
 
 
