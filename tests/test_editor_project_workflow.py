@@ -182,6 +182,7 @@ def test_storyboard_reuses_only_preview_from_current_nested_revision(editor, mon
     preview.with_name(preview.name + ".sig.json").write_text(json.dumps({
         "key": f"preview|{pid}|r1|veryfast|30|seq:{child.project_id}@r1",
         "timeline_sha": timeline_sha, "assets_sha": assets_sha,
+        "frame_clock": 1,
     }), encoding="utf-8")
     monkeypatch.setattr("vidcraft.mcp.tools.common._media_usable",
                         lambda settings, path: Path(path) == preview)
@@ -209,6 +210,7 @@ def test_storyboard_ignores_preview_from_old_nested_vcm_runtime(editor, monkeypa
         "key": f"preview|{pid}|r1|veryfast|30|seq:{child.project_id}@r1",
         "timeline_sha": timeline_sha,
         "assets_sha": assets_sha,
+        "frame_clock": 1,
     }
     sidecar.write_text(json.dumps(signature), encoding="utf-8")
     monkeypatch.setattr("vidcraft.mcp.tools.common._media_usable",

@@ -377,6 +377,7 @@ def test_controlled_build_still_needs_extra_without_esbuild(tmp_path, monkeypatc
 
 
 def test_retained_tsx_survives_handoff_and_revision(tmp_path, monkeypatch):
+    import cv2
     from PIL import Image
 
     from vidcraft.app.projects import create_project
@@ -501,7 +502,13 @@ def test_retained_tsx_survives_handoff_and_revision(tmp_path, monkeypatch):
             break
         assert job["status"] in ("queued", "running") and time.monotonic() < deadline, job
     delivered = tmp_path / "delivery.png"
-    extract_numbered_frame(settings, Path(job["artifacts"]["export"]), 4, delivered)
+    export = Path(job["artifacts"]["export"])
+    video = cv2.VideoCapture(str(export))
+    try:
+        assert int(video.get(cv2.CAP_PROP_FRAME_COUNT)) == 8
+    finally:
+        video.release()
+    extract_numbered_frame(settings, export, 4, delivered)
     with Image.open(delivered) as image:
         r, g, b = image.convert("RGB").getpixel((64, 64))
         assert r < 15 and g > 235 and b < 15

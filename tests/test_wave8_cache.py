@@ -208,6 +208,7 @@ def test_preview_reuse_requires_decodable_media(tmp_path: Path) -> None:
         "key": f"preview|{project.project_id}|r{project.revision}",
         "timeline_sha": timeline_sha,
         "assets_sha": assets_sha,
+        "frame_clock": 1,
     }), encoding="utf-8")
     preview.write_bytes(b"not a real mp4")
     assert tools_common.find_existing_preview(s, project.project_id,

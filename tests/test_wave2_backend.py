@@ -678,6 +678,37 @@ def test_xfade_audio_bed_starts_on_shrunk_clock(tmp_path):
 
 
 @needs_ffmpeg
+@pytest.mark.parametrize(("fps_num", "fps_den"), [(30, 1), (30000, 1001)])
+def test_fractional_millisecond_gap_keeps_exact_frame_count(tmp_path, fps_num, fps_den):
+    import cv2
+
+    s = _settings(tmp_path)
+    red = _png(tmp_path / "red.png", color=(255, 0, 0))
+    blue = _png(tmp_path / "blue.png", color=(0, 0, 255))
+    project = _project([Track(id="V1", type="video", clips=[
+        _clip("left", "V1", start=0, duration=8, asset="red"),
+        _clip("right", "V1", start=16, duration=8, asset="blue"),
+    ])])
+    project.timebase = Timebase(fps_num=fps_num, fps_den=fps_den)
+    output = tmp_path / "exact-gap.mp4"
+    _be.render_project(s, project, {"red": red, "blue": blue}, output, preset="ultrafast")
+    video = cv2.VideoCapture(str(output))
+    frames = []
+    try:
+        while True:
+            present, frame = video.read()
+            if not present:
+                break
+            frames.append(tuple(int(channel) for channel in frame[32, 32]))
+    finally:
+        video.release()
+    assert len(frames) == 24
+    assert all(r > 200 and b < 20 and g < 20 for b, g, r in frames[:8])
+    assert all(max(pixel) < 20 for pixel in frames[8:16])
+    assert all(b > 200 and g < 20 and r < 20 for b, g, r in frames[16:])
+
+
+@needs_ffmpeg
 @pytest.mark.parametrize("source_kind", ["video", "audio", "audio-only-mp4"])
 def test_reused_audio_asset_keeps_independent_source_windows(tmp_path, source_kind):
     import wave

@@ -1525,11 +1525,12 @@ def render_project(s: Settings, project: Project, assets: dict[str, Path], out: 
         _report("segments", i, total_units)
         if n.kind == "gap":
             gap_dur = n.duration_frames / fps
-            gap = cache / f"gap_{n.duration_frames}_{W}x{H}{'_10' if ten_bit else ''}.mp4"
+            gap = cache / (f"gap_v2_{n.duration_frames}_{plan.fps_num}-{plan.fps_den}_"
+                           f"{W}x{H}{'_10' if ten_bit else ''}.mp4")
             if not _seg_usable(s, gap, expect_duration=gap_dur,
                                width=W, height=H):
-                color = ffmpeg.input(
-                    f"color=c=black:s={W}x{H}:r={plan_fps}:d={gap_dur:.3f}", f="lavfi")
+                color = ffmpeg.input(f"color=c=black:s={W}x{H}:r={plan_fps}", f="lavfi").filter(
+                    "trim", end_frame=n.duration_frames)
                 with _atomic_path(gap) as _gap_tmp:
                     _run_graph(ffmpeg.output(color, str(_gap_tmp),
                                              vcodec="libx264", pix_fmt=pix_fmt), s,
@@ -1898,10 +1899,19 @@ def render_project(s: Settings, project: Project, assets: dict[str, Path], out: 
 
     total = project.duration_frames() / fps
     out_dur = max(0.1, total - xfade_applied)  # overlap transitions shrink output
+    same_rate = out_fps_num * plan.fps_den == plan.fps_num * out_fps_den
+    if same_rate:
+        folded_frames = sum(overlap_frames[left, right] for left, right, _ in xfade_spans)
+        output_frames = max(1, project.duration_frames() - folded_frames)
+        out_dur = output_frames / fps
     v = v.filter("tpad", stop=-1, stop_mode="clone", stop_duration=f"{out_dur:.3f}")
+    if same_rate:
+        # Millisecond mux durations round up for some frame counts. End the
+        # picture by integer index before the muxer cutoff can emit another frame.
+        v = v.filter("trim", end_frame=output_frames)
     if (out_w, out_h) != (W, H):
         v = v.filter("scale", out_w, out_h, flags="lanczos")
-    if (out_fps_num, out_fps_den) != (plan.fps_num, plan.fps_den):
+    if not same_rate:
         # rational resample; the timeline itself stays on its timebase
         v = v.filter("fps", fps=f"{out_fps_num}/{out_fps_den}")
 

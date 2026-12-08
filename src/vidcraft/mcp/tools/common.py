@@ -9,6 +9,8 @@ from vidcraft.domain.errors import DomainError
 from vidcraft.domain.models import Project
 from vidcraft.render.provenance import ExportProvenance
 
+_DELIVERY_FRAME_CLOCK = 1
+
 
 def load_edit_revision(settings, project_id: str, revision: int | None = None):
     from vidcraft.domain.errors import err, require_revision
@@ -224,6 +226,8 @@ def find_existing_preview(settings, project_id: str, p, meta: dict,
             return False
         if not isinstance(recorded, dict) or (caption_timing_sensitive and recorded.get("caption_clock") != 2):
             return False
+        if recorded.get("frame_clock") != _DELIVERY_FRAME_CLOCK:
+            return False
         parts = str(recorded.get("key", "")).split("|")
         return (len(parts) >= 3 and parts[0] == "preview"
                 and parts[1] == project_id and parts[2] == f"r{p.revision}"
@@ -315,7 +319,8 @@ def queue_render(settings, trust_store, project_id: str, p, assets: dict, meta: 
         timeline_sha, assets_sha = timeline_assets_sha(p, meta)
         return {"key": key, "timeline_sha": timeline_sha,
                 "assets_sha": assets_sha,
-                "delivery_signature": plan.get("signature", ""), "caption_clock": 2}
+                "delivery_signature": plan.get("signature", ""), "caption_clock": 2,
+                "frame_clock": _DELIVERY_FRAME_CLOCK}
 
     def _read_sidecar(sidecar: Path, sig: dict) -> dict | None:
         import json as _jj

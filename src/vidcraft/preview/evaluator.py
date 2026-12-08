@@ -70,7 +70,7 @@ from vidcraft.settings import Settings
 from vidcraft.storage.store import timeline_path
 
 #: Bump when the v1 reference preview semantics change.
-V1_REFERENCE_VERSION = f"preview-reference-render/4|frame-context/{FRAME_CONTEXT_VERSION}"
+V1_REFERENCE_VERSION = f"preview-reference-render/5|frame-context/{FRAME_CONTEXT_VERSION}"
 CACHE_HASH_LEN = 40
 # Each layer has its own Chromium capture. Bound the interactive path to the
 # pair covered by preview/delivery parity tests.
