@@ -6,10 +6,11 @@ from __future__ import annotations
 
 from typing import Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from vidcraft.ai.options import Hotword, SttSourceRange
 from vidcraft.app.narration import NarrationSlot
+from vidcraft.ai.tts import Identifier, TtsRequest, VoiceProfile, VoiceProfileScript
 from vidcraft.domain.language import LanguageTag
 
 from vidcraft.providers.contracts import MediaType, ProductionRole
@@ -425,6 +426,25 @@ class TranscriptTranscribeIn(BaseModel):
     speech_pad_ms: int = Field(default=0, ge=0, le=5000, description="advanced: VAD speech padding ms (0 = backend default 400)")
     initial_prompt: str = Field(default="", description="advanced: whisper initial prompt")
 
+
+
+class SpeechSynthesizeIn(BaseModel):
+    model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
+
+    project_id: str
+    request: TtsRequest | None = None
+    backend: Identifier | None = Field(default=None, description="Speech backend from ai_status; auto when omitted")
+    profile: VoiceProfile | None = None
+    script: VoiceProfileScript | None = None
+
+    @model_validator(mode="after")
+    def _synthesis_form(self) -> SpeechSynthesizeIn:
+        if self.request is not None and self.profile is None and self.script is None:
+            return self
+        if self.request is None and self.profile is not None and self.script is not None:
+            if self.backend is None or self.backend == self.profile.backend:
+                return self
+        raise ValueError("Supply request and optional backend, or a pinned profile and script")
 
 
 class AiModelIn(BaseModel):

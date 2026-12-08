@@ -37,6 +37,7 @@ from vidcraft.mcp.contracts import (
     ProviderTestIn,
     QAInspectIn,
     RenderCompileIn,
+    SpeechSynthesizeIn,
     ThumbnailIn,
     TranscriptTranscribeIn,
 )
@@ -49,6 +50,7 @@ from vidcraft.mcp.tools import preview as _t_preview
 from vidcraft.mcp.tools import project as _t_project
 from vidcraft.mcp.tools import render as _t_render
 from vidcraft.mcp.tools import settings_tools as _t_settings
+from vidcraft.mcp.tools import speech as _t_speech
 from vidcraft.mcp.tools import thumbnail as _t_thumbnail
 from vidcraft.mcp.tools import timeline as _t_timeline
 from vidcraft.mcp.tools.common import (  # noqa: F401 — re-exported for compat
@@ -65,7 +67,7 @@ from vidcraft.mcp.tools.common import (  # noqa: F401 — re-exported for compat
 from vidcraft.render import ffmpeg_backend
 from vidcraft.settings import SETTINGS
 
-mcp = FastMCP("vidcraft")
+mcp = FastMCP("vidcraft", middleware=[_t_speech.SpeechArgumentPrivacy()])
 
 # Hash-only .vcm trust. Approval is CLI/GUI-only; this module only requests
 # trust and reads the store for the timeline gate (tests monkeypatch it).
@@ -563,6 +565,16 @@ def transcript_transcribe(inp: TranscriptTranscribeIn) -> dict:
     exist) but returns segment timings only. Machine output, unverified
     until reviewed — same sidecar the agent reads via footage_search."""
     return _t_media.transcript_transcribe_impl(SETTINGS, inp)
+
+
+@mcp.tool()
+def speech_synthesize(inp: SpeechSynthesizeIn) -> dict:
+    """Queue local narration using a typed request or a pinned voice profile.
+    Inspect voices with ai_status, then poll job_get for the verified WAV.
+    The result is a project-local artifact. Add it to the source library
+    with asset_ingest when ready.
+    """
+    return _t_speech.speech_synthesize_impl(SETTINGS, inp)
 
 
 @mcp.tool()
