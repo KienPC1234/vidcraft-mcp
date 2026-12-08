@@ -410,6 +410,24 @@ def test_needs_extra_when_managed_chromium_is_missing(monkeypatch, composition):
     executor.close()
 
 
+def test_offline_launch_fails_when_websocket_guard_cannot_install(monkeypatch, composition):
+    from playwright.sync_api import BrowserContext
+
+    def unavailable(*args, **kwargs):
+        raise RuntimeError("fixture request guard failure")
+
+    monkeypatch.setattr(BrowserContext, "route_web_socket", unavailable)
+    executor = _new_executor(composition, "index.html")
+    with pytest.raises(DomainError) as caught:
+        executor.start()
+    assert caught.value.payload["code"] == "SANDBOX_UNAVAILABLE"
+    assert caught.value.payload["location"] == {"stage": "request_guard"}
+    assert "fixture request guard failure" not in str(caught.value.envelope())
+    with pytest.raises(DomainError) as closed:
+        executor.render(0)
+    assert closed.value.payload["code"] == "BROWSER_START_FAILED"
+
+
 def test_render_failure_closes_the_browser(composition):
     executor = _new_executor(composition, "failing.html")
     executor.start()

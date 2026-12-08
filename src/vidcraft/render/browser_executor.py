@@ -829,6 +829,8 @@ class BrowserExecutor:
                 script=_INIT_SCRIPT.replace("__VCM_SEED__", str(self.seed))
             )
             self._page = self._context.new_page()
+        except DomainError:
+            raise
         except Exception as exc:  # noqa: BLE001
             raise _browser_error(
                 "BROWSER_START_FAILED",
@@ -939,15 +941,18 @@ class BrowserExecutor:
 
         context.route("**/*", _route)
 
-        # WebSockets are not HTTP requests; close them through the dedicated
-        # router when the Playwright version exposes it.  An explicit
-        # ``allow_network=True`` opts out of this block as well.
-        route_web_socket = getattr(context, "route_web_socket", None)
-        if not self.allow_network and callable(route_web_socket):
+        # HTTP routing does not cover WebSockets. Fail before navigation
+        # unless both guards can be installed in the offline context.
+        if not self.allow_network:
             try:
-                route_web_socket("**/*", lambda ws: ws.close())
-            except Exception:  # noqa: BLE001 - HTTP blocking already applies
-                pass
+                context.route_web_socket("**/*", lambda ws: ws.close())
+            except Exception as exc:  # noqa: BLE001 - Playwright capability boundary
+                raise _browser_error(
+                    "SANDBOX_UNAVAILABLE",
+                    "could not install the offline Chromium WebSocket guard",
+                    location={"stage": "request_guard"},
+                    suggestions=[{"action": "check_managed_chromium_installation"}],
+                ) from exc
 
     # -- rendering ----------------------------------------------------------
 
