@@ -282,8 +282,8 @@ def _seg_hash(asset_key: str, src_in: int, dur: int, W: int, H: int,
 def _stamped_src_rate(params: dict, fps_n: int, fps_d: int) -> tuple[int, int]:
     """Source rate for seek math: stamped ``src_rate_num/den`` when usable.
 
-    The compiler stamps V1 nodes rationally (``timemap.seek_for_node``);
-    overlay/audio nodes predate the stamp and carry no rate. Missing or
+    The compiler stamps primary video and direct audio nodes rationally
+    with ``timemap.seek_for_node``. Missing or
     invalid stamps fall back to the PROJECT rate — byte-identical to the
     legacy ``src_in / project_fps`` seek (AGENTS.md §0.3 fallback rule).
     """
@@ -1446,7 +1446,7 @@ def render_project(s: Settings, project: Project, assets: dict[str, Path], out: 
                 pass
 
     meta = asset_meta or {}
-    plan = compiler.compile_project(project, sequences)
+    plan = compiler.compile_project(project, sequences, asset_meta=meta)
     # Overlay-audio bed nodes survive only with manifest proof of a sounding
     # video asset; otherwise the overlay stays picture-only (images, silent
     # clips, or manifest-less direct calls keep the old behavior exactly).
@@ -2356,8 +2356,8 @@ def _mix_audio_bed(s: Settings, plan, assets: dict[str, Path],
         curve = a.params.get("speed_curve", []) or []
         interp = a.params.get("speed_interp", "linear") or "linear"
         arate = float(a.params.get("speed", 1.0) or 1.0)
-        # Audio source clock: stamped rate when present, project rate
-        # otherwise (legacy, byte-identical — audio nodes predate stamps).
+        # The node carries a source rate for direct audio clips. Older
+        # unstamped nodes retain the project-rate seek.
         arn, ard = _stamped_src_rate(a.params, plan.fps_num, plan.fps_den)
         a_src_in = int(a.params.get("src_in", 0) or 0)
         a_seek_base = float(_seek_sec(a_src_in, arn, ard))

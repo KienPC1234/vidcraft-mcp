@@ -105,7 +105,7 @@ def render_audio_only(s: Settings, project: Project, assets: dict[str, Path],
     if target.suffix.lower() != ".wav" and target.suffix.lower() != ".m4a":
         target = target.with_suffix(".m4a")
 
-    plan = compiler.compile_project(project, sequences)
+    plan = compiler.compile_project(project, sequences, asset_meta=asset_meta)
     plan.audio_nodes = [n for n in plan.audio_nodes
                         if not n.params.get("overlay_audio", False)]
     if not plan.audio_nodes:

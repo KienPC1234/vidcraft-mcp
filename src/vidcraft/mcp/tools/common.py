@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import hashlib
+from fractions import Fraction
 from pathlib import Path
 
 from vidcraft.domain.errors import DomainError
@@ -181,6 +182,18 @@ def _vcm_render_tag(project: Project, seq: dict) -> str:
     return ""
 
 
+def _audio_render_tag(project: Project, meta: dict) -> str:
+    from vidcraft.render.compiler import direct_audio_source_rate
+
+    rate = Fraction(project.timebase.fps_num, max(project.timebase.fps_den, 1))
+    if any(clip.enabled and clip.src_in > 0
+           and direct_audio_source_rate(clip, meta.get(clip.asset_id, {})) not in (None, rate)
+           for track in project.tracks if track.type == "audio" and not track.muted
+           for clip in track.clips):
+        return "audio_source_clock:1"
+    return ""
+
+
 def find_existing_preview(settings, project_id: str, p, meta: dict,
                           seq: dict | None = None) -> Path | None:
     """Newest preview file for this revision whose sidecar matches content.
@@ -200,6 +213,7 @@ def find_existing_preview(settings, project_id: str, p, meta: dict,
     timeline_sha, assets_sha = timeline_assets_sha(p, {**meta, **seq.get("meta", {})})
     seq_tag = _sequence_tag(seq)
     vcm_render_tag = _vcm_render_tag(p, seq)
+    audio_render_tag = _audio_render_tag(p, meta)
     caption_timing_sensitive = bool(p.transitions and any(
         clip.enabled for track in p.tracks if track.type == "text" for clip in track.clips))
 
@@ -214,6 +228,7 @@ def find_existing_preview(settings, project_id: str, p, meta: dict,
         return (len(parts) >= 3 and parts[0] == "preview"
                 and parts[1] == project_id and parts[2] == f"r{p.revision}"
                 and (not vcm_render_tag or vcm_render_tag in parts)
+                and (not audio_render_tag or audio_render_tag in parts)
                 and (seq_tag in parts if seq_tag else
                      not any(part.startswith("seq:") for part in parts))
                 and recorded.get("timeline_sha") == timeline_sha
@@ -282,6 +297,9 @@ def queue_render(settings, trust_store, project_id: str, p, assets: dict, meta: 
     vcm_render_tag = _vcm_render_tag(p, seq)
     if vcm_render_tag:
         key += f"|{vcm_render_tag}"
+    audio_render_tag = _audio_render_tag(p, meta)
+    if audio_render_tag:
+        key += f"|{audio_render_tag}"
     if explicit:
         key = f"{key}|{plan['signature']}"
     delivery_meta = {
@@ -434,7 +452,8 @@ def queue_render(settings, trust_store, project_id: str, p, assets: dict, meta: 
 
 def queue_audio_export(settings, project_id: str, p, assets: dict, seq: dict,
                        exports: Path, audio_bitrate: str, channels: int,
-                       subtitles: bool, *, provenance: ExportProvenance) -> dict:
+                       subtitles: bool, *, provenance: ExportProvenance,
+                       asset_meta: dict | None = None) -> dict:
     """Audio-only delivery on the same single worker, distinct dedupe key."""
     from vidcraft.render import audio_export
     from vidcraft.storage import jobs as _jm
@@ -456,6 +475,9 @@ def queue_audio_export(settings, project_id: str, p, assets: dict, seq: dict,
                                             for pid, pr in seq["projects"].items()))
     key = (f"audio|{project_id}|r{p.revision}|{audio_bitrate}"
            f"|ch{channels}{seq_tag}")
+    audio_render_tag = _audio_render_tag(p, asset_meta or {})
+    if audio_render_tag:
+        key += f"|{audio_render_tag}"
     provenance_sha = hashlib.sha256(provenance.model_dump_json().encode("utf-8")).hexdigest()
     key = f"{key}|{provenance_sha}|srt:{subtitles}"
     fps = p.timebase.fps_num / max(p.timebase.fps_den, 1)
@@ -469,7 +491,7 @@ def queue_audio_export(settings, project_id: str, p, assets: dict, seq: dict,
             loudness=getattr(p, "audio_loudness", None) or None,
             duck=getattr(p, "audio_duck", None) or None,
             on_proc=lambda proc: mgr.register_proc(ctx.job_id, proc),
-            is_cancelled=lambda: ctx.cancelled, sequences=sequences)
+            is_cancelled=lambda: ctx.cancelled, sequences=sequences, asset_meta=asset_meta)
         artifacts = {"audio": str(path), "revision": p.revision}
         ctx.check()
         artifacts.update(provenance.publish(path))

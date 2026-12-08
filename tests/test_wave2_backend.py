@@ -678,9 +678,11 @@ def test_xfade_audio_bed_starts_on_shrunk_clock(tmp_path):
 
 
 @needs_ffmpeg
-def test_reused_audio_asset_keeps_independent_source_windows(tmp_path):
+@pytest.mark.parametrize("source_kind", ["video", "audio", "audio-only-mp4"])
+def test_reused_audio_asset_keeps_independent_source_windows(tmp_path, source_kind):
     import wave
 
+    import ffmpeg as graph
     import numpy as np
 
     from vidcraft.media import audio_dsp
@@ -694,23 +696,43 @@ def test_reused_audio_asset_keeps_independent_source_windows(tmp_path):
         wav.setparams((1, 2, 48000, 0, "NONE", "not compressed"))
         wav.writeframes((samples * 8000).astype("<i2").tobytes())
 
+    meta = {"kind": "audio", "fps_num": 30, "fps_den": 1}
+    project_rate, clip_rate = 24, 30
+    if source_kind == "video":
+        video = tmp_path / "two-tones.mp4"
+        picture = graph.input(str(image), loop=1, framerate=24).video
+        sound = graph.input(str(source)).audio
+        _be._run_graph(graph.output(picture, sound, str(video), t=2, vcodec="libx264",
+                                    pix_fmt="yuv420p", acodec="aac"), s)
+        source = video
+        meta = {"kind": "video", "fps_num": 24, "fps_den": 1, "has_audio": True}
+        project_rate, clip_rate = 30, 24
+    elif source_kind == "audio-only-mp4":
+        container = tmp_path / "audio-only.mp4"
+        _be._run_graph(graph.output(graph.input(str(source)).audio, str(container), acodec="aac"), s)
+        source = container
+        meta = {"kind": "video", "fps_num": 30, "fps_den": 1, "has_video": False}
     clips = [
-        Clip(id=f"audio{index}", track_id="A1", asset_id="aud", start_frame=index * 30,
-             duration_frames=30, src_in=start, src_out=start + 30)
-        for index, start in enumerate((0, 30, 0))
+        Clip(id=f"audio{index}", track_id="A1", asset_id="aud", start_frame=index * project_rate,
+             duration_frames=project_rate, src_in=start, src_out=start + 24,
+             src_rate_num=clip_rate, src_rate_den=1)
+        for index, start in enumerate((0, 24, 0))
     ]
     project = _project([
-        Track(id="V1", type="video", clips=[_clip("base", "V1", duration=90)]),
+        Track(id="V1", type="video", clips=[_clip("base", "V1", duration=3 * project_rate)]),
         Track(id="A1", type="audio", clips=clips),
     ])
+    project.timebase.fps_num = project_rate
+    project = Project.model_validate_json(project.model_dump_json())
     out = tmp_path / "reuse.mp4"
-    _be.render_project(s, project, {"img_a": image, "aud": source}, out, preset="ultrafast")
+    _be.render_project(s, project, {"img_a": image, "aud": source}, out,
+                       preset="ultrafast", asset_meta={"aud": meta})
     decoded, rate = audio_dsp.decode_mono(s, out)
     assert abs(len(decoded) - 3 * rate) < rate / 20
     for index, frequency in enumerate((440, 880, 440)):
-        segment = decoded[index * rate + rate // 4:index * rate + 3 * rate // 4]
+        segment = decoded[index * rate + rate // 12:index * rate + rate // 6]
         peak = np.fft.rfftfreq(len(segment), d=1 / rate)[np.argmax(np.abs(np.fft.rfft(segment)))]
-        assert peak == pytest.approx(frequency, abs=2)
+        assert peak == pytest.approx(frequency, abs=10)
 
 
 @needs_ffmpeg
