@@ -233,6 +233,10 @@ def _load_transcript(s: Settings, project_id: str, asset_id: str, *,
 def apply_machine_transcript(s: Settings, project_id: str, asset_id: str, report: dict,
                              *, replace_existing: bool = False) -> dict:
     """Publish a reviewable machine transcript only when the engine returned cues."""
+    if report.get("source_range") is not None:
+        from vidcraft.domain.errors import err
+
+        raise err("SCHEMA", "A source-range result cannot replace a whole transcript")
     fields = ("model", "engine", "backend", "task", "source_sha256",
               "language_mode", "detected_language", "language_probability")
     provenance = {key: report[key] for key in fields if report.get(key) is not None}

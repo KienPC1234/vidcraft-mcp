@@ -8,11 +8,15 @@ ctranslate2 sees a GPU, else CPU int8 (no torch needed either way).
 """
 from __future__ import annotations
 
+import json
 import math
+import wave
 from collections import Counter
+from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
+from vidcraft.ai.options import SttSourceRange
 from vidcraft.domain.errors import err
 from vidcraft.domain.language import normalize_tag
 from vidcraft.settings import Settings
@@ -484,6 +488,29 @@ def run_whisper_cpp(s: Settings, wav: str, opts: Any) -> dict:
     return rep
 
 
+def _source_range_cues(cues: list[dict], window: SttSourceRange, samples: int) -> list[dict]:
+    """Translate decoder-local millisecond timings back to source milliseconds."""
+    # 16 kHz PCM has exactly 16 samples per millisecond. Do not report a
+    # timestamp past the audio returned by the bounded decode.
+    limit = min(window.duration_ms, samples // 16)
+    result = []
+    for cue in cues:
+        start = max(0, min(limit, round(cue["start_ms"])))
+        end = max(0, min(limit, round(cue["end_ms"])))
+        if end <= start:
+            continue
+        words = []
+        for word in cue.get("words") or ():
+            word_start = max(start, round(word["start_ms"]))
+            word_end = min(end, round(word["end_ms"]))
+            if word_end > word_start:
+                words.append({**word, "start_ms": window.start_ms + word_start,
+                              "end_ms": window.start_ms + word_end})
+        result.append({**cue, "start_ms": window.start_ms + start,
+                       "end_ms": window.start_ms + end, "words": words})
+    return result
+
+
 def transcribe(s: Settings, project_id: str, asset_id: str,
                model: str | None = None, language: str | None = None,
                max_sec: float = MAX_SEC_DEFAULT,
@@ -498,6 +525,7 @@ def transcribe(s: Settings, project_id: str, asset_id: str,
                speech_pad_ms: int | None = None,
                initial_prompt: str | None = None, *, mixed_language: bool | None = None,
                hotwords: list[str] | None = None,
+               source_range: SttSourceRange | None = None,
                ctx: JobContext | None = None) -> dict:
     """Transcribe an ingested audio/video asset to timed cues (local only).
 
@@ -510,7 +538,8 @@ def transcribe(s: Settings, project_id: str, asset_id: str,
     whisper.cpp ignores it). The advanced options (compute_type, beam_size,
     vad + vad_threshold/min_silence_ms/speech_pad_ms, word_timestamps,
     temperature, initial_prompt) are validated up front and override preset
-    values. No engine ever downloads weights.
+    values. No engine ever downloads weights. A source range returns review
+    cues on the full source clock and cannot be attached as a whole transcript.
     """
     import tempfile
 
@@ -543,12 +572,18 @@ def transcribe(s: Settings, project_id: str, asset_id: str,
 
         raise _err("MEDIA", f"Cannot probe {asset_id}: {e}",
                    location={"asset_id": asset_id}) from e
-    if duration <= 0 or duration > max_sec:
+    if not math.isfinite(duration) or duration <= 0 or (source_range is None and duration > max_sec):
         from vidcraft.domain.errors import err as _err
 
         raise _err("SCHEMA", f"STT needs 0 < duration <= {max_sec}s (got {duration:.1f}s); "
                              "split the asset or raise max_sec deliberately",
                    location={"asset_id": asset_id, "duration": duration})
+    if source_range is not None and (
+            source_range.end_ms > Decimal(str(duration)) * 1000
+            or not math.isfinite(max_sec)
+            or source_range.duration_ms > Decimal(str(max_sec)) * 1000):
+        raise err("SCHEMA", "Source range exceeds the asset duration or the requested analysis limit",
+                  location={"asset_id": asset_id, "source_range": source_range.model_dump()})
     if not meta["has_audio"]:
         from vidcraft.domain.errors import err as _err
 
@@ -575,14 +610,25 @@ def transcribe(s: Settings, project_id: str, asset_id: str,
         wav = Path(td) / "in.wav"
         if ctx is not None:
             ctx.progress("extracting_audio", 0, 2)
-        extract_analysis_audio(s, src, wav, max_sec, ctx)
+        bounds = (source_range.start_ms, source_range.end_ms) if source_range is not None else None
+        extract_analysis_audio(s, src, wav, max_sec, ctx, source_range_ms=bounds)
+        samples = 0
+        if source_range is not None:
+            try:
+                with wave.open(str(wav), "rb") as buffer:
+                    samples = buffer.getnframes()
+            except (OSError, EOFError, wave.Error) as exc:
+                raise err("MEDIA", "The requested source audio window could not be decoded") from exc
         if ctx is not None:
             ctx.check()
             ctx.progress("transcribing", 1, 2)
         from vidcraft.ai.registry import registry as _reg
 
         plugin = _reg.resolve("stt", opts.backend)
-        rep = plugin.handler.transcribe(s, str(wav), opts)
+        if source_range is not None and samples == 0:
+            rep: dict = {"cues": [], "words": 0, "note": "No audio samples in the source range. "}
+        else:
+            rep = plugin.handler.transcribe(s, str(wav), opts)
         if ctx is not None:
             ctx.check()
         final_stat = src.stat()
@@ -593,6 +639,12 @@ def transcribe(s: Settings, project_id: str, asset_id: str,
         rep["task"] = opts.task
         rep["asset_id"] = asset_id
         rep["engine"] = eng
+        if source_range is not None:
+            rep["cues"] = _source_range_cues(rep["cues"], source_range, samples)
+            rep["words"] = sum(len(cue["words"]) for cue in rep["cues"])
+            rep["source_range"] = source_range.model_dump()
+            rep["attached"] = False
+            rep["requires_review"] = bool(rep["cues"])
         detected = rep.pop("detected", "") if rep["cues"] else ""
         rep["language"] = "mul" if opts.mixed_language and rep["cues"] else lang_tag(opts.language, detected)
         rep["language_mode"] = "mixed" if opts.mixed_language else ("hint" if opts.language else "auto")
@@ -601,4 +653,7 @@ def transcribe(s: Settings, project_id: str, asset_id: str,
         rep.setdefault("note", "")
         rep["note"] = (rep["note"] +
                        "machine transcript, unverified — review before captioning").strip()
+        if source_range is not None and len(json.dumps(rep, ensure_ascii=False).encode("utf-8")) > 256 * 1024:
+            raise err("SCHEMA", "The source-range transcript exceeds the response limit",
+                      suggestions=[{"action": "request a shorter source range"}])
         return rep

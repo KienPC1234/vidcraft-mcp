@@ -20,6 +20,24 @@ _COMPUTE_TYPES = ("", "auto", "float16", "float32", "int8", "int8_float16",
                   "int8_float32", "bfloat16")
 
 
+class SttSourceRange(BaseModel):
+    """A bounded half-open window on the original source clock in milliseconds."""
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    start_ms: int = Field(ge=0, strict=True)
+    end_ms: int = Field(gt=0, strict=True)
+
+    @property
+    def duration_ms(self) -> int:
+        return self.end_ms - self.start_ms
+
+    @model_validator(mode="after")
+    def _bounded(self) -> SttSourceRange:
+        if not 0 < self.duration_ms <= 60_000:
+            raise ValueError("source_range must have positive duration of at most 60000 ms")
+        return self
+
+
 class SttOptions(BaseModel):
     """Speech-to-text request. Defaults reproduce the pre-registry behavior."""
     model_config = ConfigDict(extra="forbid", frozen=True)

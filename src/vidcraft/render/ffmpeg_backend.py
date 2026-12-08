@@ -134,10 +134,21 @@ def _run(cmd: list[str], timeout: int = 600, cwd: Path | None = None,
 
 
 def extract_analysis_audio(s: Settings, source: Path, out: Path, max_sec: float,
-                           ctx: JobContext | None = None) -> None:
-    """Decode the first audio stream on the source clock for local speech analysis."""
+                           ctx: JobContext | None = None, *,
+                           source_range_ms: tuple[int, int] | None = None) -> None:
+    """Decode first-stream PCM, preserving source-relative audio delay."""
+    seek: list[str] = []
+    duration = f"{max_sec:.3f}"
+    if source_range_ms is not None:
+        start, end = source_range_ms
+        if start < 0 or end <= start:
+            raise err("SCHEMA", "Invalid source audio range")
+        seconds, milliseconds = divmod(start, 1000)
+        seek = ["-ss", f"{seconds}.{milliseconds:03d}"]
+        seconds, milliseconds = divmod(end - start, 1000)
+        duration = f"{seconds}.{milliseconds:03d}"
     cmd = [s.ffmpeg_bin, "-hide_banner", "-loglevel", "error", "-nostdin", "-y",
-           "-i", str(source), "-map", "0:a:0", "-t", f"{max_sec:.3f}",
+           *seek, "-i", str(source), "-map", "0:a:0", "-t", duration,
            "-af", "aresample=async=1:first_pts=0", "-ac", "1", "-ar", "16000",
            "-c:a", "pcm_s16le", "-f", "wav", str(out)]
     _run(cmd, timeout=300, on_proc=ctx.on_proc if ctx is not None else None,

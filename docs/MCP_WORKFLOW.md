@@ -101,6 +101,13 @@ These operations go through the same dry-run and commit flow.
   Review the machine result before using it for captions or cuts. An existing
   transcript requires `replace_existing=true` to be replaced. A silent
   result has `attached=false`.
+- For a focused review, pass `source_range={"start_ms":1500,"end_ms":6800}`
+  to `transcript_transcribe`. The half-open range uses integer source
+  milliseconds and may cover up to 60 seconds. The finished job returns
+  cues and available word timings in `data.job.artifacts` on the original
+  source clock, with `attached=false`. Review the result before using it for
+  captions. Use whole-asset transcription when creating or replacing the
+  searchable transcript.
 - Pass a BCP-47 hint such as `fr-CA` or `ar-EG` for single-language
   audio. Use `mixed_language=true` with faster-whisper to detect language
   again per decode window. With VAD enabled, pauses can split short

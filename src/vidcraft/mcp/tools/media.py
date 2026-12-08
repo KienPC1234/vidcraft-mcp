@@ -197,13 +197,16 @@ def transcript_transcribe_impl(settings, inp) -> dict:
 
         if inp.binary:
             return fail_code("POLICY", "Configure the whisper.cpp binary on the host")
+        if inp.source_range is not None and inp.replace_existing:
+            return fail_code("SCHEMA", "Source-range transcription cannot replace the attached transcript")
         if not inp.replace_existing:
             from vidcraft.app.assets import get_assets_manifest
 
             # Validate the ID against the manifest before building a transcript path.
             if inp.asset_id not in get_assets_manifest(settings, inp.project_id):
                 return fail_code("NOT_FOUND", "Asset is not ingested", location={"asset_id": inp.asset_id})
-            if _tr.transcript_path(settings, inp.project_id, inp.asset_id).exists():
+            if (inp.source_range is None
+                    and _tr.transcript_path(settings, inp.project_id, inp.asset_id).exists()):
                 return fail_code("CONFLICT", "A transcript is already attached",
                                  location={"asset_id": inp.asset_id},
                                  suggestions=[{"action": "footage_search", "params": {
@@ -222,12 +225,16 @@ def transcript_transcribe_impl(settings, inp) -> dict:
                                      min_silence_ms=inp.min_silence_ms or None,
                                      speech_pad_ms=inp.speech_pad_ms or None,
                                      initial_prompt=inp.initial_prompt or None, ctx=ctx,
-                                     mixed_language=inp.mixed_language, hotwords=inp.hotwords)
+                                     mixed_language=inp.mixed_language, hotwords=inp.hotwords,
+                                     source_range=inp.source_range)
             ctx.check()
+            if inp.source_range is not None:
+                return report
             return _tr.apply_machine_transcript(settings, inp.project_id, inp.asset_id, report,
                                                 replace_existing=inp.replace_existing)
 
-        return _submit_analysis(settings, inp.project_id, inp, "transcribe", run, estimate=inp.max_sec * 0.15)
+        seconds = inp.source_range.duration_ms / 1000 if inp.source_range is not None else inp.max_sec
+        return _submit_analysis(settings, inp.project_id, inp, "transcribe", run, estimate=seconds * 0.15)
     except Exception as e:  # noqa: BLE001
         return fail(e)
 
