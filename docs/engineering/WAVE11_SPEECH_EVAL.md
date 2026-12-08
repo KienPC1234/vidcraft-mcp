@@ -50,3 +50,27 @@ phát hiện ngôn ngữ đầu vào đơn lẻ; không suy ra độ chính xác
 Đo trên ba câu tổng hợp không đại diện cho tiếng người, và không có nhãn
 word timing để đo sai số. JSON mục tiêu, dự đoán, timing và RTF từng mẫu ở
 `/tmp/vidcraft-wave11-speech-evidence/stt-{tiny,small}.json`.
+
+## Đọc một đoạn nguồn qua MCP
+
+Job `transcript_transcribe` nhận `source_range` half-open với mili giây
+nguyên. Khoảng tối đa 60 giây. Cues và word timing trả theo đồng hồ nguồn;
+`attached=false` giữ nguyên transcript đã gắn. FFmpeg fixture đã kiểm tra
+phần im lặng trước luồng audio có độ trễ.
+
+Faster Whisper Small chạy CPU int8 qua MCP stdio với đoạn 1.500–6.800 ms
+của một MKV chứa mẫu Việt–Anh tổng hợp. Job hoàn thành trong 8,40 giây,
+có cue 1.500–5.800 ms và 11 từ định thời. Phần lớn tiếng Việt bị nhận nhầm
+thành tiếng Anh. Kết quả chưa đánh giá độ chính xác của word alignment.
+Trace và báo cáo lưu ở `/tmp/wave11-range-stdio`.
+
+## Đối chứng MMS trên CPU
+
+MMS tiếng Việt chạy từ checkpoint cục bộ
+`b58928d033932a49aa8e3d6cf11625b25fe928d2`. Hai tiến trình với cùng seed
+tạo WAV giống hệt nhau. Mẫu 4,64 giây, mono PCM 16 kHz, mất 1,13–1,49
+giây suy luận, 690 MiB peak RSS và khoảng 9,55 giây import/nạp model.
+Đây là đối chứng phi thương mại một ngôn ngữ. VieNeu v3 Turbo vẫn cần SDK
+và dữ liệu G2P/giọng preset để chạy lại. [Model card MMS](https://huggingface.co/facebook/mms-tts-vie/tree/b58928d033932a49aa8e3d6cf11625b25fe928d2)
+
+WAV, báo cáo và lệnh tái lập lưu ở `/tmp/vidcraft-wave11-neural-evidence`.

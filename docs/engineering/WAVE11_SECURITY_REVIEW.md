@@ -4,6 +4,8 @@
 |---|---|
 | VCM build | Chẩn đoán có tên file nguồn tương đối, số dòng/cột khi compiler cung cấp và mã lỗi đã định trước. Không chuyển tiếp stdout/stderr. Phát hiện trước đích `dist/` đụng nhau theo tên portable. |
 | Browser | Error envelope có stage, entry package-relative và frame. Chuỗi lỗi của composition, log Chromium và đường dẫn tuyệt đối từ Playwright không đi vào envelope. Nếu bộ chặn WebSocket không cài được, runtime từ chối trước khi điều hướng và đóng browser. |
+| Environment của Chromium | Launcher chỉ truyền biến host đã cho phép cho đường dẫn chương trình, thư mục tạm, font, locale và bootstrap hệ điều hành. Fixture kiểm tra proxy, credential giả và `NODE_OPTIONS` không đi vào Chromium. Playwright driver vẫn có ranh giới riêng. |
+| VCM source handoff | Snapshot chỉ nhận tệp thường, tên portable và định dạng nguồn được phép. Build giữ SHA của toàn gói. Browser nhận bản giải nén đã lược source. Restore ghi vào thư mục mới qua CLI và giữ cổng phê duyệt riêng cho mỗi hash. |
 | Cache | Version runtime tham gia key direct frame, V1 reference, intermediate và sidecar delivery/storyboard cho timeline có VCM, kể cả sequence con. Chạy qua cổng trust trước khi dùng direct preview cache. |
 | Speech | Binary ngoài gói được phân giải cục bộ, argv cố định, timeout và payload trên stdin. Adapter chỉ truyền các biến Windows cần thiết, loại stderr khỏi lỗi, kiểm tra WAV và publish nguyên tử. Request chỉ nhận preset, chưa có voice reference. |
 | License | Giữ nguyên chính sách provenance và chặn commercial export hiện có. TTS model license không thay cho quyền đối với kịch bản hoặc giọng. |

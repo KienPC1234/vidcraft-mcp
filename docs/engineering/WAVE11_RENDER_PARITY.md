@@ -55,3 +55,12 @@ toàn file và stress với các lớp VCM chưa kiểm chứng.
 Trace, báo cáo và MP4 ở `/tmp/vidcraft-wave11-long-evidence`. Script
 tái lập lượt chạy tại `/tmp/vidcraft-wave11-long.py`; chạy lại bước xuất
 trên project đã có dùng `--resume`.
+
+## Hồi quy frame V1 sau checkpoint
+
+Ca bàn giao dự án TSX phát hiện lịch 8 frame xuất ra 9 frame. Sau khi
+giới hạn đầu ra cùng timebase theo số frame, FFprobe đếm đúng 8 frame,
+192×192, 0,266667 giây. Một ca độc lập dùng hai đoạn màu và khoảng trống
+ở giữa từng xuất 8/9/7 frame. Sau khi gap được cắt theo số frame nguyên,
+kết quả là 8/8/8 ở cả 30 và 30000/1001 fps. Hai ca này kiểm tra nhịp V1
+và bảo toàn điểm cắt qua gap.

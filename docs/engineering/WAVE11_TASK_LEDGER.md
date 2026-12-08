@@ -35,3 +35,18 @@ ra, VCM timeline dùng frame local theo FPS manifest, RPC preserve typed
 revision và exact-hash approval, speech dùng AI registry hiện hành và gửi
 sample duration theo số nguyên. Không thêm renderer, công cụ MCP hay bề
 mặt auto-approve.
+
+## Checkpoint tiếp theo
+
+Base `9b4f2e94af2776847f2f9aa62c4845feb68cfae2`. Tích hợp cục bộ trên
+`feat/wave11-foundations`. STT được chuẩn bị trong
+`/tmp/vidcraft-wave11-stt-range`; thay đổi Chromium được chuẩn bị trong
+`/tmp/vidcraft-wave11-browser-env`.
+
+| ID | Chủ trì / review | Phạm vi và bằng chứng |
+|---|---|---|
+| W11-02/07 | Coordinator / authoring, preview | `codevideo/authoring.py`, build/package, MCP Build và CLI. TSX đã qua build thật, lưu trong gói theo SHA-256, bàn giao qua ZIP, khôi phục, sửa, duyệt hash mới, preview, export và revert. Draft session dùng chung vẫn đang mở. |
+| W11-11 | Speech / coordinator | Request `source_range`, FFmpeg, STT job và transcript guards. Faster Whisper Small thật qua MCP stdio trả 11 từ có timing. Cần resume, forced alignment và phép đo có nhãn. |
+| W11-08 | Authoring / coordinator | Đối chứng MMS tiếng Việt từ weights cục bộ. Giấy phép phi thương mại và phạm vi một ngôn ngữ; backend chưa đăng ký trong ứng dụng. |
+| W11-14 | Coordinator / authoring | Ca TSX 8 frame phát hiện V1 xuất 9 frame. Ca gap phát hiện chín frame đen thay vì tám. Giới hạn phần hình và gap theo số frame nguyên, cache mới gắn với timebase. |
+| W11-15 | Preview / coordinator | Kiểm thử environment của tiến trình Chromium. Native OS sandbox, driver isolation, giới hạn cứng và Windows vẫn cần bằng chứng. |
