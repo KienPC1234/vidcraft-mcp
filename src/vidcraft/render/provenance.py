@@ -71,6 +71,8 @@ def export_provenance(
         visited.add(current.project_id)
         commercial_use |= _is_commercial(current.policy_id)
         for track in current.tracks:
+            if track.muted and track.type in ("audio", "overlay", "adjustment"):
+                continue
             for clip in track.clips:
                 if not clip.enabled:
                     continue

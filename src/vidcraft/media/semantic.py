@@ -2,15 +2,19 @@
 from __future__ import annotations
 
 import os
+import tempfile
 from pathlib import Path
 from typing import Any
 
 import numpy as np
 
+from vidcraft.domain.errors import DomainError, err
 from vidcraft.settings import Settings
+from vidcraft.storage.jobs import JobContext
 
 INDEX_PER_CALL_CAP = 2
 INDEX_FRAMES = 8
+INDEX_VERSION = 2
 
 
 def _cached_clip_path() -> Path | None:
@@ -65,12 +69,14 @@ def _model_key(s: Settings, model: str | None, backend_name: str = "open-clip",
     if opts is not None:
         arch = str(getattr(opts, "arch", "") or "ViT-B-32")
         tag = str(getattr(opts, "pretrained", "") or "")
-        if tag:
-            return f"{backend_name}::{arch}::tag:{tag}"
-        pt = _resolve_clip_path(model or getattr(opts, "model", "") or None)
-        if pt is not None:
-            return f"{backend_name}::{arch}::{pt}"
-        return f"{backend_name}::{arch}::default"
+        source = getattr(opts, "model", "") or model or ""
+        pt = (_local_checkpoint(arch, source, tag) if backend_name == "open-clip"
+              else Path(source).expanduser() if source else None)
+        identity = str(pt or source or tag or "default")
+        if pt is not None and pt.is_file():
+            stat = pt.stat()
+            identity = f"{pt.resolve()}:{stat.st_size}:{stat.st_mtime_ns}"
+        return f"{backend_name}::{arch}::{tag}::{identity}::{opts.image_size}"
     pt = _resolve_clip_path(model)
     return (f"{backend_name}::ViT-B-32::{pt}"
             if pt is not None else f"{backend_name}::ViT-B-32::default")
@@ -96,7 +102,7 @@ def _pick_device(prefer: str | None, torch) -> str:
     # Apple Silicon without CUDA: MPS when torch was built with it.
     try:
         _mps = getattr(getattr(torch, "backends", None), "mps", None)
-        if _mps is not None and _mps.is_available():
+        if want == "auto" and _mps is not None and _mps.is_available():
             return "mps"
     except Exception:  # noqa: BLE001
         pass
@@ -137,9 +143,11 @@ def _embed_opts(*, model: str | None = None, device: str | None = None,
                             "arch": arch or "ViT-B-32"}
     if preset is not None:
         base["backend"] = preset.backend or "auto"
-        base["device"] = device or preset.device or "auto"
+        base["device"] = device if device and device != "auto" else preset.device
         base["arch"] = preset.arch or "ViT-B-32"
         base["pretrained"] = preset.pretrained or ""
+        if preset.pretrained:
+            base["model"] = preset.path
         base.update(dict(preset.options or {}))
     if arch is not None:
         base["arch"] = arch
@@ -158,6 +166,31 @@ def _embed_opts(*, model: str | None = None, device: str | None = None,
 
         raise _err("SCHEMA", f"bad embedding options: {e}",
                    location={"model": model, "device": device}) from e
+
+
+def _local_checkpoint(arch: str, model: str, tag: str) -> Path | None:
+    if model:
+        return Path(model).expanduser()
+    if not tag:
+        return _resolve_clip_path(None)
+    path = Path(tag).expanduser()
+    if path.is_file():
+        return path
+    try:
+        import open_clip
+        from huggingface_hub import try_to_load_from_cache
+    except ImportError:
+        return None
+    config = open_clip.get_pretrained_cfg(arch, tag) or {}
+    ref = config.get("hf_hub", "")
+    if "/" in ref:
+        repo, filename = ref.rsplit("/", 1)
+        for name in ([filename] if filename else
+                     ["open_clip_model.safetensors", "open_clip_pytorch_model.bin"]):
+            cached = try_to_load_from_cache(repo, name)
+            if isinstance(cached, str) and Path(cached).is_file():
+                return Path(cached)
+    return None
 
 
 def run_load(s: Settings, opts: Any):
@@ -185,19 +218,13 @@ def run_load(s: Settings, opts: Any):
     arch = str(getattr(opts, "arch", "") or "ViT-B-32")
     model_arg = str(getattr(opts, "model", "") or "")
     pretrained = str(getattr(opts, "pretrained", "") or "")
-    pt = _resolve_clip_path(model_arg) if model_arg else None
-    tag = ""
-    if pt is None or not pt.exists():
-        # pretrained may be a cached HF tag (e.g. laion2b_s34b_b79k) the user
-        # fetched through open_clip tooling or a custom preset value.
-        tag = pretrained or ""
-        if tag:
-            pt = None
-        else:
-            pt = _cached_clip_path()
-    if pt is not None and not pt.exists():
-        pt = None
-    if (pt is None or not pt.exists()) and not tag:
+    config = open_clip.get_model_config(arch) if ":" not in arch else None
+    text_cfg = (config or {}).get("text_cfg", {})
+    if not config or text_cfg.get("hf_tokenizer_name") or text_cfg.get("hf_model_name"):
+        raise err("UNSUPPORTED", "Use a built-in OpenCLIP architecture with a local tokenizer",
+                  location={"arch": arch})
+    pt = _local_checkpoint(arch, model_arg, pretrained)
+    if pt is None or not pt.is_file():
         from vidcraft.domain.errors import err as _err
 
         raise _err("NEEDS_MODEL", "CLIP needs a local .pt checkpoint; VIDCraft never "
@@ -206,15 +233,16 @@ def run_load(s: Settings, opts: Any):
                    suggestions=[{"hint": "explicit opt-in fetch: "
                                          "vidcraft models fetch --clip "
                                          "(or set VID_CRAFT_CLIP=/path/to/open_clip_model.pt)"}])
-    # open_clip spells it "transforms" (plural); "transformers" does not exist.
-    if tag:
-        clip, _, preprocess = open_clip.create_model_and_transforms(
-            arch, pretrained=tag, device=dev)
-        ref = f"{arch}::{tag}@{dev}"
-    else:
-        clip, _, preprocess = open_clip.create_model_and_transforms(
-            arch, pretrained=str(pt), device=dev)
-        ref = f"{arch}::{pt}@{dev}"
+    size = int(opts.image_size or 0)
+    if size > 768:
+        raise err("SCHEMA", "OpenCLIP image_size must be at most 768")
+    cfg = (open_clip.get_pretrained_cfg(arch, pretrained) or {}) if pretrained else {}
+    clip, _, preprocess = open_clip.create_model_and_transforms(
+        arch, pretrained=str(pt), device=dev, pretrained_image=False,
+        force_image_size=size or None, weights_only=True,
+        **{f"image_{k}": cfg[k] for k in ("mean", "std", "interpolation", "resize_mode")
+           if k in cfg})
+    ref = f"{arch}::{pt}@{dev}"
     clip.eval()
     tokenizer = open_clip.get_tokenizer(arch)
     return clip, preprocess, tokenizer, dev, ref
@@ -230,12 +258,10 @@ def run_encode_images(bundle: Any, images: list, opts: Any) -> list:
 
     batch = max(1, int(getattr(opts, "batch_size", 16) or 16))
     normalize = bool(getattr(opts, "normalize", True))
-    size = int(getattr(opts, "image_size", 0) or 0)
-    if size:
-        preprocess = _resized_preprocess(preprocess, size)
     vecs: list = []
-    with torch.no_grad():
-        for i in range(0, max(1, len(images)), batch):
+    with torch.inference_mode():
+        for i in range(0, len(images), batch):
+            tensors = []
             for im in images[i:i + batch]:
                 if not isinstance(im, PIL.Image.Image):
                     im = PIL.Image.fromarray(np.asarray(im)[..., ::-1]
@@ -243,46 +269,12 @@ def run_encode_images(bundle: Any, images: list, opts: Any) -> list:
                                              else np.asarray(im)).convert("RGB")
                 else:
                     im = im.convert("RGB")
-                t = preprocess(im).unsqueeze(0).to(device)
-                v = clip.encode_image(t).float().cpu().numpy().ravel()
-                nrm = float(np.linalg.norm(v))
-                vecs.append((v / nrm).astype(np.float32) if (normalize and nrm > 0)
-                            else v.astype(np.float32))
+                tensors.append(preprocess(im))
+            encoded = clip.encode_image(torch.stack(tensors).to(device)).float()
+            if normalize:
+                encoded = torch.nn.functional.normalize(encoded, dim=-1)
+            vecs.extend(encoded.cpu().numpy())
     return vecs
-
-
-def _resized_preprocess(preprocess, size: int):
-    """Rebuild the open_clip image pipeline at a different square size.
-
-    Mean/std/normalization stay exactly the model's own; only the resize
-    changes, so a custom size never silently changes the embedding space.
-    """
-    import open_clip
-
-    try:
-        from torchvision import transforms as _t
-
-        for step in getattr(preprocess, "transforms", ()):
-            if isinstance(step, _t.Normalize):
-                mean, std = list(step.mean), list(step.std)  # noqa: C408
-                return _t.Compose([
-                    _t.Resize((size, size),
-                              interpolation=step if False else _t.InterpolationMode.BICUBIC),
-                    _t.CenterCrop(size),
-                    _t.ToTensor(),
-                    _t.Normalize(mean, std),
-                ])
-    except Exception:  # noqa: BLE001 — unknown pipeline, keep the default
-        pass
-    try:
-        return open_clip.image_transform(
-            open_clip.get_model_config(getattr(preprocess, "__class__", object)).get(
-                "image_mean", (0.48145466, 0.4578275, 0.40821073)),
-            open_clip.get_model_config("ViT-B-32").get(
-                "image_std", (0.26862954, 0.26130258, 0.27577711)),
-            image_size=size)
-    except Exception:  # noqa: BLE001
-        return preprocess
 
 
 def run_encode_text(bundle: Any, text: str, opts: Any):
@@ -300,174 +292,208 @@ def run_encode_text(bundle: Any, text: str, opts: Any):
         return v.astype(np.float32)
 
 
+def _index_key(model_key: str, opts: Any) -> str:
+    return f"{INDEX_VERSION}|{model_key}|{opts.frames_per_video}|{opts.image_size}|{opts.normalize}"
+
+
+def _source_signature(src: Path, info: dict) -> str:
+    stat = src.stat()
+    return f"{info.get('sha256', '')}|{stat.st_size}|{stat.st_mtime_ns}"
+
+
+def _cached_vectors(out: Path, signature: str, index_key: str) -> tuple | None:
+    try:
+        with np.load(out, allow_pickle=False) as data:
+            if str(data["source"]) == signature and str(data["index"]) == index_key:
+                vectors, times = data["vectors"], data["times_ms"]
+                if (vectors.ndim == 2 and vectors.shape[0] == len(times) > 0
+                        and times.ndim == 1 and np.isfinite(vectors).all()):
+                    return vectors, times, int(data["duration_ms"])
+    except (OSError, KeyError, ValueError, TypeError, EOFError):
+        pass
+    return None
+
+
+def _index_asset(s: Settings, project_id: str, asset_id: str, info: dict,
+                 src: Path, signature: str, index_key: str,
+                 backend: Any, bundle: Any, opts: Any) -> tuple:
+    from PIL import Image
+
+    from vidcraft.media.probe import probe
+    from vidcraft.render.frames import grab_samples
+    from vidcraft.storage.store import sha256_file
+
+    if not info.get("rel") and info.get("sha256") and sha256_file(src) != info["sha256"]:
+        raise err("CONFLICT", "Linked media differs from the ingested source",
+                  location={"asset_id": asset_id},
+                  suggestions=[{"action": "project_maintain(relink)"}])
+    duration_ms = 0
+    images: list[Image.Image | np.ndarray]
+    if info["kind"] == "image":
+        with Image.open(src) as im:
+            im.thumbnail((768, 768))
+            images = [im.convert("RGB")]
+        times = [0]
+    else:
+        duration_ms = round(float(probe(s, src).get("duration", 0) or 0) * 1000)
+        if duration_ms <= 0:
+            raise err("MEDIA", "Asset has no decodable duration", location={"asset_id": asset_id})
+        n = opts.frames_per_video
+        requests = [duration_ms * (i + 0.5) / n / 1000 for i in range(n)]
+        samples = grab_samples(src, requests, max_edge=768)
+        times = [round(requests[i] * 1000) for i, _ in samples]
+        images = [g for _, g in samples]
+    if not images:
+        raise err("MEDIA", "Asset has no decodable frames", location={"asset_id": asset_id})
+    vectors = np.asarray(backend.handler.encode_images(bundle, images, opts), dtype=np.float32)
+    if vectors.ndim != 2 or len(vectors) != len(times) or not np.isfinite(vectors).all():
+        raise err("MEDIA", "Embedding backend returned invalid frame vectors",
+                  location={"asset_id": asset_id})
+    if _source_signature(src, info) != signature:
+        raise err("CONFLICT", "Media changed while indexing", location={"asset_id": asset_id})
+    out = embedding_path(s, project_id, asset_id)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    offsets = np.asarray(times, dtype=np.int64)
+    with tempfile.NamedTemporaryFile(dir=out.parent, delete=False) as temp:
+        tmp = Path(temp.name)
+    try:
+        with tmp.open("wb") as stream:
+            np.savez_compressed(stream, vectors=vectors, times_ms=offsets, duration_ms=duration_ms,
+                                source=signature, index=index_key)
+        tmp.replace(out)
+    finally:
+        tmp.unlink(missing_ok=True)
+    return vectors, offsets, duration_ms
+
+
+def _index_source(s: Settings, project_id: str, asset_id: str, info: dict) -> Path:
+    from vidcraft.app.assets import _resolve_asset
+    from vidcraft.settings import is_path_allowed
+
+    if info.get("kind") not in ("image", "video"):
+        raise err("SCHEMA", "Semantic search indexes images and video", location={"asset_id": asset_id})
+    src = _resolve_asset(s, project_id, info).resolve()
+    if not is_path_allowed(s, src):
+        raise err("POLICY", "Media is outside approved roots", location={"asset_id": asset_id})
+    if not src.is_file():
+        raise err("ASSET_OFFLINE", "Media is offline", location={"asset_id": asset_id})
+    return src
+
+
 def embed_asset(s: Settings, project_id: str, asset_id: str,
                 model: str | None = None, n: int = INDEX_FRAMES,
                 device: str | None = None, arch: str | None = None,
                 batch_size: int | None = None,
                 normalize: bool | None = None) -> dict:
-    """Embed an asset (mean-pooled frames). Cached by content sha256."""
-    from PIL import Image
+    """Index sampled frame vectors for one asset."""
+    from vidcraft.ai.registry import registry
+    from vidcraft.app.assets import get_assets_manifest
+    from vidcraft.media import model_cache
 
-    from vidcraft.app.assets import _resolve_asset, get_assets_manifest
-    from vidcraft.media import probe as _probe
-    from vidcraft.render import frames as _frames
-
-    manifest = get_assets_manifest(s, project_id)
-    info = manifest.get(asset_id)
+    info = get_assets_manifest(s, project_id).get(asset_id)
     if info is None:
-        from vidcraft.domain.errors import err as _err
-
-        raise _err("NOT_FOUND", f"Asset {asset_id} not ingested",
-                   location={"asset_id": asset_id})
-    src = _resolve_asset(s, project_id, info)
-    if not src.exists():
-        from vidcraft.domain.errors import err as _err
-
-        raise _err("ASSET_OFFLINE", f"Footage for {asset_id} is offline",
-                   location={"asset_id": asset_id})
-    from vidcraft.ai.registry import registry as _reg
-
-    opts, _preset = _embed_opts(model=model, device=device, arch=arch,
-                                frames=n, batch_size=batch_size,
-                                normalize=normalize)
-    backend = _reg.resolve("embedding", opts.backend)
-    digest = info.get("sha256", "")
-    model_key = _model_key(s, model, backend.name, opts)
-    out = embedding_path(s, project_id, asset_id)
-    if out.exists() and digest:
-        try:
-            with np.load(out, allow_pickle=False) as z:
-                # A different model means different space: never reuse vectors
-                # from another checkpoint/arch just because the bytes match.
-                if (str(z.get("sha256", "")) == digest and "vec" in z
-                        and str(z.get("model", "")) == model_key):
-                    return {"asset_id": asset_id, "cached": True,
-                            "model": str(z.get("model", ""))}
-        except Exception:  # noqa: BLE001 — corrupt cache re-embeds
-            pass
-    kind = info.get("kind", "image")
-    if kind == "image":
-        with Image.open(src) as im:
-            frames_rgb = [im.convert("RGB")]
-    else:
-        try:
-            duration = float(_probe.probe(s, src).get("duration", 0) or 0)
-        except Exception:  # noqa: BLE001
-            duration = 0.0
-        if duration <= 0:
-            from vidcraft.domain.errors import err as _err
-
-            raise _err("MEDIA", f"Asset {asset_id} has no decodable duration",
-                       location={"asset_id": asset_id})
-        n_eff = max(1, min(int(opts.frames_per_video), 64))
-        times = [duration * (i + 0.5) / n_eff for i in range(n_eff)]
-        grabbed = _frames.grab_frames(src, times)
-        if not grabbed:
-            from vidcraft.domain.errors import err as _err
-
-            raise _err("MEDIA", f"No decodable frames in {asset_id}",
-                       location={"asset_id": asset_id})
-        # BGR numpy -> PIL RGB in RAM; no temp PNG round-trip.
-        frames_rgb = [Image.fromarray(g[:, :, ::-1]) for g in grabbed]
-    from vidcraft.media import model_cache as _mc
-
-    def _evict(obj):
-        try:
-            import torch as _t
-
-            if _t.cuda.is_available():
-                _t.cuda.empty_cache()
-        except Exception:  # noqa: BLE001
-            pass
-
-    bundle = _mc.get_or_load(
-        ("embed", backend.name, model_key, opts.device),
-        lambda: backend.handler.load(s, opts), on_evict=_evict)
-    vecs = backend.handler.encode_images(bundle, frames_rgb, opts)
-    if not vecs:
-        from vidcraft.domain.errors import err as _err
-
-        raise _err("MEDIA", f"Nothing embedded for {asset_id}",
-                   location={"asset_id": asset_id})
-    import numpy as _np
-
-    mean = _np.mean(_np.stack(vecs), axis=0)
-    if opts.normalize:
-        mean = mean / max(float(_np.linalg.norm(mean)), 1e-12)
+        raise err("NOT_FOUND", "Asset is not ingested", location={"asset_id": asset_id})
+    src = _index_source(s, project_id, asset_id, info)
+    opts, _ = _embed_opts(model=model, device=device, arch=arch, frames=n,
+                          batch_size=batch_size, normalize=normalize)
+    backend = registry.resolve("embedding", opts.backend)
+    model_key = _model_key(s, None, backend.name, opts)
+    index_key = _index_key(model_key, opts)
+    signature = _source_signature(src, info)
+    result = _cached_vectors(embedding_path(s, project_id, asset_id), signature, index_key)
+    if result is not None:
+        return {"asset_id": asset_id, "cached": True, "model": model_key, "frames": len(result[1])}
+    bundle = model_cache.get_or_load(("embed", model_key, opts.device),
+                                     lambda: backend.handler.load(s, opts))
+    _, times, _ = _index_asset(s, project_id, asset_id, info, src, signature, index_key,
+                               backend, bundle, opts)
     ref = str(bundle[4]) if isinstance(bundle, tuple) and len(bundle) > 4 else model_key
-    out.parent.mkdir(parents=True, exist_ok=True)
-    _np.savez_compressed(out, vec=mean.astype(_np.float32),
-                         sha256=_np.array(digest), model=_np.array(model_key))
-    return {"asset_id": asset_id, "cached": False, "model": ref,
-            "frames": len(vecs)}
+    return {"asset_id": asset_id, "cached": False, "model": ref, "frames": len(times)}
 
 
 def search(s: Settings, project_id: str, query: str,
            model: str | None = None, limit: int = 10,
-           device: str | None = None, arch: str | None = None) -> dict:
-    """Rank indexed assets by text-query cosine. Embeds at most
-    INDEX_PER_CALL_CAP unindexed assets; the rest are reported, not blocked on."""
+           device: str | None = None, arch: str | None = None,
+           *, asset_id: str = "", frames_per_video: int | None = None,
+           ctx: JobContext | None = None) -> dict:
+    """Rank assets by the best matching sample and return a source review range."""
+    from vidcraft.ai.registry import registry
     from vidcraft.app.assets import get_assets_manifest
+    from vidcraft.media import model_cache
 
-    if not query or not query.strip():
-        from vidcraft.domain.errors import err as _err
-
-        raise _err("SCHEMA", "Semantic search needs a non-empty query",
-                   location={"query": query})
-    from vidcraft.ai.registry import registry as _reg
-    from vidcraft.media import model_cache as _mc
-
-    opts, _preset = _embed_opts(model=model, device=device, arch=arch)
-    backend = _reg.resolve("embedding", opts.backend)
-    model_key = _model_key(s, model, backend.name, opts)
-    bundle = _mc.get_or_load(
-        ("embed", backend.name, model_key, opts.device),
-        lambda: backend.handler.load(s, opts))
-    import numpy as _np
-
-    q = _np.asarray(backend.handler.encode_text(bundle, query, opts),
-                    dtype=_np.float64).ravel()
+    if not query.strip():
+        raise err("SCHEMA", "Semantic search needs a non-empty query")
     manifest = get_assets_manifest(s, project_id)
+    if asset_id:
+        if asset_id not in manifest:
+            raise err("NOT_FOUND", "Asset is not ingested", location={"asset_id": asset_id})
+        _index_source(s, project_id, asset_id, manifest[asset_id])
+        manifest = {asset_id: manifest[asset_id]}
+    visual = [(aid, info) for aid, info in manifest.items() if info.get("kind") in ("image", "video")]
+    opts, _ = _embed_opts(model=model, device=device, arch=arch, frames=frames_per_video)
+    backend = registry.resolve("embedding", opts.backend)
+    model_key = _model_key(s, None, backend.name, opts)
+    index_key = _index_key(model_key, opts)
+    if ctx is not None:
+        ctx.progress("loading_embedding_model", 0, 1)
+    bundle = model_cache.get_or_load(("embed", model_key, opts.device),
+                                     lambda: backend.handler.load(s, opts))
+    q = np.asarray(backend.handler.encode_text(bundle, query, opts), dtype=np.float32).ravel()
+    q_norm = float(np.linalg.norm(q))
+    if not np.isfinite(q_norm) or q_norm <= 0:
+        raise err("MEDIA", "Embedding backend returned an invalid query vector")
     ref = str(bundle[4]) if isinstance(bundle, tuple) and len(bundle) > 4 else model_key
-    hits, not_indexed = [], []
+    hits: list[dict] = []
+    not_indexed: list[dict] = []
     indexed_now: list[str] = []
-    for aid, info in manifest.items():
-        if info.get("kind") not in ("image", "video"):
-            continue
-        out = embedding_path(s, project_id, aid)
-        vec = None
-        if out.exists():
-            try:
-                with np.load(out, allow_pickle=False) as z:
-                    # model_key (backend+arch+checkpoint), not the display ref:
-                    # the device suffix (@cuda/@cpu) must not invalidate cache.
-                    if (str(z.get("sha256", "")) == (info.get("sha256", "") or "x")
-                            and str(z.get("model", "")) == model_key):
-                        vec = np.asarray(z["vec"], dtype=np.float64).ravel()
-            except Exception:  # noqa: BLE001
-                vec = None
-        if vec is None:
-            if len(indexed_now) < INDEX_PER_CALL_CAP:
-                try:
-                    embed_asset(s, project_id, aid, model, device=device,
-                                arch=arch)
-                    indexed_now.append(aid)
-                except Exception as e:  # noqa: BLE001
-                    not_indexed.append({"asset_id": aid,
-                                        "reason": str(e)[:160]})
+    attempts = deferred = 0
+    for pos, (aid, info) in enumerate(visual):
+        if ctx is not None:
+            ctx.check()
+            ctx.progress("scoring_samples", pos, len(visual))
+        try:
+            src = _index_source(s, project_id, aid, info)
+            signature = _source_signature(src, info)
+            result = _cached_vectors(embedding_path(s, project_id, aid), signature, index_key)
+            if result is None or result[0].shape[1] != q.size:
+                if attempts >= INDEX_PER_CALL_CAP:
+                    deferred += 1
+                    not_indexed.append({"asset_id": aid, "code": "INDEX_DEFERRED"})
                     continue
-                with np.load(out, allow_pickle=False) as z:
-                    vec = np.asarray(z["vec"], dtype=np.float64).ravel()
-            else:
-                not_indexed.append({"asset_id": aid,
-                                    "reason": "cap reached; run footage_search again"})
-                continue
-        hits.append({"asset_id": aid, "kind": info.get("kind", ""),
-                     "score": round(cosine(q, vec), 4)})
+                attempts += 1
+                result = _index_asset(s, project_id, aid, info, src, signature, index_key,
+                                      backend, bundle, opts)
+                indexed_now.append(aid)
+            vectors, times, duration = result
+            if vectors.shape[1] != q.size:
+                raise err("MEDIA", "Text and image embedding dimensions differ")
+            norms = np.linalg.norm(vectors, axis=1) * q_norm
+            scores = np.full(len(vectors), -np.inf, dtype=np.float32)
+            np.divide(vectors @ q, norms, out=scores, where=(norms > 0) & np.isfinite(norms))
+            best = int(np.argmax(scores))
+            if not np.isfinite(scores[best]):
+                raise err("MEDIA", "Asset has no usable embedding vectors")
+            offset = int(times[best])
+            hit: dict[str, Any] = {"asset_id": aid, "kind": info["kind"],
+                                   "score": round(float(scores[best]), 4),
+                                   "sample_ms": offset, "samples_scored": len(times)}
+            if duration > 0:
+                hit["inspect_request"] = {"project_id": project_id, "asset_id": aid,
+                                          "start_sec": max(0, offset - 1000) / 1000,
+                                          "end_sec": min(duration, offset + 1000) / 1000}
+            hits.append(hit)
+        except DomainError as exc:
+            if asset_id:
+                raise
+            not_indexed.append({"asset_id": aid, "code": exc.payload.get("code", "MEDIA")})
+        except (OSError, ValueError, RuntimeError):
+            if asset_id:
+                raise err("MEDIA", "Could not index media", location={"asset_id": aid}) from None
+            not_indexed.append({"asset_id": aid, "code": "MEDIA"})
     hits.sort(key=lambda h: -h["score"])
     return {"query": query, "mode": "semantic", "model": ref,
-            "hits": hits[:max(1, min(limit, 50))],
-            "indexed_this_call": indexed_now, "not_indexed": not_indexed,
-            "requires_review": True,
-            "note": "embedding similarity only (no understanding); the reviewing "
-                    "agent decides meaning after looking at the storyboard"}
+            "hits": hits[:max(1, min(limit, 50))], "indexed_this_call": indexed_now,
+            "not_indexed": not_indexed[:50], "not_indexed_count": len(not_indexed),
+            "deferred_count": deferred, "assets_scored": len(hits), "requires_review": True,
+            "sample_timing": "source_seek_approximate",
+            "note": "Cosine similarity of sampled frames. Review the returned source range before cutting."}

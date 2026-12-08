@@ -6,27 +6,36 @@
    review the license and acquire the GLB into the project. Alternatively
    ingest a user-supplied GLB. Use `asset_inspect` to read its project ID
    and geometry and texture counts.
-2. Call `codevideo(action="model_scene", project_id=..., duration_frames=90)`.
-   The result provides the package path, hash, module ID, entrypoint and
-   the schema for camera and lighting props. Request trust for the hash
-   with `codevideo(action="trust_request")`, then approve it locally
-   using `vidcraft codevideo trust <hash>`.
-3. Preview with `codevideo(action="preview")`, the package path, the project ID,
-   and `bindings={"model": "<asset_id>"}`. Use `start_yaw`, `orbit_degrees`,
-   `camera_pitch`, `camera_distance`, `key_light`, and `fill_light` for
-   the scene. Seek different frame indices to inspect the result.
-4. In one dry-run and commit, add an overlay track if needed, then use
-   `add_vcm_clip` with the returned module ID, hash, entrypoint, and the
-   same binding and props. Place the overlay above the footage and follow
-   the normal preview, strict QA and export flow. Commercial export checks
-   provenance of the bound GLB. [MCP workflow](../MCP_WORKFLOW.md)
+2. Call `codevideo(action="model_scene")` with `project_id`, the project
+   `asset_id`, `duration_frames`, and optional `at_frame` and `props`.
+   The result returns the typed props schema and three ready-to-use tool
+   inputs. The defaults start the clip at frame zero with an orbit of
+   360 degrees over the duration. Leave `asset_id` empty to build the
+   reusable template alone.
+3. Send `data.trust_request` to `codevideo` and approve the exact package
+   hash locally with `vidcraft codevideo trust <hash>`. Send
+   `data.preview_request` to `codevideo` and vary its `frame` field to
+   review the orbit. The props cover yaw, camera pitch and distance,
+   key light and fill light. `keyframes` accepts up to 64 ordered
+   module-local frame entries with any of those values. Each field
+   interpolates independently and holds its last keyed value.
+4. Send `data.draft_patch` to `timeline_patch`. It creates a new overlay
+   track and places the model without moving existing clips. The dry-run
+   validates the binding, props and local frame window. Commit the same ops
+   with `dry_run=false` and a new request ID. Review the timeline and pass
+   the successful QA response's `review_token` to export. Commercial
+   export checks provenance of the bound GLB. [MCP workflow](../MCP_WORKFLOW.md)
 
 The first template rotates the model at a constant rate over the scene's
 duration. It supports uncompressed triangle meshes with embedded JPEG, PNG
 or WebP textures. GLB input is capped at 16 MiB, 300,000 triangles and
 24 million texture pixels. Skinned meshes, morph targets and compressed
 meshes/textures require additional support. The template uses the model's
-static pose. Frame preview needs managed Chromium with WebGL2.
+static pose. Frame preview needs managed Chromium with WebGL2. For a scene
+capture, read the preview response's `image_uri`. For a composite
+screenshot, use `preview(action="frame", debug=true)` on the committed
+timeline. One compatible model overlay can render directly over the
+requested base frame. More complex timelines use the reference path.
 
 The offline renderer bundle uses Three.js 0.180.0 and GLTFLoader under MIT.
 It was generated with esbuild 0.21.0 from an entry exporting

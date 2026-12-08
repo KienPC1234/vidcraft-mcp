@@ -10,16 +10,19 @@ from __future__ import annotations
 
 import base64
 import json
+from hashlib import sha256
 from pathlib import Path
 from typing import Any
 
 import cv2
 
 from vidcraft.media import vision as V
-from vidcraft.settings import Settings
+from vidcraft.domain.errors import err
+from vidcraft.settings import Settings, is_path_allowed
 
-ANALYSIS_VERSION = 1
+ANALYSIS_VERSION = 2
 _DUP_HAMMING = 6  # dHash distance below which frames count as near-duplicates
+_DUP_CHANNEL_DELTA = 25  # 8-bit mean BGR difference allowed per channel
 
 
 def analysis_path(s: Settings, project_id: str, asset_id: str) -> Path:
@@ -36,13 +39,17 @@ def _resolve(s: Settings, project_id: str, asset_id: str) -> tuple[Path, dict]:
 
         raise _err("NOT_FOUND", f"Asset {asset_id} not ingested in {project_id}",
                    location={"asset_id": asset_id})
-    path = _resolve_asset(s, project_id, info)
-    if not path.exists():
+    path = _resolve_asset(s, project_id, info).resolve()
+    if not is_path_allowed(s, path):
+        raise err("POLICY", "Media is outside approved roots", location={"asset_id": asset_id})
+    if not path.is_file():
         from vidcraft.domain.errors import err as _err
 
         raise _err("ASSET_OFFLINE", f"Footage for {asset_id} is offline (relink first)",
                    location={"asset_id": asset_id},
                    suggestions=[{"action": "project_maintain(relink)"}])
+    if info.get("kind") not in ("image", "video"):
+        raise err("SCHEMA", "Footage analysis needs an image or video", location={"asset_id": asset_id})
     return path, info
 
 
@@ -54,15 +61,30 @@ def analyze(s: Settings, project_id: str, asset_id: str,
     kinds subset of: shots, quality, motion, duplicates, frozen, black.
     Returns a summary; the full report lives at meta/analysis/{id}.json.
     """
+    report, cached = _analysis_report(s, project_id, asset_id, kinds, per_shot_samples)
+    return _summary(report, str(analysis_path(s, project_id, asset_id)), cached=cached)
+
+
+def _analysis_key(path: Path, digest: str, kinds: list[str], per_shot_samples: int) -> str:
+    stat = path.stat()
+    return (f"v{ANALYSIS_VERSION}|{digest}|{stat.st_size}|{stat.st_mtime_ns}|"
+            f"{','.join(sorted(kinds))}|{per_shot_samples}")
+
+
+def _analysis_report(s: Settings, project_id: str, asset_id: str,
+                     kinds: list[str] | None = None, per_shot_samples: int = 5) -> tuple[dict, bool]:
     from vidcraft.storage.store import sha256_file, write_json
 
     kinds = kinds or ["shots", "quality", "motion", "duplicates"]
     path, info = _resolve(s, project_id, asset_id)
     digest = info.get("sha256") or sha256_file(path)
-    key = f"v{ANALYSIS_VERSION}|{digest}|{','.join(sorted(kinds))}|{per_shot_samples}"
+    key = _analysis_key(path, digest, kinds, per_shot_samples)
     cached = _read_cache(s, project_id, asset_id, key)
     if cached is not None:
-        return _summary(cached, str(analysis_path(s, project_id, asset_id)), cached=True)
+        return cached, True
+    if not info.get("rel") and info.get("sha256") and sha256_file(path) != digest:
+        raise err("CONFLICT", "Linked media differs from the ingested source",
+                  location={"asset_id": asset_id})
 
     kind = info.get("kind", "video")
     if kind == "image":
@@ -70,10 +92,10 @@ def analyze(s: Settings, project_id: str, asset_id: str,
     else:
         report = _analyze_video(s, path, asset_id, digest, key, kinds,
                                 per_shot_samples)
-    p = analysis_path(s, project_id, asset_id)
-    p.parent.mkdir(parents=True, exist_ok=True)
-    write_json(p, report)
-    return _summary(report, str(p), cached=False)
+    if _analysis_key(path, digest, kinds, per_shot_samples) != key:
+        raise err("CONFLICT", "Media changed during analysis", location={"asset_id": asset_id})
+    write_json(analysis_path(s, project_id, asset_id), report)
+    return report, False
 
 
 def _read_cache(s: Settings, project_id: str, asset_id: str, key: str) -> dict | None:
@@ -92,11 +114,13 @@ def _summary(report: dict, artifact: str, cached: bool) -> dict:
             "kind": report.get("kind", "video"),
             "duration_sec": report.get("duration_sec", 0),
             "shots": len(report.get("shots", [])),
-            "issues": report.get("issues", []),
+            "shot_ranges": report.get("shots", [])[:80],
+            "issues": report.get("issues", [])[:80],
+            "issue_count": len(report.get("issues", [])),
             "representatives": [
                 {"t": k["t"], "shot": k.get("shot"),
                  "sharpness": k.get("sharpness"), "exposure": k.get("exposure")}
-                for k in report.get("keyframes", [])],
+                for k in report.get("keyframes", [])[:80]],
             "motion_peaks": report.get("motion_peaks", [])[:10],
             "duplicate_groups": len(report.get("duplicates", [])),
             "artifact": artifact}
@@ -127,31 +151,35 @@ def _analyze_video(s: Settings, path: Path, asset_id: str, digest: str, key: str
         duration = 0.0
     shots = V.detect_shots(s, path) if "shots" in kinds else [
         {"start": 0.0, "end": round(duration, 3)}]
-    keyframes: list[dict] = []
+    keyframes_by_shot: dict[int, dict] = {}
     issues: list[dict] = []
-    prev_frame = None
+    motion_samples: list[dict] = []
+    motion_by_shot: dict[int, float] = {}
+    scheduled: list[tuple[int, float]] = []
     for si, sh in enumerate(shots):
         span = max(0.0, sh["end"] - sh["start"])
         n = 1 if span <= 0 else min(per_shot, max(2, int(span / 2.0) + 1))
         times = V.sample_times(sh["start"], max(sh["start"], sh["end"] - 0.04), n)
-        cands = []
-        frames = _frames.grab_frames(path, times)
-        for t, fr in zip(times, frames):
-            cands.append({"t": t, "shot": si,
-                          "sharpness": _frames.sharpness_laplacian(fr),
-                          "exposure": V.exposure(fr),
-                          "hash": V.dhash(fr), "_frame": fr})
-            if prev_frame is not None and "motion" in kinds:
-                cands[-1]["motion_in"] = V.motion_between(prev_frame, fr)
-            prev_frame = fr
-        if not cands:
-            continue
-        best = V.representative(cands)
-        keyframes.append({k: v for k, v in best.items() if not k.startswith("_")})
-        issues.extend(_quality_issues(best, shot=si))
-        for c in cands:
-            c.pop("_frame", None)
-    motion_peaks = _peaks(keyframes)
+        scheduled.extend((si, t) for t in times)
+    prev_frame, prev_shot = None, -1
+    for index, fr in _frames.iter_samples(path, [t for _, t in scheduled]):
+        si, t = scheduled[index]
+        candidate = {"t": t, "shot": si, "sharpness": _frames.sharpness_laplacian(fr),
+                     "exposure": V.exposure(fr)}
+        if "duplicates" in kinds:
+            candidate.update(hash=V.dhash(fr), mean_bgr=cv2.mean(fr)[:3])
+        keyframes_by_shot[si] = V.representative([keyframes_by_shot.get(si, candidate), candidate])
+        if prev_frame is not None and prev_shot == si and "motion" in kinds:
+            motion = V.motion_between(prev_frame, fr)
+            motion_samples.append({"t": t, "motion_in": motion})
+            motion_by_shot[si] = max(motion_by_shot.get(si, 0), motion)
+        prev_frame, prev_shot = fr, si
+    keyframes = list(keyframes_by_shot.values())
+    for si, best in keyframes_by_shot.items():
+        best["max_sample_motion"] = motion_by_shot.get(si)
+        if "quality" in kinds:
+            issues.extend(_quality_issues(best, shot=si))
+    motion_peaks = _peaks(motion_samples)
     duplicates = _duplicates(keyframes) if "duplicates" in kinds else []
     frozen = _frozen_black(s, path, kinds)
     issues.extend(frozen)
@@ -192,7 +220,9 @@ def _duplicates(keyframes: list[dict]) -> list[list[int]]:
         g = [i]
         for j in range(i + 1, len(keyframes)):
             b = keyframes[j]
-            if j not in used and "hash" in b and V.hamming(a["hash"], b["hash"]) <= _DUP_HAMMING:
+            if (j not in used and "hash" in b and V.hamming(a["hash"], b["hash"]) <= _DUP_HAMMING
+                    and all(abs(x - y) <= _DUP_CHANNEL_DELTA
+                            for x, y in zip(a["mean_bgr"], b["mean_bgr"]))):
                 g.append(j)
                 used.add(j)
         if len(g) > 1:
@@ -220,6 +250,28 @@ def _frozen_black(s: Settings, path: Path, kinds: list[str]) -> list[dict]:
 # storyboard / inspect: frames the agent actually looks at
 # --------------------------------------------------------------------------
 
+def _sheet_result(s: Settings, project_id: str, asset_id: str, kind: str,
+                  sheet, frames_meta: list[dict], inline: bool) -> dict[str, Any]:
+    from vidcraft.storage.atomic import write_bytes
+
+    encoded, buf = cv2.imencode(".png", sheet, [cv2.IMWRITE_PNG_COMPRESSION, 1])
+    if not encoded:
+        raise err("MEDIA", "Could not encode the footage contact sheet")
+    data = buf.tobytes()
+    filename = f"{kind}_{sha256(data).hexdigest()[:24]}.png"
+    root = s.project_dir(project_id).resolve() / "renders" / "analysis"
+    if root.resolve() != root:
+        raise err("POLICY", "Footage screenshot directory is outside the project")
+    out = root / filename
+    if not out.is_file() or out.is_symlink():
+        write_bytes(out, data, durable=False)
+    result = {"asset_id": asset_id, "image": str(out), "frames": frames_meta,
+              "image_uri": f"vidcraft://frames/{project_id}/footage/{filename}"}
+    if inline and len(data) <= 8 * 1024 * 1024:
+        result.update(inline_png_base64=base64.b64encode(data).decode(), inline_mime="image/png")
+    return result
+
+
 def storyboard(s: Settings, project_id: str, asset_id: str,
                max_frames: int = 12, inline: bool = False,
                max_width: int = 1280) -> dict:
@@ -232,40 +284,38 @@ def storyboard(s: Settings, project_id: str, asset_id: str,
     """
     from vidcraft.render import frames as _frames
 
-    rep = _load_or_analyze(s, project_id, asset_id)
-    path, _ = _resolve(s, project_id, asset_id)
-    keyframes = rep.get("keyframes", [])
-    picks = _distribute(keyframes or [{"t": 0.0, "shot": 0}], max_frames)
+    from vidcraft.media.probe import probe
+
+    path, info = _resolve(s, project_id, asset_id)
+    kinds = ["shots", "quality", "motion", "duplicates"]
+    key = _analysis_key(path, info.get("sha256", ""), kinds, 5)
+    report = _read_cache(s, project_id, asset_id, key)
+    if report and report["keyframes"]:
+        picks = _distribute(report["keyframes"], max_frames)
+        sampling = "shot_representatives"
+    else:
+        duration = 0 if info["kind"] == "image" else float(probe(s, path).get("duration", 0) or 0)
+        picks = [{"t": t} for t in V.sample_times(0, duration, max_frames)]
+        sampling = "uniform"
     times = [p["t"] for p in picks]
-    grabbed = _frames.grab_frames(path, times)
+    grabbed = _frames.grab_samples(path, times, max_edge=max_width // 3)
     if not grabbed:
         from vidcraft.domain.errors import err as _err
 
         raise _err("MEDIA", f"no decodable frames in {asset_id}",
                    location={"asset_id": asset_id})
-    sheet = _frames.contact_sheet(grabbed, cols=3)
+    sheet = _frames.contact_sheet([g for _, g in grabbed], cols=3)
     h, w = sheet.shape[:2]
     if w > max_width:
         sheet = cv2.resize(sheet, (max_width, int(h * max_width / w)))
-    out = (s.project_dir(project_id) / "renders" / "analysis"
-           / f"{asset_id}_storyboard.jpg")
-    out.parent.mkdir(parents=True, exist_ok=True)
-    cv2.imwrite(str(out), sheet, [cv2.IMWRITE_JPEG_QUALITY, 82])
     frames_meta = []
-    for p, g in zip(picks, grabbed):
+    for index, g in grabbed:
+        p = picks[index]
         frames_meta.append({"t": p["t"], "shot": p.get("shot"),
                             "sharpness": _frames.sharpness_laplacian(g),
                             "exposure": V.exposure(g)})
-    result: dict[str, Any] = {"asset_id": asset_id, "image": str(out),
-                              "frames": frames_meta,
-                              "note": "file path suits most clients; inline=true "
-                                      "embeds base64 for VLM inspection (costs tokens)"}
-    if inline:
-        ok, buf = cv2.imencode(".png", sheet)
-        if ok:
-            result["inline_png_base64"] = base64.b64encode(bytes(buf)).decode()
-            result["inline_mime"] = "image/png"
-    return result
+    return {**_sheet_result(s, project_id, asset_id, "storyboard", sheet, frames_meta, inline),
+            "sampling": sampling}
 
 
 def _distribute(keyframes: list[dict], max_frames: int) -> list[dict]:
@@ -282,7 +332,7 @@ def inspect_range(s: Settings, project_id: str, asset_id: str,
     understanding an action inside a shot before proposing a cut."""
     from vidcraft.render import frames as _frames
 
-    if end <= start or n < 1:
+    if start < 0 or end <= start or n < 1:
         from vidcraft.domain.errors import err as _err
 
         raise _err("SCHEMA", "inspect needs 0 <= start < end and n >= 1",
@@ -290,20 +340,17 @@ def inspect_range(s: Settings, project_id: str, asset_id: str,
     n = min(n, 24)
     path, _ = _resolve(s, project_id, asset_id)
     times = V.sample_times(start, end, n)
-    grabbed = _frames.grab_frames(path, times)
+    grabbed = _frames.grab_samples(path, times, max_edge=320)
     if not grabbed:
         from vidcraft.domain.errors import err as _err
 
         raise _err("MEDIA", f"no decodable frames in range [{start}, {end}]",
                    location={"asset_id": asset_id})
-    sheet = _frames.contact_sheet(grabbed, cols=4)
-    out = (s.project_dir(project_id) / "renders" / "analysis"
-           / f"{asset_id}_{start:.0f}-{end:.0f}_strip.jpg")
-    out.parent.mkdir(parents=True, exist_ok=True)
-    cv2.imwrite(str(out), sheet, [cv2.IMWRITE_JPEG_QUALITY, 85])
+    sheet = _frames.contact_sheet([g for _, g in grabbed], cols=4)
     prev = None
     frames_meta = []
-    for t, g in zip(times, grabbed):
+    for index, g in grabbed:
+        t = times[index]
         m: dict[str, Any] = {"t": round(t, 3),
                              "sharpness": _frames.sharpness_laplacian(g),
                              "exposure": V.exposure(g)}
@@ -311,14 +358,7 @@ def inspect_range(s: Settings, project_id: str, asset_id: str,
             m["motion_in"] = V.motion_between(prev, g)
         prev = g
         frames_meta.append(m)
-    result: dict[str, Any] = {"asset_id": asset_id, "image": str(out),
-                              "frames": frames_meta}
-    if inline:
-        ok, buf = cv2.imencode(".png", sheet)
-        if ok:
-            result["inline_png_base64"] = base64.b64encode(bytes(buf)).decode()
-            result["inline_mime"] = "image/png"
-    return result
+    return _sheet_result(s, project_id, asset_id, "inspect", sheet, frames_meta, inline)
 
 
 # --------------------------------------------------------------------------
@@ -334,16 +374,17 @@ def select(s: Settings, project_id: str, asset_id: str, min_len: float = 1.5,
     candidate carries why_* evidence and requires_review=true — meaning is
     decided by the agent (which looked at the storyboard), never by a score.
     """
-    rep = _load_or_analyze(s, project_id, asset_id)
+    rep, _ = _analysis_report(s, project_id, asset_id)
     bad = [(r.get("start", r.get("t", 0.0)), r.get("end", r.get("t", 0.0)))
            for r in rep.get("issues", []) if r.get("kind") in ("frozen", "black_range")]
-    dup_idx = {j for g in rep.get("duplicates", []) for j in g[1:]}
+    dup_idx = {rep["keyframes"][j]["shot"] for g in rep.get("duplicates", []) for j in g[1:]}
+    by_shot = {keyframe["shot"]: keyframe for keyframe in rep["keyframes"]}
     cands = []
     for i, sh in enumerate(rep.get("shots", [])):
         dur = sh["end"] - sh["start"]
         if dur < min_len:
             continue
-        rep_kf = next((k for k in rep.get("keyframes", []) if k.get("shot") == i), None)
+        rep_kf = by_shot.get(i)
         if rep_kf is None:
             continue
         if i in dup_idx:
@@ -356,17 +397,14 @@ def select(s: Settings, project_id: str, asset_id: str, min_len: float = 1.5,
             why = "overlaps a frozen/black range; trim around it"
             keep = False
         else:
-            why = "stable, sharp, unique shot"
+            why = "Sampled representative passed the requested filters"
             keep = True
-        role = ("establishing_shot" if i == 0 and dur >= 3.0 else
-                "action_beat" if any(p.get("t", 0) >= sh["start"] and p.get("t", 0) <= sh["end"]
-                                    for p in rep.get("motion_peaks", [])[:3]) else
-                "detail_or_cutaway")
         cands.append({"start": sh["start"], "end": sh["end"],
-                      "shot": i, "motion": _motion_label(sh, rep),
+                      "shot": i, "motion": _motion_label(rep_kf.get("max_sample_motion")),
+                      "max_sample_motion": rep_kf.get("max_sample_motion"),
                       "sharpness": rep_kf.get("sharpness"),
                       "exposure": rep_kf.get("exposure", {}).get("mean_luma"),
-                      "recommended_role": role,
+                      "recommended_role": None,
                       "why": why, "keep": keep,
                       "confidence": None,
                       "agent_description": None})
@@ -378,25 +416,7 @@ def select(s: Settings, project_id: str, asset_id: str, min_len: float = 1.5,
                     "agent after looking at the storyboard, not by this tool"}
 
 
-def _motion_label(sh: dict, rep: dict) -> str:
-    pk = [p for p in rep.get("motion_peaks", [])
-          if sh["start"] <= p.get("t", -1) <= sh["end"]]
-    if not pk:
-        return "static"
-    m = max(p["motion"] for p in pk)
-    return "fast_action" if m > 8.0 else ("moving" if m > 1.5 else "near_static")
-
-
-def _load_or_analyze(s: Settings, project_id: str, asset_id: str) -> dict:
-    import json as _json
-
-    p = analysis_path(s, project_id, asset_id)
-    if p.exists():
-        try:
-            data = _json.loads(p.read_text(encoding="utf-8"))
-            if isinstance(data, dict) and data.get("shots") and data.get("keyframes") is not None:
-                return data
-        except Exception:  # noqa: BLE001
-            pass
-    analyze(s, project_id, asset_id)  # full kinds; cached subsets are upgraded
-    return _json.loads(p.read_text(encoding="utf-8"))
+def _motion_label(m: float | None) -> str:
+    if m is None:
+        return "unmeasured"
+    return "high_motion" if m > 8.0 else ("moderate_motion" if m > 1.5 else "low_motion")

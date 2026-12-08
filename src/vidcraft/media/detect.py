@@ -15,6 +15,10 @@ from pathlib import Path
 from typing import Any
 
 from vidcraft.settings import Settings
+from vidcraft.storage.jobs import JobContext
+
+DETECT_BATCH = 8
+MAX_BOXES_PER_FRAME = 24
 
 DETECT_DIRNAME = "models"
 DEFAULT_MODEL = "yolov8n"
@@ -79,6 +83,9 @@ def _pick_device(prefer: str | None) -> str:
 
 def run_load(s: Settings, opts: Any):
     """Load a local YOLO checkpoint. Returns (model, names, device, ref)."""
+    # Ultralytics reads these flags at import. Analysis must stay offline and
+    # logging to stdout would corrupt the MCP stdio transport on first use.
+    os.environ.update(YOLO_OFFLINE="true", YOLO_AUTOINSTALL="false", YOLO_VERBOSE="false")
     try:
         from ultralytics import YOLO  # noqa: F401
     except ImportError as e:
@@ -119,14 +126,16 @@ def run_detect(bundle: Any, images: list, opts: Any) -> list:
     iou = float(getattr(opts, "iou", 0.45) or 0.0)
     size = int(getattr(opts, "image_size", 640) or 640)
     kwargs: dict[str, Any] = {"conf": conf, "iou": iou, "imgsz": size,
+                              "max_det": MAX_BOXES_PER_FRAME,
                               "verbose": False}
     if device:
         kwargs["device"] = device
     if want_classes and isinstance(names, dict):
         keep = [i for i, n in names.items()
                 if str(n).strip().lower() in want_classes]
-        if keep:
-            kwargs["classes"] = keep
+        if not keep:
+            return [[] for _ in images]
+        kwargs["classes"] = keep
     import PIL.Image
 
     frames = []
@@ -227,31 +236,27 @@ def reframe_windows(track: dict, aspect: float = 9.0 / 16.0,
 
 
 def detect_asset(s: Settings, project_id: str, asset_id: str, opts: Any,
-                 start_sec: float = 0.0, end_sec: float = 0.0) -> dict:
-    """Sample frames, detect, associate tracks. Cached nothing: measurements
-    are cheap to redo and weights may change; callers cache what they need."""
+                 start_sec: float = 0.0, end_sec: float = 0.0, *,
+                 ctx: JobContext | None = None) -> dict:
+    """Sample frames, run bounded batches and associate nearby detections."""
     from PIL import Image
 
-    from vidcraft.app.assets import _resolve_asset, get_assets_manifest
+    from vidcraft.media.footage import _resolve
     from vidcraft.media import probe as _probe
     from vidcraft.render import frames as _frames
+    from vidcraft.storage.store import sha256_file
 
-    manifest = get_assets_manifest(s, project_id)
-    info = manifest.get(asset_id)
-    if info is None:
+    src, info = _resolve(s, project_id, asset_id)
+    source_stat = src.stat()
+    if not info.get("rel") and info.get("sha256") and sha256_file(src) != info["sha256"]:
         from vidcraft.domain.errors import err as _err
 
-        raise _err("NOT_FOUND", f"Asset {asset_id} not ingested",
-                   location={"asset_id": asset_id})
-    src = _resolve_asset(s, project_id, info)
-    if not src.exists():
-        from vidcraft.domain.errors import err as _err
-
-        raise _err("ASSET_OFFLINE", f"Footage for {asset_id} is offline",
+        raise _err("CONFLICT", "Linked media differs from the ingested source",
                    location={"asset_id": asset_id})
     kind = info.get("kind", "image")
     if kind == "image":
         with Image.open(src) as im:
+            im.thumbnail((opts.image_size, opts.image_size))
             frames_rgb = [im.convert("RGB")]
         times = [0.0]
         duration = 0.0
@@ -267,16 +272,22 @@ def detect_asset(s: Settings, project_id: str, asset_id: str, opts: Any,
                        location={"asset_id": asset_id})
         lo = max(0.0, float(start_sec or 0.0))
         hi = float(end_sec or 0.0)
-        hi = duration if hi <= lo else min(hi, duration)
+        hi = min(hi, duration) if hi else duration
+        if hi <= lo:
+            from vidcraft.domain.errors import err as _err
+
+            raise _err("SCHEMA", "Detection range must intersect the source duration",
+                       location={"asset_id": asset_id})
         n = max(1, min(int(getattr(opts, "max_frames", 12) or 12), 128))
         times = [round(lo + (hi - lo) * (i + 0.5) / n, 3) for i in range(n)]
-        grabbed = _frames.grab_frames(src, times)
+        grabbed = _frames.grab_samples(src, times, max_edge=opts.image_size)
         if not grabbed:
             from vidcraft.domain.errors import err as _err
 
             raise _err("MEDIA", f"No decodable frames in {asset_id}",
                        location={"asset_id": asset_id})
-        frames_rgb = [Image.fromarray(g[:, :, ::-1]) for g in grabbed]
+        times = [times[i] for i, _ in grabbed]
+        frames_rgb = [Image.fromarray(g[:, :, ::-1]) for _, g in grabbed]
     from vidcraft.ai import registry as _reg
     from vidcraft.media import model_cache as _mc
 
@@ -292,11 +303,31 @@ def detect_asset(s: Settings, project_id: str, asset_id: str, opts: Any,
             pass
 
     model_arg = str(getattr(opts, "model", "") or "")
-    key = ("detect", backend.name, model_arg or "default",
+    checkpoint = _resolve_model_path(model_arg or None)
+    stat = checkpoint.stat() if checkpoint is not None and checkpoint.is_file() else None
+    key = ("detect", backend.name, str(checkpoint), stat.st_size if stat else 0,
+           stat.st_mtime_ns if stat else 0,
            str(getattr(opts, "device", "") or "auto"))
     bundle = _mc.get_or_load(key, lambda: backend.handler.load(s, opts),
                              on_evict=_evict)
-    per_frame = backend.handler.detect(bundle, frames_rgb, opts)
+    per_frame: list[list[dict]] = []
+    for i in range(0, len(frames_rgb), DETECT_BATCH):
+        if ctx is not None:
+            ctx.check()
+            ctx.progress("detecting", i, len(frames_rgb))
+        batch = frames_rgb[i:i + DETECT_BATCH]
+        detections = backend.handler.detect(bundle, batch, opts)
+        if len(detections) != len(batch):
+            from vidcraft.domain.errors import err as _err
+
+            raise _err("MEDIA", "Detector returned the wrong number of frame results")
+        per_frame.extend(found[:MAX_BOXES_PER_FRAME] for found in detections)
+    final_stat = src.stat()
+    if (final_stat.st_size, final_stat.st_mtime_ns, final_stat.st_ino) != (
+            source_stat.st_size, source_stat.st_mtime_ns, source_stat.st_ino):
+        from vidcraft.domain.errors import err as _err
+
+        raise _err("CONFLICT", "Media changed during detection", location={"asset_id": asset_id})
     stamped = [{"t": t, "dets": dets}
                for t, dets in zip(times, per_frame)]
     tracks = associate(stamped,
@@ -304,6 +335,8 @@ def detect_asset(s: Settings, project_id: str, asset_id: str, opts: Any,
                                      or 0.0))
     ref = str(bundle[3]) if isinstance(bundle, tuple) and len(bundle) > 3 else ""
     return {"asset_id": asset_id, "model": ref, "frames": len(times),
+            "max_boxes_per_frame": MAX_BOXES_PER_FRAME,
+            "sample_timing": "source_seek_approximate",
             "duration_sec": round(duration, 3),
             "detections": stamped, "tracks": tracks,
             "requires_review": True,

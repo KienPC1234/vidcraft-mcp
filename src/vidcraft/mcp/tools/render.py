@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import hashlib
+import json
+from pathlib import Path
 from .common import (
     BACKEND_BY_KIND,
     artifact_scopes,
@@ -14,6 +16,7 @@ from .common import (
     queue_audio_export,
     queue_render,
     seq_context,
+    timeline_assets_sha,
 )
 
 
@@ -26,6 +29,23 @@ def _render_inputs(settings, project_id: str, revision: int | None):
         meta = get_assets_manifest(settings, project_id)
     paths = {aid: _resolve_asset(settings, project_id, info) for aid, info in meta.items()}
     return p, {aid: path for aid, path in paths.items() if path.is_file()}, meta
+
+
+def _review_token(project, assets: dict, meta: dict, seq: dict, *, strict: bool,
+                  commercial: bool | None, allow_fallbacks: list[str] | None) -> str:
+    state = {
+        "project": timeline_assets_sha(project, meta),
+        "sequences": {pid: timeline_assets_sha(child, {})[0]
+                      for pid, child in seq.get("projects", {}).items()},
+        "sequence_manifest": seq.get("meta", {}),
+        "available_assets": sorted(assets),
+        "available_sequence_assets": sorted(
+            aid for aid, path in seq.get("assets", {}).items() if Path(path).is_file()),
+        "strict": strict, "commercial": commercial,
+        "allow_fallbacks": sorted(set(allow_fallbacks or [])),
+    }
+    payload = json.dumps(state, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
 def render_compile_impl(settings, inp) -> dict:
@@ -143,6 +163,7 @@ def render_export_impl(settings, trust_store, project_id: str, audio_only: bool 
                        subtitles: bool = False, strict: bool = False,
                        allow_fallbacks: list[str] | None = None,
                        commercial: bool | None = None, *, revision: int | None = None,
+                       review_token: str | None = None,
                        **delivery_kwargs) -> dict:
     from vidcraft.render.preflight_strict import StrictPreflightPolicy, evaluate, format_message
     from vidcraft.render.provenance import export_provenance
@@ -152,6 +173,18 @@ def render_export_impl(settings, trust_store, project_id: str, audio_only: bool 
     try:
         p, assets, meta = _render_inputs(settings, project_id, revision)
         seq = seq_context(settings, p)
+        if review_token is not None and review_token != _review_token(
+                p, assets, meta, seq, strict=strict, commercial=commercial,
+                allow_fallbacks=allow_fallbacks):
+            return fail_code(
+                "CONFLICT", "Render inputs or review options changed since QA",
+                location={"project_id": project_id},
+                details={"current_revision": p.revision,
+                         "sequence_revisions": {pid: child.revision
+                                                for pid, child in seq.get("projects", {}).items()}},
+                suggestions=[{"action": "qa_inspect", "params": {
+                    "project_id": project_id, "revision": p.revision, "strict": strict,
+                    "commercial": commercial, "allow_fallbacks": allow_fallbacks or []}}])
         provenance = export_provenance(
             p, meta, seq=seq, commercial=commercial,
             caption_fonts=tuple(settings.caption_fonts))
@@ -204,18 +237,23 @@ def qa_inspect_impl(settings, trust_store, inp) -> dict:
         p, assets, meta = _render_inputs(settings, inp.project_id, getattr(inp, "revision", None))
         seq = seq_context(settings, p)
         strict = getattr(inp, "strict", False)
+        policy = StrictPreflightPolicy(
+            allow_fallbacks=getattr(inp, "allow_fallbacks", []) or [],
+            commercial=getattr(inp, "commercial", None))
         pre = evaluate(
             p, {k: str(v) for k, v in assets.items()}, meta, settings,
             seq=seq or None, trust_store=trust_store, strict=strict,
-            policy=StrictPreflightPolicy(
-                allow_fallbacks=getattr(inp, "allow_fallbacks", []) or [],
-                commercial=getattr(inp, "commercial", None)))
+            policy=policy)
         if strict:
             out: dict = {"preflight": pre, "strict": True,
                          "legacy_preflight": pre["base"]}
         else:
             out = {"preflight": {**pre["base"], "ok": pre["ok"],
                                  "blocks": pre["blocks"], "warns": pre["warns"]}}
+        if pre["ok"]:
+            out["review_token"] = _review_token(
+                p, assets, meta, seq, strict=strict, commercial=policy.commercial,
+                allow_fallbacks=policy.allow_fallbacks)
         if inp.artifact:
             art = _Path(inp.artifact).expanduser()
             if not is_path_allowed(settings, art) and not art.resolve().is_relative_to(

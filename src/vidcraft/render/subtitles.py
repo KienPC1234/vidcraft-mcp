@@ -26,6 +26,41 @@ FpsLike = Union[int, float, Fraction]
 _SPACE_CTRL = {"\t": " ", "\x0b": " ", "\x0c": " "}
 
 
+def remap_captions(project: Project, folds: list[tuple[int, int]]) -> Project:
+    """Map text onto applied overlaps. Each pair is (incoming start, overlap)."""
+    if not folds:
+        return project
+    tracks = []
+    for track in project.tracks:
+        if track.type != "text":
+            tracks.append(track)
+            continue
+        clips = []
+        for clip in track.clips:
+            start = clip.start_frame
+            end = start + clip.duration_frames
+            shift = 0
+            for boundary, overlap in sorted(folds):
+                edge = boundary - shift
+                if start >= edge:
+                    start -= overlap
+                    end -= overlap
+                elif end > edge:
+                    start = min(start, edge - overlap)
+                    end = max(edge, end - overlap)
+                shift += overlap
+            clips.append(clip.model_copy(update={
+                "start_frame": start, "duration_frames": end - start}))
+        tracks.append(track.model_copy(update={"clips": clips}))
+    return project.model_copy(update={"tracks": tracks})
+
+
+def caption_windows(project: Project) -> dict[str, tuple[int, int]]:
+    return {clip.id: (clip.start_frame, clip.duration_frames)
+            for track in project.tracks if track.type == "text"
+            for clip in track.clips}
+
+
 def _as_fraction(fps: FpsLike) -> Fraction:
     """Exact frame rate. Floats go through their decimal spelling so
     29.97 stays 2997/100 instead of a binary-float approximation."""
@@ -77,7 +112,8 @@ def _clean_text(text: str) -> str:
     return body.strip()
 
 
-def collect_cues(project: Project, fps: FpsLike) -> list[dict]:
+def collect_cues(project: Project, fps: FpsLike, *,
+                 windows: dict[str, tuple[int, int]] | None = None) -> list[dict]:
     """Enabled text clips -> cue dicts with integer millisecond bounds."""
     rate = _as_fraction(fps)
     cues: list[dict] = []
@@ -90,8 +126,11 @@ def collect_cues(project: Project, fps: FpsLike) -> list[dict]:
             body = _clean_text(clip.text)
             if not body:
                 continue  # empty/whitespace-only captions are not cues
-            start_frame = int(clip.start_frame)
-            end_frame = start_frame + int(clip.duration_frames)
+            start_frame, duration = (clip.start_frame, clip.duration_frames) if windows is None else (
+                windows.get(clip.id, (0, 0)))
+            if duration <= 0:
+                continue
+            end_frame = start_frame + duration
             start_ms = _frame_ms(start_frame, rate)
             end_ms = _frame_ms(end_frame, rate)
             if end_ms <= start_ms:
@@ -105,18 +144,20 @@ def collect_cues(project: Project, fps: FpsLike) -> list[dict]:
     return cues
 
 
-def to_srt(project: Project, fps: FpsLike) -> str:
+def to_srt(project: Project, fps: FpsLike, *,
+           windows: dict[str, tuple[int, int]] | None = None) -> str:
     """Render the timeline's captions as SubRip text (no file I/O)."""
     blocks = []
-    for idx, cue in enumerate(collect_cues(project, fps), start=1):
+    for idx, cue in enumerate(collect_cues(project, fps, windows=windows), start=1):
         blocks.append(
             f"{idx}\n{_srt_time(cue['start_ms'])} --> {_srt_time(cue['end_ms'])}\n"
             f"{cue['text']}")
     return "\n\n".join(blocks) + ("\n" if blocks else "")
 
 
-def write_srt(project: Project, fps: FpsLike, path: Path) -> Path:
+def write_srt(project: Project, fps: FpsLike, path: Path, *,
+              windows: dict[str, tuple[int, int]] | None = None) -> Path:
     """Write UTF-8 SRT with deterministic ``\\n`` newlines. Returns the path."""
     from vidcraft.storage.atomic import write_bytes
 
-    return write_bytes(path, to_srt(project, fps).encode("utf-8"))
+    return write_bytes(path, to_srt(project, fps, windows=windows).encode("utf-8"))

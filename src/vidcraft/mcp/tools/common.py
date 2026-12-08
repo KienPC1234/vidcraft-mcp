@@ -188,11 +188,15 @@ def find_existing_preview(settings, project_id: str, p, meta: dict,
     seq = seq or {}
     timeline_sha, assets_sha = timeline_assets_sha(p, {**meta, **seq.get("meta", {})})
     seq_tag = _sequence_tag(seq)
+    caption_timing_sensitive = bool(p.transitions and any(
+        clip.enabled for track in p.tracks if track.type == "text" for clip in track.clips))
 
     def _matches(sidecar: Path) -> bool:
         try:
             recorded = _json.loads(sidecar.read_text(encoding="utf-8"))
         except Exception:  # noqa: BLE001
+            return False
+        if not isinstance(recorded, dict) or (caption_timing_sensitive and recorded.get("caption_clock") != 2):
             return False
         parts = str(recorded.get("key", "")).split("|")
         return (len(parts) >= 3 and parts[0] == "preview"
@@ -277,21 +281,20 @@ def queue_render(settings, trust_store, project_id: str, p, assets: dict, meta: 
         timeline_sha, assets_sha = timeline_assets_sha(p, meta)
         return {"key": key, "timeline_sha": timeline_sha,
                 "assets_sha": assets_sha,
-                "delivery_signature": plan.get("signature", "")}
+                "delivery_signature": plan.get("signature", ""), "caption_clock": 2}
 
-    def _sidecar_matches(sidecar: Path, sig: dict) -> bool:
+    def _read_sidecar(sidecar: Path, sig: dict) -> dict | None:
         import json as _jj
 
         try:
             if not sidecar.exists():
-                return False
+                return None
             recorded = _jj.loads(sidecar.read_text(encoding="utf-8"))
         except Exception:  # noqa: BLE001
-            return False
-        return (recorded.get("key") == sig["key"]
-                and recorded.get("timeline_sha") == sig["timeline_sha"]
-                and recorded.get("assets_sha") == sig["assets_sha"]
-                and recorded.get("delivery_signature") == sig["delivery_signature"])
+            return None
+        if not isinstance(recorded, dict) or any(recorded.get(k) != v for k, v in sig.items()):
+            return None
+        return recorded
 
     sig = _content_signature()
     job_key = f"{key}|{sig['assets_sha']}|srt:{subtitles}"
@@ -299,8 +302,9 @@ def queue_render(settings, trust_store, project_id: str, p, assets: dict, meta: 
         provenance_sha = hashlib.sha256(provenance.model_dump_json().encode("utf-8")).hexdigest()
         job_key = f"{job_key}|{provenance_sha}"
     sidecar = out.with_name(out.name + ".sig.json")
-    if out.exists() and _media_usable(settings, out) \
-            and _sidecar_matches(sidecar, sig):
+    stored = _read_sidecar(sidecar, sig)
+    if (stored is not None and (not subtitles or isinstance(stored.get("caption_windows"), dict))
+            and out.exists() and _media_usable(settings, out)):
         note = ("output already existed for this content signature; no re-encode"
                 if not seq else
                 "output already existed for these nested revisions; no re-encode")
@@ -310,7 +314,7 @@ def queue_render(settings, trust_store, project_id: str, p, assets: dict, meta: 
             if provenance is not None:
                 artifacts.update(provenance.publish(out))
             if subtitles:
-                artifacts["subtitles"] = _write_export_subtitles(p, out)
+                artifacts["subtitles"] = _write_export_subtitles(p, out, stored["caption_windows"])
             return artifacts
 
         rec = submit(settings, project_id, f"render.{kind}", p.revision,
@@ -360,7 +364,7 @@ def queue_render(settings, trust_store, project_id: str, p, assets: dict, meta: 
             "height": plan["height"], "fps": f"{plan['fps_num']}/{plan['fps_den']}",
             # Overlap transitions shrink the output (backend folds them);
             # the applied fold comes from the render record, never re-derived.
-            "duration_sec": p.duration_frames() / fps_rate - applied_fold,
+            "duration_sec": prepared.duration_frames() / fps_rate - applied_fold,
             "duration_tolerance": 2.0 / fps_rate + 0.1,
         }
         if plan.get("pix_fmt"):
@@ -388,7 +392,10 @@ def queue_render(settings, trust_store, project_id: str, p, assets: dict, meta: 
         if provenance is not None:
             artifacts.update(provenance.publish(out_path))
         if subtitles:
-            artifacts["subtitles"] = _write_export_subtitles(p, out_path)
+            artifacts["subtitles"] = _write_export_subtitles(
+                p, out_path, render_record.get("caption_windows"))
+        if "caption_windows" in render_record:
+            sig["caption_windows"] = render_record["caption_windows"]
         try:
             sidecar.write_text(_json.dumps(sig, ensure_ascii=False), encoding="utf-8")
             if seq:
@@ -463,13 +470,13 @@ def queue_audio_export(settings, project_id: str, p, assets: dict, seq: dict,
     return ok(rec, p.revision)
 
 
-def _write_export_subtitles(project, output: Path) -> str:
+def _write_export_subtitles(project, output: Path, windows: dict | None = None) -> str:
     from fractions import Fraction
 
     from vidcraft.render.subtitles import write_srt
 
     rate = Fraction(project.timebase.fps_num, project.timebase.fps_den)
-    return str(write_srt(project, rate, output.with_suffix(".srt")))
+    return str(write_srt(project, rate, output.with_suffix(".srt"), windows=windows))
 
 
 def artifact_scopes(art: Path, samples: int = 3) -> list[dict]:

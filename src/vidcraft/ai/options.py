@@ -7,12 +7,15 @@ caller gets a SCHEMA error instead of a crash deep inside torch/ctranslate2.
 """
 from __future__ import annotations
 
-from typing import Literal
+from typing import Annotated, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints, field_validator, model_validator
+
+from vidcraft.domain.language import normalize_tag
 
 Device = Literal["auto", "cpu", "cuda"]
 Task = Literal["transcribe", "translate"]
+Hotword = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=64)]
 _COMPUTE_TYPES = ("", "auto", "float16", "float32", "int8", "int8_float16",
                   "int8_float32", "bfloat16")
 
@@ -26,6 +29,8 @@ class SttOptions(BaseModel):
     device: Device = "auto"
     compute_type: str = ""         # "" = backend default (cuda f16 / cpu int8)
     language: str = ""             # BCP-47 hint; "" = auto-detect
+    mixed_language: bool = False
+    hotwords: list[Hotword] = Field(default_factory=list, max_length=24)
     beam_size: int = Field(default=5, ge=1, le=10)
     vad: bool = True
     vad_threshold: float = Field(default=0.5, ge=0.0, le=1.0)
@@ -37,6 +42,20 @@ class SttOptions(BaseModel):
     initial_prompt: str = ""
     max_sec: float = Field(default=600.0, gt=0.0, le=3600.0)
     binary: str = ""               # whisper.cpp executable override
+
+    @field_validator("language", mode="before")
+    @classmethod
+    def _language(cls, value):
+        tag = str(value or "").strip()
+        return "" if tag.casefold() in ("", "auto", "und") else normalize_tag(tag)
+
+    @model_validator(mode="after")
+    def _mixed(self):
+        if self.mixed_language and self.language:
+            raise ValueError("mixed_language requires automatic language detection")
+        if self.language == "mul":
+            raise ValueError("use mixed_language=true for multilingual speech")
+        return self
 
     @field_validator("device", mode="before")
     @classmethod

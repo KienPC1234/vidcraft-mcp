@@ -58,6 +58,21 @@ async function loadModel() {
 
 const radians = (degrees) => degrees * Math.PI / 180;
 
+function sample(keys, property, frame, initial) {
+  let leftFrame = 0;
+  let left = initial;
+  for (const key of keys) {
+    if (key[property] == null) continue;
+    if (key.frame > frame) {
+      const proportion = (frame - leftFrame) / (key.frame - leftFrame);
+      return left + (key[property] - left) * proportion;
+    }
+    left = key[property];
+    leftFrame = key.frame;
+  }
+  return left;
+}
+
 window.VidCraft = {
   async seek(frame) {
     if (!renderer) setup();
@@ -65,14 +80,18 @@ window.VidCraft = {
     await loaded;
     const props = { ...defaults, ...window.__VCM_PROPS__ };
     const progress = frame / Math.max(1, duration - 1);
-    pivot.rotation.y = radians(props.start_yaw + props.orbit_degrees * progress);
-    const pitch = radians(props.camera_pitch);
+    const keys = props.keyframes;
+    const yaw = keys.some((key) => key.yaw != null)
+      ? sample(keys, "yaw", frame, props.start_yaw)
+      : props.start_yaw + props.orbit_degrees * progress;
+    pivot.rotation.y = radians(yaw);
+    const pitch = radians(sample(keys, "camera_pitch", frame, props.camera_pitch));
     const aspectFit = Math.max(1, innerHeight / innerWidth);
-    const distance = props.camera_distance * aspectFit;
+    const distance = sample(keys, "camera_distance", frame, props.camera_distance) * aspectFit;
     camera.position.set(0, Math.sin(pitch) * distance, Math.cos(pitch) * distance);
     camera.lookAt(0, 0, 0);
-    key.intensity = props.key_light;
-    fill.intensity = props.fill_light;
+    key.intensity = sample(keys, "key_light", frame, props.key_light);
+    fill.intensity = sample(keys, "fill_light", frame, props.fill_light);
     renderer.render(scene, camera);
     const gl = renderer.getContext();
     if (gl.isContextLost()) throw new Error("WebGL2 context lost while rendering the GLB");

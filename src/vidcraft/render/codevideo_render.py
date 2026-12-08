@@ -126,7 +126,7 @@ from PIL import Image
 
 from vidcraft.codevideo.build import requires_toolchain
 from vidcraft.codevideo.manifest import CompositionManifest, Entrypoint
-from vidcraft.codevideo.package import build_package, extract_package, inspect_package
+from vidcraft.codevideo.package import build_package, copy_verified_package, extract_package, inspect_package
 from vidcraft.codevideo.runtime import probe_render
 from vidcraft.codevideo.trust import TrustStore
 from vidcraft.domain.errors import DomainError, err
@@ -306,21 +306,6 @@ def _module_untrusted(module_id: str, sha256: str) -> DomainError:
         details={"module_id": module_id, "sha256": sha256},
         suggestions=[
             {"action": "codevideo trust_request", "sha256": sha256},
-            {"action": "run: vidcraft codevideo trust <hash>"},
-        ],
-    )
-
-
-def _package_changed(expected: str, actual: str) -> DomainError:
-    return err(
-        "VCM_UNTRUSTED",
-        "the VCM package changed between inspection and extraction; refusing "
-        f"to execute bytes with sha256 {actual} under approved hash {expected}",
-        location={"expected_sha256": expected, "actual_sha256": actual},
-        details={"expected_sha256": expected, "actual_sha256": actual,
-                 "reason": "package_changed_after_inspection"},
-        suggestions=[
-            {"action": "codevideo validate"},
             {"action": "run: vidcraft codevideo trust <hash>"},
         ],
     )
@@ -711,29 +696,6 @@ def _locate_module(s: Settings, project: Project, module_id: str,
     raise _module_missing(module_id, module_hash)
 
 
-def _copy_verified(package: Path, target: Path, expected_sha: str) -> None:
-    """Copy ``package`` to ``target`` while hashing; reject changed bytes."""
-    digest = hashlib.sha256()
-    try:
-        with package.open("rb") as src, target.open("wb") as dst:
-            while True:
-                chunk = src.read(1024 * 1024)
-                if not chunk:
-                    break
-                digest.update(chunk)
-                dst.write(chunk)
-    except OSError as exc:
-        raise err(
-            "VCM_MODULE_MISSING",
-            f"the VCM package disappeared before it could be extracted: {exc}",
-            location={"sha256": expected_sha},
-            details={"sha256": expected_sha, "reason": str(exc)},
-        ) from exc
-    actual = digest.hexdigest()
-    if actual != expected_sha:
-        raise _package_changed(expected_sha, actual)
-
-
 def _composition_dir(s: Settings, package: Path, package_sha: str) -> Path:
     """Extract a trusted package once and reuse the verified composition tree.
 
@@ -749,7 +711,7 @@ def _composition_dir(s: Settings, package: Path, package_sha: str) -> Path:
     staging = Path(tempfile.mkdtemp(prefix=".composition-", dir=cache_root))
     try:
         verified = staging / "package.vcm"
-        _copy_verified(package, verified, package_sha)
+        copy_verified_package(package, verified, package_sha)
         composition = staging / "composition"
         extract_package(verified, composition)
         target.parent.mkdir(parents=True, exist_ok=True)
@@ -1917,6 +1879,9 @@ def _consume_neighbor_transition(prepared: Project, consumption: dict,
                 "duration_frames": int(clip.duration_frames) - d,
             })
     r_start = int(right.start_frame)
+    from vidcraft.render.subtitles import remap_captions
+
+    prepared.tracks = remap_captions(prepared, [(r_start, d)]).tracks
     h3_id = consumption["marker_id"] + "~xfade"
     # Post-fold clock (mirrors the v1 _xfade_shift rule): content at or
     # after the right boundary sits d frames earlier; visual clips whose
@@ -1924,6 +1889,8 @@ def _consume_neighbor_transition(prepared: Project, consumption: dict,
     # and stay v1. Audio mixes by delay, so positioned beds shift with the
     # same rule and spanning beds ride through untouched.
     for other_track in prepared.tracks:
+        if other_track.type == "text" or other_track.muted:
+            continue
         for index, clip in enumerate(other_track.clips):
             if clip.id in (left.id, right.id, consumption["marker_id"],
                            h3_id) or not clip.enabled:
@@ -2007,7 +1974,7 @@ def _replace_vcm_clip(prepared: Project, track: Any, original: Any,
 
 @contextmanager
 def _verified_module(
-    s: Settings, project: Project, clip: Clip, store: TrustStore,
+    s: Settings, project: Project, clip: Clip, store: TrustStore, *, require_browser: bool = True,
 ) -> Iterator[tuple[Path, str, CompositionManifest, Entrypoint, str]]:
     ref = clip.vcm
     assert ref is not None
@@ -2019,9 +1986,10 @@ def _verified_module(
         package_sha = _hash_hex(info.get("sha256", ""))
         if not package_sha or not store.is_trusted(package_sha):
             raise _module_untrusted(ref.module_id, package_sha or module_hash)
-        capability = probe_render()
-        if not capability.get("configured"):
-            raise _needs_extra(capability.get("reason", "not configured"))
+        if require_browser:
+            capability = probe_render()
+            if not capability.get("configured"):
+                raise _needs_extra(capability.get("reason", "not configured"))
         manifest = info["manifest"]
         entrypoints = {ep.id: ep for ep in manifest.entrypoints}
         entrypoint = entrypoints.get(ref.entrypoint)
@@ -2031,7 +1999,7 @@ def _verified_module(
         check_required_props(entrypoint, ref.props, clip_id=clip.id)
         from vidcraft.codevideo.model_scene import validate_orbit_props
 
-        validate_orbit_props(entrypoint, ref.props)
+        validate_orbit_props(entrypoint, ref.props, manifest.canvas.duration_frames)
         role = str(getattr(entrypoint.role, "value", entrypoint.role))
         yield package, package_sha, manifest, entrypoint, role
     finally:
@@ -2041,13 +2009,15 @@ def _verified_module(
 
 def preflight_model_bindings(
     s: Settings, project: Project, clip: Clip, trust_store: TrustStore,
-    assets: dict, meta: dict,
+    assets: dict, meta: dict, *, require_browser: bool = True,
 ) -> None:
     from vidcraft.render.videoslot import bind_slots
 
     ref = clip.vcm
     assert ref is not None
-    with _verified_module(s, project, clip, trust_store) as (_, _, manifest, _, _):
+    with _verified_module(s, project, clip, trust_store, require_browser=require_browser) as (
+        _, _, manifest, _, _,
+    ):
         slots = [slot for slot in manifest.media_bindings if slot.type == "model_slot"]
         if not slots:
             raise err("PORT_MISMATCH", "The module has no model slot")
@@ -2058,22 +2028,34 @@ def preflight_model_bindings(
         for binding in bindings:
             path = assets.get(binding.asset_id)
             if (meta.get(binding.asset_id, {}).get("kind") != "model_3d"
-                    or not path or not Path(path).is_file()):
+                    or not path or not Path(path).is_file() or not is_path_allowed(s, Path(path))):
                 raise err("MEDIA", "Bound project GLB is missing or offline",
-                          location={"asset_id": binding.asset_id, "port": binding.name})
+                          location={"clip_id": clip.id, "asset_id": binding.asset_id,
+                                    "port": binding.name},
+                          suggestions=[{"action": "project_maintain",
+                                        "params": {"project_id": project.project_id,
+                                                   "action": "relink"}}])
+        fps = Fraction(project.timebase.fps_num, project.timebase.fps_den)
+        comp_fps = Fraction(manifest.canvas.fps.num, manifest.canvas.fps.den)
+        first = ref.local_offset_frames + _local_frame(0, clip.src_in, comp_fps, fps)
+        last = ref.local_offset_frames + _local_frame(clip.duration_frames - 1, clip.src_in, comp_fps, fps)
+        limit = manifest.canvas.duration_frames
+        if first < 0 or (limit > 0 and last >= limit):
+            raise _frame_range_outside(clip.id, first, last, limit, ref.module_id)
 
 
 def capture_overlay_frame(
     s: Settings, project: Project, clip: Clip, frame: int,
-    *, trust_store: TrustStore | None = None,
+    *, trust_store: TrustStore | None = None, assets: dict | None = None, meta: dict | None = None,
 ) -> Image.Image:
-    """Capture a deterministic, unbound VCM overlay without encoding a movie."""
+    """Capture a deterministic overlay with optional static model slots."""
     ref = clip.vcm
     assert ref is not None
     with _verified_module(s, project, clip, trust_store or TrustStore()) as (
         package, package_sha, manifest, entrypoint, role,
     ):
-        if (role in FRAME_FX_ROLES or manifest.media_bindings or ref.bindings
+        if (role in FRAME_FX_ROLES or any(slot.type != "model_slot" for slot in manifest.media_bindings)
+                or (ref.bindings and not manifest.media_bindings)
                 or not manifest.runtime.deterministic or not manifest.runtime.offline
                 or manifest.runtime.seek_api != "window.VidCraft.seek"
                 or any(getattr(item, "sequential_only", False)
@@ -2094,6 +2076,21 @@ def capture_overlay_frame(
             composition, entrypoint.entry, width=project.canvas.width,
             height=project.canvas.height, fps=Rational(num=fps.numerator, den=fps.denominator),
         ) as browser:
+            if manifest.media_bindings:
+                from vidcraft.render.model_slots import inject_models, load_model_slot
+                from vidcraft.render.videoslot import bind_slots
+
+                info = meta or {}
+                slots = bind_slots(manifest.media_bindings, ref.bindings,
+                                   {aid: row.get("kind", "") for aid, row in info.items()}, clip_id=clip.id)
+                if len(slots) > 2:
+                    raise err("MEDIA", "A module can bind at most two GLBs")
+                models = {}
+                for slot in slots:
+                    path = (assets or {}).get(slot.asset_id)
+                    models[slot.name], _ = load_model_slot(
+                        s, Path(path) if path else None, info.get(slot.asset_id, {}), slot.asset_id)
+                inject_models(browser, models)
             png = browser.render(local, props=ref.props).png
         if not png:
             raise err("BROWSER_RENDER_FAILED", "overlay frame did not produce a PNG",
@@ -2124,6 +2121,7 @@ def prepare_codevideo_project(
     vcm_clips = [
         (track, clip)
         for track in project.tracks
+        if not track.muted
         for clip in track.clips
         if clip.enabled and clip.vcm is not None
     ]

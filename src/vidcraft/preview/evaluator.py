@@ -69,7 +69,7 @@ from vidcraft.settings import Settings
 from vidcraft.storage.store import timeline_path
 
 #: Bump when the v1 reference preview semantics change.
-V1_REFERENCE_VERSION = "preview-reference-render/1"
+V1_REFERENCE_VERSION = "preview-reference-render/2"
 CACHE_HASH_LEN = 40
 
 
@@ -314,7 +314,7 @@ def _ensure_reference_preview(
     vcm_hashes = sorted({
         clip.vcm.module_hash
         for track in project.tracks for clip in track.clips
-        if clip.enabled and clip.vcm is not None
+        if not track.muted and clip.enabled and clip.vcm is not None
     })
     if vcm_hashes:
         # A reference rendered while a module was trusted must not be reused
@@ -437,7 +437,7 @@ def _assert_vcm_trust(project: Project, trust_store: Any) -> None:
     hashes = sorted({
         clip.vcm.module_hash
         for track in project.tracks for clip in track.clips
-        if clip.enabled and clip.vcm is not None
+        if not track.muted and clip.enabled and clip.vcm is not None
     })
     if not hashes:
         return
@@ -498,7 +498,7 @@ def _single_vcm_overlay(project: Project, frame: int) -> Clip | None:
     """Select one visible VCM overlay that can use the authored frame clock."""
     if project.transitions:
         return None
-    overlays = [(track, clip) for track in project.tracks for clip in track.clips
+    overlays = [(track, clip) for track in project.tracks if not track.muted for clip in track.clips
                 if clip.enabled and (track.type == "overlay" or clip.vcm is not None)]
     if any(track.type != "overlay" or clip.vcm is None for track, clip in overlays):
         return None
@@ -590,10 +590,23 @@ def render_project_frame(
                       f"frame {frame_index} outside rendered timeline "
                       f"[0,{total})",
                       location={"frame": frame_index, "frames": total})
+        model_hashes = []
+        if overlay is not None and overlay.vcm is not None:
+            from vidcraft.settings import is_path_allowed
+            from vidcraft.storage.store import sha256_file
+
+            for aid in overlay.vcm.bindings.values():
+                path = assets.get(aid)
+                if path and meta.get(aid, {}).get("kind") == "model_3d":
+                    try:
+                        fingerprint = sha256_file(Path(path)) if is_path_allowed(settings, Path(path)) else "blocked"
+                        model_hashes.append((aid, fingerprint))
+                    except OSError:
+                        model_hashes.append((aid, "offline"))
         content_signature = (
             f"{current.project_id}|{base_signature}|"
             f"{'v2' if overlay is None else 'v2-vcm-overlay/1'}|{quality}|"
-            f"{V2_RENDERER_VERSION}")
+            f"{V2_RENDERER_VERSION}|{model_hashes!r}")
         key = _cache_key(content_signature, quality)
         hit = cache.get(key, expected_signature=content_signature,
                         expected_quality=quality, project_id=current.project_id)
@@ -625,7 +638,7 @@ def render_project_frame(
                 from vidcraft.render.codevideo_render import capture_overlay_frame
 
                 layer = capture_overlay_frame(settings, current, overlay, frame_index,
-                                              trust_store=trust_store)
+                                              trust_store=trust_store, assets=assets, meta=meta)
                 image = Image.alpha_composite(image.convert("RGBA"), layer)
         except DomainError as exc:
             payload = exc.payload

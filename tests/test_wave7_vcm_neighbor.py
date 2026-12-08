@@ -390,6 +390,9 @@ def test_neighbor_transition_preserves_explicit_audio(tmp_path, monkeypatch):
         Clip(id="bed", asset_id="red", track_id="A1", start_frame=30,
              duration_frames=18, src_in=0, src_out=18)
     ]))
+    project.tracks.append(Track(id="T1", type="text", clips=[
+        Clip(id="cue", asset_id="", track_id="T1", start_frame=25, duration_frames=12, text="Qua cảnh")
+    ]))
     assets = {"red": av, "blue": blue}
     meta = {name: {"kind": "video", "fps_num": 30, "fps_den": 1,
                    "has_audio": name == "red"} for name in assets}
@@ -400,7 +403,9 @@ def test_neighbor_transition_preserves_explicit_audio(tmp_path, monkeypatch):
 
     from vidcraft.render import ffmpeg_backend
     output = tmp_path / "hybrid.mp4"
-    ffmpeg_backend.render_project(s, prepared, out_assets, output, asset_meta=out_meta)
+    record = {}
+    ffmpeg_backend.render_project(s, prepared, out_assets, output, asset_meta=out_meta, record=record)
+    assert record["caption_windows"]["cue"] == (20, 10)
     pcm = subprocess.run(
         [s.ffmpeg_bin, "-v", "error", "-i", str(output), "-vn", "-f", "f32le",
          "-ac", "1", "-ar", "48000", "pipe:1"], capture_output=True, check=True, timeout=60,

@@ -459,6 +459,33 @@ def _sha256_file(path: Path, chunk_size: int = _CHUNK) -> str:
     return digest.hexdigest()
 
 
+def copy_verified_package(package: Path, target: Path, expected_sha: str) -> None:
+    """Snapshot previously inspected bytes for extraction, with a size bound."""
+    digest = hashlib.sha256()
+    total = 0
+    try:
+        with package.open("rb") as source, target.open("xb") as output:
+            for chunk in iter(lambda: source.read(_CHUNK), b""):
+                total += len(chunk)
+                if total > MAX_TOTAL_UNCOMPRESSED + 8 * 1024 * 1024:
+                    raise err("POLICY", "VCM archive exceeds the verified-copy size limit")
+                digest.update(chunk)
+                output.write(chunk)
+    except OSError:
+        raise err("VCM_MODULE_MISSING", "VCM package could not be snapshotted for extraction",
+                  location={"sha256": expected_sha}) from None
+    actual = digest.hexdigest()
+    if actual != expected_sha:
+        target.unlink(missing_ok=True)
+        raise err(
+            "VCM_UNTRUSTED", "VCM package checksum changed after inspection",
+            location={"expected_sha256": expected_sha, "actual_sha256": actual},
+            details={"expected_sha256": expected_sha, "actual_sha256": actual,
+                     "reason": "package_changed_after_inspection"},
+            suggestions=[{"action": "codevideo", "params": {"action": "validate"}}],
+        )
+
+
 def inspect_package(path: str | Path, *, limits: dict[str, int] | None = None) -> dict[str, Any]:
     """Validate a ``.vcm`` archive and return a summary without extracting it."""
     package_path = Path(path)

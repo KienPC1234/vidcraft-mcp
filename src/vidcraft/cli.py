@@ -292,10 +292,14 @@ def track_cmd(project_id: str, asset_id: str, mode: str, start_sec: float,
 @click.option("--vad-threshold", default=0.0, type=float, help="VAD threshold (0 = default 0.5)")
 @click.option("--min-silence-ms", default=0, type=int, help="VAD min silence ms (0 = default 2000)")
 @click.option("--speech-pad-ms", default=0, type=int, help="VAD speech padding ms (0 = default 400)")
+@click.option("--replace-existing", is_flag=True, help="Replace an attached transcript")
+@click.option("--mixed-language", is_flag=True, help="Redetect language in successive speech windows")
+@click.option("--hotword", "hotwords", multiple=True, help="Vocabulary hint. Repeat for multiple names.")
 def transcribe_cmd(project_id: str, asset_id: str, model: str, lang: str,
                    max_sec: float, engine: str, device: str, binary: str,
                    task: str, vad_threshold: float, min_silence_ms: int,
-                   speech_pad_ms: int) -> None:
+                   speech_pad_ms: int, replace_existing: bool, mixed_language: bool,
+                   hotwords: tuple[str, ...]) -> None:
     """Local STT (optional engines, never downloads weights) + attach."""
     import json
 
@@ -308,22 +312,13 @@ def transcribe_cmd(project_id: str, asset_id: str, model: str, lang: str,
                           task=task or None,
                           vad_threshold=vad_threshold or None,
                           min_silence_ms=min_silence_ms or None,
-                          speech_pad_ms=speech_pad_ms or None)
-    tag = _stt.lang_tag(lang, rep.get("language"))
-    if rep["cues"]:
-        attached = _tr.attach_transcript(SETTINGS, project_id, asset_id,
-                                         lang=tag, cues=rep["cues"])
-    else:
-        attached = _tr.attach_transcript(SETTINGS, project_id, asset_id,
-                                         lang=tag,
-                                         text="(no speech detected)")
-    click.echo(json.dumps({"asset_id": asset_id, "cues": len(rep["cues"]),
-                           "words": int(rep.get("words", 0) or 0),
-                           "chars": attached["chars"], "model": rep["model"],
-                           "engine": rep["engine"],
-                           "backend": rep.get("backend", "?"),
-                           "note": rep["note"]},
-                          indent=2, ensure_ascii=False))
+                          speech_pad_ms=speech_pad_ms or None,
+                          mixed_language=mixed_language or None,
+                          hotwords=list(hotwords) if hotwords else None)
+    result = _tr.apply_machine_transcript(SETTINGS, project_id, asset_id, rep,
+                                          replace_existing=replace_existing)
+    click.echo(json.dumps(result, indent=2, ensure_ascii=False))
+
 
 
 @main.command("font-attach")
@@ -443,17 +438,18 @@ def models_status_cmd() -> None:
 
 
 @models_grp.command("fetch")
-@click.option("--stt", "stt_model", default="", help="faster-whisper model: tiny|base|small|medium|large-v3")
+@click.option("--stt", "stt_model", default="", help="faster-whisper model (see models status)")
 @click.option("--clip", "clip_flag", is_flag=True, help="fetch default CLIP ViT-B-32 checkpoint")
 @click.option("--detect", "detect_model", default="", help="fetch YOLO checkpoint, e.g. --detect yolov8n")
-def models_fetch_cmd(stt_model: str, clip_flag: bool, detect_model: str) -> None:
+@click.option("--text", "text_flag", is_flag=True, help="fetch multilingual MiniLM for transcript search")
+def models_fetch_cmd(stt_model: str, clip_flag: bool, detect_model: str, text_flag: bool) -> None:
     """Download weights with explicit consent (logs license terms)."""
     import json
 
     from vidcraft.media import fetch as _fetch
 
-    if not stt_model and not clip_flag and not detect_model:
-        raise SystemExit("nothing to fetch: use --stt tiny|--clip|--detect yolov8n")
+    if not stt_model and not clip_flag and not detect_model and not text_flag:
+        raise SystemExit("nothing to fetch: use --stt tiny|--clip|--detect yolov8n|--text")
     out: dict = {}
     if stt_model:
         out["stt"] = _fetch.fetch_stt(stt_model)
@@ -461,6 +457,8 @@ def models_fetch_cmd(stt_model: str, clip_flag: bool, detect_model: str) -> None
         out["clip"] = _fetch.fetch_clip()
     if detect_model:
         out["detect"] = _fetch.fetch_detect(detect_model)
+    if text_flag:
+        out["text"] = _fetch.fetch_text()
     click.echo(json.dumps(out, indent=2))
 
 

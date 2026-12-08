@@ -102,9 +102,9 @@ def test_model_cache_load_once_and_evict():
 
 
 def test_stt_stub_model_cached_and_empty_ok(monkeypatch, tmp_path):
-    """Stub faster-whisper: model inits once across calls; empty transcript
-    attaches a placeholder instead of erroring."""
+    """Stub faster-whisper: model is reused and silence leaves no transcript."""
     import sys
+    import time
     import types
 
     import numpy as np
@@ -138,6 +138,7 @@ def test_stt_stub_model_cached_and_empty_ok(monkeypatch, tmp_path):
     aid = ingest_local(s, p.project_id, src)["asset_id"]
     model_dir = tmp_path / "tiny"
     model_dir.mkdir()
+    (model_dir / "tokenizer.json").write_text("{}", encoding="utf-8")
     _mc.clear()
     try:
         r1 = STT.transcribe(s, p.project_id, aid, model=str(model_dir))
@@ -145,14 +146,23 @@ def test_stt_stub_model_cached_and_empty_ok(monkeypatch, tmp_path):
         assert r1["cues"] == [] and r2["cues"] == []
         assert len(inits) == 1  # second call reused the cached model
         assert "cpu" in r1["model"] or "cuda" in r1["model"]
-        # server tool path: empty cues -> placeholder attach, still ok
         import vidcraft.mcp.server as m
+        from vidcraft.media import transcripts
+        from vidcraft.storage.jobs import get_job
 
         monkeypatch.setattr(m, "SETTINGS", s)
         got = m.transcript_transcribe(m.TranscriptTranscribeIn(
             project_id=p.project_id, asset_id=aid, model=str(model_dir)))
-        assert got["ok"] and got["data"]["cues"] == 0, got
-        assert "no speech" in got["data"]["note"].lower() or got["data"]["chars"] > 0
+        assert got["ok"] and got["next_actions"] == ["job_get"], got
+        job = got["data"]
+        for _ in range(5):
+            time.sleep(job["poll_interval_ms"] / 1000)
+            job = get_job(s, p.project_id, job["job_id"])
+            if job["status"] not in ("queued", "running"):
+                break
+        assert job["status"] == "completed", job
+        assert job["artifacts"]["cues"] == 0 and job["artifacts"]["attached"] is False
+        assert not transcripts.transcript_path(s, p.project_id, aid).exists()
     finally:
         _mc.clear()
 
@@ -180,6 +190,7 @@ def test_stt_word_timings_flow_to_transcript(monkeypatch, tmp_path):
             assert k.get("word_timestamps") is True
             sg = SimpleNamespace(
                 start=1.0, end=2.0, text="hello world",
+                avg_logprob=-1.2,
                 words=[SimpleNamespace(start=1.0, end=1.4, word="hello"),
                        SimpleNamespace(start=1.5, end=1.9, word="world"),
                        SimpleNamespace(start=9.0, end=8.0, word="junk"),
@@ -200,15 +211,18 @@ def test_stt_word_timings_flow_to_transcript(monkeypatch, tmp_path):
     aid = ingest_local(s, p.project_id, src)["asset_id"]
     model_dir = tmp_path / "tiny"
     model_dir.mkdir()
+    (model_dir / "tokenizer.json").write_text("{}", encoding="utf-8")
     _mc.clear()
     try:
         rep = STT.transcribe(s, p.project_id, aid, model=str(model_dir))
         assert rep["words"] == 2, rep
         assert [w["text"] for w in rep["cues"][0]["words"]] == ["hello", "world"]
-        attached = _tr.attach_transcript(s, p.project_id, aid, cues=rep["cues"])
+        attached = _tr.apply_machine_transcript(s, p.project_id, aid, rep)
         assert attached["cues"] == 1
+        assert attached["flagged_cues"] == 1
         stored = _tr._load_transcript(s, p.project_id, aid)
         assert [w["text"] for w in stored["cues"][0]["words"]] == ["hello", "world"]
+        assert stored["cues"][0]["review_flags"] == ["low_decode_score"]
         # malformed words list never breaks attach
         bad = [{"start_ms": 0, "end_ms": 100, "text": "x", "words": "nope"}]
         assert _tr.attach_transcript(s, p.project_id, aid, cues=bad)["cues"] == 1

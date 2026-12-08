@@ -163,5 +163,7 @@ def transcribe_wav(s: Settings, wav: str, model: str, language: str | None,
         except Exception as e:  # noqa: BLE001
             raise RuntimeError(f"whisper.cpp JSON unreadable: {e}") from e
         cues = parse_output(doc)
+    result = doc.get("result") if isinstance(doc, dict) else None
     return {"cues": cues, "model": f"whisper.cpp:{mp.name}",
+            "detected": result.get("language", "") if isinstance(result, dict) else "",
             "backend": detect_backend(r.stderr or "")}

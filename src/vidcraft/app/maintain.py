@@ -1,7 +1,10 @@
 """Project maintenance: relink, package, cleanup, health, retarget."""
 from __future__ import annotations
 
+import json
 import zipfile
+from contextlib import ExitStack
+from hashlib import sha256
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from typing import Any, cast
@@ -154,7 +157,8 @@ def _search_file(roots: list[Path], filename: str, size: int) -> Path | None:
     return found
 
 
-def package_project(s: Settings, project_id: str, dest: str = "") -> dict:
+def package_project(s: Settings, project_id: str, dest: str = "", *,
+                    base_revision: int | None = None) -> dict:
     """Zip a portable project (excludes rebuildable caches).
 
     An explicit ``dest`` is resolved and must sit inside the approved
@@ -167,10 +171,12 @@ def package_project(s: Settings, project_id: str, dest: str = "") -> dict:
         raise err("POLICY", "Project folder resolves outside its workspace location",
                   location={"project_id": project_id})
     root = root.resolve()
+    from vidcraft.app.sequences import check_project
+
     try:
         with project_lock(s, project_id):
             project = load_project(s, project_id)
-            manifest = get_assets_manifest(s, project_id)
+            require_revision(project_id, project.revision, base_revision)
     except FileNotFoundError:
         raise err("NOT_FOUND", f"Project {project_id} not found",
                   location={"project_id": project_id}) from None
@@ -191,36 +197,77 @@ def package_project(s: Settings, project_id: str, dest: str = "") -> dict:
     if out.suffix.lower() != ".zip":
         raise err("SCHEMA", "Package destination must end in .zip")
     out.parent.mkdir(parents=True, exist_ok=True)
-    linked = [aid for aid, info in manifest.items() if info.get("media_mode") == "link"]
+    closure = check_project(s, project)
+    manifests = {pid: get_assets_manifest(s, pid) for pid in closure}
+    bundle = len(closure) > 1
+    handoff: dict[str, Any] = {"root_project_id": project_id,
+                               "layout": "workspace" if bundle else "project",
+                               "projects": {}}
     skipped_cache = skipped_links = 0
     with NamedTemporaryFile(dir=out.parent, prefix=f".{out.stem}-",
                             suffix=".tmp", delete=False) as handle:
         staging = Path(handle.name)
     try:
         with zipfile.ZipFile(staging, "w", zipfile.ZIP_DEFLATED) as z:
-            for p in sorted(root.rglob("*")):
-                rel = p.relative_to(root)
-                if p.is_symlink() or not p.resolve().is_relative_to(root):
-                    skipped_links += 1
-                    continue
-                if not p.is_file() or p == out:
-                    continue
-                if {"cache", "_segments", "proxies"}.intersection(rel.parts) or p.suffix == ".tmp":
-                    skipped_cache += 1
-                    continue
-                z.write(p, rel.as_posix())
-        with project_lock(s, project_id):
-            require_revision(project_id, load_project(s, project_id).revision, project.revision)
-            if get_assets_manifest(s, project_id) != manifest:
-                raise err("CONFLICT", "Asset library changed during packaging",
-                          location={"project_id": project_id},
-                          suggestions=[{"action": "retry packaging"}])
+            for pid, item in sorted(closure.items()):
+                folder = s.project_dir(pid).resolve()
+                if folder != s.data_dir.resolve() / pid:
+                    raise err("POLICY", "Mounted project resolves outside its workspace folder")
+                prefix = Path(pid) if bundle else Path()
+                assets: dict[str, dict] = {}
+                source_records: dict[Path, list[dict]] = {}
+                for aid, meta in manifests[pid].items():
+                    source = _resolve_asset(s, pid, meta)
+                    is_link = meta.get("media_mode") == "link"
+                    entry = {"sha256": meta.get("sha256", ""), "linked": is_link,
+                             "filename": source.name, "archive_path": None}
+                    assets[aid] = entry
+                    if not is_link and source.is_file() and source.resolve().is_relative_to(folder):
+                        source_records.setdefault(source.resolve(), []).append(entry)
+                handoff["projects"][pid] = {"revision": item.revision, "assets": assets}
+                for p in sorted(folder.rglob("*")):
+                    rel = p.relative_to(folder)
+                    if p.is_symlink() or not p.resolve().is_relative_to(folder):
+                        skipped_links += 1
+                        continue
+                    if not p.is_file() or p == out or p == staging or rel.as_posix() == "vidcraft-handoff.json":
+                        continue
+                    if {"cache", "_segments", "proxies"}.intersection(rel.parts) or p.suffix == ".tmp":
+                        skipped_cache += 1
+                        continue
+                    arc = (prefix / rel).as_posix()
+                    records = source_records.get(p)
+                    if records:
+                        digest = sha256()
+                        with z.open(arc, "w", force_zip64=True) as entry_fp, p.open("rb") as source_fp:
+                            for chunk in iter(lambda: source_fp.read(1024 * 1024), b""):
+                                digest.update(chunk)
+                                entry_fp.write(chunk)
+                        for entry in records:
+                            if entry["sha256"] and entry["sha256"] != digest.hexdigest():
+                                raise err("MEDIA", "Original changed since ingest",
+                                          location={"project_id": pid, "filename": p.name})
+                            entry.update(sha256=digest.hexdigest(), archive_path=arc)
+                    else:
+                        z.write(p, arc)
+            z.writestr("vidcraft-handoff.json", json.dumps(handoff, ensure_ascii=False, indent=2))
+        with ExitStack() as locks:
+            for pid in sorted(closure):
+                locks.enter_context(project_lock(s, pid))
+                require_revision(pid, load_project(s, pid).revision, closure[pid].revision)
+                if get_assets_manifest(s, pid) != manifests[pid]:
+                    raise err("CONFLICT", "Asset library changed during packaging",
+                              location={"project_id": pid},
+                              suggestions=[{"action": "retry packaging"}])
             replace_file(staging, out)
             sync_directory(out.parent)
     finally:
         staging.unlink(missing_ok=True)
     return {"package": str(out), "bytes": out.stat().st_size,
-            "revision": project.revision, "linked_asset_ids": linked,
+            "revision": project.revision,
+            "linked_asset_ids": [aid for aid, info in manifests[project_id].items()
+                                 if info.get("media_mode") == "link"],
+            "handoff": handoff,
             "skipped_links": skipped_links, "skipped_cache_files": skipped_cache}
 
 

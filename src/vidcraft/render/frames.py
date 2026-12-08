@@ -5,6 +5,7 @@ ffmpeg binary (backend), so output codecs remain deterministic.
 """
 from __future__ import annotations
 
+from collections.abc import Iterator
 from pathlib import Path
 
 import cv2
@@ -32,17 +33,33 @@ def duration_sec(path: Path) -> float:
 
 def grab_frames(path: Path, times: list[float]) -> list[np.ndarray]:
     """Grab one BGR frame per timestamp (seconds). Missing frames skipped."""
+    return [frame for _, frame in grab_samples(path, times)]
+
+
+def grab_samples(path: Path, times: list[float], *,
+                 max_edge: int = 0) -> list[tuple[int, np.ndarray]]:
+    """Return decoded frames with their original request indices."""
+    return list(iter_samples(path, times, max_edge=max_edge))
+
+
+def iter_samples(path: Path, times: list[float], *,
+                 max_edge: int = 0) -> Iterator[tuple[int, np.ndarray]]:
+    """Keep one decoder open while visiting sample positions in request order."""
     cap = cv2.VideoCapture(str(path))
-    out: list[np.ndarray] = []
     try:
-        for t in times:
-            cap.set(cv2.CAP_PROP_POS_MSEC, max(t, 0) * 1000.0)
+        for index, t in enumerate(times):
+            if not cap.set(cv2.CAP_PROP_POS_MSEC, max(t, 0) * 1000.0) and (index or t > 0):
+                continue
             ok, frame = cap.read()
             if ok and frame is not None:
-                out.append(frame)
+                h, w = frame.shape[:2]
+                if max_edge and max(h, w) > max_edge:
+                    scale = max_edge / max(h, w)
+                    frame = cv2.resize(frame, (max(1, round(w * scale)), max(1, round(h * scale))),
+                                       interpolation=cv2.INTER_AREA)
+                yield index, frame
     finally:
         cap.release()
-    return out
 
 
 def contact_sheet(frames: list[np.ndarray], cols: int = 3) -> np.ndarray:

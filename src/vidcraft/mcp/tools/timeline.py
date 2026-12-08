@@ -5,6 +5,8 @@ from pydantic import TypeAdapter, ValidationError
 
 from .common import fail, fail_code, load_edit_revision, ok
 
+_REVIEW_ACTIONS = ["render_storyboard", "render_preview", "qa_inspect"]
+
 
 def timeline_get_impl(settings, project_id: str, summary: bool = True, *,
                       track_id: str = "", clip_offset: int = 0, clip_limit: int = 200,
@@ -162,7 +164,7 @@ def timeline_patch_impl(settings, trust_store, inp) -> dict:
                                     "new_revision",
                                     prior.get("base_revision", 0)))
                                 return ok(replayed, rev,
-                                          next_actions=["render_storyboard", "render_preview"])
+                                          next_actions=_REVIEW_ACTIONS)
                             # Pre-publish crash: roll the live manifest back
                             # to the durable pre-patch bytes, then retry.
                             try:
@@ -203,7 +205,7 @@ def timeline_patch_impl(settings, trust_store, inp) -> dict:
                             replayed["idempotent_replay"] = True
                             rev = int(replayed.get("new_revision", prior.get("base_revision", 0)))
                             return ok(replayed, rev,
-                                      next_actions=["render_storyboard", "render_preview"])
+                                      next_actions=_REVIEW_ACTIONS)
                     else:
                         return fail_code("IDEMPOTENCY_CONFLICT",
                             "request_id already used with different ops",
@@ -246,6 +248,9 @@ def timeline_patch_impl(settings, trust_store, inp) -> dict:
                             ],
                         ))
             nxt, impact = apply_ops(p, ops)
+            from vidcraft.render.model_slots import validate_edited_model_clips
+
+            validate_edited_model_clips(settings, nxt, trust_store, impact["touched"])
             stamped = _stamp_src_rates(settings, inp.project_id, nxt,
                                        impact.get("touched", []))
             if stamped:
@@ -371,9 +376,8 @@ def timeline_patch_impl(settings, trust_store, inp) -> dict:
                     print(f"warn: {journal_warning}", file=_sys.stderr)
             if journal_warning:
                 return ok(result, nxt.revision, warnings=[journal_warning],
-                          next_actions=["render_storyboard", "render_preview"])
-            return ok(result, nxt.revision,
-                      next_actions=["render_storyboard", "render_preview"])
+                          next_actions=_REVIEW_ACTIONS)
+            return ok(result, nxt.revision, next_actions=_REVIEW_ACTIONS)
     except Exception as e:  # noqa: BLE001
         return fail(e)
 
@@ -414,7 +418,7 @@ def timeline_history_impl(settings, inp) -> dict:
                         "duration_frames": p.duration_frames(),
                         "manifest_restored": report["manifest_restored"],
                         "note": report["note"]}, p.revision,
-                      next_actions=["render_storyboard", "render_preview"])
+                      next_actions=_REVIEW_ACTIONS)
         return fail_code("SCHEMA", f"unknown action {inp.action}",
             suggestions=[{"action": "use action list|branch|revert"}])
     except Exception as e:  # noqa: BLE001

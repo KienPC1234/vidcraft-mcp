@@ -52,12 +52,14 @@ def project_maintain_impl(settings, inp) -> dict:
     )
 
     try:
-        if inp.action != "retarget" and (inp.base_revision is not None or inp.dry_run):
-            return fail_code("SCHEMA", "base_revision and dry_run apply only to retarget")
+        if inp.dry_run and inp.action != "retarget":
+            return fail_code("SCHEMA", "dry_run applies only to retarget")
+        if inp.base_revision is not None and inp.action not in ("retarget", "package"):
+            return fail_code("SCHEMA", "base_revision applies to retarget and package")
         if inp.action == "relink":
             return ok(relink_project(settings, inp.project_id, inp.search_roots or None))
         if inp.action == "package":
-            report = package_project(settings, inp.project_id, inp.dest)
+            report = package_project(settings, inp.project_id, inp.dest, base_revision=inp.base_revision)
             return ok(report, report["revision"])
         if inp.action == "cleanup":
             return ok(cleanup_project(settings, inp.project_id))
@@ -89,9 +91,12 @@ def project_maintain_impl(settings, inp) -> dict:
             if len(inp.asset_ids) != 1:
                 return fail_code("SCHEMA", "transcript_attach needs asset_ids=[one asset]",
                     suggestions=[{"action": "pass asset_ids with one audio/video asset"}])
+            if inp.transcript_cues is not None and inp.dest:
+                return fail_code("SCHEMA", "Pass either transcript_cues or a transcript file")
+            cues = [cue.model_dump(exclude_none=True) for cue in inp.transcript_cues] if inp.transcript_cues else None
             return ok(_tr.attach_transcript(settings, inp.project_id,
                                              inp.asset_ids[0], text=inp.text,
-                                             path=inp.dest, lang=inp.lang))
+                                             path=inp.dest, lang=inp.lang, cues=cues))
         if inp.action == "font_attach":
             from vidcraft.app import assets as _assets
 

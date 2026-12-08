@@ -49,6 +49,37 @@ def handle_add_track(ctx: OpCtx, op) -> None:
     ctx.touched.append(tid)
 
 
+def handle_remove_track(ctx: OpCtx, op) -> None:
+    track = ensure_unlocked(ctx.nxt, op_get(op, "track_id"), "remove_track")
+    duck = ctx.nxt.audio_duck
+    if track.clips or track.id == duck.get("voice_track") or track.id in (duck.get("music_tracks") or []):
+        raise E.err("POLICY", "Remove clips and ducking references before removing this track",
+                    location={"track_id": track.id})
+    ctx.nxt.tracks.remove(track)
+    ctx.touched.append(track.id)
+
+
+def handle_move_track(ctx: OpCtx, op) -> None:
+    track = ensure_unlocked(ctx.nxt, op_get(op, "track_id"), "move_track")
+    anchor = ensure_unlocked(ctx.nxt, op_get(op, "before_track_id"), "move_track")
+    if track.type not in ("overlay", "adjustment") or track.type != anchor.type:
+        raise E.err("SCHEMA", "Reorder two tracks of the same overlay or adjustment type",
+                    location={"track_id": track.id, "before_track_id": anchor.id})
+    if track.id != anchor.id:
+        ctx.nxt.tracks.remove(track)
+        ctx.nxt.tracks.insert(ctx.nxt.tracks.index(anchor), track)
+    ctx.touched.append(track.id)
+
+
+def handle_set_track_mute(ctx: OpCtx, op) -> None:
+    track = ensure_unlocked(ctx.nxt, op_get(op, "track_id"), "set_track_mute")
+    if track.type not in ("audio", "overlay", "adjustment"):
+        raise E.err("UNSUPPORTED", "Mute is available for audio, overlay and adjustment tracks",
+                    location={"track_id": track.id})
+    track.muted = op_get(op, "muted")
+    ctx.touched.append(track.id)
+
+
 def handle_mount_sequence(ctx: OpCtx, op) -> None:
     nxt = ctx.nxt
     tid = op_get(op, "track_id")

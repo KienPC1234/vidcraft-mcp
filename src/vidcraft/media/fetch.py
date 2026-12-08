@@ -7,7 +7,7 @@ exception — it runs only when the human/agent explicitly calls
 license the user accepted by running it.
 
 Supported:
-- STT (faster-whisper / ctranslate2): tiny, base, small, medium, large-v3.
+- STT (faster-whisper / CTranslate2): multilingual, Turbo and English-only checkpoints.
   Source: Hugging Face `Systran/faster-whisper-*`. License: MIT (code) +
   Whisper model weights follow OpenAI Whisper MIT terms; user verifies.
 - CLIP (open-clip ViT-B-32): laion2b_s34b_b79k checkpoint.
@@ -16,6 +16,7 @@ Supported:
 - Detection (Ultralytics YOLO): yolov8n.
   Source: pinned Ultralytics release asset. License: AGPL-3.0 (weights +
   code), compatible with this project's AGPL-3.0-only license.
+- Text embeddings: pinned multilingual MiniLM ONNX and tokenizer (Apache-2.0).
 
 Network use is confined here (plus provider key tests). No other module
 may fetch.
@@ -25,19 +26,37 @@ from __future__ import annotations
 from pathlib import Path
 
 STT_REPO = "Systran/faster-whisper-{}"
-STT_MODELS = ("tiny", "base", "small", "medium", "large-v3")
+STT_MODELS = ("tiny", "base", "small", "medium", "large-v3", "large-v3-turbo", "tiny.en", "base.en", "small.en")
+STT_TURBO_REPO = "mobiuslabsgmbh/faster-whisper-large-v3-turbo"
 CLIP_REPO = "laion/CLIP-ViT-B-32-laion2B-s34B-b79K"
 CLIP_FILE = "open_clip_pytorch_model.bin"
+TEXT_MODEL = "multilingual-minilm"
+TEXT_REPO = "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2"
+TEXT_REVISION = "e8f8c211226b894fcb81acc59f3b34ba3efd5f42"
+TEXT_FILES = ("tokenizer.json", "onnx/model.onnx")
+
+
+def text_model_files() -> tuple[Path, Path] | None:
+    """Resolve the pinned text model without contacting the hub."""
+    try:
+        from huggingface_hub import try_to_load_from_cache
+    except ImportError:
+        return None
+    tokenizer, model = (try_to_load_from_cache(TEXT_REPO, file, revision=TEXT_REVISION)
+                        for file in TEXT_FILES)
+    if isinstance(tokenizer, str) and isinstance(model, str):
+        return Path(tokenizer), Path(model)
+    return None
 
 
 def status() -> dict:
     """Report which optional engines/models are present (no network)."""
+    from importlib.util import find_spec
+
     out: dict = {"stt_engine": None, "clip": None}
     try:
-        import importlib.util as _ilu
-
         out["stt_engine"] = ("faster-whisper"
-                             if _ilu.find_spec("faster_whisper") is not None
+                             if find_spec("faster_whisper") is not None
                              else None)
     except Exception:  # noqa: BLE001
         out["stt_engine"] = None
@@ -56,6 +75,19 @@ def status() -> dict:
         out["detect_cached"] = sorted(p.name for p in cache_dir().glob("*.pt"))
     except Exception:  # noqa: BLE001
         out["detect_cached"] = []
+    try:
+        text_runtime = all(find_spec(name) for name in ("onnxruntime", "tokenizers", "huggingface_hub"))
+        text_cached = text_model_files() is not None
+    except (OSError, ImportError, ValueError):
+        text_runtime = text_cached = False
+    out["text_models"] = [{"model": TEXT_MODEL, "repo": TEXT_REPO, "revision": TEXT_REVISION,
+                          "license": "Apache-2.0", "cached": text_cached,
+                          "runtime_available": text_runtime}]
+    out["stt_models"] = [
+        {"model": name, "language_scope": "en" if name.endswith(".en") else "multilingual",
+         "translation_to_en": name != "large-v3-turbo" and not name.endswith(".en")}
+        for name in STT_MODELS
+    ]
     return out
 
 
@@ -127,6 +159,7 @@ def fetch_detect(model: str = "yolov8n") -> dict:
 
 def fetch_stt(model: str = "tiny") -> dict:
     """Download one faster-whisper checkpoint with explicit user consent."""
+    model = "large-v3-turbo" if model == "turbo" else model
     if model not in STT_MODELS:
         from vidcraft.domain.errors import err as _err
 
@@ -140,8 +173,11 @@ def fetch_stt(model: str = "tiny") -> dict:
         raise _err("NEEDS_EXTRA", "Fetching needs the stt extra "
                                   "(uv sync --extra stt)",
                    location={}, recoverable=True) from e
-    dest = snapshot_download(repo_id=STT_REPO.format(model))
-    return {"model": model, "repo": STT_REPO.format(model),
+    repo = STT_TURBO_REPO if model == "large-v3-turbo" else STT_REPO.format(model)
+    dest = snapshot_download(repo_id=repo, allow_patterns=[
+        "config.json", "model.bin", "tokenizer.json", "vocabulary.*", "preprocessor_config.json",
+    ])
+    return {"model": model, "repo": repo,
             "path": dest,
             "license_note": "Whisper weights: verify OpenAI Whisper MIT terms; "
                             "faster-whisper code is MIT"}
@@ -160,3 +196,17 @@ def fetch_clip() -> dict:
     dest = hf_hub_download(repo_id=CLIP_REPO, filename=CLIP_FILE)
     return {"repo": CLIP_REPO, "file": CLIP_FILE, "path": str(Path(dest)),
             "license_note": "LAION checkpoint terms apply; open-clip code is MIT"}
+
+
+def fetch_text() -> dict:
+    """Fetch just the tokenizer and ONNX weights for the pinned text model."""
+    from vidcraft.domain.errors import err
+
+    try:
+        from huggingface_hub import snapshot_download
+    except ImportError as exc:
+        raise err("NEEDS_EXTRA", "Install the text-ai extra before fetching") from exc
+    path = snapshot_download(repo_id=TEXT_REPO, revision=TEXT_REVISION,
+                             allow_patterns=list(TEXT_FILES))
+    return {"model": TEXT_MODEL, "repo": TEXT_REPO, "revision": TEXT_REVISION,
+            "license": "Apache-2.0", "path": path}

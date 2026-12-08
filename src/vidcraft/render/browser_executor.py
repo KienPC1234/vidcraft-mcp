@@ -977,6 +977,20 @@ class BrowserExecutor:
         page.evaluate(_IMAGES_JS)
         self._flush_raf()
 
+    def _screenshot(self, page: Any) -> bytes:
+        from playwright.sync_api import TimeoutError as PlaywrightTimeout
+
+        # The compositor can miss a capture on a loaded host. Retry the
+        # capture of the same DOM state within the original timeout budget.
+        options = {"omit_background": True, "type": "png", "full_page": False}
+        if self.timeout_ms < 3000:
+            return page.screenshot(timeout=self.timeout_ms, **options)
+        first = self.timeout_ms // 2
+        try:
+            return page.screenshot(timeout=first, **options)
+        except PlaywrightTimeout:
+            return page.screenshot(timeout=self.timeout_ms - first, **options)
+
     def render(self, frame: int, props: dict[str, Any] | None = None,
                media: dict[str, str] | None = None) -> FrameResult:
         """Seek to ``frame`` and capture one straight-RGBA screenshot.
@@ -1044,12 +1058,7 @@ class BrowserExecutor:
             )
             page.evaluate("(frame) => window.VidCraft.seek(frame)", request.frame)
             self._settle()
-            png = page.screenshot(
-                omit_background=True,
-                type="png",
-                full_page=False,
-                timeout=self.timeout_ms,
-            )
+            png = self._screenshot(page)
         except DomainError:
             self._shutdown()
             raise

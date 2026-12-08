@@ -17,6 +17,7 @@ import uuid
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Callable
 
+from vidcraft.domain.errors import DomainError
 from vidcraft.settings import Settings
 from vidcraft.storage.store import write_json
 
@@ -35,10 +36,12 @@ class JobContext:
     """
 
     def __init__(self, job_id: str, cancel: threading.Event,
-                 on_progress: Callable[[str, int, int], None]):
+                 on_progress: Callable[[str, int, int], None],
+                 on_proc: Callable[[subprocess.Popen | None], None]):
         self.job_id = job_id
         self._cancel = cancel
         self._report = on_progress
+        self.on_proc = on_proc
 
     def check(self) -> None:
         if self._cancel.is_set():
@@ -126,8 +129,9 @@ class _Manager:
             self._save(s, project_id)
 
         def _runner() -> None:
-            ctx = JobContext(jid, self._cancel[jid], lambda st, d, t: self._progress(
-                s, project_id, jid, st, d, t))
+            ctx = JobContext(jid, self._cancel[jid],
+                             lambda st, d, t: self._progress(s, project_id, jid, st, d, t),
+                             lambda proc: self.register_proc(jid, proc))
             with self._lock:
                 r = self._jobs.get(jid)
                 if r is None or r.get("status") != "queued":
@@ -158,7 +162,12 @@ class _Manager:
                     r = self._jobs.get(jid)
                     if r is not None:
                         r["status"] = "failed"
-                        r["error"] = {"code": "RENDER_FAILED", "message": str(e)[:800]}
+                        if isinstance(e, DomainError):
+                            r["error"] = e.payload
+                        elif job_type.startswith("analysis."):
+                            r["error"] = {"code": "MEDIA", "message": "Local analysis failed"}
+                        else:
+                            r["error"] = {"code": "RENDER_FAILED", "message": str(e)[:800]}
                         r["finished_at"] = time.time()
                         self._by_key.pop(r.get("dedupe_key", ""), None)
                         self._save(s, project_id)

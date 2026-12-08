@@ -64,6 +64,8 @@ def preflight(project: Project, assets: dict, asset_meta: dict | None = None,
         blocks.append("EMPTY_PROJECT: no enabled clips with a positive duration")
     fps = project.timebase.fps_num / max(project.timebase.fps_den, 1)
     for t in project.tracks:
+        if t.muted and t.type in ("audio", "overlay", "adjustment"):
+            continue
         for c in t.clips:
             if not c.enabled:
                 continue
@@ -168,7 +170,7 @@ def preflight(project: Project, assets: dict, asset_meta: dict | None = None,
                 if len(lines) > 3 or any(len(x) > 60 for x in lines):
                     warns.append(f"TEXT_OVERFLOW_RISK: {c.id} ({len(lines)} lines) may exceed safe area")
     # overlapping audio clips mix on one bus (M1); report partial coverage honestly
-    audio_clips = [c for t in project.tracks if t.type == "audio"
+    audio_clips = [c for t in project.tracks if t.type == "audio" and not t.muted
                    for c in t.clips if c.enabled]
     if len(audio_clips) > 1:
         warns.append(f"AUDIO_MIX_MULTI: {len(audio_clips)} audio clips mix on one bus "
@@ -211,7 +213,7 @@ def preflight(project: Project, assets: dict, asset_meta: dict | None = None,
     _check_hdr_delivery(project, meta, blocks, warns)
     duck = project.audio_duck or {}
     if duck:
-        voice = [c for t in project.tracks if t.id == duck.get("voice_track")
+        voice = [c for t in project.tracks if t.id == duck.get("voice_track") and not t.muted
                  for c in t.clips if c.enabled]
         if not voice:
             warns.append(f"DUCK_NO_VOICE: voice track {duck.get('voice_track')} has no "
@@ -296,8 +298,8 @@ def _check_vcm(project: Project, seq: dict | None, blocks: list[str],
     seen: set[tuple[str, str]] = set()
 
     def _vcm_block(clip, track_id: str, label: str) -> str | None:
-        from vidcraft.codevideo.model_scene import MODEL_SCENE_ID
         from vidcraft.domain.errors import DomainError
+        from vidcraft.render.model_slots import uses_model_slots
         from vidcraft.settings import Settings
 
         nonlocal probe
@@ -307,9 +309,7 @@ def _check_vcm(project: Project, seq: dict | None, blocks: list[str],
             return (f"VCM_UNTRUSTED: {head} — module hash "
                     f"{ref.module_hash} is not approved in the trust store; "
                     "hybrid overlay rendering only executes trusted packages")
-        uses_models = ref.module_id == MODEL_SCENE_ID or any(
-            asset_meta.get(aid, {}).get("kind") == "model_3d" for aid in ref.bindings.values())
-        if uses_models and isinstance(settings, Settings):
+        if uses_model_slots(ref, asset_meta) and isinstance(settings, Settings):
             from vidcraft.render.codevideo_render import preflight_model_bindings
 
             try:
@@ -335,7 +335,7 @@ def _check_vcm(project: Project, seq: dict | None, blocks: list[str],
 
     for t in project.tracks:
         for c in t.clips:
-            if not c.enabled or c.vcm is None:
+            if t.muted or not c.enabled or c.vcm is None:
                 continue
             key = (project.project_id, c.id)
             if key in seen:

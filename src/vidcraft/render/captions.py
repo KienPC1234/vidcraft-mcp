@@ -6,11 +6,14 @@ scripts. No transcript guessing without timestamps.
 from __future__ import annotations
 
 import re
+from html import unescape
 from pathlib import Path
 
 _TS = re.compile(
     r"(\d+):(\d{2}):(\d{2})[,.](\d{1,3})\s*-->\s*(\d+):(\d{2}):(\d{2})[,.](\d{1,3})"
 )
+_VTT_TS = re.compile(r"(?:(\d+):)?(\d{2}):(\d{2})\.(\d{3})")
+_VTT_LINE = re.compile(rf"^{_VTT_TS.pattern}\s+-->\s+{_VTT_TS.pattern}(?:\s+.*)?$")
 
 
 def _to_ms(h: str, m: str, s: str, ms: str) -> int:
@@ -43,6 +46,35 @@ def parse_srt(text: str) -> tuple[list[dict], int]:
         start = _to_ms(*m.groups()[:4])
         end = _to_ms(*m.groups()[4:])
         body = "\n".join(lines[1:])
+        if end <= start or not body:
+            skipped += 1
+            continue
+        cues.append({"start_ms": start, "end_ms": end, "text": body})
+    cues.sort(key=lambda c: c["start_ms"])
+    return cues, skipped
+
+
+def parse_vtt(text: str) -> tuple[list[dict], int]:
+    """Read WebVTT cue timings and plain text, retaining Unicode."""
+    normalized = text.lstrip("\ufeff").replace("\r\n", "\n").replace("\r", "\n")
+    blocks = re.split(r"\n[ \t]*\n", normalized.strip())
+    if not blocks or not re.fullmatch(r"WEBVTT(?:[ \t].*)?", blocks[0].split("\n", 1)[0]):
+        return [], 1
+    cues: list[dict] = []
+    skipped = 0
+    for block in blocks[1:]:
+        lines = block.splitlines()
+        if not lines or not lines[0].strip() or lines[0].split(maxsplit=1)[0] in ("NOTE", "STYLE", "REGION"):
+            continue
+        timing_row = 0 if "-->" in lines[0] else 1
+        match = _VTT_LINE.fullmatch(lines[timing_row].strip()) if timing_row < len(lines) else None
+        if match is None:
+            skipped += 1
+            continue
+        h1, m1, s1, ms1, h2, m2, s2, ms2 = match.groups()
+        start, end = _to_ms(h1 or "0", m1, s1, ms1), _to_ms(h2 or "0", m2, s2, ms2)
+        markup = "\n".join(lines[timing_row + 1:])
+        body = unescape(re.sub(r"<[^>]*>", "", markup)).strip()
         if end <= start or not body:
             skipped += 1
             continue

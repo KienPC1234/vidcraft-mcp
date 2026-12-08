@@ -82,6 +82,8 @@ def compile_project(p: Project, sequences: dict[str, Project] | None = None) -> 
         cursor = c.start_frame + c.duration_frames
 
     for t in p.tracks:
+        if t.muted:
+            continue
         if t.type == "overlay":
             for c in sorted([c for c in t.clips if c.enabled], key=lambda c: c.start_frame):
                 overlays.append(IRNode(
@@ -246,7 +248,7 @@ def _inline_sequence(parent: Project, mount: Clip,
     # Nested overlay video may carry sound: same bed-node rule as direct
     # overlays (backend keeps it only with manifest proof of audio).
     for t in nested.tracks:
-        if t.type != "overlay":
+        if t.type != "overlay" or t.muted:
             continue
         for c in sorted([c for c in t.clips if c.enabled], key=lambda c: c.start_frame):
             if not c.asset_id:
@@ -282,7 +284,7 @@ def _inline_tracks(nested: Project, kind: str, mount: Clip,
     out: list[IRNode] = []
     scale = pf / nf
     for t in nested.tracks:
-        if t.type != kind:
+        if t.type != kind or t.muted:
             continue
         for c in sorted([c for c in t.clips if c.enabled], key=lambda c: c.start_frame):
             a, b = max(c.start_frame, lo), min(c.start_frame + c.duration_frames, hi)

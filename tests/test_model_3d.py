@@ -105,6 +105,37 @@ def test_model_provider_discovery_and_in_model_manifest(project, monkeypatch):
     assert manifest[aid]["kind"] == "model_3d" and manifest[aid]["triangle_count"] == 1
 
 
+def test_model_scene_proposes_valid_revision_pinned_patch_without_browser(project, monkeypatch):
+    _settings, pid = project
+    aid = _acquire(project, monkeypatch)
+    made = server.codevideo(server.CodeVideoIn(action="model_scene", project_id=pid, asset_id=aid,
+                                               duration_frames=8, at_frame=12,
+                                               props={"orbit_degrees": 90}))
+    assert made["ok"] and made["revision"] == 1, made
+    plan = made["data"]
+    draft = plan["draft_patch"]
+    ops = draft["ops"]
+    assert draft["dry_run"] and draft["base_revision"] == 1
+    assert plan["preview_request"]["props"] == ops[1]["props"] == {"orbit_degrees": 90}
+    assert ops[1]["bindings"] == {"model": aid} and ops[1]["at_frame"] == 12
+    assert server.timeline_patch(server.PatchIn(**draft))["error"]["code"] == "VCM_UNTRUSTED"
+    server.TRUST_STORE.approve(plan["sha256"], package_id=plan["module_id"])
+    monkeypatch.setattr("vidcraft.render.codevideo_render.probe_render",
+                        lambda: pytest.fail("dry-run started checking the browser"))
+    for updates, expected in [
+        ({"bindings": {}}, "MISSING_BINDING"),
+        ({"props": {"camera_pitch": 90}}, "SCHEMA"),
+        ({"duration_frames": 10}, "VCM_FRAME_RANGE"),
+        ({"track_id": "V1"}, "SCHEMA"),
+    ]:
+        result = server.timeline_patch(server.PatchIn(**{
+            **draft, "ops": [ops[0], {**ops[1], **updates}]}))
+        assert not result["ok"] and result["error"]["code"] == expected, result
+    result = server.timeline_patch(server.PatchIn(**draft))
+    assert result["ok"] and result["revision"] == 1, result
+    assert server.timeline_get(pid)["data"]["duration_frames"] == 0
+
+
 @pytest.mark.skipif(not BrowserExecutor.probe()["configured"], reason="managed Chromium unavailable")
 def test_product_orbit_preview_and_commercial_export(project, tmp_path, monkeypatch):
     settings, pid = project
@@ -114,8 +145,12 @@ def test_product_orbit_preview_and_commercial_export(project, tmp_path, monkeypa
     assert result["ok"], result
     scene = result["data"]
     assert server.codevideo(request)["data"]["sha256"] == scene["sha256"]
+    props = {"orbit_degrees": 65, "keyframes": [
+        {"frame": 0, "camera_distance": 6, "key_light": 0.5},
+        {"frame": 7, "camera_distance": 4, "key_light": 6},
+    ]}
     preview = server.CodeVideoIn(action="preview", project_id=pid, path=scene["path"],
-                                 bindings={"model": aid}, props={"orbit_degrees": 65})
+                                 bindings={"model": aid}, props=props)
     assert server.codevideo(preview)["error"]["code"] == "VCM_UNTRUSTED"
     server.TRUST_STORE.approve(scene["sha256"], package_id=scene["module_id"])
     assert server.codevideo(preview.model_copy(update={"bindings": {}}))["error"]["code"] == "MISSING_BINDING"
@@ -123,6 +158,7 @@ def test_product_orbit_preview_and_commercial_export(project, tmp_path, monkeypa
     first = server.codevideo(preview)
     later = server.codevideo(preview.model_copy(update={"frame": 6}))
     assert first["ok"] and later["ok"], (first, later)
+    assert first["data"]["image_uri"].startswith("vidcraft://frames/")
     assert first["data"]["sha256"] != later["data"]["sha256"]
     assert server.codevideo(preview)["data"]["sha256"] == first["data"]["sha256"]
     with Image.open(first["data"]["path"]) as frame:
@@ -142,11 +178,18 @@ def test_product_orbit_preview_and_commercial_export(project, tmp_path, monkeypa
         {"op": "add_track", "track_id": "V2", "type": "overlay"},
         {"op": "add_vcm_clip", "track_id": "V2", "module_id": scene["module_id"],
          "module_hash": scene["sha256"], "duration_frames": 8, "bindings": {"model": aid},
-         "props": {"orbit_degrees": 65}},
+         "props": props},
     ]
     patch = server.timeline_patch(server.PatchIn(project_id=pid, base_revision=1, ops=ops))
     assert patch["ok"], patch
-    result = server.render_export(pid, revision=2, strict=True, commercial=True, resolution="240x240")
+    frame = server.preview(server.PreviewIn(project_id=pid, revision=2, frame=6,
+                                            quality="draft", require_fast=True, debug=True))
+    assert frame["ok"] and frame["data"]["render_backend"] == "v2-vcm-overlay", frame
+    assert any(c["bindings"] == {"model": aid} for c in frame["data"]["debug"]["active_clips"])
+    review = server.qa_inspect(server.QAInspectIn(project_id=pid, revision=2, strict=True, commercial=True))
+    assert review["ok"] and review["data"]["preflight"]["ok"], review
+    result = server.render_export(pid, revision=2, strict=True, commercial=True,
+                                  review_token=review["data"]["review_token"], resolution="240x240")
     assert result["ok"], result
     job_id = result["data"]["job_id"]
     deadline = time.monotonic() + 90

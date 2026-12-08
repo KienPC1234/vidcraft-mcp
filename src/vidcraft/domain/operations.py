@@ -188,6 +188,26 @@ class AddTrack(BaseModel):
     type: str  # video | overlay | audio | text | adjustment
 
 
+class RemoveTrack(BaseModel):
+    """Remove an empty, unlocked track."""
+    op: Literal["remove_track"] = "remove_track"
+    track_id: str
+
+
+class MoveTrack(BaseModel):
+    """Place an overlay or adjustment before a track of the same type."""
+    op: Literal["move_track"] = "move_track"
+    track_id: str
+    before_track_id: str
+
+
+class SetTrackMute(BaseModel):
+    """Mute or unmute an audio, overlay, or adjustment track."""
+    op: Literal["set_track_mute"] = "set_track_mute"
+    track_id: str
+    muted: bool
+
+
 class ImageAdjust(BaseModel):
     """Non-destructive asset edit-stack op. Applied to the manifest on commit,
     validated here (ranges, known op ids). Timeline untouched."""
@@ -504,7 +524,7 @@ Op = Annotated[
     InsertClip | RemoveClip | SplitAt | TrimClip | MoveClip | SetGain | SetEffect | RemoveEffect | SetTransition | AddText
     | ReplaceClip | DuplicateClip | AddMarker | SetSpeed | SetFade | SetTransform | SetLock | ImageAdjust | ImportSrt
     | RippleDelete | RemoveSilence | Slip | Slide | Roll | SetEq | SetDucking | SetLoudness | MotionAdd | MotionClear | AddTrack | SetChannels | CaptionWords | JCut | MountSequence | MulticamGroup | MulticamCut | MaskTrackAdd | MaskTrackClear | SetCaptionFont | SetAudioSpace | SetAudioClean | SetSpeedCurve | SetLayout
-    | AddVcmClip | SetVcmProps | SetVcmBinding | SetVcmModule,
+    | AddVcmClip | SetVcmProps | SetVcmBinding | SetVcmModule | RemoveTrack | MoveTrack | SetTrackMute,
     Field(discriminator="op"),
 ]
 

@@ -16,12 +16,25 @@ Record supported subsets or newly verified platforms in [current status](../STAT
 
 ## Editor and workspace follow-up
 
-| Work | Acceptance evidence |
-|---|---|
-| Making an editable handoff with mounted sequences | A project with a transitive mount opens and renders in a fresh workspace from the packaged dependencies, with an explicit report for external linked media |
-| Binding review to the whole render input | QA and export agree on the parent revision, mounted revisions and asset inputs. A child edit after QA requires a new review |
-| Matching SRT to the delivered timeline | Cues after native and VCM overlap transitions match the delivered caption frames, including a cue crossing a transition boundary |
-| Managing tracks through typed edits | Agent can remove empty tracks, reorder layers and mute supported tracks. Preview and delivery agree on track visibility and audio behavior |
+| Order | Work | Acceptance evidence |
+|---|---|---|
+| 1 | Verify Windows editor and browser handoff | Exercise nested ZIP restoration, reviewed export, PNG resources and GLB compositing on a native Windows runner |
+| 2 | Extend direct frame compositing | Verify multiple 2D and 3D overlays, native transitions and libass captions against the delivery renderer before enabling fast paths |
+| 3 | Measure 3D timeline scrubbing performance | Report cold and warm P50/P95 capture time at vertical delivery sizes and identify browser or asset decode bottlenecks |
+| 4 | Expand camera and animation controls | Verify editable object motion and a video-texture template with fixed frame timing |
 
 See the [3D Code Video guide](VIDEO_3D.md) for Product Orbit and the remaining
 3D features and verification.
+
+## Media intelligence follow-up
+
+| Order | Work | Acceptance evidence |
+|---|---|---|
+| 1 | Benchmark STT on consented English and Vietnamese footage with varied accents, noise and mixed speech | Report WER/CER, timing error, latency, and peak RAM for Tiny, Small and a higher quality tier before choosing defaults |
+| 2 | Add source-range transcription and resumable indexing for long recordings | Verify source offsets across chunks, results after interruption, and bounded resource use on a one-hour recording |
+| 3 | Sample CLIP around shot changes and benchmark multilingual transcript retrieval | Measure top-k moment recall and seek error on brief subjects and timestamped transcripts with queries in different languages |
+| 4 | Evaluate OCR and speaker diarization as separate local backends | Record per-language OCR accuracy and timestamped speaker-turn errors with provenance and review cues |
+
+Mixed-language speech decoding records a transcript-level language tag.
+Per-cue language attribution for code-switched speech needs its own
+ground-truth evaluation before the engine can emit it.

@@ -194,6 +194,22 @@ def test_preview_untrusted_package_is_refused_and_writes_nothing(tmp_path):
     assert not _cache_output(s, "untrusted_mod", 0).exists()
 
 
+def test_preview_rechecks_approved_archive_before_opening_browser(tmp_path, monkeypatch):
+    s = _settings(tmp_path)
+    package = build_package(_write_source(tmp_path / "mod"), tmp_path / "mod.vcm")
+    report = inspect_package(package)
+    expected = "a" * 64
+    store = _trusted_store(tmp_path, expected)
+    monkeypatch.setattr("vidcraft.app.codevideo.inspect_package",
+                        lambda path: {**report, "sha256": expected})
+    monkeypatch.setattr("vidcraft.app.codevideo.BrowserExecutor",
+                        lambda *args, **kwargs: pytest.fail("opened browser before verifying package"))
+    with pytest.raises(DomainError) as caught:
+        preview_codevideo(s, package, trust_store=store)
+    assert caught.value.payload["code"] == "VCM_UNTRUSTED"
+    assert caught.value.payload["details"]["reason"] == "package_changed_after_inspection"
+
+
 @requires_browser
 def test_preview_renders_the_requested_entrypoint(tmp_path):
     s = _settings(tmp_path)

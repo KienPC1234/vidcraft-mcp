@@ -26,7 +26,7 @@ from vidcraft.domain.models import Project
 from vidcraft.platforms import process_rss_mb
 from vidcraft.render.transitions import NATIVE_XFADE
 from vidcraft.settings import Settings
-from vidcraft.storage.jobs import Cancelled
+from vidcraft.storage.jobs import Cancelled, JobContext
 
 _IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".bmp"}
 
@@ -130,6 +130,17 @@ def _run(cmd: list[str], timeout: int = 600, cwd: Path | None = None,
             if on_proc is not None:
                 with contextlib.suppress(Exception):
                     on_proc(None)
+
+
+def extract_analysis_audio(s: Settings, source: Path, out: Path, max_sec: float,
+                           ctx: JobContext | None = None) -> None:
+    """Decode the first audio stream on the source clock for local speech analysis."""
+    cmd = [s.ffmpeg_bin, "-hide_banner", "-loglevel", "error", "-nostdin", "-y",
+           "-i", str(source), "-map", "0:a:0", "-t", f"{max_sec:.3f}",
+           "-af", "aresample=async=1:first_pts=0", "-ac", "1", "-ar", "16000",
+           "-c:a", "pcm_s16le", "-f", "wav", str(out)]
+    _run(cmd, timeout=300, on_proc=ctx.on_proc if ctx is not None else None,
+         is_cancelled=(lambda: ctx.cancelled) if ctx is not None else None)
 
 
 def _run_graph(stream: Any, s: Settings, timeout: int = 600, cwd: Path | None = None,
@@ -1679,6 +1690,16 @@ def render_project(s: Settings, project: Project, assets: dict[str, Path], out: 
     # shift left by the transitions folded before them. Zero spans (the
     # common case) shift nothing — byte-identical filter graphs.
     _node_end = {nd.id: nd.start_frame + nd.duration_frames for nd in plan.nodes}
+    from vidcraft.render.subtitles import caption_windows, remap_captions
+
+    overlap_frames = {(tr.left_clip_id, tr.right_clip_id): tr.duration_frames
+                      for tr in project.transitions}
+    captions = remap_captions(project, [
+        (_node_end[left], overlap_frames[left, right])
+        for left, right, _ in xfade_spans if left in _node_end
+    ])
+    if record is not None:
+        record["caption_windows"] = caption_windows(captions)
 
     def _xshift(frame: int) -> float:
         return _xfade_shift(frame, _node_end, xfade_spans)
@@ -1695,7 +1716,7 @@ def render_project(s: Settings, project: Project, assets: dict[str, Path], out: 
     # fontsdir, same cwd-relative trick.
     ass_path = tmp / "subs.ass"
     fonts_dir = _stage_project_fonts(s, assets, meta, tmp)
-    if write_ass(project, ass_path, fonts=s.caption_fonts) is not None:
+    if write_ass(captions, ass_path, fonts=s.caption_fonts) is not None:
         if fonts_dir:
             v = v.filter("ass", "subs.ass", fontsdir=fonts_dir)
         else:

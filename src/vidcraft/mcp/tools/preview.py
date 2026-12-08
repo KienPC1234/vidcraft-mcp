@@ -16,7 +16,7 @@ def _write_frame_artifact(settings, project_id: str, result) -> Path:
     root = settings.project_dir(project_id) / "renders" / "preview_frames"
     root.mkdir(parents=True, exist_ok=True)
     final = root / (f"frame_r{result.revision}_f{result.frame_index}_"
-                    f"{result.quality}.png")
+                    f"{result.quality}_{result.cache_key[:12]}.png")
     tmp = final.with_name(
         f".{final.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp")
     try:
@@ -116,6 +116,22 @@ def preview_impl(settings, trust_store, inp) -> dict:
         artifact = _write_frame_artifact(settings, inp.project_id, result)
         data = result.model_dump(mode="json")
         data["path"] = str(artifact)
+        data["image_uri"] = f"vidcraft://frames/{inp.project_id}/timeline/{artifact.name}"
+        if inp.debug:
+            authored = (inp.frame if result.authored_frame is None and not p.transitions
+                        else result.authored_frame)
+            data["debug"] = {
+                "authored_frame": authored,
+                "active_clips": [
+                    {"track_id": track.id, "track_type": track.type, "clip_id": clip.id,
+                     "asset_id": clip.asset_id, "sequence_id": clip.sequence_id,
+                     "module_id": clip.vcm.module_id if clip.vcm else "",
+                     "bindings": clip.vcm.bindings if clip.vcm else {}}
+                    for track in p.tracks if not track.muted for clip in track.clips
+                    if authored is not None and clip.enabled
+                    and clip.start_frame <= authored < clip.start_frame + clip.duration_frames
+                ][:80],
+            }
         data["frame_count_hint"] = ("frame_index is the rendered/output clock "
                                     "(transitions fold the authored timeline)")
         if inp.inline:

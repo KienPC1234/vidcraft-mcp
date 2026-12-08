@@ -635,7 +635,7 @@ def _inline_mount(parent: Project, mount: Clip,
         new_cursor = end
 
     for track in nested.tracks:
-        if track.type not in ("overlay", "audio", "adjustment"):
+        if track.type not in ("overlay", "audio", "adjustment") or track.muted:
             continue
         for c in sorted([c for c in track.clips if c.enabled],
                         key=lambda c: (c.start_frame, c.id)):
@@ -782,12 +782,12 @@ def _overlay_entries(project: Project, extra: list[Clip] | None = None,
     for clip in extra or []:
         ordered.append((clip.start_frame, -1, clip.id, clip))
     for track_index, track in enumerate(project.tracks):
-        if track.type != "overlay":
+        if track.type != "overlay" or track.muted:
             continue
         for clip in track.clips:
             if clip.enabled:
                 ordered.append((clip.start_frame, track_index, clip.id, clip))
-    ordered.sort(key=lambda row: (row[0], row[1], row[2]))
+    ordered.sort(key=lambda row: row[1])
     return ordered
 
 
@@ -1121,7 +1121,7 @@ def _adjustment_entries(project: Project,
     """Nested-mount adjustments first, then direct tracks (v1 order)."""
     ordered = list(extra or [])
     for track in project.tracks:
-        if track.type != "adjustment":
+        if track.type != "adjustment" or track.muted:
             continue
         ordered.extend(sorted(
             (c for c in track.clips if c.enabled),

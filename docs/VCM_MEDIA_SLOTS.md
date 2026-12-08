@@ -1,7 +1,7 @@
-# VCM media slots (host-composite contract)
+# VCM media slots
 
-Status: **tested** for `image_slot` and `video_slot` on Linux (Chromium +
-FFmpeg). Windows/macOS still need their own E2E run before being advertised.
+Image, video and GLB slots have been exercised on Linux with managed
+Chromium and FFmpeg. Native Windows E2E verification is pending.
 
 ## What it is
 
@@ -71,3 +71,13 @@ asset therefore re-renders; unchanged bindings hit the cache.
 Use straight alpha and sRGB for host-composite overlays. The slot renderer
 returns `UNSUPPORTED` for premultiplied alpha, non-sRGB and GPU-texture
 effects. [Current capabilities](STATUS.md)
+
+## GLB model slots
+
+Use `type: "model_slot"` with `render_mode: "browser_model"` for a
+project asset of kind `model_3d`. The host verifies the GLB and passes
+base64 bytes once per browser session through `window.__VCM_MODELS__`.
+The page owns decoding and rendering. Product Orbit validates its props,
+slot and frame window during timeline dry-run. Use a model-only binding
+set for an overlay that will go through export QA.
+[Product Orbit workflow](engineering/VIDEO_3D.md#product-orbit-workflow)

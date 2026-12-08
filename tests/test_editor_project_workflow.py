@@ -187,3 +187,108 @@ def test_storyboard_reuses_only_preview_from_current_nested_revision(editor, mon
     assert find_existing_preview(s, pid, p, {}, seq) == preview
     child.revision = 2
     assert find_existing_preview(s, pid, p, {}, seq) is None
+
+
+def test_export_rejects_qa_token_from_an_older_mounted_sequence(editor, tmp_path, monkeypatch):
+    s, pid = editor
+    child = create_project(s, "Nested clip", profile="short_vertical")
+    aid = _image(s, child.project_id, tmp_path)
+    _patch(child.project_id, 1, [{"op": "insert_clip", "asset_id": aid,
+                                 "track_id": "V1", "duration_frames": 30}])
+    revision = _patch(pid, 1, [{"op": "mount_sequence", "track_id": "V1",
+                               "project_id": child.project_id, "duration_frames": 20}])["revision"]
+
+    def review():
+        response = server.qa_inspect(server.QAInspectIn(project_id=pid, revision=revision))
+        assert response["ok"] and response["data"]["preflight"]["ok"], response
+        return response["data"]["review_token"]
+
+    queued = []
+    def queue(*_args, **_kwargs):
+        queued.append(True)
+        return {"ok": True, "data": {"job_id": "fixture"}}
+
+    monkeypatch.setattr("vidcraft.mcp.tools.render.queue_render", queue)
+    token = review()
+    assert server.render_export(pid, revision=revision, review_token=token)["ok"]
+    _patch(child.project_id, 2, [{"op": "add_marker", "frame": 3, "label": "Cut"}])
+    stale = server.render_export(pid, revision=revision, review_token=token)
+    assert stale["error"]["code"] == "CONFLICT"
+    assert stale["error"]["details"]["sequence_revisions"] == {child.project_id: 3}
+    assert len(queued) == 1
+    replacement = review()
+    assert replacement != token
+    assert server.render_export(pid, revision=revision, review_token=replacement)["ok"]
+
+
+def test_workspace_bundle_opens_transitive_mounts(editor, tmp_path):
+    from vidcraft.app.sequences import load_closure
+
+    s, pid = editor
+    child = create_project(s, "Middle")
+    leaf = create_project(s, "Footage")
+    aid = _image(s, leaf.project_id, tmp_path)
+    linked = _image(s, leaf.project_id, tmp_path, "offline", mode="link")
+    _patch(leaf.project_id, 1, [{"op": "insert_clip", "asset_id": aid, "track_id": "V1",
+                                "duration_frames": 25}])
+    for parent, nested in ((child.project_id, leaf.project_id), (pid, child.project_id)):
+        _patch(parent, 1, [{"op": "mount_sequence", "track_id": "V1",
+                            "project_id": nested, "duration_frames": 25}])
+    package = server.project_maintain(server.MaintainIn(
+        project_id=pid, action="package", base_revision=2))
+    assert package["ok"], package
+    report = package["data"]["handoff"]
+    assert report["layout"] == "workspace"
+    entry = report["projects"][leaf.project_id]["assets"]
+    assert entry[aid]["archive_path"] == f"{leaf.project_id}/source/{aid}"
+    assert entry[linked]["linked"] and entry[linked]["archive_path"] is None
+    target = Settings(data_dir=tmp_path / "recipient")
+    with zipfile.ZipFile(package["data"]["package"]) as archive:
+        assert json.loads(archive.read("vidcraft-handoff.json")) == report
+        archive.extractall(target.data_dir)
+    assert set(load_closure(target, pid)) == {pid, child.project_id, leaf.project_id}
+    from vidcraft.app.sequences import build_render_context
+    from vidcraft.render.ffmpeg_backend import render_project
+
+    restored = load_project(target, pid)
+    ctx = build_render_context(target, restored)
+    output = tmp_path / "restored.mp4"
+    render_project(target, restored, ctx["assets"], output,
+                   asset_meta=ctx["meta"], sequences=ctx["projects"])
+    assert output.is_file()
+
+
+def test_track_order_mute_remove_and_frame_diagnostics(editor, tmp_path):
+    from vidcraft.app.assets import get_assets_manifest
+    from vidcraft.render.compiler import compile_project, overlay_nodes
+
+    s, pid = editor
+    aid = _image(s, pid, tmp_path)
+    red_path = tmp_path / "red.png"
+    Image.new("RGB", (64, 64), "red").save(red_path)
+    red = ingest_local(s, pid, red_path)["asset_id"]
+    _patch(pid, 1, [
+        {"op": "insert_clip", "clip_id": "base", "track_id": "V1", "asset_id": aid, "duration_frames": 30},
+        {"op": "add_track", "track_id": "lower", "type": "overlay"},
+        {"op": "add_track", "track_id": "upper", "type": "overlay"},
+        {"op": "insert_clip", "clip_id": "lower_clip", "track_id": "lower", "asset_id": aid,
+         "at_frame": 3, "duration_frames": 27},
+        {"op": "insert_clip", "clip_id": "upper_clip", "track_id": "upper", "asset_id": red,
+         "duration_frames": 30},
+        {"op": "move_track", "track_id": "upper", "before_track_id": "lower"},
+        {"op": "remove_track", "track_id": "A1"},
+    ])
+    plan = compile_project(load_project(s, pid))
+    assert [node.id for node in overlay_nodes(plan)] == ["upper_clip", "lower_clip"]
+    _patch(pid, 2, [{"op": "set_track_mute", "track_id": "lower", "muted": True}])
+    assert [node.id for node in overlay_nodes(compile_project(load_project(s, pid)))] == ["upper_clip"]
+    assert get_assets_manifest(s, pid)[red]["kind"] == "image"
+    shot = server.preview(server.PreviewIn(project_id=pid, frame=6, quality="draft", debug=True))
+    assert shot["ok"], shot
+    assert {clip["clip_id"] for clip in shot["data"]["debug"]["active_clips"]} == {"base", "upper_clip"}
+    png = server.frame_screenshot(pid, "timeline", Path(shot["data"]["path"]).name)
+    assert png == Path(shot["data"]["path"]).read_bytes()
+    from vidcraft.domain.errors import DomainError
+
+    with pytest.raises(DomainError, match="Invalid screenshot reference"):
+        server.frame_screenshot(pid, "timeline", "../outside.png")

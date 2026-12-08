@@ -98,6 +98,8 @@ def test_mcp_footage_flow_create_to_export(tmp_path, monkeypatch):
         mcp_server.FootageStoryboardIn(project_id=pid, asset_id=footage_id))
     assert board["ok"], board
     assert Path(board["data"]["image"]).is_file()
+    filename = board["data"]["image_uri"].rsplit("/", 1)[-1]
+    assert mcp_server.frame_screenshot(pid, "footage", filename).startswith(b"\x89PNG")
 
     stills = mcp_server.project_maintain(mcp_server.MaintainIn(
         project_id=pid, action="export_images", format="JPEG"))

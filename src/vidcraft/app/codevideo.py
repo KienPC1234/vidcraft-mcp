@@ -43,6 +43,7 @@ from vidcraft.codevideo.build import requires_toolchain, source_tree_hash
 from vidcraft.codevideo.manifest import dump_manifest
 from vidcraft.codevideo.package import (
     build_package,
+    copy_verified_package,
     extract_package,
     inspect_package,
 )
@@ -277,7 +278,7 @@ def _render_package_preview(
     from vidcraft.render.model_slots import inject_models, load_model_slot
     from vidcraft.render.videoslot import bind_slots
 
-    validate_orbit_props(entrypoint, props or {})
+    validate_orbit_props(entrypoint, props or {}, duration_frames)
     slots = [slot for slot in manifest.media_bindings if slot.type == "model_slot"]
     models: dict[str, bytes] = {}
     if slots or bindings:
@@ -286,16 +287,23 @@ def _render_package_preview(
 
         if not project_id:
             raise err("SCHEMA", "Preview with model bindings needs project_id")
-        load_project(s, project_id)
+        try:
+            load_project(s, project_id)
+        except FileNotFoundError:
+            raise err("NOT_FOUND", "Project does not exist", location={"project_id": project_id}) from None
         assets = get_assets_manifest(s, project_id)
-        for slot in bind_slots(slots, bindings or {}, {aid: info["kind"] for aid, info in assets.items()}):
+        for slot in bind_slots(slots, bindings or {},
+                               {aid: info.get("kind", "") for aid, info in assets.items()}):
             info = assets.get(slot.asset_id) or {}
             source = _resolve_asset(s, project_id, info) if info else None
             models[slot.name], _digest = load_model_slot(s, source, info, slot.asset_id)
 
     with tempfile.TemporaryDirectory(prefix="vidcraft-vcm-preview-") as temp_dir:
-        composition_dir = Path(temp_dir) / "composition"
-        extract_package(package_path, composition_dir)
+        staging = Path(temp_dir)
+        verified = staging / "verified.vcm"
+        copy_verified_package(package_path, verified, sha256)
+        composition_dir = staging / "composition"
+        extract_package(verified, composition_dir)
         with _PREVIEW_LOCK:
             executor = BrowserExecutor(
                 composition_dir,

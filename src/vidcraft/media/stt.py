@@ -1,6 +1,6 @@
-"""Optional local speech-to-text (P3 extra, never a default dependency).
+"""Optional local speech-to-text.
 
-faster-whisper only, fully offline: the model must already be on disk — this
+The model must already be on disk. This
 module never downloads weights. Missing extra or missing weights yield a
 clear NEEDS_EXTRA / NEEDS_MODEL error with setup instructions, never a
 traceback and never a network fetch. Device auto-selects CUDA float16 when
@@ -8,10 +8,15 @@ ctranslate2 sees a GPU, else CPU int8 (no torch needed either way).
 """
 from __future__ import annotations
 
+import math
+from collections import Counter
 from pathlib import Path
 from typing import Any
 
+from vidcraft.domain.errors import err
+from vidcraft.domain.language import normalize_tag
 from vidcraft.settings import Settings
+from vidcraft.storage.jobs import JobContext
 
 MAX_SEC_DEFAULT = 600.0
 
@@ -26,8 +31,19 @@ def lang_tag(*candidates: str | None) -> str:
             continue
         val = str(cand).strip()
         if val and val.lower() not in ("auto", "und"):
-            return val
+            try:
+                return normalize_tag(val)
+            except ValueError:
+                continue
     return "und"
+
+
+def whisper_language(language: str) -> str | None:
+    """Convert a locale hint to a decoder language while retaining the full tag in results."""
+    primary = language.split("-")[0].lower()
+    if primary in ("", "auto", "und"):
+        return None
+    return {"cmn": "zh", "fil": "tl", "nb": "no", "nn": "no", "jv": "jw"}.get(primary, primary)
 
 
 def _pick_device(prefer: str | None = None) -> tuple[str, str]:
@@ -76,58 +92,28 @@ def _load_model(s: Settings, model: str | None, device: str | None = None,
     want = model or s.whisper_model or "tiny"
     allow_cpu = (device or "auto").strip().lower() != "cuda"
     ct_key = (compute_type or "").strip().lower()
+    from vidcraft.domain.errors import err
+
     lp = Path(str(want)).expanduser()
-    if lp.exists():
-        key = ("fw", f"path:{lp}", dev, ct_key)
-    else:
-        key = ("fw", f"cached:{want}", dev, ct_key)
-
-    def _init():
-        # local path wins; otherwise only an already-cached checkpoint is used.
-        # faster-whisper would download from the Hub on first use — we refuse
-        # to trigger that implicitly (license-by-design + offline-first), so
-        # force the Hub client offline for the duration of the load.
-        import os as _os
-
-        _prev = _os.environ.get("HF_HUB_OFFLINE")
-        _os.environ["HF_HUB_OFFLINE"] = "1"
+    if not lp.is_dir():
         try:
-            if lp.exists():
-                return _init_with_fallback(WhisperModel, str(lp), dev,
-                                           allow_cpu=allow_cpu,
-                                           compute_type=compute_type)
-            try:
-                from huggingface_hub import scan_cache_dir  # type: ignore
-            except ImportError:
-                scan_cache_dir = None  # type: ignore
-            cached = False
-            if scan_cache_dir is not None:
-                try:
-                    for repo in scan_cache_dir().repos:
-                        if want.replace("/", "--") in str(repo.repo_id):
-                            cached = True
-                            break
-                except Exception:  # noqa: BLE001 — unreadable means not cached
-                    cached = False
-            if not cached:
-                from vidcraft.domain.errors import err as _err
+            from faster_whisper.utils import download_model
 
-                raise _err("NEEDS_MODEL", f"Whisper model '{want}' is not on disk; "
-                                          "VIDCraft never downloads weights implicitly",
-                           location={"model": want}, recoverable=True,
-                           suggestions=[{"hint": "explicit opt-in fetch: "
-                                                 "vidcraft models fetch --stt tiny "
-                                                 "(or set WHISPER_MODEL to a local directory)"}])
-            return _init_with_fallback(WhisperModel, want, dev,
-                                       allow_cpu=allow_cpu,
-                                       compute_type=compute_type)
-        finally:
-            if _prev is None:
-                _os.environ.pop("HF_HUB_OFFLINE", None)
-            else:
-                _os.environ["HF_HUB_OFFLINE"] = _prev
-
-    model_obj, ref = _mc.get_or_load(key, _init)
+            lp = Path(download_model(want, local_files_only=True))
+        except (OSError, ValueError, RuntimeError) as exc:
+            raise err("NEEDS_MODEL", "Whisper model is unavailable in the local cache",
+                      location={"model": want},
+                      suggestions=[{"hint": "vidcraft models fetch --stt tiny or configure a local model"}]) from exc
+    tokenizer = lp / "tokenizer.json"
+    if not tokenizer.is_file():
+        raise err("NEEDS_MODEL", "The local Whisper model is missing tokenizer.json",
+                  location={"model": want})
+    weights = lp / "model.bin"
+    stat = weights.stat() if weights.is_file() else tokenizer.stat()
+    key = ("fw", str(lp.resolve()), stat.st_size, stat.st_mtime_ns, dev, ct_key)
+    model_obj, ref = _mc.get_or_load(
+        key, lambda: _init_with_fallback(WhisperModel, str(lp), dev,
+                                        allow_cpu=allow_cpu, compute_type=compute_type))
     return model_obj, ref
 
 
@@ -286,7 +272,8 @@ def _stt_opts(*, model: str | None = None, language: str | None = None,
               task: str | None = None, vad_threshold: float | None = None,
               min_silence_ms: int | None = None,
               speech_pad_ms: int | None = None,
-              initial_prompt: str | None = None) -> Any:
+              initial_prompt: str | None = None, mixed_language: bool | None = None,
+              hotwords: list[str] | None = None) -> Any:
     """Build typed SttOptions, resolving named model presets first.
 
     A preset name (from the user models file) wins over a raw path; raw paths
@@ -304,10 +291,14 @@ def _stt_opts(*, model: str | None = None, language: str | None = None,
                             "max_sec": max_sec,
                             "binary": binary or ""}
     if preset is not None:
-        base["backend"] = (engine or preset.backend or "auto")
-        base["language"] = (language or preset.language or "")
-        base["device"] = (device or preset.device or "auto")
         base.update(dict(preset.options or {}))
+        base["backend"] = engine if engine and engine != "auto" else preset.backend
+        base["language"] = language if language is not None else ("" if mixed_language else preset.language)
+        base["device"] = device if device and device != "auto" else preset.device
+        base["model"] = model_arg
+        base["max_sec"] = max_sec
+        if binary:
+            base["binary"] = binary
     if compute_type is not None:
         base["compute_type"] = compute_type
     if beam_size is not None:
@@ -328,6 +319,12 @@ def _stt_opts(*, model: str | None = None, language: str | None = None,
         base["speech_pad_ms"] = speech_pad_ms
     if initial_prompt is not None:
         base["initial_prompt"] = initial_prompt
+    if mixed_language is not None:
+        base["mixed_language"] = mixed_language
+    if hotwords is not None:
+        base["hotwords"] = hotwords
+    if base.get("mixed_language"):
+        base.setdefault("min_silence_ms", 600)
     try:
         return SttOptions(**base), preset
     except Exception as e:  # noqa: BLE001 — pydantic message is machine-first
@@ -344,9 +341,27 @@ def run_faster_whisper(s: Settings, wav: str, opts: Any) -> dict:
     soundfile (instead of faster-whisper's PyAV path) and transcribed with
     VAD + word timings. Returns cues + detected language + word count.
     """
+    model_name = opts.model or s.whisper_model
+    if opts.task == "translate" and (
+            model_name == "turbo" or "large-v3-turbo" in model_name.lower()):
+        raise err("UNSUPPORTED", "Whisper Turbo does not translate speech into English",
+                  suggestions=[{"action": "use a multilingual Whisper checkpoint such as small or large-v3"}])
     model_obj, model_ref = _load_model(s, opts.model or None,
                                        opts.device,
                                        compute_type=opts.compute_type or None)
+    if opts.task == "translate" and "large-v3-turbo" in model_ref.lower():
+        raise err("UNSUPPORTED", "Whisper Turbo does not translate speech into English")
+    language = whisper_language(opts.language)
+    available = getattr(model_obj, "supported_languages", None)
+    if available is not None:
+        if available == ["en"] and (opts.mixed_language or opts.task == "translate"):
+            raise err("UNSUPPORTED", "This Whisper checkpoint supports English transcription only")
+        tokenizer = getattr(model_obj, "hf_tokenizer", None)
+        if language and (language not in available or (
+                tokenizer is not None and tokenizer.token_to_id(f"<|{language}|>") is None)):
+            raise err("UNSUPPORTED", "The Whisper checkpoint does not support the requested language",
+                      location={"language": opts.language, "decoder_language": language},
+                      suggestions=[{"action": "use auto language detection or a suitable multilingual checkpoint"}])
     # Feed a 16 kHz mono float32 array instead of the file path:
     # faster-whisper's own decoder goes through PyAV (`metadata_errors=...`),
     # which some PyAV releases reject. The caller already extracted exactly
@@ -372,8 +387,23 @@ def run_faster_whisper(s: Settings, wav: str, opts: Any) -> dict:
         }
     if opts.initial_prompt:
         gen["initial_prompt"] = opts.initial_prompt
-    segments, info = model_obj.transcribe(
-        audio, language=opts.language or None, **gen)
+    if opts.mixed_language:
+        gen["multilingual"] = True
+        gen["condition_on_previous_text"] = False
+    if opts.hotwords:
+        gen["hotwords"] = ", ".join(opts.hotwords)
+    decode = True
+    if opts.mixed_language and opts.vad:
+        from faster_whisper.vad import VadOptions, get_speech_timestamps
+
+        # The default VAD joins speech across pauses. Keep separate source
+        # windows so a short language change can trigger fresh detection.
+        windows = get_speech_timestamps(audio, VadOptions(**gen.pop("vad_parameters")))
+        decode = bool(windows)
+        gen["clip_timestamps"] = [position / audio_sr for cue in windows
+                                  for position in (cue["start"], cue["end"])]
+        gen["vad_filter"] = False
+    segments, info = model_obj.transcribe(audio, language=language, **gen) if decode else ((), None)
     detected = str(getattr(info, "language", "") or "")
     cues: list[dict[str, Any]] = []
     for sg in segments:
@@ -388,14 +418,37 @@ def run_faster_whisper(s: Settings, wav: str, opts: Any) -> dict:
             except (AttributeError, TypeError, ValueError):
                 continue
             wt = str(getattr(w, "word", "") or "").strip()
-            if wt and we > ws and ws >= st - 200 and we <= en + 200:
+            if wt and min(we, en) > max(ws, st) and ws >= st - 200 and we <= en + 200:
                 words.append({"start_ms": max(ws, st), "end_ms": min(we, en),
                               "text": wt})
         words.sort(key=lambda x: x["start_ms"])
-        cues.append({"start_ms": st, "end_ms": en, "text": text, "words": words})
+        cue: dict[str, Any] = {"start_ms": st, "end_ms": en, "text": text, "words": words}
+        signals: dict[str, float] = {}
+        for key in ("avg_logprob", "no_speech_prob", "compression_ratio"):
+            score = getattr(sg, key, None)
+            if score is not None and math.isfinite(score):
+                signals[key] = round(float(score), 4)
+        cue.update(signals)
+        review = []
+        terms = text.casefold().split()
+        if signals.get("compression_ratio", 0) > 2.4 or (
+                len(terms) >= 6 and Counter(terms).most_common(1)[0][1] * 4 >= len(terms) * 3):
+            review.append("repeated_text")
+        if signals.get("avg_logprob", 0) < -1.0:
+            review.append("low_decode_score")
+        if signals.get("no_speech_prob", 0) > 0.6:
+            review.append("high_no_speech_probability")
+        if review:
+            cue["review_flags"] = review
+        cues.append(cue)
     backend_name = ("cpu" if model_ref.endswith("@cpu") else
                     "cuda" if "@cuda" in model_ref else "cpu")
+    probability = getattr(info, "language_probability", None)
+    if (language is not None or not cues or not isinstance(probability, (int, float))
+            or not math.isfinite(probability) or not 0 <= probability <= 1):
+        probability = None
     return {"cues": cues, "model": model_ref, "detected": detected,
+            "language_probability": probability,
             "backend": backend_name,
             "words": sum(len(c.get("words", [])) for c in cues)}
 
@@ -417,14 +470,15 @@ def run_whisper_cpp(s: Settings, wav: str, opts: Any) -> dict:
     from vidcraft.media import stt_cpp as _cpp
 
     model_name = opts.model or s.whisper_model or "tiny"
-    rep = _cpp.transcribe_wav(s, wav, model_name, opts.language or None,
+    if opts.mixed_language or opts.hotwords:
+        raise err("UNSUPPORTED", "Mixed-language decoding and hotwords require faster-whisper")
+    rep = _cpp.transcribe_wav(s, wav, model_name, whisper_language(opts.language),
                               opts.binary or None, float(opts.max_sec))
     # whisper.cpp -oj emits segment timings only (no word tokens on
     # long-stable flags); word timings need the faster-whisper engine.
     for c in rep.get("cues", []) or []:
         c.setdefault("words", [])
     rep["words"] = 0
-    rep["detected"] = ""
     rep["note"] = (rep.get("note", "")
                    + " word timings need backend=faster-whisper.").strip()
     return rep
@@ -442,7 +496,9 @@ def transcribe(s: Settings, project_id: str, asset_id: str,
                task: str | None = None, vad_threshold: float | None = None,
                min_silence_ms: int | None = None,
                speech_pad_ms: int | None = None,
-               initial_prompt: str | None = None) -> dict:
+               initial_prompt: str | None = None, *, mixed_language: bool | None = None,
+               hotwords: list[str] | None = None,
+               ctx: JobContext | None = None) -> dict:
     """Transcribe an ingested audio/video asset to timed cues (local only).
 
     device: auto (CUDA when present, else CPU) | cpu (never needs NVIDIA) |
@@ -456,11 +512,13 @@ def transcribe(s: Settings, project_id: str, asset_id: str,
     temperature, initial_prompt) are validated up front and override preset
     values. No engine ever downloads weights.
     """
-    import subprocess
     import tempfile
 
     from vidcraft.app.assets import _resolve_asset, get_assets_manifest
     from vidcraft.media import probe as _probe
+    from vidcraft.render.ffmpeg_backend import extract_analysis_audio
+    from vidcraft.settings import is_path_allowed
+    from vidcraft.storage.store import sha256_file
 
     manifest = get_assets_manifest(s, project_id)
     info = manifest.get(asset_id)
@@ -469,14 +527,17 @@ def transcribe(s: Settings, project_id: str, asset_id: str,
 
         raise _err("NOT_FOUND", f"Asset {asset_id} not ingested",
                    location={"asset_id": asset_id})
-    src = _resolve_asset(s, project_id, info)
-    if not src.exists():
+    src = _resolve_asset(s, project_id, info).resolve()
+    if not is_path_allowed(s, src):
+        raise err("POLICY", "Media is outside approved roots", location={"asset_id": asset_id})
+    if not src.is_file():
         from vidcraft.domain.errors import err as _err
 
         raise _err("ASSET_OFFLINE", f"Footage for {asset_id} is offline",
                    location={"asset_id": asset_id})
     try:
-        duration = float(_probe.probe(s, src).get("duration", 0) or 0)
+        meta = _probe.probe(s, src)
+        duration = float(meta.get("duration", 0) or 0)
     except Exception as e:  # noqa: BLE001
         from vidcraft.domain.errors import err as _err
 
@@ -488,7 +549,7 @@ def transcribe(s: Settings, project_id: str, asset_id: str,
         raise _err("SCHEMA", f"STT needs 0 < duration <= {max_sec}s (got {duration:.1f}s); "
                              "split the asset or raise max_sec deliberately",
                    location={"asset_id": asset_id, "duration": duration})
-    if info.get("kind") not in ("audio", "video") and not info.get("has_audio"):
+    if not meta["has_audio"]:
         from vidcraft.domain.errors import err as _err
 
         raise _err("SCHEMA", f"Asset {asset_id} has no audio track to transcribe",
@@ -499,32 +560,44 @@ def transcribe(s: Settings, project_id: str, asset_id: str,
         beam_size=beam_size, vad=vad, word_timestamps=word_timestamps,
         temperature=temperature, task=task, vad_threshold=vad_threshold,
         min_silence_ms=min_silence_ms, speech_pad_ms=speech_pad_ms,
-        initial_prompt=initial_prompt)
+        initial_prompt=initial_prompt, mixed_language=mixed_language, hotwords=hotwords)
+    if ctx is not None and opts.binary:
+        raise err("POLICY", "Configure the whisper.cpp binary in the host environment")
     eng = _pick_engine(opts.backend)
+    if eng == "whisper.cpp" and (opts.task == "translate" or opts.mixed_language or opts.hotwords):
+        raise err("UNSUPPORTED", "Translation, mixed-language decoding and hotwords require faster-whisper")
+    source_stat = src.stat()
+    if not info.get("rel") and info.get("sha256") and sha256_file(src) != info["sha256"]:
+        raise err("CONFLICT", "Linked media differs from the ingested source",
+                  location={"asset_id": asset_id},
+                  suggestions=[{"action": "project_maintain(relink)"}])
     with tempfile.TemporaryDirectory(prefix="vidcraft_stt_") as td:
-        wav = str(Path(td) / "in.wav")
-        cmd = [s.ffmpeg_bin, "-hide_banner", "-y", "-i", str(src),
-               "-vn", "-ac", "1", "-ar", "16000", "-f", "wav", wav]
-        try:
-            r = subprocess.run(cmd, capture_output=True, text=True, timeout=300, shell=False)
-        except FileNotFoundError as e:
-            raise RuntimeError("ffmpeg not found") from e
-        if r.returncode != 0:
-            raise RuntimeError(f"audio extract failed: {(r.stderr or '')[-500:]}")
+        wav = Path(td) / "in.wav"
+        if ctx is not None:
+            ctx.progress("extracting_audio", 0, 2)
+        extract_analysis_audio(s, src, wav, max_sec, ctx)
+        if ctx is not None:
+            ctx.check()
+            ctx.progress("transcribing", 1, 2)
         from vidcraft.ai.registry import registry as _reg
 
         plugin = _reg.resolve("stt", opts.backend)
-        rep = plugin.handler.transcribe(s, wav, opts)
-        backend_name = str(rep.get("backend") or "")
-        model_ref = str(rep.get("model") or "")
-        if engine is None or str(engine).strip().lower() == "auto":
-            if backend_name == "cpu" and opts.device != "cpu":
-                rep["note"] = ("CUDA init failed in this environment; STT ran on "
-                               "CPU int8 instead. ")
+        rep = plugin.handler.transcribe(s, str(wav), opts)
+        if ctx is not None:
+            ctx.check()
+        final_stat = src.stat()
+        if (final_stat.st_size, final_stat.st_mtime_ns, final_stat.st_ino) != (
+                source_stat.st_size, source_stat.st_mtime_ns, source_stat.st_ino):
+            raise err("CONFLICT", "Media changed while transcribing", location={"asset_id": asset_id})
+        rep["source_sha256"] = info.get("sha256", "")
+        rep["task"] = opts.task
         rep["asset_id"] = asset_id
         rep["engine"] = eng
-        rep["language"] = lang_tag(opts.language, rep.pop("detected", ""))
-        rep["model"] = str(rep.get("model") or model_ref)
+        detected = rep.pop("detected", "") if rep["cues"] else ""
+        rep["language"] = "mul" if opts.mixed_language and rep["cues"] else lang_tag(opts.language, detected)
+        rep["language_mode"] = "mixed" if opts.mixed_language else ("hint" if opts.language else "auto")
+        rep["detected_language"] = lang_tag(detected) if not opts.language else None
+        rep["model"] = str(rep.get("model") or "")
         rep.setdefault("note", "")
         rep["note"] = (rep["note"] +
                        "machine transcript, unverified — review before captioning").strip()
