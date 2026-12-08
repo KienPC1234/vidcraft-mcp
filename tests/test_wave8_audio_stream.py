@@ -51,11 +51,11 @@ def _tone(tmp_path: Path, s: Settings, seconds: float = 2.0) -> Path:
 @needs_gtcrn
 def test_blockwise_equals_full_frames() -> None:
     rng = np.random.default_rng(11)
-    n = 16000 * 3 + 777  # deliberately not a multiple of the hop
+    n = 37 * gt.HOP + 23  # several blocks and a partial final hop
     x = (rng.standard_normal(n) * 0.05).astype(np.float32)
     spec, _ = gt.stft(x)
     reference = gt.istft(gt._enhance_spec(spec), len(x))
-    for block in (1, 3, 17, 256, 2048):
+    for block in (1, 3, 17, 32, 2048):
         got = gt.enhance(x, block_frames=block)
         assert got.shape == (n,)
         assert np.array_equal(got, reference), block
@@ -64,7 +64,7 @@ def test_blockwise_equals_full_frames() -> None:
 @needs_gtcrn
 def test_blockwise_stereo_equals_full_frames() -> None:
     rng = np.random.default_rng(12)
-    n = 16000 * 2 + 251
+    n = 23 * gt.HOP + 17
     left = (rng.standard_normal(n) * 0.05).astype(np.float32)
     right = (left * 0.8 + rng.standard_normal(n) * 0.005).astype(np.float32)
     spec_mid, _ = gt.stft(0.5 * (left + right))

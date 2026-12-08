@@ -1,8 +1,4 @@
-name: vidcraft-video-director
-description: >-
-  Advisory brief-to-export director - deterministic shot plans and EDLs from a short brief, applied through typed timeline ops. Thin edit_plan tool (validate/compile) plus brief_from_srt caption ingest.
-compatibility:
-  - claude-code
-  - codex
-  - cursor
-  - opencode
+interface:
+  display_name: "VIDCraft Video Director"
+  short_description: "Plan shots and compile an edit brief"
+  default_prompt: "Use $vidcraft-video-director to turn this brief into an editable shot plan."

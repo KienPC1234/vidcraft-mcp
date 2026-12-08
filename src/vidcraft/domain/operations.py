@@ -5,6 +5,12 @@ from typing import Annotated, Literal
 
 from pydantic import BaseModel, Field
 
+from vidcraft.domain.language import DEFAULT_LANG, LanguageTag
+
+NewClipId = Annotated[str, Field(
+    pattern=r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$",
+    description="Optional unique clip ID for later operations in the same patch")]
+
 
 class InsertClip(BaseModel):
     """Place an asset on a track (append or at a frame, with source window)."""
@@ -12,7 +18,8 @@ class InsertClip(BaseModel):
     track_id: str
     asset_id: str
     at_frame: int | None = None  # None = append
-    duration_frames: int | None = None  # None = full asset (images need explicit)
+    duration_frames: int = Field(gt=0, description="Clip duration in project frames")
+    clip_id: NewClipId | None = None
     src_in: int = 0
     text: str = ""
     style_id: str = ""
@@ -88,10 +95,12 @@ class AddText(BaseModel):
     """Burned-in caption clip on a text track (Unicode, styled by style_id)."""
     op: Literal["add_text"] = "add_text"
     track_id: str = "T1"
+    clip_id: NewClipId | None = None
     text: str
     start_frame: int = 0
     duration_frames: int = 60
     style_id: str = "caption.punchy_vi"
+    lang: LanguageTag = DEFAULT_LANG
 
 
 class ReplaceClip(BaseModel):
@@ -115,6 +124,7 @@ class AddMarker(BaseModel):
     frame: int
     label: str = ""
     color: str = "blue"
+    lang: LanguageTag = DEFAULT_LANG
 
 
 class SetSpeed(BaseModel):
@@ -178,6 +188,26 @@ class AddTrack(BaseModel):
     type: str  # video | overlay | audio | text | adjustment
 
 
+class RemoveTrack(BaseModel):
+    """Remove an empty, unlocked track."""
+    op: Literal["remove_track"] = "remove_track"
+    track_id: str
+
+
+class MoveTrack(BaseModel):
+    """Place an overlay or adjustment before a track of the same type."""
+    op: Literal["move_track"] = "move_track"
+    track_id: str
+    before_track_id: str
+
+
+class SetTrackMute(BaseModel):
+    """Mute or unmute an audio, overlay, or adjustment track."""
+    op: Literal["set_track_mute"] = "set_track_mute"
+    track_id: str
+    muted: bool
+
+
 class ImageAdjust(BaseModel):
     """Non-destructive asset edit-stack op. Applied to the manifest on commit,
     validated here (ranges, known op ids). Timeline untouched."""
@@ -192,6 +222,7 @@ class ImportSrt(BaseModel):
     op: Literal["import_srt"] = "import_srt"
     track_id: str = "T1"
     path: str  # must live under approved roots
+    lang: LanguageTag = DEFAULT_LANG
     style_id: str = "caption.punchy_vi"
 
 
@@ -390,6 +421,7 @@ class AddVcmClip(BaseModel):
     `vcm` and an empty asset_id."""
     op: Literal["add_vcm_clip"] = "add_vcm_clip"
     track_id: str  # video or overlay
+    clip_id: NewClipId | None = None
     module_id: str  # reverse-domain
     module_hash: str  # sha256 of the built bundle
     entrypoint: str = "scene"
@@ -492,7 +524,7 @@ Op = Annotated[
     InsertClip | RemoveClip | SplitAt | TrimClip | MoveClip | SetGain | SetEffect | RemoveEffect | SetTransition | AddText
     | ReplaceClip | DuplicateClip | AddMarker | SetSpeed | SetFade | SetTransform | SetLock | ImageAdjust | ImportSrt
     | RippleDelete | RemoveSilence | Slip | Slide | Roll | SetEq | SetDucking | SetLoudness | MotionAdd | MotionClear | AddTrack | SetChannels | CaptionWords | JCut | MountSequence | MulticamGroup | MulticamCut | MaskTrackAdd | MaskTrackClear | SetCaptionFont | SetAudioSpace | SetAudioClean | SetSpeedCurve | SetLayout
-    | AddVcmClip | SetVcmProps | SetVcmBinding | SetVcmModule,
+    | AddVcmClip | SetVcmProps | SetVcmBinding | SetVcmModule | RemoveTrack | MoveTrack | SetTrackMute,
     Field(discriminator="op"),
 ]
 

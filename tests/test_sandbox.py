@@ -8,11 +8,28 @@ import sys
 
 import pytest
 
+from vidcraft.domain.errors import DomainError
 from vidcraft.render.browser_executor import (
+    BrowserExecutor,
+    Rational,
     SandboxProfile,
     resolve_sandbox_uid,
     sandbox_prefix,
 )
+
+
+def test_browser_refuses_an_os_wrapper_it_cannot_apply(tmp_path, monkeypatch):
+    (tmp_path / "entry.html").write_text("<!doctype html>", encoding="utf-8")
+
+    def unexpected():
+        pytest.fail("browser startup must stop before the capability probe")
+
+    monkeypatch.setattr(BrowserExecutor, "probe", staticmethod(unexpected))
+    executor = BrowserExecutor(tmp_path, "entry.html", width=32, height=32,
+                               fps=Rational(num=30, den=1), sandbox=SandboxProfile(helper="bwrap"))
+    with pytest.raises(DomainError) as caught:
+        executor.start()
+    assert caught.value.payload["code"] == "SANDBOX_UNAVAILABLE"
 
 
 def test_resolve_uid_env_numeric(monkeypatch):

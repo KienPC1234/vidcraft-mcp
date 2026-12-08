@@ -77,7 +77,7 @@ Parity matrix (v1 ``compiler`` + ``ffmpeg_backend`` vs this slice)
   two-pass measures the bed first via ``scan_loudness``, then applies
   linear gain, falling back to single-pass when measurement fails — the
   v1 rule). Needs at least one audible bed.
-* ``caption-static`` — full-plan static timed text (``SliceCaption``:
+* ``caption-static`` — static timed text (``SliceCaption``:
   non-empty text, empty karaoke ``words``, empty ``motion``) burned with
   the v1 ASS writer (``subtitle_ass.write_ass``) through libass ``ass``,
   so pixels match the v1 burn. Partial windows, karaoke and motion stay
@@ -95,7 +95,7 @@ Parity matrix (v1 ``compiler`` + ``ffmpeg_backend`` vs this slice)
 * ``cache`` — content-addressed output cache (name hit + non-empty +
   ffprobe-decodable, else re-render).
 * ``cancel-cleanup`` — ``Cancelled`` on request; partials removed, never
-  presented as done (atomic publish via tmp + ``os.replace``).
+  presented as done (atomic publish from a staged file).
 
 ``UNSUPPORTED`` (typed ``DomainError``, never silently rendered wrong):
 
@@ -128,8 +128,8 @@ import hashlib
 import io
 import json
 import math
-import os
 import subprocess
+import tempfile
 import threading
 import time
 import uuid
@@ -143,6 +143,7 @@ from pydantic import BaseModel, Field
 
 from vidcraft.domain.errors import DomainError, err
 from vidcraft.domain.models import Timebase
+from vidcraft.platforms import replace_file
 from vidcraft.render import executor_v2, ir_v2
 from vidcraft.settings import Settings
 from vidcraft.storage.jobs import Cancelled
@@ -345,11 +346,10 @@ class AudioLoudnessPolicy(BaseModel):
 
 
 class SliceCaption(BaseModel):
-    """One full-plan static caption burned through libass (v1 ASS writer).
+    """One static caption burned through libass (v1 ASS writer).
 
     Static only: non-empty ``text`` with empty karaoke ``words`` and empty
-    ``motion``. Partial windows, karaoke and motion stay v1 features and
-    are refused at the gate. Times are output-plan frames (rational).
+    ``motion``. Timing uses integer project frames.
     """
 
     text: str = Field(min_length=1)
@@ -386,10 +386,11 @@ class VideoSliceSpec(BaseModel):
     audio_loudness: dict[str, Any] = Field(default_factory=dict)
     # Typed constant-policy bridge (adapter-set, differentially tested):
     # sidechain duck over voice/music buses, master-bus loudness, and
-    # full-plan static captions burned through libass. None/empty = off.
+    # static captions burned through libass. None/empty = off.
     duck: AudioDuckPolicy | None = None
     loudness: AudioLoudnessPolicy | None = None
     captions: list[SliceCaption] = Field(default_factory=list)
+    caption_font_paths: list[Path] = Field(default_factory=list)
 
 
 class VideoSliceResult(BaseModel):
@@ -1675,7 +1676,7 @@ def _open_encoder(s: Settings, spec: VideoSliceSpec,
     try:
         return subprocess.Popen(_encoder_cmd(s, spec, dest),
                                 stdin=subprocess.PIPE,
-                                stdout=subprocess.PIPE,
+                                stdout=subprocess.DEVNULL,
                                 stderr=subprocess.PIPE, shell=False)
     except FileNotFoundError as exc:
         raise RuntimeError("ffmpeg not found. Install FFmpeg 7.") from exc
@@ -1694,11 +1695,6 @@ def _encoder_stderr(proc: subprocess.Popen[bytes]) -> str:
         proc.kill()
     except OSError:
         pass
-    if proc.stdin is not None and not proc.stdin.closed:
-        try:
-            proc.stdin.close()
-        except OSError:
-            pass
     try:
         _, serr = proc.communicate(timeout=30)
     except subprocess.TimeoutExpired:
@@ -1767,8 +1763,7 @@ def _write_encoder(proc: subprocess.Popen[bytes], frame: Image.Image,
 
 def _finish_encoder(proc: subprocess.Popen[bytes]) -> None:
     """Close stdin, wait for the encoder, raise on a non-zero exit."""
-    if proc.stdin is not None and not proc.stdin.closed:
-        proc.stdin.close()
+    # communicate() owns closing stdin. Python 3.11 tries to flush it first.
     try:
         _, serr = proc.communicate(timeout=300)
     except subprocess.TimeoutExpired as exc:
@@ -2069,6 +2064,7 @@ def _source_fingerprint(spec: VideoSliceSpec) -> str:
     for cap in spec.captions:
         parts.append(f"caption:{cap.text}|{cap.style_id}|{cap.font_family}"
                      f"|{cap.start_frame}|{cap.duration_frames}")
+    parts.extend(f"font:{_file_digest(path)}" for path in spec.caption_font_paths)
     for ov in spec.overlays:
         digest = hashlib.sha256(np_bytes(ov.image))
         parts.append(f"overlay:{digest.hexdigest()}|{ov.opacity}|{ov.dx}|{ov.dy}"
@@ -2146,11 +2142,6 @@ def _cache_usable(s: Settings, path: Path, expect_frames: int,
     return abs(float(info["duration"]) - expect) <= tolerance
 
 
-def _atomic_publish(src: Path, final: Path) -> None:
-    """Atomically publish ``src`` as ``final`` (``os.replace`` is atomic)."""
-    os.replace(src, final)
-
-
 # ---------------------------------------------------------------------------
 # Entry points
 # ---------------------------------------------------------------------------
@@ -2205,19 +2196,9 @@ def _decode_base(spec: VideoSliceSpec, src: SliceSource, index: int,
 
 def _burn_captions_ass(s: Settings, silent: Path, spec: VideoSliceSpec,
                        tmp: Path) -> Path:
-    """Burn full-plan static captions through libass (v1 ASS writer).
+    """Burn static captions with the shared ASS writer and any project fonts."""
+    from shutil import copyfile
 
-    The ASS file comes from the v1 writer (``subtitle_ass.write_ass``) over
-    a synthetic project carrying the caption windows, so escaping, Unicode
-    handling and timing match the v1 burn. Fonts come from the configured
-    caption stack (``Settings.caption_fonts``); project-attached font files
-    are staged only by the v1 render path, so a project that relies on
-    ``font_attach`` should render through v1 (documented limit, not a claim
-    that v2 reproduces attached fonts). The filter runs with a relative
-    filename and ``cwd=tmp`` (the v1 rule for Windows drive-letter paths).
-    Only the static subset reaches here — karaoke/motion/partial windows are
-    refused at the gate.
-    """
     from vidcraft.domain.models import Canvas, Clip, Project, Track
     from vidcraft.render.subtitle_ass import write_ass
 
@@ -2233,15 +2214,23 @@ def _burn_captions_ass(s: Settings, silent: Path, spec: VideoSliceSpec,
         canvas=Canvas(width=spec.width, height=spec.height),
         tracks=[Track(id="T", type="text", clips=clips)],
     )
-    ass_path = tmp / "slice.ass"
-    if write_ass(project, ass_path, fonts=s.caption_fonts) is None:
-        return silent  # unreachable (gate requires a non-empty caption)
-    burned = tmp / "burned.mp4"
-    _run([s.ffmpeg_bin, "-y", "-v", "error", "-i", str(silent),
-          "-vf", "ass=slice.ass",
-          "-c:v", "libx264", "-preset", "ultrafast",
-          "-pix_fmt", "yuv420p", "-movflags", "+faststart", str(burned)],
-         cwd=tmp)
+    burned = (tmp / "burned.mp4").resolve()
+    with tempfile.TemporaryDirectory(prefix="caption-", dir=tmp) as staging:
+        work = Path(staging)
+        if write_ass(project, work / "slice.ass", fonts=s.caption_fonts) is None:
+            return silent
+        ass_filter = "ass=slice.ass"
+        if spec.caption_font_paths:
+            fonts = work / "fonts"
+            fonts.mkdir()
+            for index, font in enumerate(spec.caption_font_paths):
+                if font.suffix.lower() not in (".ttf", ".otf", ".ttc") or not font.is_file():
+                    raise err("MEDIA", "A project caption font is unavailable")
+                copyfile(font, fonts / f"{index}{font.suffix.lower()}")
+            ass_filter += ":fontsdir=fonts"
+        _run([s.ffmpeg_bin, "-y", "-v", "error", "-i", str(silent.resolve()),
+              "-vf", ass_filter, "-c:v", "libx264", "-preset", "ultrafast",
+              "-pix_fmt", "yuv420p", "-movflags", "+faststart", str(burned)], cwd=work)
     return burned
 
 
@@ -2277,7 +2266,6 @@ def render_slice(spec: VideoSliceSpec, out: Path, *,
     own_work = work_dir is None
     work = (Path(work_dir) if work_dir is not None
             else out.parent / f"_v2video_{uuid.uuid4().hex[:8]}")
-    work.mkdir(parents=True, exist_ok=True)
     if cancel is not None and cancel():
         raise Cancelled("cancel requested before v2 video render")
 
@@ -2289,6 +2277,7 @@ def render_slice(spec: VideoSliceSpec, out: Path, *,
         raise RuntimeError(
             f"v2 frame plan covers {len(plan)} frames, expected {total}")
 
+    work.mkdir(parents=True, exist_ok=True)
     tmp_video = work / f"silent-{uuid.uuid4().hex[:8]}.mp4"
     encoder: subprocess.Popen[bytes] | None = None
     try:
@@ -2321,10 +2310,14 @@ def render_slice(spec: VideoSliceSpec, out: Path, *,
                     final_tmp.unlink()
             except OSError:
                 pass
-            os.replace(staged, final_tmp)
+            replace_file(staged, final_tmp)
             staged = final_tmp
+        try:
+            probe_streams(s, staged)
+        except Exception as exc:  # noqa: BLE001 — keep an existing output on a probe error
+            raise RuntimeError(f"v2 video render produced no decodable file: {exc}") from exc
         out.parent.mkdir(parents=True, exist_ok=True)
-        _atomic_publish(staged, out)
+        replace_file(staged, out)
     except Cancelled:
         if encoder is not None:
             _encoder_stderr(encoder)
@@ -2342,11 +2335,6 @@ def render_slice(spec: VideoSliceSpec, out: Path, *,
             import shutil
 
             shutil.rmtree(work, ignore_errors=True)
-    try:
-        probe_streams(s, out)  # decodability gate; raises when unusable
-    except Exception as exc:  # noqa: BLE001
-        raise RuntimeError(f"v2 video render produced no decodable file: {exc}"
-                           ) from exc
     return VideoSliceResult(path=out, width=spec.width, height=spec.height,
                             fps_num=spec.fps_num, fps_den=spec.fps_den,
                             frame_count=total, duration_sec=out_dur,
@@ -2387,7 +2375,7 @@ def render_slice_cached(spec: VideoSliceSpec, out_dir: Path, *,
         if not _cache_usable(s, staging, total, spec.fps_num, spec.fps_den,
                              spec.width, spec.height):
             raise RuntimeError("v2 render did not produce a valid staged file")
-        os.replace(staging, cached)
+        replace_file(staging, cached)
         result.path = cached
         result.cache_hit = False
         return result

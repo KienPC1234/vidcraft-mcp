@@ -283,10 +283,10 @@ def _two_fold_assets(s: Settings, tmp_path: Path) -> dict:
 
 
 @needs_browser
-def test_two_styled_folds_compose(tmp_path, monkeypatch):
-    """Both styled folds consume sequentially against the shifted clock."""
+def test_two_styled_folds_end_to_end(tmp_path, monkeypatch):
+    """Both blends carry their baked styling; the export is exact."""
     s = _settings(tmp_path)
-    sha, store = _install(s, tmp_path, "plustwo")
+    sha, store = _install(s, tmp_path, "pluse2e")
     _prepared_gate(monkeypatch)
     assets = _two_fold_assets(s, tmp_path)
     meta = {k: {"kind": "video", "fps_num": 30, "fps_den": 1}
@@ -311,22 +311,6 @@ def test_two_styled_folds_compose(tmp_path, monkeypatch):
     for asset_id in report["assets"]:
         assert out_meta[asset_id] == {"kind": "video", "alpha": False,
                                       "vcm": True}
-
-
-@needs_browser
-def test_two_styled_folds_end_to_end(tmp_path, monkeypatch):
-    """Both blends carry their baked styling; the export is exact."""
-    s = _settings(tmp_path)
-    sha, store = _install(s, tmp_path, "pluse2e")
-    _prepared_gate(monkeypatch)
-    assets = _two_fold_assets(s, tmp_path)
-    meta = {k: {"kind": "video", "fps_num": 30, "fps_den": 1}
-            for k in assets}
-    project, _ = _two_fold_project(sha)
-    prepared, out_assets, out_meta, report = \
-        codevideo_render.prepare_codevideo_project(
-            s, project, assets, meta, trust_store=store)
-    assert report["rendered"] == 2
     assert report["frames"] == 2 * D
 
     first = _read_all_frames(out_assets[report["assets"][0]])

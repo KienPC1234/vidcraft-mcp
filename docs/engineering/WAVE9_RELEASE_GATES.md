@@ -1,5 +1,7 @@
 # WAVE 9 release gates — preview + strict preflight checkpoint
 
+> Checkpoint record. See [current status](../STATUS.md) for supported behavior.
+
 Base: `d6255e7` (master after Wave 8). Preview branch `feat/wave9-preview`
 (`635e360`), integrated locally into `feat/wave9-integrate`. Verdict scale:
 VERIFIED / PARTIALLY_VERIFIED / NOT_VERIFIED / NOT_IMPLEMENTED / BLOCKED.

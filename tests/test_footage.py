@@ -102,9 +102,12 @@ def test_storyboard_and_inspect_return_viewable_frames(tmp_path):
     b = _vid(s, tmp_path / "b.mp4", "blue")
     aid = ingest_local(s, p.project_id, _concat(s, [r, b], tmp_path / "rb.mp4"))["asset_id"]
     sb = F.storyboard(s, p.project_id, aid, max_frames=6)
-    assert sb["image"].endswith(".jpg") and len(sb["frames"]) >= 2
+    assert sb["image"].endswith(".png") and len(sb["frames"]) >= 2
+    assert sb["sampling"] == "uniform"
     assert all("t" in f and "sharpness" in f for f in sb["frames"])
+    F.analyze(s, p.project_id, aid)
     sb2 = F.storyboard(s, p.project_id, aid, max_frames=4, inline=True)
+    assert sb2["sampling"] == "shot_representatives"
     assert base64.b64decode(sb2["inline_png_base64"])[:4] == b"\x89PNG"
     strip = F.inspect_range(s, p.project_id, aid, 0.2, 1.8, n=6)
     assert len(strip["frames"]) == 6

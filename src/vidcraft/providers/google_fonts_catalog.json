@@ -1,0 +1,271 @@
+{
+  "revision": "4662aa00aa3cbe69de11428b65ead922c2ab9683",
+  "fonts": [
+    {
+      "id": "be-vietnam-pro",
+      "folder": "bevietnampro",
+      "file": "BeVietnamPro-Regular.ttf",
+      "family": "Be Vietnam Pro",
+      "creator": "Lâm Bảo, Tony Le, ViệtAnh Nguyễn",
+      "category": "sans serif",
+      "subsets": [
+        "latin",
+        "latin-ext",
+        "vietnamese"
+      ],
+      "bytes": 132948,
+      "sha256": "cd1ef6e9d7db28ad5cdb88a65ccbe693870e60d340b791f349d248342b4fe4c3"
+    },
+    {
+      "id": "ibm-plex-mono",
+      "folder": "ibmplexmono",
+      "file": "IBMPlexMono-Regular.ttf",
+      "family": "IBM Plex Mono",
+      "creator": "Mike Abbink, Bold Monday",
+      "category": "monospace",
+      "subsets": [
+        "cyrillic",
+        "cyrillic-ext",
+        "latin",
+        "latin-ext",
+        "symbols2",
+        "vietnamese"
+      ],
+      "bytes": 135580,
+      "sha256": "6a3412f058c7d8dfd9170c41e85ade48e5156ecb89356110ca57a0a27734af46"
+    },
+    {
+      "id": "inter",
+      "folder": "inter",
+      "file": "Inter[opsz,wght].ttf",
+      "family": "Inter",
+      "creator": "Rasmus Andersson",
+      "category": "sans serif",
+      "subsets": [
+        "cyrillic",
+        "cyrillic-ext",
+        "greek",
+        "greek-ext",
+        "latin",
+        "latin-ext",
+        "vietnamese"
+      ],
+      "bytes": 876576,
+      "sha256": "29160a80ff49ddcab2c97711247e08b1fab27a484a329ce8b813d820dc559031"
+    },
+    {
+      "id": "montserrat",
+      "folder": "montserrat",
+      "file": "Montserrat[wght].ttf",
+      "family": "Montserrat",
+      "creator": "Julieta Ulanovsky, Sol Matas, Juan Pablo del Peral, Jacques Le Bailly",
+      "category": "sans serif",
+      "subsets": [
+        "cyrillic",
+        "cyrillic-ext",
+        "latin",
+        "latin-ext",
+        "vietnamese"
+      ],
+      "bytes": 744936,
+      "sha256": "0f7b311b2f3279e4eef9b2f968bcdbab6e28f4daeb1f049f4f278a902bcd82f7"
+    },
+    {
+      "id": "noto-sans",
+      "folder": "notosans",
+      "file": "NotoSans[wdth,wght].ttf",
+      "family": "Noto Sans",
+      "creator": "Google",
+      "category": "sans serif",
+      "subsets": [
+        "cyrillic",
+        "cyrillic-ext",
+        "devanagari",
+        "greek",
+        "greek-ext",
+        "latin",
+        "latin-ext",
+        "vietnamese"
+      ],
+      "bytes": 2049096,
+      "sha256": "bfb7bb691513f12e734dc346c03a03f784912432d7e3fa8e56efcf906fe86b3d"
+    },
+    {
+      "id": "noto-sans-arabic",
+      "folder": "notosansarabic",
+      "file": "NotoSansArabic[wdth,wght].ttf",
+      "family": "Noto Sans Arabic",
+      "creator": "Google",
+      "category": "sans serif",
+      "subsets": [
+        "arabic",
+        "latin",
+        "latin-ext",
+        "math",
+        "symbols"
+      ],
+      "bytes": 844676,
+      "sha256": "63111b5b2e074dd48cc67692e0a2726d86ee94c1c37fe8598257b7b4e87e869e"
+    },
+    {
+      "id": "noto-sans-devanagari",
+      "folder": "notosansdevanagari",
+      "file": "NotoSansDevanagari[wdth,wght].ttf",
+      "family": "Noto Sans Devanagari",
+      "creator": "Google",
+      "category": "sans serif",
+      "subsets": [
+        "devanagari",
+        "latin",
+        "latin-ext"
+      ],
+      "bytes": 641944,
+      "sha256": "14ec4af41f27482216d1c2229f417ff9b1425e1babb014e57d1d40d03229853e"
+    },
+    {
+      "id": "noto-sans-jp",
+      "folder": "notosansjp",
+      "file": "NotoSansJP[wght].ttf",
+      "family": "Noto Sans JP",
+      "creator": "Google",
+      "category": "sans serif",
+      "subsets": [
+        "cyrillic",
+        "japanese",
+        "latin",
+        "latin-ext",
+        "vietnamese"
+      ],
+      "bytes": 9589900,
+      "sha256": "c2f3b4d463500a2ddcd3849cded1fceeb9fd6d1c32e6cbecd568453ba50fc68f"
+    },
+    {
+      "id": "noto-sans-kr",
+      "folder": "notosanskr",
+      "file": "NotoSansKR[wght].ttf",
+      "family": "Noto Sans KR",
+      "creator": "Google",
+      "category": "sans serif",
+      "subsets": [
+        "cyrillic",
+        "korean",
+        "latin",
+        "latin-ext",
+        "vietnamese"
+      ],
+      "bytes": 10414588,
+      "sha256": "194018e6b2b293a7964f037b25c0249ce1418bc9ab3c971060a03aa57861e252"
+    },
+    {
+      "id": "noto-sans-sc",
+      "folder": "notosanssc",
+      "file": "NotoSansSC[wght].ttf",
+      "family": "Noto Sans SC",
+      "creator": "Google",
+      "category": "sans serif",
+      "subsets": [
+        "chinese-simplified",
+        "cyrillic",
+        "latin",
+        "latin-ext",
+        "vietnamese"
+      ],
+      "bytes": 17772300,
+      "sha256": "a3041811a78c361b1de50f953c805e0244951c21c5bd412f7232ef0d899af0da"
+    },
+    {
+      "id": "noto-sans-thai",
+      "folder": "notosansthai",
+      "file": "NotoSansThai[wdth,wght].ttf",
+      "family": "Noto Sans Thai",
+      "creator": "Google",
+      "category": "sans serif",
+      "subsets": [
+        "latin",
+        "latin-ext",
+        "thai"
+      ],
+      "bytes": 218652,
+      "sha256": "5a1c559bb539583c8a1fd99d1c5b9491e5e14478c9cd2bd0970d5c3096cc9ef8"
+    },
+    {
+      "id": "noto-serif",
+      "folder": "notoserif",
+      "file": "NotoSerif[wdth,wght].ttf",
+      "family": "Noto Serif",
+      "creator": "Google",
+      "category": "serif",
+      "subsets": [
+        "cyrillic",
+        "cyrillic-ext",
+        "greek",
+        "greek-ext",
+        "latin",
+        "latin-ext",
+        "math",
+        "vietnamese"
+      ],
+      "bytes": 1887192,
+      "sha256": "4d8e6761424656867019081a1a01336f3cb086982682698714054fc33f782713"
+    },
+    {
+      "id": "open-sans",
+      "folder": "opensans",
+      "file": "OpenSans[wdth,wght].ttf",
+      "family": "Open Sans",
+      "creator": "Steve Matteson",
+      "category": "sans serif",
+      "subsets": [
+        "cyrillic",
+        "cyrillic-ext",
+        "greek",
+        "greek-ext",
+        "hebrew",
+        "latin",
+        "latin-ext",
+        "math",
+        "symbols",
+        "vietnamese"
+      ],
+      "bytes": 532636,
+      "sha256": "36643644f318a812aab2d2ed3bb98f8cf0872527f835fe9398d95fe6b9adb878"
+    },
+    {
+      "id": "playfair-display",
+      "folder": "playfairdisplay",
+      "file": "PlayfairDisplay[wght].ttf",
+      "family": "Playfair Display",
+      "creator": "Claus Eggers Sørensen",
+      "category": "serif",
+      "subsets": [
+        "cyrillic",
+        "latin",
+        "latin-ext",
+        "vietnamese"
+      ],
+      "bytes": 300724,
+      "sha256": "c40f2293766a503bc70cce9e512ef844a4ccb7cbcde792fe2ea31d191917d8d6"
+    },
+    {
+      "id": "roboto",
+      "folder": "roboto",
+      "file": "Roboto[wdth,wght].ttf",
+      "family": "Roboto",
+      "creator": "Christian Robertson, ParaType, Font Bureau",
+      "category": "sans serif",
+      "subsets": [
+        "cyrillic",
+        "cyrillic-ext",
+        "greek",
+        "greek-ext",
+        "latin",
+        "latin-ext",
+        "math",
+        "symbols",
+        "vietnamese"
+      ],
+      "bytes": 488584,
+      "sha256": "d7598e12c5dbef095ff8272cfc55da0250bd07fbdecbac8a530b9b277872a134"
+    }
+  ]
+}

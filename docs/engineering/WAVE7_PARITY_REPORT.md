@@ -1,5 +1,7 @@
 # WAVE 7 V1/V2 parity report
 
+> Checkpoint record. See [current status](../STATUS.md) for supported behavior.
+
 Base: `238539f`. Method: shadow execution — same project through V1
 (`compiler` + `ffmpeg_backend`) and V2 slice (`executor_v2_video`),
 compare frame count, duration, sampled pixels, audio timing, boundaries.

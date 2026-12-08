@@ -1,5 +1,7 @@
 # WAVE 8 benchmarks — same-host measurements (not portable claims)
 
+> Checkpoint record. See [current status](../STATUS.md) for supported behavior.
+
 Host for every number below: Linux 7.0.0-43-generic x86_64,
 Intel Xeon Gold 5120T @ 2.20 GHz ×56, 61 GiB RAM, Python 3.14.6,
 ffmpeg/ffprobe 8.0.1-3ubuntu2, OpenCV 5.1.0, numpy 2.5.5,

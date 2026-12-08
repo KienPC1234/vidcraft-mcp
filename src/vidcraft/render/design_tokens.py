@@ -12,15 +12,14 @@ face was used so callers can audit Vietnamese/combining-mark coverage.
 """
 from __future__ import annotations
 
-import os
 import re
-import sys
 from pathlib import Path
 from typing import Any, Literal
 
 from pydantic import BaseModel, Field, field_validator
 
 from vidcraft.domain.errors import err
+from vidcraft.platforms import system_font_dirs
 
 #: Canvas presets. 1280x720 is the YouTube thumbnail canonical size.
 CANVAS_PRESETS: dict[str, dict[str, int]] = {
@@ -59,37 +58,6 @@ _KNOWN_FONT_FILES = (
     "arialbd.ttf",
     "arial.ttf",
 )
-
-def _font_search_dirs() -> tuple[str, ...]:
-    """Platform font directories (lookup only, never written).
-
-    Linux keeps the historical search roots; Windows resolves
-    ``%SystemRoot%\\Fonts`` (no hardcoded drive letter) plus the per-user
-    font directory; macOS covers the system, local and user libraries.
-    All entries are probed with :meth:`Path.is_dir` by the caller, so
-    missing roots are simply skipped.
-    """
-    dirs: list[str] = [
-        "/usr/share/fonts",
-        "/usr/local/share/fonts",
-        "/data/fonts",
-        str(Path.home() / ".fonts"),
-        str(Path.home() / ".local" / "share" / "fonts"),
-    ]
-    if sys.platform == "win32":
-        system_root = os.environ.get("SystemRoot", r"C:\Windows")
-        dirs.append(str(Path(system_root) / "Fonts"))
-        local_app = os.environ.get("LOCALAPPDATA", "")
-        if local_app:
-            dirs.append(str(Path(local_app) / "Microsoft" / "Windows" / "Fonts"))
-    elif sys.platform == "darwin":
-        dirs.extend([
-            "/System/Library/Fonts",
-            "/Library/Fonts",
-            str(Path.home() / "Library" / "Fonts"),
-        ])
-    return tuple(dict.fromkeys(dirs))  # dedupe, keep order
-
 
 def _schema(message: str, location: dict[str, Any], hint: str):
     return err("SCHEMA", message, location=location,
@@ -226,7 +194,7 @@ def resolve_font(face: str) -> Path | None:
     if not lowered:
         return None
     lowered_nospace = lowered.replace(" ", "")
-    for search in _font_search_dirs():
+    for search in system_font_dirs():
         root = Path(search)
         if not root.is_dir():
             continue

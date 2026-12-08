@@ -64,9 +64,9 @@ def _quarantine_corrupt(p: Path) -> None:
     except OSError:
         pass
     try:
-        from vidcraft.storage.store import _fsync_dir
+        from vidcraft.storage.atomic import sync_directory
 
-        _fsync_dir(p.parent)
+        sync_directory(p.parent)
     except Exception:  # noqa: BLE001 — best effort
         pass
 

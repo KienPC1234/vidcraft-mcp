@@ -1,51 +1,47 @@
-# VCM contract quick reference (for `vidcraft-code-video` skill users)
+# VCM package contract
 
-Source of truth: `src/vidcraft/codevideo/manifest.py` (`Role` enum) and
-`src/vidcraft/render/codevideo_render.py` (`ROLE_EXECUTORS`, `supported_roles()`,
-`role_capability()`). This file is a summary; on conflict the code wins.
-
-## Roles
-
-| Role | Executor | Honest status |
-|---|---|---|
-| `scene` | browser | renders |
-| `video_source` | browser | renders |
-| `overlay` | browser | renders (transparent module output composited) |
-| `title` | browser | renders |
-| `generator` | browser | renders |
-| `composition` | browser | renders |
-| `audio_visualizer` | browser | renders |
-| `effect` | frame-fx | renders — exactly one bound `video_frame` input; straight-alpha sRGB in, opaque H.264 out (H3 path) |
-| `transition` | frame-fx | renders — exactly two bound `video_frame` inputs in manifest order (A/B mix 0→1 across the clip); cross-clip transitions stay `UNSUPPORTED` (follow-up) |
-
-`effect`/`transition` render through the H3 frame-input pipeline
-(`render/vcm_frame_fx.py` + `prepare_codevideo_project`). Binding, port
-count, canvas, trust, and sandbox rules are enforced with typed errors —
-see `references/frame-fx.md`. Advertise them only with these requirements.
-
-## Composition example (multi-entry shape, single package)
+Place `manifest.json` and the entry files in a source directory. Paths in
+the manifest are relative POSIX paths inside that directory.
 
 ```json
 {
-  "format": "vcm-manifest/1",
-  "entrypoints": [
-    {"name": "main", "role": "scene", "source": "src/main.tsx",
-     "canvas": {"width": 1920, "height": 1080},
-     "ports": {"headline": {"type": "text"}}}
-  ]
+  "format": "vidcraft.composition",
+  "format_version": "1.1.0-draft",
+  "id": "org.example.title",
+  "version": "1.0.0",
+  "runtime": {"type": "browser-html", "entry": "index.html"},
+  "canvas": {
+    "width": 360,
+    "height": 640,
+    "fps": {"num": 30, "den": 1},
+    "duration_frames": 60,
+    "alpha_mode": "straight",
+    "color_space": "srgb"
+  },
+  "entrypoints": [{
+    "id": "title",
+    "role": "overlay",
+    "entry": "index.html",
+    "output_ports": [{"name": "rgba", "type": "video_frame"}]
+  }],
+  "license": "Apache-2.0"
 }
 ```
 
-Port types: `video_frame`, `frame_sequence`, `mask_frame` (media bindings,
-project assets only) and `text`, `scalar`, `vector2`, `color`,
-`signal_track`, `audio_samples` (plain JSON props). Media bindings are
-rejected as `UNSUPPORTED` on the hybrid v1 path — overlays composite
-transparent module output only.
+Declare the actual license of your package. An HTML overlay implements
+`window.VidCraft.seek(frame)` and reads `window.__VCM_PROPS__` when it
+needs input props. The overlay renderer supports `scene`, `video_source`,
+`overlay`, `title`, `generator`, `composition`, and `audio_visualizer`.
+Use straight alpha and sRGB for transparent output. Declare project
+media slots in `media_bindings`.
 
-## Hard limits to remember
+The frame-fx executor handles `effect` and `transition` with required
+`video_frame` inputs and an opaque output. Read [frame input](frame-fx.md)
+before writing either role. The manifest accepts more port types than
+individual renderers implement.
 
-- Trust gate: only sha-256-approved packages render (`VCM_UNTRUSTED` otherwise).
-- Toolchain: Node + esbuild for build; Playwright managed Chromium for render.
-- Video-slot `src_in` trimming is not applied — bind pre-trimmed assets.
-- No network at render; no implicit downloads; no lifecycle scripts.
-- VCM clips: no effects, no transitions, no speed curves (preflight blocks).
+Use `codevideo(action="build")` with the source `path`. Plain HTML can be
+packed directly. TSX compilation uses the fixed Node/esbuild toolchain.
+Inspect or validate the built package, then request trust for its exact
+`hash`. A person approves it locally with `vidcraft codevideo trust <hash>`.
+Capture uses managed Chromium with network disabled.

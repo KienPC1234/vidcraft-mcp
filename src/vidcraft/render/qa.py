@@ -60,14 +60,18 @@ def preflight(project: Project, assets: dict, asset_meta: dict | None = None,
     blocks: list[str] = []
     warns: list[str] = []
     meta = asset_meta or {}
-    if not project.tracks:
-        blocks.append("EMPTY_PROJECT: no tracks")
+    if not project.duration_frames():
+        blocks.append("EMPTY_PROJECT: no enabled clips with a positive duration")
     fps = project.timebase.fps_num / max(project.timebase.fps_den, 1)
     for t in project.tracks:
+        if t.muted and t.type in ("audio", "overlay", "adjustment"):
+            continue
         for c in t.clips:
+            if not c.enabled:
+                continue
             if c.duration_frames <= 0:
                 blocks.append(f"EMPTY_CLIP: {c.id}")
-            if t.type == "video" and c.asset_id and c.asset_id not in assets:
+            if t.type in ("video", "overlay", "audio") and c.asset_id and c.asset_id not in assets:
                 blocks.append(f"MISSING_ASSET: {c.id} -> {c.asset_id}")
             motion = c.motion or {}
             if t.type == "adjustment" and (c.transform or {}):
@@ -166,7 +170,7 @@ def preflight(project: Project, assets: dict, asset_meta: dict | None = None,
                 if len(lines) > 3 or any(len(x) > 60 for x in lines):
                     warns.append(f"TEXT_OVERFLOW_RISK: {c.id} ({len(lines)} lines) may exceed safe area")
     # overlapping audio clips mix on one bus (M1); report partial coverage honestly
-    audio_clips = [c for t in project.tracks if t.type == "audio"
+    audio_clips = [c for t in project.tracks if t.type == "audio" and not t.muted
                    for c in t.clips if c.enabled]
     if len(audio_clips) > 1:
         warns.append(f"AUDIO_MIX_MULTI: {len(audio_clips)} audio clips mix on one bus "
@@ -204,11 +208,12 @@ def preflight(project: Project, assets: dict, asset_meta: dict | None = None,
         blocks.append("EMPTY_TIMELINE: duration is 0")
     _check_multicam(project, blocks, warns)
     _check_sequences(project, seq, blocks, warns)
-    _check_vcm(project, seq, blocks, warns, settings, trust_store)
+    _check_vcm(project, seq, blocks, warns, settings, trust_store,
+               asset_paths=assets, asset_meta=meta)
     _check_hdr_delivery(project, meta, blocks, warns)
     duck = project.audio_duck or {}
     if duck:
-        voice = [c for t in project.tracks if t.id == duck.get("voice_track")
+        voice = [c for t in project.tracks if t.id == duck.get("voice_track") and not t.muted
                  for c in t.clips if c.enabled]
         if not voice:
             warns.append(f"DUCK_NO_VOICE: voice track {duck.get('voice_track')} has no "
@@ -275,13 +280,14 @@ def _vcm_ignored_features(clip) -> list[str]:
 
 def _check_vcm(project: Project, seq: dict | None, blocks: list[str],
                warns: list[str], settings: object | None = None,
-               trust_store: TrustStore | None = None) -> None:
+               trust_store: TrustStore | None = None, *,
+               asset_paths: dict, asset_meta: dict) -> None:
     """Hybrid VCM gate: trust + browser + supported feature set.
 
     A flat, trusted VCM overlay with a configured browser is rendered by
     ``render.codevideo_render`` during the job; it must not block.  An
-    unapproved hash, media bindings/video slots, a missing managed Chromium, or
-    a clip property the alpha-overlay path cannot apply still blocks honestly
+    unapproved hash, unsupported media bindings, a missing managed Chromium,
+    or a clip property the alpha-overlay path cannot apply blocks export
     (never a black placeholder or a silently ignored effect).  The trust gate
     is reported first so a security failure is never masked by a feature gate.
     Mounted sequences remain unsupported because the v1 compiler flattens their
@@ -292,6 +298,10 @@ def _check_vcm(project: Project, seq: dict | None, blocks: list[str],
     seen: set[tuple[str, str]] = set()
 
     def _vcm_block(clip, track_id: str, label: str) -> str | None:
+        from vidcraft.domain.errors import DomainError
+        from vidcraft.render.model_slots import uses_model_slots
+        from vidcraft.settings import Settings
+
         nonlocal probe
         ref = clip.vcm
         head = f"{label} on {track_id} ({ref.module_id}#{ref.entrypoint})"
@@ -299,10 +309,17 @@ def _check_vcm(project: Project, seq: dict | None, blocks: list[str],
             return (f"VCM_UNTRUSTED: {head} — module hash "
                     f"{ref.module_hash} is not approved in the trust store; "
                     "hybrid overlay rendering only executes trusted packages")
-        if ref.bindings:
+        if uses_model_slots(ref, asset_meta) and isinstance(settings, Settings):
+            from vidcraft.render.codevideo_render import preflight_model_bindings
+
+            try:
+                preflight_model_bindings(settings, project, clip, store, asset_paths, asset_meta)
+            except DomainError as exc:
+                return f"{exc.payload['code']}: {head} — {exc}"
+        elif ref.bindings:
             ports = ", ".join(sorted(ref.bindings))
-            return (f"UNSUPPORTED: {head} uses media bindings ({ports}); VCM "
-                    "video slots are not implemented in the hybrid render path")
+            return (f"UNSUPPORTED: {head} uses media bindings ({ports}); "
+                    "this binding combination is outside the verified export path")
         ignored = _vcm_ignored_features(clip)
         if ignored:
             return (f"UNSUPPORTED: {head} sets {', '.join(ignored)}; H1 renders "
@@ -318,7 +335,7 @@ def _check_vcm(project: Project, seq: dict | None, blocks: list[str],
 
     for t in project.tracks:
         for c in t.clips:
-            if not c.enabled or c.vcm is None:
+            if t.muted or not c.enabled or c.vcm is None:
                 continue
             key = (project.project_id, c.id)
             if key in seen:

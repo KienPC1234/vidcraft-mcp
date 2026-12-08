@@ -2,9 +2,10 @@
 from __future__ import annotations
 
 from vidcraft.domain import errors as E
+from vidcraft.domain.language import DEFAULT_LANG
 from vidcraft.domain.models import Clip, Track
 
-from .context import OpCtx, cid, ensure_unlocked, must_find_unlocked, new_id, op_get
+from .context import OpCtx, cid, create_clip_id, ensure_unlocked, must_find_unlocked, op_get
 from .validators import validate_words
 
 
@@ -18,14 +19,18 @@ def handle_add_text(ctx: OpCtx, op) -> None:
         nxt.tracks.append(track)
     else:
         ensure_unlocked(nxt, track.id, "add_text")
+        if track.type != "text":
+            raise E.err("SCHEMA", "add_text requires a text track",
+                        location={"track_id": track.id})
     text = op_get(op, "text")
     clip = Clip(
-        id=new_id("txt"),
+        id=create_clip_id(nxt, op, "txt"),
         asset_id="",
         track_id=track.id,
         start_frame=int(op_get(op, "start_frame", 0)),
         duration_frames=int(op_get(op, "duration_frames", 60)),
         text=text,
+        lang=op_get(op, "lang", DEFAULT_LANG),
         style_id=op_get(op, "style_id", ""),
     )
     track.clips.append(clip)
@@ -42,6 +47,7 @@ def handle_add_marker(ctx: OpCtx, op) -> None:
         "frame": frame,
         "label": op_get(op, "label", ""),
         "color": op_get(op, "color", "blue"),
+        "lang": op_get(op, "lang", DEFAULT_LANG),
     })
     ctx.touched.append(f"marker@{frame}")
 

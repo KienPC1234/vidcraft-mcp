@@ -46,8 +46,8 @@ def _peak_rss_mb() -> tuple[float, str]:
     except ImportError:
         pass
     else:
-        return (resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024.0,
-                "resource")
+        units_per_mib = 1024.0 ** (2 if sys.platform == "darwin" else 1)
+        return resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / units_per_mib, "resource"
     import ctypes
     import os as _os
 
@@ -139,23 +139,25 @@ def main() -> dict:
                                       "block_px": 8})],
         outputs=["e"])
 
-    rss_mb, rss_source = _peak_rss_mb()
+    start = time.perf_counter()
+    render_thumbnail(spec)
+    cold_ms = round((time.perf_counter() - start) * 1000.0, 2)
     report = {
-        "thumbnail_cold_ms": None,  # filled below (first-ever render)
+        "thumbnail_cold_ms": cold_ms,
         "thumbnail_warm": _bench(lambda: render_thumbnail(spec)),
         "executor_still": _bench(lambda: ex.execute_still(plan)),
         "effect_pixelate": _bench(
             lambda: fx.apply_effect("fx.pixelate", frame, {"block_px": 16})),
         "blend_screen": _bench(
             lambda: comp.blend(frame, frame, "screen", 0.5)),
+    }
+    rss_mb, rss_source = _peak_rss_mb()
+    report.update({
         "peak_rss_mb": round(rss_mb, 1),
         # Honest provenance: resource/psapi/k32 are peaks; tasklist-current
         # is the current working set (never presented as a peak).
         "rss_source": rss_source,
-    }
-    start = time.perf_counter()
-    render_thumbnail(spec)
-    report["thumbnail_cold_ms"] = round((time.perf_counter() - start) * 1000.0, 2)
+    })
     return report
 
 

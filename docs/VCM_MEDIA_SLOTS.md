@@ -1,7 +1,7 @@
-# VCM media slots (host-composite contract)
+# VCM media slots
 
-Status: **tested** for `image_slot` and `video_slot` on Linux (Chromium +
-FFmpeg). Windows/macOS still need their own E2E run before being advertised.
+Image, video and GLB slots have been exercised on Linux with managed
+Chromium and FFmpeg. Native Windows E2E verification is pending.
 
 ## What it is
 
@@ -52,19 +52,32 @@ So a minimal composition is:
 </script>
 ```
 
-Video slots play from the bound asset's start at the clip's start time,
-sampled at the project frame rate (one FFmpeg batched decode; short footage
-holds its last frame). Trimming the bound source (`src_in`) is not applied to
-the slot yet — bind a pre-trimmed asset for now.
+The clip's `src_in` offsets the module clock in project frames. The video
+slot seeks using the asset's stamped source rate when available and the
+project rate otherwise. A batched FFmpeg decode samples subsequent frames
+at the project rate. Short footage holds its last frame.
 
 ## Caching
 
-The overlay cache key commits to the module bytes, props, frame window, canvas,
-rates **and the sha256 of every bound asset**. Re-ingesting/relinking a bound
+The overlay cache key includes the module bytes, props, frame window, canvas,
+rates, the rational slot start and the SHA-256 of every bound asset. Re-ingesting/relinking a bound
 asset therefore re-renders; unchanged bindings hit the cache.
 
-## Not supported (honest refusals)
+## Renderer boundaries
 
-- `effect` / `transition` roles: they need frame inputs; still `UNSUPPORTED`.
-- Premultiplied alpha and non-sRGB canvases: `UNSUPPORTED`.
-- GPU texture effects: no executor yet (future backend).
+`effect` and `transition` use the separate frame-input executor with
+`video_frame` ports. [Frame-input workflow](../skills/vidcraft-code-video/references/frame-fx.md)
+
+Use straight alpha and sRGB for host-composite overlays. The slot renderer
+returns `UNSUPPORTED` for premultiplied alpha, non-sRGB and GPU-texture
+effects. [Current capabilities](STATUS.md)
+
+## GLB model slots
+
+Use `type: "model_slot"` with `render_mode: "browser_model"` for a
+project asset of kind `model_3d`. The host verifies the GLB and passes
+base64 bytes once per browser session through `window.__VCM_MODELS__`.
+The page owns decoding and rendering. Product Orbit validates its props,
+slot and frame window during timeline dry-run. Use a model-only binding
+set for an overlay that will go through export QA.
+[Product Orbit workflow](engineering/VIDEO_3D.md#product-orbit-workflow)

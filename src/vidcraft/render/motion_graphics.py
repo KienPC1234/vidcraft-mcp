@@ -264,9 +264,9 @@ def stage_kinetic_page(stage: str | Path, spec: KineticTitleSpec,
         raise _schema(f"canvas {width}x{height} is outside 16..{MAX_DIMENSION}",
                       {"width": width, "height": height},
                       "use a canvas within the still cap")
-    from vidcraft.render import scene_runtime as _scene_runtime
+    from vidcraft.codevideo.scene_staging import _safe_background
 
-    bg = _scene_runtime._safe_background(background, scene_id="kinetic-title")
+    bg = _safe_background(background, scene_id="kinetic-title")
     resolved = candidate.resolve()
     resolved.mkdir(parents=True, exist_ok=True)
     snippet = kinetic_snippet(spec)

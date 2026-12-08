@@ -441,6 +441,8 @@ def test_clip_longer_than_module_is_a_frame_range_error(tmp_path, monkeypatch):
 
 
 def test_verified_copy_rejects_changed_bytes(tmp_path):
+    from vidcraft.codevideo.package import copy_verified_package
+
     src = tmp_path / "tiny"
     src.mkdir()
     (src / "manifest.json").write_text(
@@ -451,14 +453,14 @@ def test_verified_copy_rejects_changed_bytes(tmp_path):
     sha = inspect_package(package)["sha256"]
 
     first = tmp_path / "first.vcm"
-    codevideo_render._copy_verified(package, first, sha)
+    copy_verified_package(package, first, sha)
     assert first.read_bytes() == package.read_bytes()
 
     tampered = bytearray(package.read_bytes())
     tampered[-1] ^= 0xFF
     package.write_bytes(bytes(tampered))
     with pytest.raises(DomainError) as exc:
-        codevideo_render._copy_verified(package, tmp_path / "second.vcm", sha)
+        copy_verified_package(package, tmp_path / "second.vcm", sha)
     assert exc.value.payload["code"] == "VCM_UNTRUSTED"
     assert exc.value.payload["details"]["reason"] == "package_changed_after_inspection"
 

@@ -11,6 +11,7 @@ from vidcraft.domain.models import Clip
 from .context import (
     OpCtx,
     cid,
+    create_clip_id,
     clip_at,
     ensure_unlocked,
     must_find_unlocked,
@@ -81,7 +82,7 @@ def handle_insert_clip(ctx: OpCtx, op) -> None:
                                     "applied": fixed, "snapped_to": to})
             at = fixed
     clip = Clip(
-        id=new_id("clip"),
+        id=create_clip_id(nxt, op, "clip"),
         asset_id=asset_id,
         track_id=track.id,
         src_in=int(op_get(op, "src_in", 0) or 0),

@@ -58,7 +58,7 @@ Known determinism limits
   does not call ``gl.finish()`` inside package code; vendor-to-vendor pixel
   identity is a tolerance, not a guarantee (§3.2, §9).
 * Network blocking is enforced at the browser request layer; a package must not
-  be treated as sandboxed by this alone.  Chromium's own sandbox is active.
+  be treated as sandboxed by this alone. Only approved packages may render.
   ``codevideo.runtime.probe_render`` reports an OS sandbox helper separately
   (bubblewrap/nsjail/sandbox-exec); OS-level wrapping is a hardening step. The
   trust gate in ``codevideo preview``/``timeline_patch`` is what keeps
@@ -67,6 +67,7 @@ Known determinism limits
 from __future__ import annotations
 
 import io
+import os
 import sys
 from pathlib import Path
 from shutil import which
@@ -317,9 +318,8 @@ class FrameResult(BaseModel):
 # ------------------------------------------------------------------ sandbox
 # OS sandbox wrapping for untrusted compositions (plan v3.6 §10, §30).
 #
-# The browser context alone is not a full sandbox. When a render explicitly
-# requests OS isolation (``BrowserExecutor(..., sandbox=profile)``), the
-# composition runs under a helper built here: Linux ``bwrap`` (verified
+# The browser context alone is not a full sandbox. The isolated build
+# worker can run under a helper built here: Linux ``bwrap`` (verified
 # against bubblewrap 0.11.1) fronted by ``prlimit`` for CPU/RSS/NPROC/FSIZE
 # caps. ``nsjail``/``sandbox-exec`` argv builders land when a host carrying
 # those binaries is available for golden-shape tests; until then requesting
@@ -418,8 +418,7 @@ def _sandbox_unavailable(
              "reason": "provide bubblewrap on Linux before running untrusted "
                        "compositions with OS isolation"},
             {"action": "run_without_os_sandbox",
-             "reason": "Chromium's own sandbox and the request guard still "
-                       "apply; only user-approved package hashes may render"},
+             "reason": "The request guard still applies; only user-approved package hashes may render"},
         ],
     )
 
@@ -729,29 +728,18 @@ class BrowserExecutor:
         """Launch managed Chromium, load the entry and install shims.
 
         Raises ``NEEDS_EXTRA`` when the managed browser is absent.  The host
-        browser is never used as a fallback.  Chromium's own sandbox is active;
-        an OS sandbox helper is reported separately by the runtime probe.
+        browser is never used as a fallback. The runtime probe reports OS
+        sandbox helpers separately from the managed browser.
         Every failure tears the browser down before raising.
         """
         if self._started:
             return self
 
         if self.sandbox is not None and self.sandbox.helper.strip().lower() != "none":
-            # OS isolation was explicitly requested: resolve it before the
-            # browser starts. A missing helper is SANDBOX_UNAVAILABLE, never
-            # a silent downgrade. The resolved prefix is recorded for the
-            # worker child that will wrap the render; the browser itself
-            # still launches via Playwright with Chromium's own sandbox and
-            # the request guard above.
-            status = sandbox_status(self.sandbox)
-            if not status["available"]:
-                raise _sandbox_unavailable(
-                    self.sandbox, str(status["helper"]), str(status["reason"]))
-            self.sandbox_prefix = sandbox_prefix(
-                self.sandbox,
-                composition_dir=self.composition_dir,
-                work_dir=self.composition_dir,
-            )
+            # Helpers are used by the isolated build worker. A browser request
+            # for that isolation must fail until it has an actual wrapper.
+            raise _sandbox_unavailable(
+                self.sandbox, self.sandbox.helper, "the browser has no OS helper wrapper")
 
         report = self.probe()
         if not report["configured"]:
@@ -784,6 +772,8 @@ class BrowserExecutor:
             self._browser = self._driver.chromium.launch(
                 headless=True,
                 executable_path=managed,
+                chromium_sandbox=os.environ.get("VIDCRAFT_CHROMIUM_SANDBOX", "").strip().lower()
+                in {"1", "true", "yes", "on"},
                 args=list(_LAUNCH_ARGS),
                 timeout=self.timeout_ms,
             )
@@ -795,7 +785,32 @@ class BrowserExecutor:
             ) from exc
 
         try:
-            self._context = self._browser.new_context(
+            self._open_context()
+        except BaseException:
+            self._shutdown()
+            raise
+        self._started = True
+        return self
+
+    def reset_context(self) -> None:
+        """Open a fresh page and storage partition without restarting Chromium."""
+        self._require_page()
+        context = self._context
+        assert context is not None
+        try:
+            context.close()
+            self._page = None
+            self._context = None
+            self._open_context()
+        except BaseException:
+            self._shutdown()
+            raise
+
+    def _open_context(self) -> None:
+        browser = self._browser
+        assert browser is not None
+        try:
+            self._context = browser.new_context(
                 viewport={"width": self.width, "height": self.height},
                 device_scale_factor=1,
                 reduced_motion="reduce",
@@ -811,7 +826,6 @@ class BrowserExecutor:
             )
             self._page = self._context.new_page()
         except Exception as exc:  # noqa: BLE001
-            self._shutdown()
             raise _browser_error(
                 "BROWSER_START_FAILED",
                 "could not create the browser context: " + str(exc),
@@ -820,7 +834,6 @@ class BrowserExecutor:
         try:
             self._page.goto(self._entry_uri, wait_until="load", timeout=self.timeout_ms)
         except Exception as exc:  # noqa: BLE001
-            self._shutdown()
             raise _browser_error(
                 "BROWSER_LOAD_FAILED",
                 "could not load the composition entry: " + str(exc),
@@ -834,7 +847,6 @@ class BrowserExecutor:
                 _CONTRACT_JS, timeout=self.timeout_ms, polling=100
             )
         except Exception as exc:  # noqa: BLE001
-            self._shutdown()
             raise _browser_error(
                 "BROWSER_CONTRACT_MISSING",
                 "the composition entry must expose window.VidCraft.seek(frame) "
@@ -845,15 +857,11 @@ class BrowserExecutor:
         try:
             self._settle()
         except Exception as exc:  # noqa: BLE001
-            self._shutdown()
             raise _browser_error(
                 "BROWSER_LOAD_FAILED",
                 "could not settle fonts, images and frame callbacks after load: "
                 + str(exc),
             ) from exc
-
-        self._started = True
-        return self
 
     def close(self) -> None:
         """Stop the page, browser and Playwright driver.  Safe to call twice."""
@@ -969,6 +977,20 @@ class BrowserExecutor:
         page.evaluate(_IMAGES_JS)
         self._flush_raf()
 
+    def _screenshot(self, page: Any) -> bytes:
+        from playwright.sync_api import TimeoutError as PlaywrightTimeout
+
+        # The compositor can miss a capture on a loaded host. Retry the
+        # capture of the same DOM state within the original timeout budget.
+        options = {"omit_background": True, "type": "png", "full_page": False}
+        if self.timeout_ms < 3000:
+            return page.screenshot(timeout=self.timeout_ms, **options)
+        first = self.timeout_ms // 2
+        try:
+            return page.screenshot(timeout=first, **options)
+        except PlaywrightTimeout:
+            return page.screenshot(timeout=self.timeout_ms - first, **options)
+
     def render(self, frame: int, props: dict[str, Any] | None = None,
                media: dict[str, str] | None = None) -> FrameResult:
         """Seek to ``frame`` and capture one straight-RGBA screenshot.
@@ -1036,12 +1058,7 @@ class BrowserExecutor:
             )
             page.evaluate("(frame) => window.VidCraft.seek(frame)", request.frame)
             self._settle()
-            png = page.screenshot(
-                omit_background=True,
-                type="png",
-                full_page=False,
-                timeout=self.timeout_ms,
-            )
+            png = self._screenshot(page)
         except DomainError:
             self._shutdown()
             raise

@@ -1,8 +1,6 @@
 # WAVE 10 — keyless licensed asset providers
 
-Status: merged locally to `master`; not pushed. Full suite on the branch passed
-(`exit 0`, environment skips only). Live keyless search verified for all three;
-one Wikimedia live acquisition verified; IA/Openverse acquisition not yet live.
+> Historical verification. [Current provider guide](../ASSET_PROVIDERS.md)
 
 Scope: add **Wikimedia Commons**, **Internet Archive** and **Openverse** to the
 existing asset-provider contract. No API keys. No YouTube ripping (AGENTS.md
@@ -17,9 +15,39 @@ existing asset-provider contract. No API keys. No YouTube ripping (AGENTS.md
 | Internet Archive | `https://archive.org/advancedsearch.php`, `/metadata/<id>` | image, audio, video | none | Licence from `licenseurl`/`rights`; PD/CC0/CC-BY `ALLOWED`; CC-BY-SA/GFDL/copyright/ambiguous `REVIEW_REQUIRED`/`UNKNOWN`; files resolved from item metadata |
 | Openverse | `https://api.openverse.org/v1/images/`, `/v1/audio/` | image, audio | none | Licence mapping `cc0/pdm → ALLOWED`, `by → ALLOWED`, `by-sa → REVIEW_REQUIRED`, `by-nc/by-nd → DENIED`; acquisition only when the source host is on the bounded allow-list (`upload.wikimedia.org`, `*.staticflickr.com`); other sources are discovery-only |
 
-Wikimedia/Internet Archive/Openverse are **keyless**; Pexels/Pixabay remain
-keyed and unchanged. If no keyed provider is configured, search defaults to
-Openverse for image/audio and Internet Archive for video.
+Wikimedia, Internet Archive and Openverse are keyless. Pexels and Pixabay use
+keys for image and video. Unspecified audio searches use Internet Archive
+even when a keyed visual provider is configured. Keyless image searches use
+Openverse, and keyless video searches use Internet Archive.
+
+## Production Library
+
+Use `asset_provider` with `asset_role` set to `sound_effect`, `music`,
+`video_effect`, or `font`. An empty query browses the category. An explicit
+provider still selects that adapter and constrains the media type. Search of
+the production catalog runs locally and downloads only the selected asset
+through the existing acquire action.
+
+| Role | Asset ID | Source |
+| --- | --- | --- |
+| Sound effect | `clicker` | [Maddy, Wikimedia Commons](https://commons.wikimedia.org/wiki/File:Clicker_sound.ogg) |
+| Music | `bright-bgm` | [WinAAA, Internet Archive](https://archive.org/details/winaaa-bgm-cc0) |
+| Video effect | `light-speckles` | [Jacopo Bertolotti, Wikimedia Commons](https://commons.wikimedia.org/wiki/File:Incoherent_sum_of_speckles.webm) |
+| Video effect | `particle-sphere` | [PantheraLeo1359531, Wikimedia Commons](https://commons.wikimedia.org/wiki/File:Particle_emitting_sphere_4500p60_20220611.webm) |
+| Font | `noto-sans`, `open-sans` | [Google Fonts open-source catalog](https://googlefonts.github.io/gf-guide/googlefonts.html) |
+
+The catalog pins each downloadable variant by SHA-256, with CC0 for the
+listed audiovisual assets and OFL 1.1 for both fonts. Font imports record the
+actual FreeType family and keep the upstream copyright and license notice in
+`licenses/`. Project ZIP exports carry those notices with the font files.
+Use `set_caption_font` with the family reported in the project manifest.
+Video effects are media clips and can be placed, cropped, keyed or blended
+using the existing timeline operations.
+
+All six catalog files were acquired live on Linux. The local production demo
+passed strict export QA with the music, click, both videos and Noto Sans,
+and produced a separate RenderIR v2 export using the same timed caption
+and attached font. Open Sans was imported and packaged with its license.
 
 ## Security / provenance
 
@@ -61,9 +89,21 @@ Real keyless **acquisition** succeeded once:
   prefix `923bcabb21cd0a72`, provenance provider `wikimedia`, ingested into a
   real temporary project (`/tmp/vidcraft-keyless-live2`).
 
-Not yet live-tested: IA and Openverse acquisition; audio/video acquisition;
-Openverse non-Wikimedia/Flickr sources (policy is discovery-only).
-These are **PARTIALLY_VERIFIED**, not a blanket live claim.
+On 2026-12-07, the production acquisition adapter also recorded these examples
+in temporary project manifests:
+
+| Provider | Kind | Provider asset ID | Bytes |
+| --- | --- | --- | ---: |
+| Internet Archive | Video | `BigBuckBunny_328` | 43,315,070 |
+| Internet Archive | Audio | `winaaa-bgm-cc0` | 12,820,136 |
+| Openverse | Image | `14463e0e-cff5-4872-9085-7b8d9a251344` | 572,195 |
+| Openverse | Audio | `e4b55467-beaa-4173-8c8d-99945172367e` | 1,612,064 |
+
+The Openverse audio request uses the `/v1/audio/` collection. Acquisition
+filters known oversize variants before selecting a download and still
+enforces the byte cap on the actual transfer. CC BY-NC and CC BY-ND are
+refused, including older cached records that expose the restricted license URL.
+Discovery outside the Openverse download allow-list stays available.
 
 ## Residual risks
 

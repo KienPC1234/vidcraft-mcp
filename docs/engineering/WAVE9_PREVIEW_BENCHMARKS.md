@@ -1,5 +1,7 @@
 # WAVE 9 preview benchmarks (same-host, no cross-machine claim)
 
+> Checkpoint record. See [current status](../STATUS.md) for supported behavior.
+
 Host: `Linux-7.0.0-43-generic-x86_64-with-glibc2.43`, Python 3.14.6,
 56 logical CPUs, ffmpeg 8.0.1-3ubuntu2. Measurement date: 2026-12-04.
 Script: `bench/bench_wave9_preview.py`. Raw report:
@@ -45,6 +47,16 @@ Same 4-clip/3 s/3-crossfade project at **1920x1080p30**, quality standard:
 
 47 entries = 84,950 B; build 2.60 s; peak RSS 928.7 MB. These are same-host
 software measurements, not 4K/GPU claims.
+
+## Single-frame Code Video overlay
+
+On Linux, a 12-frame overlay at a 1920×1080 project canvas previously
+took 4.18 s before an edit and 3.81 s after the edit to produce a cold
+frame through the v1 reference path. The same Chromium fixture took
+1.10 s and 1.06 s with the direct overlay path, and 26 ms for a cached
+frame. These are single runs on one host. The test compares each
+preview to the production export and verifies that editing the module
+props invalidates the frame cache.
 
 ## What is *not* claimed
 

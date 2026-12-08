@@ -1,41 +1,27 @@
-# Frame-fx backend note (for `vidcraft-code-video` skill users)
+# Timeline frame effects and transitions
 
-Source of truth: `src/vidcraft/render/vcm_frame_fx.py`
-(`RENDERER_VERSION = "vidcraft-frame-fx/1"`).
-Executable proof: `tests/test_wave5_frame_fx.py` (10 passed, architect
-re-run green: custom Canvas effect + wipe on real frames, endpoints,
-determinism, cache, typed rejections). Summary only; code wins.
+Declare one required `video_frame` input for an `effect` or two for a
+`transition`. For an explicit binding, map each manifest port name to
+a project video asset ID in `add_vcm_clip` or `set_vcm_binding`. The
+transition reads A and B in manifest order.
 
-## What it is
+Install `window.VidCraftFx.render(progress)` in the entry file's inline
+script. Draw the supplied images into the `#vc-fx` canvas. The host provides
+`[data-vc-slot="a"]` for an effect and `[data-vc-slot="a"]` and
+`[data-vc-slot="b"]` for a transition. Read author props from
+`window.__VCM_PROPS__`. Render from the staged pixels and progress for the
+current frame. Progress runs from 0 to 1 across the clip, or is 0 for a
+single frame. The host stages 8-bit sRGB RGBA and encodes opaque H.264
+(yuv420p).
 
-A standalone browser backend: one RGBA frame (effect) or two RGBA frames +
-progress (transition) stage as `data:` URIs; an inline author script draws
-them to a canvas under the strict contract
-`window.VidCraftFx.render(progress)`; the managed-Chromium screenshot is
-the output RGBA frame. `BrowserExecutor` owns every pixel; the
-`allow_network=False` guard is inherited.
+For a transition across adjacent footage, place the VCM clip on an overlay
+track covering the exact window of one native overlap, with empty bindings.
+The host uses the left tail and right head. The two neighbors can use static
+fill or fit, numeric pan and scale, and flip. Shared or ambiguous overlaps,
+insufficient handles, and dynamic styling on the neighbors raise typed
+errors. Explicit audio tracks keep their timing. To use audio embedded in
+the two source videos, arrange it on an audio track.
 
-- `render_frame_effect(FrameEffectSpec{frame, author_js, progress, seed,
-  timeout_ms, cpu_fallback})` — effect intensity frame.
-- `render_frame_transition(FrameTransitionSpec{a, b, progress, author_js,
-  ...})` — `progress` 0.0 = all A, 1.0 = all B.
-- `cpu_effect_fallback` / `cpu_transition_fallback` — explicit escape hatch
-  naming a real `fx.*` / `tx.*` registry id, honored only when the browser
-  path is unavailable or fails. The result always reports `fallback_used`,
-  so a CPU render is never silent.
-
-## Pixel contract
-
-Inputs/outputs are 8-bit straight-alpha RGBA in sRGB, row-major. Canvas 2D
-composites in sRGB directly — multi-layer blending here is gamma-incorrect
-by construction (same documented stance as `frame_ports`). Time is integer
-project frames in a rational timebase; float seconds never cross this
-boundary.
-
-## Why roles still stay UNSUPPORTED
-
-`ROLE_EXECUTORS` in `codevideo_render.py` still maps `effect` and
-`transition` to `None`. This module is not wired to roles: no timeline op
-routes through it, and the hybrid v1 path never calls it. Until that
-wiring lands (with its own tests), `effect`/`transition` entrypoints keep
-returning `UNSUPPORTED` — never render them wrong or advertise them.
+The runtime captures with managed Chromium and disables network access.
+Review endpoint frames, pixel placement, and audio through the overlap
+before delivery. Surface renderer and binding errors from the tool result.

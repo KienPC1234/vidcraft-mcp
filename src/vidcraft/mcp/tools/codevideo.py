@@ -14,6 +14,15 @@ def codevideo_impl(settings, trust_store, inp) -> dict:
     from vidcraft.domain.errors import err
 
     try:
+        if inp.action == "model_scene":
+            from vidcraft.codevideo.model_scene import create_model_scene
+
+            if not inp.project_id:
+                raise err("SCHEMA", "model_scene needs project_id",
+                          suggestions=[{"action": "project_list"}])
+            scene = create_model_scene(settings, inp.project_id, inp.duration_frames,
+                                       asset_id=inp.asset_id, props=inp.props, at_frame=inp.at_frame)
+            return ok(scene, scene["revision"], next_actions=["codevideo"])
         if inp.action == "trust_request":
             module_hash = inp.hash.strip()
             package_id = inp.package_id.strip()
@@ -36,7 +45,17 @@ def codevideo_impl(settings, trust_store, inp) -> dict:
             data = preview_codevideo(settings, path, frame=inp.frame,
                                      project_id=inp.project_id,
                                      trust_store=trust_store,
-                                     entrypoint=inp.entrypoint)
+                                     entrypoint=inp.entrypoint, bindings=inp.bindings,
+                                     props=inp.props)
+            if inp.project_id:
+                from pathlib import Path
+                from urllib.parse import quote
+
+                artifact = Path(data["path"])
+                root = settings.project_dir(inp.project_id) / "renders" / "codevideo"
+                if artifact.parent.resolve() == root.resolve():
+                    data["image_uri"] = (
+                        f"vidcraft://frames/{inp.project_id}/codevideo/{quote(artifact.name)}")
             return ok(data, 0)
         if inp.action == "library":
             project_id = inp.project_id.strip()

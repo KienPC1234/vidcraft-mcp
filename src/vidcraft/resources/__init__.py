@@ -44,14 +44,13 @@ def _cache_dir() -> Path:
 def _extract_to_cache(ref: object, name: str) -> Path | None:
     """Materialise a zip-backed traversable into the persistent cache.
 
-    Writes through a unique temp file and ``os.replace`` so a concurrent
+    Writes through the shared atomic publisher so a concurrent
     reader never observes a partial model/resource (the old direct
     ``write_bytes`` could publish half a file), and creates nested
     directories so ``models/<pack>/<file>`` resources extract correctly from
     zip wheels.
     """
-    import os
-    import uuid
+    from vidcraft.storage.atomic import write_bytes
 
     read_bytes = getattr(ref, "read_bytes", None)
     if not callable(read_bytes):
@@ -65,26 +64,15 @@ def _extract_to_cache(ref: object, name: str) -> Path | None:
     digest = hashlib.sha256(data).hexdigest()[:16]
     target = _cache_dir() / f"{digest}-{name}"
     try:
-        if target.is_file() and target.read_bytes() == data:
-            return target
-    except OSError:
-        pass
-    tmp = target.with_name(f".{target.name}.tmp-{os.getpid()}-"
-                           f"{uuid.uuid4().hex[:8]}")
-    try:
         target.parent.mkdir(parents=True, exist_ok=True)
         # Never write through a pre-existing symlink planted in the cache
         # path (the directory name is derived from a public content hash).
         if target.parent.is_symlink() or target.is_symlink():
             return None
-        tmp.write_bytes(data)
-        os.replace(tmp, target)
+        if target.is_file() and target.read_bytes() == data:
+            return target
+        write_bytes(target, data, durable=False)
     except OSError:
-        try:
-            if tmp.exists():
-                tmp.unlink()
-        except OSError:
-            pass
         return None
     return target
 

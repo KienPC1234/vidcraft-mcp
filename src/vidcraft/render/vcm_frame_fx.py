@@ -9,8 +9,7 @@ an inline author script draws them to a ``W`` x ``H`` canvas under the strict
 contract ``window.VidCraftFx.render(progress)``, and the managed-Chromium
 screenshot is the output RGBA frame. ``BrowserExecutor`` owns every pixel and
 its request guard (``allow_network=False``) is inherited, never
-re-implemented. The H3 timeline path calls :func:`render_frame_effect` /
-:func:`render_frame_transition` once per project frame with
+re-implemented. H3 opens one browser per clip and resets its context per frame, with
 ``progress = local_frame / (duration - 1)`` (``0.0`` for single-frame clips)
 and encodes the opaque frames host-side.
 
@@ -39,6 +38,8 @@ import hashlib
 import io
 import json
 import tempfile
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Literal
 
@@ -48,7 +49,7 @@ from pydantic import BaseModel, Field
 from vidcraft.codevideo import runtime as _runtime
 from vidcraft.domain.errors import DomainError, err
 from vidcraft.render import code_effects as _code_fx
-from vidcraft.render.browser_executor import BrowserExecutor, Rational
+from vidcraft.render.browser_executor import BrowserExecutor, FrameResult, Rational
 
 __all__ = [
     "CACHE_KEY_VERSION",
@@ -63,6 +64,7 @@ __all__ = [
     "clear_frame_fx_cache",
     "cpu_effect_fallback",
     "cpu_transition_fallback",
+    "frame_fx_sequence",
     "render_frame_effect",
     "render_frame_transition",
 ]
@@ -333,14 +335,12 @@ _CONTRACT_PROBE_JS = (
 )
 
 
-def _stage_entry(stage: Path, width: int, height: int, slots: tuple[str, ...],
-                 author_js: str) -> str:
-    """Write ``entry.html``; return the staged document for the cache key."""
+def _entry_html(width: int, height: int, slots: tuple[str, ...], author_js: str) -> str:
     imgs = "\n".join(
         f'<img id="vc-{slot}" data-vc-slot="{slot}" width="{width}" '
         f'height="{height}" alt="">' for slot in slots
     )
-    entry = (
+    return (
         "<!doctype html><html><head><meta charset=\"utf-8\">"
         f"<style>html,body{{margin:0;padding:0;width:{width}px;"
         f"height:{height}px;overflow:hidden;background:transparent}}"
@@ -353,8 +353,6 @@ def _stage_entry(stage: Path, width: int, height: int, slots: tuple[str, ...],
         + "<script>\n" + author_js + "\n</script>"
         + "</body></html>"
     )
-    (stage / "entry.html").write_text(entry, encoding="utf-8")
-    return entry
 
 
 def _rgba_to_png(rgba: bytes, width: int, height: int) -> bytes:
@@ -440,73 +438,66 @@ def cpu_transition_fallback(a: FrameInput, b: FrameInput, progress: float,
 # ---------------------------------------------------------------- browser
 
 
+@contextmanager
+def frame_fx_sequence(width: int, height: int, fps: Rational, author_js: str,
+                      slots: tuple[str, ...], props: dict[str, Any],
+                      *, seed: int = 0, timeout_ms: int = 30000
+                      ) -> Iterator[Callable[[tuple[bytes, ...], float], FrameResult]]:
+    """Reuse Chromium while isolating author state in a fresh context per frame."""
+    _check_dims(width, height)
+    _check_timebase(fps.num, fps.den)
+    _check_author(author_js)
+    _check_props(props)
+    _check_timeout(timeout_ms)
+    document = _entry_html(width, height, slots, author_js)
+    with tempfile.TemporaryDirectory(prefix="vidcraft-framefx-") as tmp:
+        stage = Path(tmp)
+        (stage / "entry.html").write_text(document, encoding="utf-8")
+        with BrowserExecutor(stage, "entry.html", width=width, height=height,
+                             fps=fps, seed=seed, timeout_ms=timeout_ms) as executor:
+            rendered = False
+
+            def render(frames: tuple[bytes, ...], progress: float) -> FrameResult:
+                nonlocal rendered
+                _check_progress(progress)
+                try:
+                    media = {slot: _png_data_uri(_rgba_to_png(rgba, width, height))
+                             for slot, rgba in zip(slots, frames, strict=True)}
+                    if rendered:
+                        executor.reset_context()
+                    rendered = True
+                    if not executor.evaluate(_CONTRACT_PROBE_JS):
+                        raise _contract_missing("no VidCraftFx.render function after page load")
+                    result = executor.render(0, props={**props, "progress": progress}, media=media)
+                except DomainError:
+                    raise
+                except Exception as exc:  # noqa: BLE001 - external browser fault
+                    raise err("BROWSER_RENDER_FAILED",
+                              "frame-fx render failed: " + " ".join(str(exc).split())[:400],
+                              location={"stage": "frame-fx"}) from exc
+                if result.png is None or (result.width, result.height) != (width, height):
+                    raise err("BROWSER_RENDER_FAILED", "frame-fx capture has invalid dimensions or data",
+                              location={"stage": "frame-fx"})
+                return result
+
+            yield render
+
+
 def _run_browser(frames: dict[str, FrameInput], width: int, height: int,
                  fps_num: int, fps_den: int, seed: int, timeout_ms: int,
                  author_js: str, progress: float,
                  extra_props: dict[str, Any] | None = None) -> tuple[bytes, bytes, str]:
-    """Stage, render one frame, close the executor; return (rgba, png, doc)."""
+    """One-shot entry point shared by the frame effect and transition tools."""
     report = _runtime.probe_render()
     if not report.get("configured"):
         raise _needs_extra(str(report.get("reason", "not configured")))
-    media: dict[str, str] = {}
-    for slot, frame in frames.items():
-        media[slot] = _png_data_uri(
-            _rgba_to_png(frame.rgba, frame.width, frame.height))
-    # The author hook reads its mix from ``window.__VCM_PROPS__.progress``;
-    # caller params ride along but never shadow the reserved progress key.
-    page_props: dict[str, Any] = {**(extra_props or {}),
-                                  "progress": float(progress)}
-    with tempfile.TemporaryDirectory(prefix="vidcraft-framefx-") as tmp:
-        stage = Path(tmp)
-        staged_entry = _stage_entry(stage, width, height,
-                                    tuple(frames), author_js)
-        executor = BrowserExecutor(
-            stage, "entry.html",
-            width=width, height=height,
-            fps=Rational(num=fps_num, den=fps_den),
-            seed=seed, timeout_ms=timeout_ms,
-        )
-        try:
-            executor.start()
-            try:
-                try:
-                    ok = executor.evaluate(_CONTRACT_PROBE_JS)
-                except DomainError:
-                    raise
-                except Exception as exc:  # noqa: BLE001 - external browser fault
-                    raise _contract_missing(str(exc)) from exc
-                if not ok:
-                    raise _contract_missing(
-                        "no VidCraftFx.render function after page load")
-                # Cancellation: close() stops page/browser/driver; the
-                # try/finally guarantees no orphan Chromium on any failure.
-                # (A leaked driver keeps its event loop running and breaks
-                # every later sync Playwright call in this thread.)
-                result = executor.render(0, props=page_props, media=media)
-            finally:
-                executor.close()
-        except DomainError:
-            raise
-        except Exception as exc:  # noqa: BLE001 - external browser fault
-            try:
-                executor.close()
-            except Exception:  # noqa: BLE001 - cleanup never masks the error
-                pass
-            raise err(
-                "BROWSER_RENDER_FAILED",
-                "frame-fx render failed: " + " ".join(str(exc).split())[:400],
-                location={"stage": "frame-fx"},
-            ) from exc
-        if result.png is None:
-            raise err("BROWSER_RENDER_FAILED",
-                      "frame-fx frame produced no capture",
-                      location={"stage": "frame-fx"})
-        if (result.width, result.height) != (width, height):
-            raise err("BROWSER_RENDER_FAILED",
-                      f"capture is {result.width}x{result.height}, expected "
-                      f"{width}x{height}",
-                      location={"stage": "frame-fx"})
-        return result.rgba, result.png, staged_entry
+    slots = tuple(frames)
+    with frame_fx_sequence(width, height, Rational(num=fps_num, den=fps_den),
+                           author_js, slots, extra_props or {},
+                           seed=seed, timeout_ms=timeout_ms) as render:
+        result = render(tuple(frame.rgba for frame in frames.values()), progress)
+    assert result.png is not None
+    return result.rgba, result.png, _entry_html(width, height, slots, author_js)
 
 
 def render_frame_effect(spec: FrameEffectSpec) -> FrameFxResult:
@@ -519,11 +510,7 @@ def render_frame_effect(spec: FrameEffectSpec) -> FrameFxResult:
     _check_cpu_fallback(spec.cpu_fallback, "fx")
     _check_props(spec.props)
 
-    with tempfile.TemporaryDirectory(prefix="vidcraft-framefx-") as tmp:
-        # Pre-stage once so the cache key covers the exact bytes rendered.
-        probe_stage = Path(tmp)
-        staged_preview = _stage_entry(probe_stage, frame.width, frame.height,
-                                      ("a",), spec.author_js)
+    staged_preview = _entry_html(frame.width, frame.height, ("a",), spec.author_js)
     key = _cache_key("effect", frame.width, frame.height,
                      frame.fps_num, frame.fps_den, spec.seed,
                      float(spec.progress), staged_preview,
@@ -583,9 +570,7 @@ def render_frame_transition(spec: FrameTransitionSpec) -> FrameFxResult:
             "retime both inputs to one rational timebase first")
 
     width, height = spec.a.width, spec.a.height
-    with tempfile.TemporaryDirectory(prefix="vidcraft-framefx-") as tmp:
-        staged_preview = _stage_entry(Path(tmp), width, height, ("a", "b"),
-                                      spec.author_js)
+    staged_preview = _entry_html(width, height, ("a", "b"), spec.author_js)
     key = _cache_key("transition", width, height,
                      spec.a.fps_num, spec.a.fps_den, spec.seed,
                      float(spec.progress), staged_preview,

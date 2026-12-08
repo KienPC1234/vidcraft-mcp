@@ -1,8 +1,4 @@
-name: vidcraft-image-editing
-description: >-
-  Still image editing in VIDCraft - non-destructive adjustments, retouch, text overlays, batch work.
-compatibility:
-  - claude-code
-  - codex
-  - cursor
-  - opencode
+interface:
+  display_name: "VIDCraft Image Editing"
+  short_description: "Adjust and export imported still images"
+  default_prompt: "Use $vidcraft-image-editing to edit these stills and export the derived images."

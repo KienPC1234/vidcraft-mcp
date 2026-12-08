@@ -1,5 +1,7 @@
 # WAVE 7 capability matrix — evidence-based, 2026-12-03
 
+> Checkpoint record. See [current status](../STATUS.md) for supported behavior.
+
 Base: `238539f`. "tested" = test in `tests/` exercises it on Linux
 (Python 3.14, ffmpeg 8.0.1, Playwright 1.65.2 + Chromium, bwrap uid 994).
 "needs platform run" = code + tests exist, only Linux executed here.

@@ -3577,6 +3577,11 @@ stt = [
     { name = "faster-whisper" },
     { name = "huggingface-hub" },
 ]
+text-ai = [
+    { name = "huggingface-hub" },
+    { name = "onnxruntime" },
+    { name = "tokenizers" },
+]
 vision = [
     { name = "open-clip-torch" },
     { name = "torch" },
@@ -3586,16 +3591,18 @@ vision = [
 requires-dist = [
     { name = "click", specifier = ">=8.1" },
     { name = "dearpygui", marker = "extra == 'gui'", specifier = ">=1.11" },
-    { name = "faster-whisper", marker = "extra == 'stt'", specifier = ">=1.0" },
+    { name = "faster-whisper", marker = "extra == 'stt'", specifier = ">=1.2" },
     { name = "fastmcp", specifier = ">=2.5" },
     { name = "ffmpeg-python", specifier = ">=0.2.0" },
     { name = "huggingface-hub", marker = "extra == 'stt'", specifier = ">=0.20" },
+    { name = "huggingface-hub", marker = "extra == 'text-ai'", specifier = ">=0.20" },
     { name = "hypothesis", marker = "extra == 'dev'", specifier = ">=6.0" },
     { name = "keyring", marker = "extra == 'settings'", specifier = ">=25" },
     { name = "mypy", marker = "extra == 'dev'", specifier = ">=1.10" },
     { name = "numpy", specifier = ">=2.0" },
     { name = "onnxruntime", marker = "extra == 'audio-ai'", specifier = ">=1.17" },
     { name = "onnxruntime", marker = "extra == 'dev'", specifier = ">=1.17" },
+    { name = "onnxruntime", marker = "extra == 'text-ai'", specifier = ">=1.17" },
     { name = "open-clip-torch", marker = "extra == 'vision'", specifier = ">=2.0" },
     { name = "opencv-python-headless", specifier = ">=4.8.0" },
     { name = "opentimelineio", marker = "extra == 'interop'", specifier = ">=0.16" },
@@ -3608,10 +3615,11 @@ requires-dist = [
     { name = "pyyaml", specifier = ">=6.0" },
     { name = "ruff", marker = "extra == 'dev'", specifier = ">=0.5" },
     { name = "soundfile", specifier = ">=0.12" },
+    { name = "tokenizers", marker = "extra == 'text-ai'", specifier = ">=0.21" },
     { name = "tomli-w", specifier = ">=1.0" },
     { name = "torch", marker = "extra == 'vision'", specifier = ">=2.2" },
 ]
-provides-extras = ["settings", "gui", "image-large", "codevideo-render", "audio-ai", "stt", "vision", "interop", "dev"]
+provides-extras = ["settings", "gui", "image-large", "codevideo-render", "audio-ai", "stt", "text-ai", "vision", "interop", "dev"]
 
 [[package]]
 name = "watchfiles"

@@ -1,5 +1,7 @@
 # WAVE 9 security review (preview + strict preflight)
 
+> Checkpoint record. See [current status](../STATUS.md) for supported behavior.
+
 Status: preview, strict and asset-provider surfaces reviewed and tested on
 2026-12-04 (Linux). Asset branch is merged; live provider behavior remains
 NOT_VERIFIED. Independent-review findings were fixed before this checkpoint.

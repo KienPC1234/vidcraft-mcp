@@ -43,6 +43,7 @@ from vidcraft.codevideo.build import requires_toolchain, source_tree_hash
 from vidcraft.codevideo.manifest import dump_manifest
 from vidcraft.codevideo.package import (
     build_package,
+    copy_verified_package,
     extract_package,
     inspect_package,
 )
@@ -234,6 +235,8 @@ def _render_package_preview(
     width: int | None,
     height: int | None,
     entrypoint_id: str = "",
+    bindings: dict[str, str] | None = None,
+    props: dict | None = None,
 ) -> dict:
     info = inspect_package(package_path)
     manifest = info["manifest"]
@@ -271,10 +274,36 @@ def _render_package_preview(
     out_width = manifest.canvas.width if width is None else width
     out_height = manifest.canvas.height if height is None else height
     fps = Rational(num=manifest.canvas.fps.num, den=manifest.canvas.fps.den)
+    from vidcraft.codevideo.model_scene import validate_orbit_props
+    from vidcraft.render.model_slots import inject_models, load_model_slot
+    from vidcraft.render.videoslot import bind_slots
+
+    validate_orbit_props(entrypoint, props or {}, duration_frames)
+    slots = [slot for slot in manifest.media_bindings if slot.type == "model_slot"]
+    models: dict[str, bytes] = {}
+    if slots or bindings:
+        from vidcraft.app.assets import _resolve_asset, get_assets_manifest
+        from vidcraft.storage.store import load_project
+
+        if not project_id:
+            raise err("SCHEMA", "Preview with model bindings needs project_id")
+        try:
+            load_project(s, project_id)
+        except FileNotFoundError:
+            raise err("NOT_FOUND", "Project does not exist", location={"project_id": project_id}) from None
+        assets = get_assets_manifest(s, project_id)
+        for slot in bind_slots(slots, bindings or {},
+                               {aid: info.get("kind", "") for aid, info in assets.items()}):
+            info = assets.get(slot.asset_id) or {}
+            source = _resolve_asset(s, project_id, info) if info else None
+            models[slot.name], _digest = load_model_slot(s, source, info, slot.asset_id)
 
     with tempfile.TemporaryDirectory(prefix="vidcraft-vcm-preview-") as temp_dir:
-        composition_dir = Path(temp_dir) / "composition"
-        extract_package(package_path, composition_dir)
+        staging = Path(temp_dir)
+        verified = staging / "verified.vcm"
+        copy_verified_package(package_path, verified, sha256)
+        composition_dir = staging / "composition"
+        extract_package(verified, composition_dir)
         with _PREVIEW_LOCK:
             executor = BrowserExecutor(
                 composition_dir,
@@ -286,7 +315,8 @@ def _render_package_preview(
             )
             try:
                 executor.start()
-                result = executor.render(frame)
+                inject_models(executor, models)
+                result = executor.render(frame, props=props) if props else executor.render(frame)
             finally:
                 executor.close()
 
@@ -297,6 +327,8 @@ def _render_package_preview(
                 f"frame {frame} did not produce a PNG capture",
                 location={"frame": frame},
             )
+        if bindings or props:
+            package_name = f"{package_name}-{hashlib.sha256(png).hexdigest()[:12]}"
         output = _preview_output(s, package_name, frame, project_id)
         output.parent.mkdir(parents=True, exist_ok=True)
         output.write_bytes(png)
@@ -323,6 +355,8 @@ def preview_codevideo(
     width: int | None = None,
     height: int | None = None,
     entrypoint: str = "",
+    bindings: dict[str, str] | None = None,
+    props: dict | None = None,
 ) -> dict:
     """Render one deterministic preview frame from a trusted `.vcm` package.
 
@@ -365,6 +399,8 @@ def preview_codevideo(
                 width=width,
                 height=height,
                 entrypoint_id=entrypoint,
+                bindings=bindings,
+                props=props,
             )
 
     if p.suffix.lower() == ".vcm":
@@ -378,6 +414,8 @@ def preview_codevideo(
             width=width,
             height=height,
             entrypoint_id=entrypoint,
+            bindings=bindings,
+            props=props,
         )
 
     raise _schema_needs_vcm()

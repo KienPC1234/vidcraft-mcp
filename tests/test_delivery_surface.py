@@ -15,7 +15,7 @@ def _flat_params(fn) -> dict:
     sig = inspect.signature(fn)
     out = {}
     for name, p in sig.parameters.items():
-        if name == "project_id":
+        if name in {"project_id", "revision"}:
             continue
         assert p.default is not inspect.Parameter.empty, name
         out[name] = p.default
@@ -32,7 +32,7 @@ def test_shared_delivery_fields():
         assert default == fields[name].default, name
     export = _flat_params(m.render_export)
     assert set(export) == set(fields) | {
-        "audio_only", "subtitles", "strict", "allow_fallbacks", "commercial"}
+        "audio_only", "subtitles", "strict", "allow_fallbacks", "commercial", "review_token"}
     for name in fields:
         assert export[name] == fields[name].default, name
 

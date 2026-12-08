@@ -1,5 +1,7 @@
 # WAVE 8 render parity — V1 delivery vs RenderIR v2 slice (2026-12-04)
 
+> Checkpoint record. See [current status](../STATUS.md) for supported behavior.
+
 Baseline: `14af989` (master). Integration branch: `feat/wave8-consolidated`
 (local only). V1 (`compiler` + `ffmpeg_backend`) remains the delivery path;
 the v2 slice is opt-in and refuses everything outside the proven subset.

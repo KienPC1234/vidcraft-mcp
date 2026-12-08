@@ -1,8 +1,4 @@
-name: vidcraft-quality-review
-description: >-
-  QA and release review for VIDCraft outputs - preflight, scopes, delivery verification, regression comparison.
-compatibility:
-  - claude-code
-  - codex
-  - cursor
-  - opencode
+interface:
+  display_name: "VIDCraft Quality Review"
+  short_description: "Verify preview and delivery artifacts"
+  default_prompt: "Use $vidcraft-quality-review to review this export against the requested delivery settings."

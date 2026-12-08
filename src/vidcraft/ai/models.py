@@ -23,12 +23,15 @@ machines (AGENTS.md §0.5/§0.6). `fetch` remains the only network path.
 from __future__ import annotations
 
 import os
-import sys
 from pathlib import Path
 from typing import Literal
 
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, field_validator
+
+from vidcraft.platforms import user_config_dir
+from vidcraft.storage.atomic import write_text
+from vidcraft.storage.locks import file_lock
 
 PRESET_ENV = "VIDCRAFT_MODELS_FILE"
 
@@ -69,16 +72,21 @@ def presets_path() -> Path:
     raw = os.environ.get(PRESET_ENV, "").strip()
     if raw:
         return Path(raw).expanduser()
-    if os.name == "nt":
-        root = Path(os.environ.get("APPDATA", str(Path.home() / "AppData" / "Roaming")))
-        return root / "vidcraft" / "models.yaml"
-    if sys.platform == "darwin":
-        return Path.home() / "Library" / "Application Support" / "vidcraft" / "models.yaml"
-    return Path.home() / ".config" / "vidcraft" / "models.yaml"
+    directory = user_config_dir()
+    primary = directory / "models.yaml"
+    if primary.exists():
+        return primary
+    # Older releases ignored XDG_CONFIG_HOME and used lowercase on macOS.
+    legacy = (directory.parent / "vidcraft" if directory.name == "VIDCraft"
+              else Path.home() / ".config" / "vidcraft") / "models.yaml"
+    return legacy if legacy.is_file() else primary
 
 
 def load_presets() -> dict[str, ModelPreset]:
-    path = presets_path()
+    return _load_presets(presets_path())
+
+
+def _load_presets(path: Path) -> dict[str, ModelPreset]:
     if not path.exists():
         return {}
     try:
@@ -105,35 +113,32 @@ def get_preset(name: str) -> ModelPreset | None:
     return load_presets().get(str(name).strip())
 
 
+def _write_presets(path: Path, current: dict[str, ModelPreset]) -> Path:
+    doc = {"models": {name: preset.model_dump(exclude={"name"})
+                      for name, preset in sorted(current.items())}}
+    return write_text(path, yaml.safe_dump(doc, sort_keys=False, allow_unicode=True))
+
+
 def save_preset(preset: ModelPreset | dict) -> Path:
     item = preset if isinstance(preset, ModelPreset) else ModelPreset(**preset)
-    current = load_presets()
-    current[item.name] = item
     path = presets_path()
-    path.parent.mkdir(parents=True, exist_ok=True)
-    doc = {"models": {n: p.model_dump(exclude={"name"}) for n, p in
-                      sorted(current.items())}}
-    tmp = path.with_name(path.name + ".tmp")
-    tmp.write_text(yaml.safe_dump(doc, sort_keys=False, allow_unicode=True),
-                   encoding="utf-8")
-    os.replace(tmp, path)
-    return path
+    with file_lock(path.with_suffix(".lock")):
+        current = _load_presets(path)
+        current[item.name] = item
+        return _write_presets(path, current)
 
 
 def delete_preset(name: str) -> bool:
-    current = load_presets()
-    if name not in current:
-        return False
-    current.pop(name)
     path = presets_path()
-    path.parent.mkdir(parents=True, exist_ok=True)
-    doc = {"models": {n: p.model_dump(exclude={"name"}) for n, p in
-                      sorted(current.items())}}
-    tmp = path.with_name(path.name + ".tmp")
-    tmp.write_text(yaml.safe_dump(doc, sort_keys=False, allow_unicode=True),
-                   encoding="utf-8")
-    os.replace(tmp, path)
-    return True
+    if not path.is_file():
+        return False
+    with file_lock(path.with_suffix(".lock")):
+        current = _load_presets(path)
+        if name not in current:
+            return False
+        del current[name]
+        _write_presets(path, current)
+        return True
 
 
 def status(preset: ModelPreset) -> dict:

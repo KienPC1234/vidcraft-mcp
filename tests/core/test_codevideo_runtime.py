@@ -336,3 +336,30 @@ def test_only_which_results_are_paths(monkeypatch, tmp_path):
     assert str(tmp_path) not in json.dumps(report)
     for stage in report.values():
         assert str(tmp_path) not in stage["reason"]
+
+
+@pytest.mark.parametrize(("system", "machine", "relative"), [
+    ("linux", "aarch64", "chromium-1234/chrome-linux-arm64/chrome"),
+    ("darwin", "arm64", "chromium-1234/chrome-mac-arm64/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing"),
+    ("win32", "AMD64", "chromium_headless_shell-1235/chrome-headless-shell-win64/chrome-headless-shell.exe"),
+])
+def test_managed_browser_uses_host_layout_and_own_revision(monkeypatch, tmp_path, system, machine, relative):
+    monkeypatch.setattr(runtime.sys, "platform", system)
+    monkeypatch.setattr(runtime.host_platform, "machine", lambda: machine)
+    monkeypatch.setenv("PLAYWRIGHT_BROWSERS_PATH", "browsers")
+    monkeypatch.setenv("INIT_CWD", str(tmp_path))
+    package = tmp_path / "playwright"
+    registry = package / "driver" / "package" / "browsers.json"
+    registry.parent.mkdir(parents=True)
+    registry.write_text(json.dumps({"browsers": [
+        {"name": "chromium", "revision": "1234"},
+        {"name": "chromium-headless-shell", "revision": "1235"},
+    ]}), encoding="utf-8")
+    executable = tmp_path / "browsers" / relative
+    executable.parent.mkdir(parents=True)
+    executable.touch()
+    executable.chmod(0o700)
+    monkeypatch.setattr(runtime, "_playwright_package_dir", lambda: package)
+    assert runtime._managed_chromium_path() == str(executable)
+    executable.unlink()
+    assert runtime._managed_chromium_path() is None

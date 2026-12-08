@@ -18,7 +18,18 @@ from pydantic import BaseModel, Field
 from vidcraft.domain.errors import DomainError, err, scrub_secrets
 
 LicenseStatus = Literal["ALLOWED", "REVIEW_REQUIRED", "DENIED", "UNKNOWN"]
-MediaType = Literal["image", "video", "audio"]
+MediaType = Literal["image", "video", "audio", "font", "model_3d"]
+ProductionRole = Literal["", "sound_effect", "music", "video_effect", "footage", "font", "model_3d"]
+
+
+def restricted_cc_license(text: str) -> bool:
+    """Recognize noncommercial and no-derivatives terms before plain CC BY."""
+    import re
+
+    return bool(re.search(
+        r"\bby(?:[-\s]+(?:sa|nc|nd))*[-\s]+(?:nc|nd)\b"
+        r"|\bnon[-\s]?commercial\b|\bno[-\s]+derivatives\b",
+        text, re.IGNORECASE))
 
 #: Type alias kept for callers that want to say ``raise ProviderError``.
 ProviderError = DomainError
@@ -30,6 +41,7 @@ class SearchRequest(BaseModel):
 
     query: str
     media_type: str = "video"
+    asset_role: ProductionRole = ""
     provider: str = ""
     orientation: str = ""
     min_width: int = 0
@@ -51,6 +63,7 @@ class AssetCandidate(BaseModel):
     provider_asset_id: str
     title: str = ""
     media_type: MediaType
+    asset_role: ProductionRole = ""
     creator: str = ""
     page_url: str = ""
     preview_url: str = ""
@@ -82,6 +95,15 @@ class SearchResult(BaseModel):
     warnings: list[str] = Field(default_factory=list)
 
 
+class ProviderCapability(BaseModel):
+    provider: str
+    media_types: list[MediaType]
+    catalog_roles: list[ProductionRole]
+    local_catalog: bool
+    needs_api_key: bool
+    configured: bool
+
+
 class AcquireRequest(BaseModel):
     project_id: str
     provider: str
@@ -110,6 +132,7 @@ class AcquisitionRecord(BaseModel):
     bytes: int
     mime: str = ""
     asset_id: str
+    asset_role: ProductionRole = ""
     source_metadata: dict[str, Any] = Field(default_factory=dict)
 
 

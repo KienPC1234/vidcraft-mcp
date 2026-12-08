@@ -97,7 +97,7 @@ PARITY: dict[str, str] = {
     "nested_inline": "promoted",
     "delivery_span": "promoted",
     "overlays_partial_window": "captured",
-    "captions_partial_window": "captured",
+    "captions_partial_window": "promoted",
     "adjustments_partial_window": "captured",
     "transitions": "captured",
     "audio_duck": "captured",
@@ -635,7 +635,7 @@ def _inline_mount(parent: Project, mount: Clip,
         new_cursor = end
 
     for track in nested.tracks:
-        if track.type not in ("overlay", "audio", "adjustment"):
+        if track.type not in ("overlay", "audio", "adjustment") or track.muted:
             continue
         for c in sorted([c for c in track.clips if c.enabled],
                         key=lambda c: (c.start_frame, c.id)):
@@ -782,12 +782,12 @@ def _overlay_entries(project: Project, extra: list[Clip] | None = None,
     for clip in extra or []:
         ordered.append((clip.start_frame, -1, clip.id, clip))
     for track_index, track in enumerate(project.tracks):
-        if track.type != "overlay":
+        if track.type != "overlay" or track.muted:
             continue
         for clip in track.clips:
             if clip.enabled:
                 ordered.append((clip.start_frame, track_index, clip.id, clip))
-    ordered.sort(key=lambda row: (row[0], row[1], row[2]))
+    ordered.sort(key=lambda row: row[1])
     return ordered
 
 
@@ -1070,17 +1070,15 @@ def _chain_audio_policy(project: Project, decode_nodes: list[IRNodeV2],
 
 
 def _lower_captions(project: Project, base: IRNodeV2,
-                    nodes: list[IRNodeV2], diagnostics: list[Diagnostic], *,
+                    nodes: list[IRNodeV2], *,
                     range_start: int, range_end: int) -> IRNodeV2:
     """Lower text clips to ``caption`` nodes (v1 libass burn source).
 
     Each enabled non-blank text clip becomes a timed ``caption`` node
     carrying ``text``/``style_id``/``font_family``/``words``/``motion`` —
-    the same fields the v1 ASS writer consumes. Full-plan captions stack
-    onto the base like overlays; partial captions stay standalone (timing
-    intact) with a ``block`` until a slice/composite pass exists.
+    the fields the ASS writer consumes. Each blend spans the base. The
+    caption input retains its own active interval.
     """
-    plan_len = range_end - range_start
     for track in project.tracks:
         if track.type != "text":
             continue
@@ -1107,23 +1105,13 @@ def _lower_captions(project: Project, base: IRNodeV2,
                 alpha_mode="straight",
             )
             nodes.append(node)
-            if start == 0 and duration == plan_len:
-                blend = IRNodeV2(
-                    id=f"blend_{clip.id}", kind="blend",
-                    inputs={"base": base.id, "over": node.id},
-                    start_frame=start, duration_frames=duration,
-                )
-                nodes.append(blend)
-                base = blend
-            else:
-                diagnostics.append(_diag(
-                    "CAPTION_WINDOW_NOT_LOWERED", "block", clip.id,
-                    f"caption clip {clip.id} covers plan frames {start}.."
-                    f"{start + duration} of {plan_len}; v2 cannot preserve "
-                    "base frames outside a caption window yet",
-                    "flatten partial captions in v1 or wait for a slice/"
-                    "composite lowering pass",
-                ))
+            blend = IRNodeV2(
+                id=f"blend_{clip.id}", kind="blend",
+                inputs={"base": base.id, "over": node.id},
+                start_frame=base.start_frame, duration_frames=base.duration_frames,
+            )
+            nodes.append(blend)
+            base = blend
     return base
 
 
@@ -1133,7 +1121,7 @@ def _adjustment_entries(project: Project,
     """Nested-mount adjustments first, then direct tracks (v1 order)."""
     ordered = list(extra or [])
     for track in project.tracks:
-        if track.type != "adjustment":
+        if track.type != "adjustment" or track.muted:
             continue
         ordered.extend(sorted(
             (c for c in track.clips if c.enabled),
@@ -1313,7 +1301,7 @@ def lower_project(project: Project, *, asset_meta: dict | None = None,
         extra=nested_overlays, beds=beds,
     )
     base = _lower_captions(
-        project, base, nodes, diagnostics,
+        project, base, nodes,
         range_start=range_start, range_end=range_end,
     )
     base = _lower_adjustments(

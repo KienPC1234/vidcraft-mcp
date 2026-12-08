@@ -1,8 +1,4 @@
-name: vidcraft-code-video
-description: >-
-  Code-generated video with VIDCraft VCM packages - build, validate, trust, and render HTML/TSX compositions.
-compatibility:
-  - claude-code
-  - codex
-  - cursor
-  - opencode
+interface:
+  display_name: "VIDCraft Code Video"
+  short_description: "Build and place trusted VCM graphics and 3D overlays"
+  default_prompt: "Use $vidcraft-code-video to create a code-driven title for my timeline."

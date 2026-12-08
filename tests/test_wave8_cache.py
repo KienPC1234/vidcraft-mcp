@@ -9,10 +9,12 @@ just trusted as JSON.
 from __future__ import annotations
 
 import json
+import errno
 import os
 import shutil
 import subprocess
 import threading
+import traceback
 from pathlib import Path
 
 import pytest
@@ -117,19 +119,32 @@ def test_v2_poisoned_wrong_resolution_is_a_miss(tmp_path: Path) -> None:
 
 @need_ffmpeg
 def test_v2_concurrent_same_key_renders_stage_independently(
-        tmp_path: Path) -> None:
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from vidcraft.platforms import windows
+
     s = _settings(tmp_path)
     image = _png(tmp_path / "a.png", (30, 120, 200))
     spec = _spec(image)
     cache = tmp_path / "cache"
-    errors: list[BaseException] = []
+    errors: list[str] = []
     results: list[v2v.VideoSliceResult] = []
+    original_replace = os.replace
+    denied = threading.Event()
+
+    def replace(src, dst, *args, **kwargs):
+        if Path(dst).name.startswith("v2video_") and not denied.is_set():
+            denied.set()
+            raise PermissionError(errno.EACCES, "simulated Windows sharing violation")
+        return original_replace(src, dst, *args, **kwargs)
+
+    monkeypatch.setattr(v2v, "replace_file", windows.replace_with_retry)
+    monkeypatch.setattr(os, "replace", replace)
 
     def worker() -> None:
         try:
             results.append(v2v.render_slice_cached(spec, cache, settings=s))
-        except BaseException as exc:  # noqa: BLE001 - asserted below
-            errors.append(exc)
+        except BaseException:  # noqa: BLE001 - asserted below
+            errors.append(traceback.format_exc())
 
     threads = [threading.Thread(target=worker) for _ in range(2)]
     for thread in threads:
@@ -137,6 +152,7 @@ def test_v2_concurrent_same_key_renders_stage_independently(
     for thread in threads:
         thread.join()
     assert not errors, errors
+    assert denied.is_set()
     assert len(results) == 2
     assert results[0].path == results[1].path
     info = v2v.probe_streams(s, results[0].path)

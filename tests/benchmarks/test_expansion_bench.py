@@ -6,7 +6,7 @@ import sys
 
 def test_bench_report_schema_and_sanity(tmp_path):
     from pathlib import Path as _P
-    repo = _P(__file__).resolve().parents[1]
+    repo = _P(__file__).resolve().parents[2]
     out = tmp_path / "bench.json"
     proc = subprocess.run(
         [sys.executable, str(repo / "bench" / "bench_expansion.py"),

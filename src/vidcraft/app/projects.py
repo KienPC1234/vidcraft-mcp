@@ -94,33 +94,37 @@ def create_project(s: Settings, name: str, profile: str = "short_vertical",
 
 
 def open_project(s: Settings, project_id: str) -> dict:
-    """Open by id (registry or folder). Restores state, reports missing footage."""
+    """Open a portable folder and return its current editing context."""
     try:
         p = load_project(s, project_id)
     except FileNotFoundError:
-        # portable open: registry may be stale — rescan once
-        registry.rebuild_from_workspace(s)
-        try:
-            p = load_project(s, project_id)
-        except FileNotFoundError:
-            raise err("NOT_FOUND", f"Project {project_id} not found in workspace {s.data_dir}",
-                      location={"project_id": project_id})
+        raise err("NOT_FOUND", f"Project {project_id} not found in workspace {s.data_dir}",
+                  location={"project_id": project_id},
+                  suggestions=[{"action": "project_list"}]) from None
     m = read_manifest(s, project_id)
     assets = get_assets_manifest(s, project_id)
     missing = [aid for aid, info in assets.items()
-               if not _resolve_asset(s, project_id, info).exists()]
+               if not _resolve_asset(s, project_id, info).is_file()]
     registry.upsert(s, project_id, m.get("name", project_id),
                     m.get("media_mode", "copy"), p.profile_id, p.revision)
     return {"project_id": project_id, "name": m.get("name", project_id),
             "revision": p.revision, "duration_frames": p.duration_frames(),
+            "profile": p.profile_id, "canvas": p.canvas.model_dump(),
+            "timebase": p.timebase.model_dump(),
+            "tracks": [{"id": t.id, "type": t.type, "locked": t.locked,
+                        "muted": t.muted} for t in p.tracks],
             "assets": len(assets), "missing": missing,
             "media_mode": m.get("media_mode", "copy")}
 
 
 def list_projects(s: Settings) -> list[dict]:
-    rows = registry.list_all(s)
-    if not rows:
-        # first run / deleted sqlite: rescan portable folders
-        registry.rebuild_from_workspace(s)
-        rows = registry.list_all(s)
-    return rows
+    return registry.scan_workspace(s)
+
+
+def list_profiles() -> list[dict]:
+    return [{"id": profile,
+             "canvas": {"width": int(f.get("width", 1080)),
+                        "height": int(f.get("height", 1080))},
+             "timebase": {"fps_num": int(f.get("fps_num", 30)),
+                          "fps_den": int(f.get("fps_den", 1))}}
+            for profile, f in sorted(_formats().items())]

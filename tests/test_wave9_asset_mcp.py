@@ -16,7 +16,7 @@ from vidcraft.app.assets import get_assets_manifest
 from vidcraft.app.projects import create_project
 from vidcraft.mcp.contracts import AssetProviderIn
 from vidcraft.mcp.tools import asset_provider as _t_asset
-from vidcraft.providers import service
+from vidcraft.providers import pexels, service
 from vidcraft.providers.contracts import AssetCandidate, SearchResult
 from vidcraft.settings import Settings
 
@@ -78,7 +78,7 @@ def test_mcp_search_approve_acquire_status(tmp_path, monkeypatch):
     monkeypatch.setattr(service, "SecretsStore",
                         lambda: FakeSecrets({"pexels": "secret-key"}))
     monkeypatch.setattr(
-        service.pexels, "search",
+        pexels, "search",
         lambda settings, request, key: SearchResult(
             provider="pexels", query=request.query, candidates=[candidate],
             page=request.page, per_page=request.limit, total_results=1))
@@ -152,7 +152,7 @@ def test_mcp_acquire_requires_review_opt_in(tmp_path, monkeypatch):
     monkeypatch.setattr(service, "SecretsStore",
                         lambda: FakeSecrets({"pexels": "k"}))
     monkeypatch.setattr(
-        service.pexels, "search",
+        pexels, "search",
         lambda settings, request, key: SearchResult(
             provider="pexels", query=request.query, candidates=[candidate],
             page=1, per_page=12, total_results=1))

@@ -1,5 +1,7 @@
 # WAVE 9 frozen contracts (Batch 1)
 
+> Checkpoint record. See [current status](../STATUS.md) for supported behavior.
+
 Base SHA: `d6255e7ea6cee8d08b2ff500e61ae4b265fc8ebe` (master after Wave 8).
 This document freezes the interfaces the preview and asset branches build
 against. Changes require a version bump in the named module and updated

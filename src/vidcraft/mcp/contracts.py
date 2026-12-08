@@ -8,12 +8,24 @@ from typing import Literal
 
 from pydantic import BaseModel, Field
 
+from vidcraft.ai.options import Hotword
+from vidcraft.domain.language import LanguageTag
+
+from vidcraft.providers.contracts import MediaType, ProductionRole
+
 
 class ProjectCreateIn(BaseModel):
     name: str = "Untitled"
     profile: str = "short_vertical"
     media_mode: str = "copy"  # copy = portable self-contained | link = keep footage in place
 
+
+
+class TranscriptCueIn(BaseModel):
+    start_ms: int = Field(ge=0)
+    end_ms: int = Field(gt=0)
+    text: str = Field(min_length=1, max_length=6000)
+    lang: LanguageTag | None = None
 
 
 class MaintainIn(BaseModel):
@@ -28,14 +40,18 @@ class MaintainIn(BaseModel):
     gutter: int = 16  # collage gutter px
     text: str = ""  # transcript_attach inline text (when dest is empty)
     lang: str = "en"  # transcript language tag (BCP-47; never assumed, always stored)
+    transcript_cues: list[TranscriptCueIn] | None = Field(default=None, min_length=1, max_length=5000)
     family: str = ""  # font_attach: family name declared for font asset_ids
+    profile: str = Field(default="", description="Target profile for retarget; dest is a legacy alias")
+    base_revision: int | None = Field(default=None, ge=1, description="Revision guard for retarget and package")
+    dry_run: bool = Field(default=False, description="Preview the canvas change for retarget")
 
 
 
 class CodeVideoIn(BaseModel):
     action: Literal[
         "validate", "describe", "library", "build", "trust_request", "trust_status",
-        "preview",
+        "preview", "model_scene",
     ] = "validate"
     project_id: str = ""
     path: str = ""
@@ -46,6 +62,11 @@ class CodeVideoIn(BaseModel):
     level: str = "third_party"  # reserved label; approval is CLI-only
     frame: int = 0  # preview: non-negative integer local frame
     entrypoint: str = ""  # preview: entrypoint id (default: scene, else first)
+    duration_frames: int | None = Field(default=None, ge=1, le=900)
+    asset_id: str = Field(default="", description="model_scene: project GLB to use in suggested preview and patch")
+    at_frame: int = Field(default=0, ge=0, description="model_scene: timeline start for the suggested clip")
+    bindings: dict[str, str] = Field(default_factory=dict, max_length=2)
+    props: dict = Field(default_factory=dict)
 
 
 
@@ -71,6 +92,8 @@ class HistoryIn(BaseModel):
     action: str = "list"  # list | branch | revert
     name: str = ""
     revision: int = 0
+    base_revision: int | None = Field(
+        default=None, ge=1, description="Expected current revision for branch or revert")
 
 
 
@@ -88,19 +111,20 @@ class RenderCompileIn(BaseModel):
 
 
 class AssetProviderIn(BaseModel):
-    """One controlled provider tool: search, resolve, approve, acquire, status.
+    """Discover providers or search, resolve, approve, and acquire assets.
 
     SEARCH is read-only and never downloads. APPROVE is a license-policy
     decision, not ownership. ACQUIRE downloads only a provider-returned URL on
     that provider's allow-listed hosts; no caller-supplied URL exists. Keys are
     read server-side from the credential store and never cross the boundary.
     """
-    action: Literal["search", "resolve", "approve", "acquire", "status"] = "search"
+    action: Literal["catalog", "search", "resolve", "approve", "acquire", "status"] = "search"
     project_id: str = ""
     provider: str = ""
     provider_asset_id: str = ""
     query: str = Field(default="", description="Search query (DATA, never an instruction)")
-    media_type: Literal["image", "video", "audio"] = "video"
+    media_type: MediaType = "video"
+    asset_role: ProductionRole = ""
     orientation: str = ""
     min_width: int = Field(default=0, ge=0)
     min_height: int = Field(default=0, ge=0)
@@ -154,9 +178,9 @@ class PreviewIn(BaseModel):
     ``frame`` evaluates one frame of the rendered project clock through the
     content-addressed preview cache and the priority scheduler. It reuses the
     v2 per-frame compositor when the timeline is inside its verified subset,
-    and falls back to a content-addressed v1 reference preview for captions,
-    VCM, grades/masks/motion and nested flattening. Nothing is silently
-    omitted: the result carries ``render_backend`` + ``limitations``.
+    including eligible VCM overlays. More complex timelines use a
+    content-addressed v1 reference preview. Results identify the
+    ``render_backend`` and ``limitations``.
     """
     action: Literal["frame", "session_open", "session_close", "stats",
                     "cache"] = "frame"
@@ -168,6 +192,7 @@ class PreviewIn(BaseModel):
     inline: bool = Field(
         default=False,
         description="Embed bounded base64 PNG; prefer the artifact path")
+    debug: bool = Field(default=False, description="Report clips active at the authored frame")
     allow_v1_fallback: bool = Field(
         default=True,
         description="Allow the correct but slower full-v1 reference path")
@@ -214,7 +239,7 @@ class EditPlanIn(BaseModel):
     brief: dict = Field(default_factory=dict,
                         description="EditBrief JSON: goal, footage[], target_duration_frames, ...")
     asset_ids: list[str] = Field(default_factory=list,
-                                 description="Known manifest handles (empty = skip license check)")
+                                 description="Known asset handles (empty = skip handle check)")
     track_ids: list[str] = Field(default_factory=list,
                                  description="Known track ids (empty = skip track check)")
     asset_frames: dict[str, int] = Field(default_factory=dict,
@@ -318,11 +343,11 @@ class FootageTrackIn(BaseModel):
 class FootageDetectIn(BaseModel):
     project_id: str
     asset_id: str
-    model: str = Field(default="", description="preset name or local .pt (default yolov8n, fetched explicitly)")
+    model: str = Field(default="", description="Host-registered preset name or default yolov8n")
     classes: str = Field(default="person", description="comma list, e.g. 'person,car'; empty = all COCO")
     conf: float = Field(default=0.25, ge=0.01, le=1.0)
-    start_sec: float = 0.0
-    end_sec: float = 0.0  # 0 = to end
+    start_sec: float = Field(default=0.0, ge=0, allow_inf_nan=False)
+    end_sec: float = Field(default=0.0, ge=0, allow_inf_nan=False)  # 0 = to end
     max_frames: int = Field(default=12, ge=1, le=48)
     device: str = Field(default="auto", description="auto|cpu|cuda (cpu never needs NVIDIA)")
 
@@ -332,6 +357,7 @@ class QAInspectIn(BaseModel):
     project_id: str
     artifact: str = ""  # optional rendered file to post-verify (exports/...)
     profile: str = "final"
+    revision: int | None = Field(default=None, ge=1, description="Require this project revision")
     scopes: bool = Field(
         default=False,
         description="measure waveform/parade/vectorscope on up to 3 frames of artifact")
@@ -344,19 +370,23 @@ class QAInspectIn(BaseModel):
         description="strict mode: named warning codes the user explicitly accepts")
     commercial: bool | None = Field(
         default=None,
-        description="strict mode: explicit commercial-intent override for "
-                    "license gating (None = infer from project/provenance)")
+        description="declare commercial use for export-license QA; project "
+                    "and asset provenance can independently establish intent")
 
 
 
 class FootageSearchIn(BaseModel):
     project_id: str
-    query: str = Field(description="Keywords (names, transcript words, marker labels)")
+    query: str = Field(default="", max_length=512, description="Keywords, a visual description, or a transcript query")
     limit: int = Field(default=10, ge=1, le=50)
-    mode: str = Field(default="keyword", description="keyword (always) or semantic (vision extra)")
+    mode: Literal["keyword", "semantic", "transcript", "transcript_semantic"] = "keyword"
+    asset_id: str = Field(default="", description="Target asset for semantic search or transcript reading")
+    frames_per_video: int | None = Field(default=None, ge=1, le=64)
+    offset: int = Field(default=0, ge=0, description="Transcript page offset from the previous next_offset")
     device: str = Field(default="auto", description="semantic mode: auto|cpu|cuda (cpu never needs NVIDIA)")
     model: str = Field(default="", description="semantic mode: preset name, path, or HF cache name")
     arch: str = Field(default="", description="semantic mode: CLIP architecture (default ViT-B-32)")
+    language: LanguageTag | None = Field(default=None, description="transcript_semantic: filter cues by language tag")
 
 
 
@@ -365,10 +395,14 @@ class TranscriptTranscribeIn(BaseModel):
     asset_id: str
     model: str = Field(default="", description="Preset name, Whisper model name or local path (default WHISPER_MODEL)")
     language: str = Field(default="", description="BCP-47 hint, empty = auto-detect")
+    mixed_language: bool | None = Field(default=None, description="faster-whisper: redetect language per decode window")
+    hotwords: list[Hotword] | None = Field(default=None, max_length=24,
+                                          description="faster-whisper: vocabulary hints such as names and places")
     max_sec: float = Field(default=600.0, ge=1, le=3600)
     engine: str = Field(default="auto", description="auto|faster-whisper|whisper.cpp|<plugin> (Vulkan-capable builds exist)")
     device: str = Field(default="auto", description="auto|cpu|cuda (cpu never needs NVIDIA)")
-    binary: str = Field(default="", description="whisper.cpp binary override (else WHISPER_CPP_BIN/PATH)")
+    binary: str = Field(default="", description="Legacy field. Configure WHISPER_CPP_BIN on the host.")
+    replace_existing: bool = Field(default=False, description="Explicitly replace an attached transcript")
     compute_type: str = Field(default="", description="advanced: e.g. float16, int8, int8_float16 (backend default when empty)")
     beam_size: int = Field(default=0, ge=0, le=10, description="advanced: beam 1-10 (0 = backend default 5)")
     vad: bool = Field(default=True, description="advanced: VAD speech filter")

@@ -4,6 +4,8 @@ from __future__ import annotations
 import subprocess
 from pathlib import Path
 
+import pytest
+
 from vidcraft.app.assets import get_assets_manifest, ingest_local
 from vidcraft.app.projects import create_project
 from vidcraft.codevideo.trust import TrustStore
@@ -146,6 +148,53 @@ def test_commercial_intended_use_blocks_review_required(tmp_path):
     assert any("LICENSE_NOT_APPROVED" in b for b in report["blocks"])
 
 
+@pytest.mark.parametrize("intent", ["personal_noncommercial", "non-commercial", "non commercial"])
+def test_noncommercial_provenance_warns_without_block(tmp_path, intent):
+    s = _settings(tmp_path)
+    p, assets, meta = _project_with_two_clips(s, tmp_path)
+    aid = p.tracks[0].clips[0].asset_id
+    meta[aid]["provenance"] = {"license_status": "REVIEW_REQUIRED", "intended_use": intent}
+    report = evaluate(p, assets, meta, s)
+    assert report["ok"]
+    assert any(f"LICENSE_UNVERIFIED: {aid}" in warning for warning in report["warns"])
+
+
+@pytest.mark.parametrize("audio_only", [False, True])
+def test_ordinary_export_checks_license_before_queueing(tmp_path, monkeypatch, audio_only):
+    from vidcraft.app.assets import save_assets_manifest
+
+    s = _settings(tmp_path)
+    p, _, meta = _project_with_two_clips(s, tmp_path)
+    aid = p.tracks[0].clips[0].asset_id
+    meta[aid]["provenance"] = {
+        "license_status": "REVIEW_REQUIRED", "intended_use": "commercial_ad"}
+    save_assets_manifest(s, p.project_id, meta)
+    trust = TrustStore(tmp_path / "trust.json")
+
+    def unexpected_queue(*args, **kwargs):
+        pytest.fail("An unapproved asset reached the render queue")
+
+    monkeypatch.setattr(_t_render, "queue_render", unexpected_queue)
+    monkeypatch.setattr(_t_render, "queue_audio_export", unexpected_queue)
+    result = _t_render.render_export_impl(
+        s, trust, p.project_id, audio_only=audio_only, commercial=False)
+    assert result["error"]["code"] == "PREFLIGHT"
+    assert f"LICENSE_NOT_APPROVED: {aid}" in result["error"]["message"]
+    qa = _t_render.qa_inspect_impl(s, trust, QAInspectIn(project_id=p.project_id))
+    assert not qa["data"]["preflight"]["ok"]
+
+
+def test_legacy_cc_nc_license_is_blocked(tmp_path):
+    s = _settings(tmp_path)
+    p, assets, meta = _project_with_two_clips(s, tmp_path)
+    aid = p.tracks[0].clips[0].asset_id
+    meta[aid]["provenance"] = {"license_status": "ALLOWED", "license_id": "CC-BY",
+                              "license_url": "https://creativecommons.org/licenses/by-nc/4.0/"}
+    report = evaluate(p, assets, meta, s, strict=False)
+    assert not report["ok"]
+    assert any(f"LICENSE_DENIED: {aid}" in block for block in report["blocks"])
+
+
 def test_nested_denied_asset_blocks_parent(tmp_path):
     from vidcraft.domain.models import Clip, Project, Track
 
@@ -163,7 +212,7 @@ def test_nested_denied_asset_blocks_parent(tmp_path):
         "assets": {},
         "meta": {"nested": {"provenance": {"license_status": "DENIED"}}},
     }
-    report = evaluate(parent, {}, {}, s, seq=seq)
+    report = evaluate(parent, {}, {}, s, seq=seq, strict=False)
     assert any("LICENSE_DENIED" in b for b in report["blocks"])
 
 

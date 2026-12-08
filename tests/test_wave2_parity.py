@@ -202,6 +202,17 @@ def test_tool_impls_share_one_envelope_shape() -> None:
     so they carry the full canonical envelope (code/message/location/
     details/recoverable/suggestions)."""
     tools_dir = SRC / "mcp" / "tools"
+    factories = {"ok", "fail", "fail_code", "_submit_analysis"}
+
+    def direct_nodes(func: ast.FunctionDef):
+        pending = list(func.body)
+        while pending:
+            node = pending.pop()
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
+                continue
+            yield node
+            pending.extend(ast.iter_child_nodes(node))
+
     checked = 0
     for path in sorted(tools_dir.glob("*.py")):
         if path.name in {"__init__.py", "common.py"}:
@@ -213,23 +224,22 @@ def test_tool_impls_share_one_envelope_shape() -> None:
             # exception: render_storyboard_impl mutates the queue_render()
             # envelope with a "note" before returning it).
             bound: set[str] = set()
-            for node in ast.walk(func):
+            for node in direct_nodes(func):
                 if (isinstance(node, ast.Assign) and len(node.targets) == 1
                         and isinstance(node.targets[0], ast.Name)):
                     value = node.value
                     if (isinstance(value, ast.Call) and isinstance(value.func, ast.Name)
-                            and value.func.id in {"ok", "fail", "fail_code", "queue_render",
-                                                  "queue_audio_export"}):
+                                and value.func.id in factories | {"queue_render", "queue_audio_export"}):
                         bound.add(node.targets[0].id)
                     elif (isinstance(value, ast.Dict)
                           and "ok" in {k.value for k in value.keys
                                        if isinstance(k, ast.Constant)}):
                         bound.add(node.targets[0].id)
-            for node in [n for n in ast.walk(func) if isinstance(n, ast.Return)]:
+            for node in [n for n in direct_nodes(func) if isinstance(n, ast.Return)]:
                 value = node.value
                 assert value is not None, f"{path.name}:{func.name} has a bare return"
                 if isinstance(value, ast.Call) and isinstance(value.func, ast.Name):
-                    assert value.func.id in {"ok", "fail", "fail_code"}, (
+                    assert value.func.id in factories, (
                         f"{path.name}:{func.name} returns {value.func.id}(...) — "
                         "expected ok()/fail()/fail_code()"
                     )
@@ -619,9 +629,8 @@ def test_diff_transition_is_captured_never_faked() -> None:
     assert not _executable(wipe_diagnostics)
 
 
-def test_diff_partial_overlay_and_caption_stay_blocked() -> None:
-    """Partial-window overlay/caption keep exact timing on standalone nodes;
-    the block (not a re-time) is what stops execution."""
+def test_diff_partial_overlay_stays_blocked_with_caption() -> None:
+    """A caption can stack on a partial overlay without changing its block."""
     project = _project([
         Track(id="V1", type="video", clips=[_clip("v1", "V1", duration=120)]),
         Track(id="V2", type="overlay", clips=[_clip("ov_mid", "V2", start=20, duration=60)]),
@@ -632,7 +641,8 @@ def test_diff_partial_overlay_and_caption_stay_blocked() -> None:
     nodes, diagnostics = _lower(project)
     assert not _executable(diagnostics)
     assert "OVERLAY_WINDOW_NOT_LOWERED" in _codes(diagnostics, "block")
-    assert "CAPTION_WINDOW_NOT_LOWERED" in _codes(diagnostics, "block")
+    assert nodes["blend_cap_mid"].inputs["base"] == "blend_ov_mid"
+    assert "CAPTION_WINDOW_NOT_LOWERED" not in _codes(diagnostics, "block")
     assert (nodes["blend_ov_mid"].start_frame, nodes["blend_ov_mid"].duration_frames) == (20, 60)
     assert nodes["cap_mid"].params["text"] == "Hello"
 

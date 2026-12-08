@@ -13,7 +13,7 @@ Detection is read-only:
   managed Chromium** (``playwright install chromium``).  The host
   ``chromium``/``chrome`` on PATH is intentionally not used, because its version
   and flags are outside VIDCraft's control.  An OS sandbox helper is reported
-  separately; Chromium's own sandbox is active, and only user-approved package
+  separately, and only user-approved package
   hashes may render. OS-level wrapping (bubblewrap/nsjail) is still a hardening
   step, not a substitute for the trust gate,
 * validation is pure Python package inspection and needs no runtime.
@@ -37,10 +37,13 @@ from __future__ import annotations
 
 import json
 import os
+import platform as host_platform
 import shutil
 import sys
 from importlib.util import find_spec
 from pathlib import Path
+
+from vidcraft.platforms import user_cache_home
 
 #: OS sandbox helpers per platform.  ``win32`` is deliberately empty until a
 #: helper with AppContainer + Job Object exists.
@@ -114,66 +117,59 @@ def _playwright_package_dir() -> Path | None:
         return None
 
 
-def _browser_cache_root(package_dir: Path) -> Path | None:
-    """Playwright's browser registry directory, without launching the driver."""
+def _browser_cache_root(package_dir: Path) -> Path:
+    """Locate Playwright's browser registry without launching its driver."""
     override = os.environ.get("PLAYWRIGHT_BROWSERS_PATH", "").strip()
     if override == "0":
         return package_dir / "driver" / "package" / ".local-browsers"
     if override:
-        return Path(override).expanduser()
-    if os.name == "nt":
-        base = os.environ.get("LOCALAPPDATA", "").strip()
-        if base:
-            return Path(base) / "ms-playwright"
-        return Path.home() / "AppData" / "Local" / "ms-playwright"
-    if sys.platform == "darwin":
-        return Path.home() / "Library" / "Caches" / "ms-playwright"
-    return Path.home() / ".cache" / "ms-playwright"
+        return (Path(os.environ.get("INIT_CWD") or Path.cwd()) / override).resolve()
+    return user_cache_home() / "ms-playwright"
+
+
+def _chromium_layouts() -> tuple[tuple[str, tuple[Path, ...]], ...]:
+    """Managed filenames for the current host and older Playwright bundles."""
+    arm = host_platform.machine().lower() in ("arm64", "aarch64")
+    if sys.platform == "win32":
+        full = (Path("chrome-win64/chrome.exe"), Path("chrome-win/chrome.exe"))
+        headless = Path("chrome-headless-shell-win64/chrome-headless-shell.exe")
+    elif sys.platform == "darwin":
+        arch = "arm64" if arm else "x64"
+        full = (
+            Path(f"chrome-mac-{arch}/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing"),
+            Path("chrome-mac/Chromium.app/Contents/MacOS/Chromium"),
+        )
+        headless = Path(f"chrome-headless-shell-mac-{arch}/chrome-headless-shell")
+    elif sys.platform.startswith("linux"):
+        arch = "-arm64" if arm else "64"
+        full = (Path(f"chrome-linux{arch}/chrome"), Path("chrome-linux/chrome"))
+        headless = Path(f"chrome-headless-shell-linux{arch}/chrome-headless-shell")
+    else:
+        return ()
+    return (("chromium", full), ("chromium-headless-shell", (headless,)))
 
 
 def _managed_chromium_path() -> str | None:
-    """Return Playwright's version-pinned Chromium executable, or None.
-
-    This is filesystem-only: it reads Playwright's ``browsers.json`` and looks
-    for the matching ``chromium-<revision>`` directory. It never starts the
-    Playwright driver, launches a browser or downloads anything. Host
-    ``chromium``/``chrome`` binaries are deliberately ignored.
-    """
+    """Return the pinned, locally installed executable for this host."""
     package_dir = _playwright_package_dir()
     if package_dir is None:
         return None
     try:
         registry = package_dir / "driver" / "package" / "browsers.json"
         data = json.loads(registry.read_text(encoding="utf-8"))
-        revision = next(
-            str(item["revision"])
-            for item in data.get("browsers", [])
-            if item.get("name") == "chromium"
-        )
-    except (OSError, ValueError, KeyError, StopIteration, TypeError):
+        revisions = {item["name"]: str(item["revision"]) for item in data["browsers"]}
+        root = _browser_cache_root(package_dir)
+    except (OSError, ValueError, KeyError, TypeError, RuntimeError):
         return None
-    root = _browser_cache_root(package_dir)
-    if root is None or not root.is_dir():
-        return None
-    candidates = (
-        root / f"chromium-{revision}" / "chrome-linux64" / "chrome",
-        root / f"chromium-{revision}" / "chrome-linux" / "chrome",
-        root / f"chromium-{revision}" / "chrome-mac" / "Chromium.app"
-        / "Contents" / "MacOS" / "Chromium",
-        root / f"chromium-{revision}" / "chrome-win64" / "chrome.exe",
-        root / f"chromium-{revision}" / "chrome-win" / "chrome.exe",
-        root / f"chromium_headless_shell-{revision}"
-        / "chrome-headless-shell-linux64" / "chrome-headless-shell",
-        root / f"chromium_headless_shell-{revision}"
-        / "chrome-headless-shell-mac-arm64" / "chrome-headless-shell",
-        root / f"chromium_headless_shell-{revision}"
-        / "chrome-headless-shell-mac-x64" / "chrome-headless-shell",
-        root / f"chromium_headless_shell-{revision}"
-        / "chrome-headless-shell-win64" / "chrome-headless-shell.exe",
-    )
-    for candidate in candidates:
-        if candidate.is_file():
-            return str(candidate)
+    for browser, paths in _chromium_layouts():
+        revision = revisions.get(browser, "")
+        if not revision.isascii() or not revision.isdecimal():
+            continue
+        directory = root / f"{browser.replace('-', '_')}-{revision}"
+        for path in paths:
+            candidate = directory / path
+            if candidate.is_file() and os.access(candidate, os.X_OK):
+                return str(candidate)
     return None
 
 
@@ -210,9 +206,8 @@ def probe_render(platform: str | None = None) -> dict:
     ``platform`` defaults to ``sys.platform``; pass a value (or patch
     ``runtime.sys.platform``) to test the sandbox mapping deterministically.
     A missing Playwright package or managed Chromium keeps ``configured``
-    False.  A missing OS sandbox helper does not: Chromium's own sandbox is
-    active and only approved package hashes may render, while OS-level wrapping
-    stays a separately reported hardening step.
+    False. OS-level wrapping is reported separately. Only approved package
+    hashes may render.
     """
     system = sys.platform if platform is None else platform
     playwright = _playwright_available()
@@ -224,7 +219,7 @@ def probe_render(platform: str | None = None) -> dict:
         reason = (
             "Playwright and its version-pinned managed Chromium are available; "
             "the host browser is not used. Only user-approved package hashes may "
-            "render (Chromium's own sandbox is active)"
+            "render"
         )
         if sandbox:
             reason += f"; OS sandbox helper found at {Path(sandbox).name}"

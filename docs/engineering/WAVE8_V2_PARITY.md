@@ -1,5 +1,7 @@
 # Wave 8 Batch C — RenderIR v2 parity: duck / loudness / captions
 
+> Checkpoint record. See [current status](../STATUS.md) for supported behavior.
+
 > Batch record (historical). The consolidated current matrix, including
 > streaming/decoder/VFR and the crossfade/audio-clock fixes, is in
 > `WAVE8_RENDER_PARITY.md`.

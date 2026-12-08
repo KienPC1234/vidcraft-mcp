@@ -11,6 +11,8 @@ import hashlib
 import os
 import re
 import subprocess
+import tempfile
+import time
 import uuid
 from fractions import Fraction
 from pathlib import Path
@@ -21,9 +23,10 @@ from pydantic import BaseModel, ConfigDict
 
 from vidcraft.domain.errors import err
 from vidcraft.domain.models import Project
+from vidcraft.platforms import process_rss_mb
 from vidcraft.render.transitions import NATIVE_XFADE
 from vidcraft.settings import Settings
-from vidcraft.storage.jobs import Cancelled
+from vidcraft.storage.jobs import Cancelled, JobContext
 
 _IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".bmp"}
 
@@ -63,18 +66,6 @@ def _mem_cap_mb() -> int:
         return 8192
 
 
-def _rss_mb(pid: int) -> float | None:
-    """Resident set size in MiB via /proc (Linux); None elsewhere."""
-    try:
-        with open(f"/proc/{pid}/status", encoding="ascii", errors="ignore") as f:
-            for line in f:
-                if line.startswith("VmRSS:"):
-                    return int(line.split()[1]) / 1024.0
-    except Exception:  # noqa: BLE001 — no /proc (Windows/macOS) or gone
-        return None
-    return None
-
-
 def _run(cmd: list[str], timeout: int = 600, cwd: Path | None = None,
          on_proc=None, is_cancelled=None) -> None:
     """Blocking run that can be killed on cancellation (job manager).
@@ -96,64 +87,60 @@ def _run(cmd: list[str], timeout: int = 600, cwd: Path | None = None,
             printable = repr(cmd)[:2000]
         print(f"vidcraft ffmpeg argv ({len(cmd)} args): {printable[:4000]}",
               file=_sys.stderr)
-    try:
-        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                shell=False, cwd=str(cwd) if cwd else None)
-    except FileNotFoundError as e:
-        raise RuntimeError("ffmpeg not found. Install FFmpeg 7 (see README).") from e
-    if on_proc is not None:
+    # A file-backed stderr cannot deadlock on a full pipe. wait(timeout)
+    # returns as soon as encoding ends and keeps cancellation checks bounded.
+    with tempfile.TemporaryFile() as stderr:
         try:
-            on_proc(proc)
-        except Exception:  # noqa: BLE001
-            pass
-    try:
-        import time as _time
-
-        start = _time.monotonic()
-        mem_cap = _mem_cap_mb()
-        while True:
-            rc = proc.poll()
-            if rc is not None:
-                break
-            if is_cancelled is not None and is_cancelled():
-                try:
-                    proc.kill()
-                except Exception:  # noqa: BLE001
-                    pass
-                raise Cancelled("cancel requested during ffmpeg run")
-            if mem_cap:
-                rss = _rss_mb(proc.pid)
-                if rss is not None and rss > mem_cap:
-                    try:
-                        proc.kill()
-                    except Exception:  # noqa: BLE001
-                        pass
-                    raise RuntimeError(
-                        f"ffmpeg exceeded memory cap {mem_cap} MiB "
-                        f"(RSS {rss:.0f} MiB); set VIDCRAFT_FFMPEG_MAXRSS_MB=0 "
-                        f"to disable")
-            if _time.monotonic() - start > timeout:
-                try:
-                    proc.kill()
-                except Exception:  # noqa: BLE001
-                    pass
-                raise RuntimeError(f"ffmpeg timed out after {timeout}s")
-            _time.sleep(0.2)
-        _, serr = proc.communicate()
-    finally:
+            proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=stderr,
+                                    shell=False, cwd=cwd)
+        except FileNotFoundError as exc:
+            raise RuntimeError("ffmpeg not found. Install FFmpeg (see README).") from exc
         if on_proc is not None:
-            try:
-                on_proc(None)
-            except Exception:  # noqa: BLE001
-                pass
-    if proc.returncode != 0:
-        if is_cancelled is not None:
-            try:
-                if is_cancelled():
+            with contextlib.suppress(Exception):
+                on_proc(proc)
+        try:
+            deadline = time.monotonic() + timeout
+            mem_cap = _mem_cap_mb()
+            while True:
+                if is_cancelled is not None and is_cancelled():
+                    raise Cancelled("cancel requested during ffmpeg run")
+                rss = process_rss_mb(proc.pid) if mem_cap else None
+                if rss is not None and rss > mem_cap:
+                    raise RuntimeError(f"ffmpeg exceeded memory cap {mem_cap} MiB (RSS {rss:.0f} MiB)")
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise RuntimeError(f"ffmpeg timed out after {timeout}s")
+                try:
+                    proc.wait(timeout=min(0.2, remaining))
+                    break
+                except subprocess.TimeoutExpired:
+                    continue
+            if proc.returncode:
+                if is_cancelled is not None and is_cancelled():
                     raise Cancelled("ffmpeg killed on cancel request")
-            except Cancelled:
-                raise
-        raise RuntimeError(f"ffmpeg failed: {(serr or b'').decode(errors='replace')[-2000:]}")
+                size = stderr.seek(0, os.SEEK_END)
+                stderr.seek(max(0, size - 2000))
+                reason = stderr.read().decode(errors="replace").strip() or f"exit {proc.returncode}"
+                raise RuntimeError(f"ffmpeg failed: {reason}")
+        finally:
+            if proc.poll() is None:
+                with contextlib.suppress(ProcessLookupError):
+                    proc.kill()
+                proc.wait()
+            if on_proc is not None:
+                with contextlib.suppress(Exception):
+                    on_proc(None)
+
+
+def extract_analysis_audio(s: Settings, source: Path, out: Path, max_sec: float,
+                           ctx: JobContext | None = None) -> None:
+    """Decode the first audio stream on the source clock for local speech analysis."""
+    cmd = [s.ffmpeg_bin, "-hide_banner", "-loglevel", "error", "-nostdin", "-y",
+           "-i", str(source), "-map", "0:a:0", "-t", f"{max_sec:.3f}",
+           "-af", "aresample=async=1:first_pts=0", "-ac", "1", "-ar", "16000",
+           "-c:a", "pcm_s16le", "-f", "wav", str(out)]
+    _run(cmd, timeout=300, on_proc=ctx.on_proc if ctx is not None else None,
+         is_cancelled=(lambda: ctx.cancelled) if ctx is not None else None)
 
 
 def _run_graph(stream: Any, s: Settings, timeout: int = 600, cwd: Path | None = None,
@@ -206,6 +193,60 @@ def encode_alpha_png_sequence(s: Settings, frames_dir: Path, pattern: str,
         raise RuntimeError(f"alpha overlay encoder produced no file: {target.name}")
     return target
 
+
+
+def encode_opaque_png_sequence(s: Settings, frames_dir: Path, pattern: str,
+                               fps_num: int, fps_den: int, out: Path,
+                               timeout: int = 600) -> Path:
+    """Encode a deterministic opaque H.264 intermediate from numbered PNGs."""
+    out = out.resolve()
+    out.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        _run([s.ffmpeg_bin, "-y", "-hide_banner", "-loglevel", "error",
+              "-framerate", f"{fps_num}/{fps_den}", "-i", pattern,
+              "-c:v", "libx264", "-preset", "veryfast", "-crf", "18",
+              "-pix_fmt", "yuv420p", "-threads", "1", "-movflags", "+faststart",
+              str(out)], timeout=timeout, cwd=frames_dir)
+    except (OSError, RuntimeError) as exc:
+        raise err("MEDIA", f"opaque frame encode failed: {str(exc)[-200:]}",
+                  location={"stage": "frame-fx"}) from exc
+    if not out.is_file() or out.stat().st_size <= 0:
+        raise err("MEDIA", "opaque frame encoder produced no file",
+                  location={"stage": "frame-fx"})
+    return out
+
+
+def extract_slot_frames(s: Settings, asset: Path, duration: int,
+                        project_fps: Fraction, out_dir: Path,
+                        start_sec: Fraction | None = None) -> list[Path]:
+    """Decode a bound video to numbered PNGs at the project frame rate."""
+    out_dir.mkdir(parents=True, exist_ok=True)
+    pattern = out_dir / "slot_%06d.png"
+    rate = f"{project_fps.numerator}/{project_fps.denominator}"
+    seek = ["-ss", f"{float(start_sec):.9f}"] if start_sec is not None and start_sec > 0 else []
+    try:
+        _run([s.ffmpeg_bin, "-y", "-v", "error", *seek, "-i", str(asset),
+              "-vf", f"fps={rate}", "-frames:v", str(duration), "-start_number", "1",
+              str(pattern)], timeout=max(120, duration))
+    except (OSError, RuntimeError) as exc:
+        raise err("MEDIA", f"bound footage decode failed: {str(exc)[-200:]}",
+                  location={"asset": asset.name}) from exc
+    frames = sorted(out_dir.glob("slot_*.png"))
+    if not frames:
+        raise err("MEDIA", "bound footage produced no frames", location={"asset": asset.name})
+    # Short source footage holds the last decoded frame.
+    return frames[:duration] + [frames[-1]] * max(0, duration - len(frames))
+
+
+def extract_numbered_frame(s: Settings, video: Path, frame: int, out: Path) -> None:
+    """Decode exactly one frame from a rendered video by its frame index."""
+    try:
+        _run([s.ffmpeg_bin, "-y", "-hide_banner", "-loglevel", "error",
+              "-i", str(video), "-vf", f"select=eq(n\\,{frame})",
+              "-fps_mode", "passthrough", "-frames:v", "1", str(out)], timeout=180)
+    except (OSError, RuntimeError) as exc:
+        raise err("PREFLIGHT", f"v1 reference frame extraction failed: {str(exc)[-400:]}",
+                  location={"frame": frame, "video": video.name}) from exc
 
 
 #: Bump when per-segment render semantics change. Part of every segment key
@@ -1660,6 +1701,16 @@ def render_project(s: Settings, project: Project, assets: dict[str, Path], out: 
     # shift left by the transitions folded before them. Zero spans (the
     # common case) shift nothing — byte-identical filter graphs.
     _node_end = {nd.id: nd.start_frame + nd.duration_frames for nd in plan.nodes}
+    from vidcraft.render.subtitles import caption_windows, remap_captions
+
+    overlap_frames = {(tr.left_clip_id, tr.right_clip_id): tr.duration_frames
+                      for tr in project.transitions}
+    captions = remap_captions(project, [
+        (_node_end[left], overlap_frames[left, right])
+        for left, right, _ in xfade_spans if left in _node_end
+    ])
+    if record is not None:
+        record["caption_windows"] = caption_windows(captions)
 
     def _xshift(frame: int) -> float:
         return _xfade_shift(frame, _node_end, xfade_spans)
@@ -1676,7 +1727,7 @@ def render_project(s: Settings, project: Project, assets: dict[str, Path], out: 
     # fontsdir, same cwd-relative trick.
     ass_path = tmp / "subs.ass"
     fonts_dir = _stage_project_fonts(s, assets, meta, tmp)
-    if write_ass(project, ass_path, fonts=s.caption_fonts) is not None:
+    if write_ass(captions, ass_path, fonts=s.caption_fonts) is not None:
         if fonts_dir:
             v = v.filter("ass", "subs.ass", fontsdir=fonts_dir)
         else:

@@ -1,5 +1,7 @@
 # Wave 8 Batch A — render correctness (VFR PTS + xfade interior)
 
+> Checkpoint record. See [current status](../STATUS.md) for supported behavior.
+
 Base: `3012994`. Scope: `media/probe.py`, `domain/timemap.py` (read-only),
 `render/ffmpeg_backend.py` xfade section, new `tests/test_wave8_correctness.py`.
 

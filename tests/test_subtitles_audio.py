@@ -88,6 +88,37 @@ def test_write_srt_returns_path_and_utf8(tmp_path):
     assert b"\r\n" not in target.read_bytes()
 
 
+def test_native_overlap_uses_delivered_caption_windows(tmp_path):
+    from PIL import Image
+
+    from vidcraft.domain.models import Canvas, Transition
+    from vidcraft.render.ffmpeg_backend import render_project
+    from vidcraft.settings import Settings
+
+    settings = Settings(data_dir=tmp_path / "workspace")
+    paths = {name: tmp_path / f"{name}.png" for name in ("red", "blue")}
+    for name, path in paths.items():
+        Image.new("RGB", (160, 96), name).save(path)
+    project = Project(project_id="captions", canvas=Canvas(width=160, height=96), tracks=[
+        Track(id="V1", type="video", clips=[
+            Clip(id="left", asset_id="red", track_id="V1", duration_frames=30),
+            Clip(id="right", asset_id="blue", track_id="V1", start_frame=30, duration_frames=30),
+        ]),
+        Track(id="T1", type="text", clips=[
+            Clip(id="crossing", asset_id="", track_id="T1", start_frame=25, duration_frames=12, text="qua cảnh"),
+            Clip(id="after", asset_id="", track_id="T1", start_frame=42, duration_frames=10, text="sau cảnh"),
+        ]),
+    ], transitions=[Transition(id="transition.crossfade", left_clip_id="left", right_clip_id="right",
+                               duration_frames=10)])
+    record = {}
+    render_project(settings, project, paths, tmp_path / "output.mp4", record=record)
+    assert record["caption_windows"] == {"crossing": (20, 10), "after": (32, 10)}
+    sidecar = subtitles.to_srt(project, 30, windows=record["caption_windows"])
+    assert "00:00:00,667 --> 00:00:01,000\nqua cảnh" in sidecar
+    assert "00:00:01,067 --> 00:00:01,400\nsau cảnh" in sidecar
+    assert project.track("T1").clips[0].start_frame == 25
+
+
 def test_audio_only_without_audio_raises_media(tmp_path):
     from vidcraft.settings import Settings
 

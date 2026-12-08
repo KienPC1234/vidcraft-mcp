@@ -1,5 +1,7 @@
 # WAVE 8 capability matrix — evidence-based, 2026-12-04 (Batch D)
 
+> Checkpoint record. See [current status](../STATUS.md) for supported behavior.
+
 Host: Linux, Python 3.14, ffmpeg 8.0.1, Playwright 1.65.2 + managed
 Chromium 1255, bwrap, uid 994. "tested" = a test in `tests/` exercises it
 on this host. "needs platform run" = code + tests exist, only Linux was

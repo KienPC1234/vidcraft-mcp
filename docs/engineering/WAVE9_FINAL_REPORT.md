@@ -1,5 +1,7 @@
 # BÁO CÁO CUỐI WAVE 9 (checkpoint nội bộ, chưa push)
 
+> Checkpoint record. See [current status](../STATUS.md) for supported behavior.
+
 > Báo cáo này là bản ghi kỹ thuật trung thực của checkpoint Wave 9. Mọi con số
 > đo trên máy Linux hiện tại; không có tuyên bố Windows/macOS, GPU/4K hay
 > provider live. Đã squash-merge vào **local `master`**, chưa push.

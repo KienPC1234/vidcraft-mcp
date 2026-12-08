@@ -241,11 +241,26 @@ def test_same_frame_is_byte_identical_and_out_of_order(executor):
     executor.render(0)
     later_ten = executor.render(10)
     assert later_ten.rgba == first_ten.rgba
-
     executor.render(5)
     after_five = executor.render(10)
     assert after_five.rgba == first_ten.rgba
 
+
+def test_capture_retries_once_within_original_deadline(executor):
+    from playwright.sync_api import TimeoutError as PlaywrightTimeout
+
+    calls = []
+
+    class Page:
+        def screenshot(self, **params):
+            calls.append(params)
+            if len(calls) == 1:
+                raise PlaywrightTimeout("capture did not finish")
+            return b"png"
+
+    assert executor._screenshot(Page()) == b"png"
+    assert sum(call["timeout"] for call in calls) == executor.timeout_ms
+    assert len(calls) == 2 and all(call["omit_background"] for call in calls)
 
 def test_props_and_frame_are_exposed_without_touching_seek(executor):
     executor.render(0, {"title": "đ ơ ư ă â ê ô", "count": 3})

@@ -114,7 +114,10 @@ import json
 import math
 import shutil
 import tempfile
+from collections.abc import Iterator
+from contextlib import contextmanager
 from fractions import Fraction
+from itertools import repeat
 from html.parser import HTMLParser
 from pathlib import Path
 from typing import Any
@@ -122,24 +125,20 @@ from typing import Any
 from PIL import Image
 
 from vidcraft.codevideo.build import requires_toolchain
-from vidcraft.codevideo.package import build_package, extract_package, inspect_package
+from vidcraft.codevideo.manifest import CompositionManifest, Entrypoint
+from vidcraft.codevideo.package import build_package, copy_verified_package, extract_package, inspect_package
 from vidcraft.codevideo.runtime import probe_render
 from vidcraft.codevideo.trust import TrustStore
 from vidcraft.domain.errors import DomainError, err
-from vidcraft.domain.models import Project
+from vidcraft.domain.models import Clip, Project
 from vidcraft.render import ffmpeg_backend
 from vidcraft.render.browser_executor import BrowserExecutor, Rational
 from vidcraft.render.cache_keys import hash_key
-from vidcraft.render.vcm_frame_fx import (
-    FrameEffectSpec,
-    FrameInput,
-    FrameTransitionSpec,
-    render_frame_effect,
-    render_frame_transition,
-)
+from vidcraft.render.vcm_frame_fx import frame_fx_sequence
 from vidcraft.settings import Settings, is_path_allowed
+from vidcraft.storage.locks import file_lock
 
-__all__ = ["prepare_codevideo_project"]
+__all__ = ["capture_overlay_frame", "prepare_codevideo_project"]
 
 #: Bump when the browser/encoder pipeline changes enough to invalidate cached
 #: alpha movies.  Part of every H1/H2 overlay cache key.
@@ -312,21 +311,6 @@ def _module_untrusted(module_id: str, sha256: str) -> DomainError:
     )
 
 
-def _package_changed(expected: str, actual: str) -> DomainError:
-    return err(
-        "VCM_UNTRUSTED",
-        "the VCM package changed between inspection and extraction; refusing "
-        f"to execute bytes with sha256 {actual} under approved hash {expected}",
-        location={"expected_sha256": expected, "actual_sha256": actual},
-        details={"expected_sha256": expected, "actual_sha256": actual,
-                 "reason": "package_changed_after_inspection"},
-        suggestions=[
-            {"action": "codevideo validate"},
-            {"action": "run: vidcraft codevideo trust <hash>"},
-        ],
-    )
-
-
 def _entrypoint_missing(module_id: str, entrypoint: str,
                         available: list[str]) -> DomainError:
     return err(
@@ -473,6 +457,8 @@ def validate_entrypoint_contract(
         )
     frame_ports = _required_frame_ports(entrypoint)
     if role in FRAME_FX_ROLES:
+        if any(slot.type == "model_slot" for slot in getattr(manifest, "media_bindings", ())):
+            raise _unsupported_fx_contract(clip_id, "3D model slots require an overlay entrypoint")
         need = _frame_fx_arity(role)
         if len(frame_ports) != need:
             raise _unsupported_fx_contract(
@@ -586,21 +572,36 @@ def _cache_root(s: Settings) -> Path:
     return s.shared_cache_dir / "render" / "vcm"
 
 
-def _cached_overlay(cache_dir: Path, key: str) -> Path | None:
-    """Return a validated cached alpha movie, never a partial/stale entry."""
-    overlay = cache_dir / _OVERLAY_FILE
+def _cached_movie(cache_dir: Path, key: str, filename: str) -> Path | None:
+    """Validate the recorded identity and size of a derived VCM movie."""
+    movie = cache_dir / filename
     meta_path = cache_dir / _META_FILE
     try:
-        if overlay.is_symlink() or not overlay.is_file() or overlay.stat().st_size <= 0:
+        if (cache_dir.is_symlink() or movie.is_symlink() or meta_path.is_symlink()
+                or not movie.is_file() or not meta_path.is_file()):
             return None
-        if meta_path.is_symlink() or not meta_path.is_file():
-            return None
+        size = movie.stat().st_size
         meta = json.loads(meta_path.read_text(encoding="utf-8"))
-    except (OSError, ValueError, UnicodeError):
+    except (OSError, ValueError):
         return None
-    if not isinstance(meta, dict) or meta.get("key") != key:
+    if (not isinstance(meta, dict) or meta.get("key") != key or size <= 0
+            or meta.get("movie_bytes") != size):
         return None
-    return overlay
+    return movie
+
+
+def _publish_movie(staging: Path, target: Path, key: str, filename: str) -> bool:
+    """Publish once and keep a complete artifact produced by a concurrent job."""
+    with file_lock(target.parent / ".publish.lock"):
+        if _cached_movie(target, key, filename) is not None:
+            shutil.rmtree(staging)
+            return False
+        if target.is_symlink() or (target.exists() and not target.is_dir()):
+            target.unlink()
+        elif target.exists():
+            shutil.rmtree(target)
+        staging.replace(target)
+        return True
 
 
 def _write_meta(path: Path, key: str, *, module_id: str, module_hash: str,
@@ -611,6 +612,7 @@ def _write_meta(path: Path, key: str, *, module_id: str, module_hash: str,
     payload = {
         "key": key,
         "renderer_version": RENDERER_VERSION,
+        "movie_bytes": (path.parent / _OVERLAY_FILE).stat().st_size,
         "module_id": module_id,
         "module_hash": module_hash,
         "entry": entry,
@@ -694,29 +696,6 @@ def _locate_module(s: Settings, project: Project, module_id: str,
     raise _module_missing(module_id, module_hash)
 
 
-def _copy_verified(package: Path, target: Path, expected_sha: str) -> None:
-    """Copy ``package`` to ``target`` while hashing; reject changed bytes."""
-    digest = hashlib.sha256()
-    try:
-        with package.open("rb") as src, target.open("wb") as dst:
-            while True:
-                chunk = src.read(1024 * 1024)
-                if not chunk:
-                    break
-                digest.update(chunk)
-                dst.write(chunk)
-    except OSError as exc:
-        raise err(
-            "VCM_MODULE_MISSING",
-            f"the VCM package disappeared before it could be extracted: {exc}",
-            location={"sha256": expected_sha},
-            details={"sha256": expected_sha, "reason": str(exc)},
-        ) from exc
-    actual = digest.hexdigest()
-    if actual != expected_sha:
-        raise _package_changed(expected_sha, actual)
-
-
 def _composition_dir(s: Settings, package: Path, package_sha: str) -> Path:
     """Extract a trusted package once and reuse the verified composition tree.
 
@@ -732,13 +711,17 @@ def _composition_dir(s: Settings, package: Path, package_sha: str) -> Path:
     staging = Path(tempfile.mkdtemp(prefix=".composition-", dir=cache_root))
     try:
         verified = staging / "package.vcm"
-        _copy_verified(package, verified, package_sha)
+        copy_verified_package(package, verified, package_sha)
         composition = staging / "composition"
         extract_package(verified, composition)
         target.parent.mkdir(parents=True, exist_ok=True)
-        if target.exists():
-            shutil.rmtree(target, ignore_errors=True)
-        composition.replace(target)
+        try:
+            composition.rename(target)
+        except OSError:
+            # Export and interactive preview may extract the same hash.
+            # Keep the first verified directory alive for either browser.
+            if not (target / "manifest.json").is_file():
+                raise
     finally:
         shutil.rmtree(staging, ignore_errors=True)
     return target
@@ -773,54 +756,6 @@ def _slot_start_sec(src_in: int, project_fps: Fraction,
     return Fraction(int(src_in), 1) / project_fps
 
 
-def _extract_slot_frames(s: Settings, asset: Path, duration: int,
-                         project_fps: Fraction, out_dir: Path,
-                         start_sec: Fraction | None = None) -> list[Path]:
-    """Decode one frame per project frame for a bound video slot (FFmpeg).
-
-    Decoding stays on the host: JavaScript only receives PNG data URIs.
-    One batched ``fps`` filter run, never one process per frame. ``start_sec``
-    is the clip's source offset in seconds (stamped asset rate when known,
-    else ``src_in / project fps`` — see :func:`_slot_start_sec`), so a
-    trimmed module clip starts the bound footage at the same moment.
-    """
-    out_dir.mkdir(parents=True, exist_ok=True)
-    pattern = out_dir / "slot_%06d.png"
-    rate = f"{project_fps.numerator}/{project_fps.denominator}"
-    cmd = [s.ffmpeg_bin, "-y", "-v", "error"]
-    if start_sec is not None and start_sec > 0:
-        # ffmpeg wants decimal seconds, not a fraction: convert once here.
-        cmd += ["-ss", f"{float(start_sec):.9f}"]
-    cmd += [
-        "-i", str(asset),
-        "-vf", f"fps={rate}",
-        "-frames:v", str(duration),
-        "-start_number", "1",
-        str(pattern),
-    ]
-    import subprocess
-
-    try:
-        proc = subprocess.run(cmd, capture_output=True, text=True,
-                              timeout=max(120, duration), shell=False)
-    except (OSError, subprocess.SubprocessError) as exc:
-        raise err("MEDIA", f"could not decode bound footage: {exc.__class__.__name__}",
-                  location={"asset": asset.name}) from None
-    if proc.returncode != 0:
-        raise err("MEDIA", "bound footage decode failed: "
-                  + (proc.stderr or "").strip().splitlines()[-1][:200],
-                  location={"asset": asset.name})
-    frames = sorted(out_dir.glob("slot_*.png"))
-    if not frames:
-        raise err("MEDIA", "bound footage produced no frames",
-                  location={"asset": asset.name})
-    # Clamp/loop the tail rather than inventing frames: short footage holds
-    # its last decoded frame for the rest of the clip.
-    while len(frames) < duration:
-        frames.append(frames[-1])
-    return frames[:duration]
-
-
 def _render_alpha_overlay(
     s: Settings,
     composition: Path,
@@ -833,6 +768,7 @@ def _render_alpha_overlay(
     props: dict,
     out_dir: Path,
     media_frames: dict[str, list[Path]] | None = None,
+    models: dict[str, bytes] | None = None,
 ) -> Path:
     """Render local frames sequentially and encode them to QTRLE alpha.
 
@@ -852,6 +788,10 @@ def _render_alpha_overlay(
     )
     try:
         executor.start()
+        if models:
+            from vidcraft.render.model_slots import inject_models
+
+            inject_models(executor, models)
         for index, local_frame in enumerate(frames):
             media = {}
             if media_frames:
@@ -1041,7 +981,8 @@ def _fx_cache_key(module_hash: str, entry: str, entrypoint: str,
                   props: dict, media_digest: dict, duration: int,
                   src_in: int, width: int, height: int,
                   project_fps: Fraction, author_sha256: str,
-                  neighbor_tag: str = "") -> str:
+                  neighbor_tag: str = "",
+                  media_clock: dict[str, str] | None = None) -> str:
     # The exact clip frame list (not just the count) plus src_in is hashed
     # so two trims of one asset never share opaque bytes; the author source
     # hash invalidates on any module edit even when props are unchanged.
@@ -1060,24 +1001,8 @@ def _fx_cache_key(module_hash: str, entry: str, entrypoint: str,
         f"{project_fps.numerator}/{project_fps.denominator}",
         author_sha256,
         neighbor_tag,
+        media_clock or {},
     )
-
-
-def _cached_fx(cache_dir: Path, key: str) -> Path | None:
-    """Return a validated cached opaque output, never a partial/stale entry."""
-    fx = cache_dir / _FX_FILE
-    meta_path = cache_dir / _META_FILE
-    try:
-        if fx.is_symlink() or not fx.is_file() or fx.stat().st_size <= 0:
-            return None
-        if meta_path.is_symlink() or not meta_path.is_file():
-            return None
-        meta = json.loads(meta_path.read_text(encoding="utf-8"))
-    except (OSError, ValueError, UnicodeError):
-        return None
-    if not isinstance(meta, dict) or meta.get("key") != key:
-        return None
-    return fx
 
 
 def _write_fx_meta(path: Path, key: str, *, module_id: str, module_hash: str,
@@ -1091,6 +1016,7 @@ def _write_fx_meta(path: Path, key: str, *, module_id: str, module_hash: str,
     payload = {
         "key": key,
         "renderer_version": FX_RENDERER_VERSION,
+        "movie_bytes": (path.parent / _FX_FILE).stat().st_size,
         "module_id": module_id,
         "module_hash": module_hash,
         "entry": entry,
@@ -1115,113 +1041,32 @@ def _write_fx_meta(path: Path, key: str, *, module_id: str, module_hash: str,
         handle.write("\n")
 
 
-def _encode_opaque_png_sequence(s: Settings, frames_dir: Path, pattern: str,
-                                fps_num: int, fps_den: int, out: Path,
-                                timeout: int = 600) -> Path:
-    """Encode a numbered PNG sequence to single-threaded opaque H.264.
-
-    List-only argv (no shell), pinned ``settings.ffmpeg_bin``.
-    ``-threads 1`` keeps the encoder deterministic so fresh re-renders are
-    byte-identical; ``yuv420p`` flattens the staged straight alpha, which is
-    the documented H3 boundary (outputs are opaque footage, ``alpha`` is
-    ``False`` downstream — never an alpha overlay).
-    """
-    import subprocess
-
-    target = Path(out)
-    target.parent.mkdir(parents=True, exist_ok=True)
-    cmd = [
-        s.ffmpeg_bin, "-y", "-hide_banner", "-loglevel", "error",
-        "-framerate", f"{int(fps_num)}/{int(fps_den)}",
-        "-i", str(pattern),
-        "-c:v", "libx264", "-preset", "veryfast", "-crf", "18",
-        "-pix_fmt", "yuv420p", "-threads", "1",
-        "-movflags", "+faststart",
-        str(target),
-    ]
-    try:
-        proc = subprocess.run(cmd, capture_output=True, text=True,
-                              timeout=timeout, shell=False, cwd=Path(frames_dir))
-    except (OSError, subprocess.SubprocessError) as exc:
-        raise err(
-            "MEDIA",
-            "opaque frame encode failed to start: "
-            f"{exc.__class__.__name__}",
-            location={"stage": "frame-fx"},
-        ) from None
-    if proc.returncode != 0:
-        lines = (proc.stderr or "").strip().splitlines()
-        raise err(
-            "MEDIA",
-            "opaque frame encode failed: "
-            + (lines[-1][:200] if lines else f"exit {proc.returncode}"),
-            location={"stage": "frame-fx"},
-        )
-    if not target.is_file() or target.stat().st_size <= 0:
-        raise err(
-            "MEDIA",
-            "opaque frame encoder produced no file",
-            location={"stage": "frame-fx"},
-        )
-    return target
-
-
 def _decode_fx_inputs(s: Settings, asset: Path, kind: str, duration: int,
                       project_fps: Fraction, src_in: int, asset_info: dict,
                       out_dir: Path, width: int, height: int,
                       *, clip_id: str, port: str,
                       start_sec: Fraction | None = None,
                       placement: dict | None = None,
-                      side_label: str = "") -> list[bytes]:
-    """Decode one canvas-sized straight-RGBA frame per project frame.
-
-    Decoding stays on the host: JavaScript only receives staged PNG data
-    URIs. Images repeat one fitted frame; video decodes via the H2 slot
-    clock (one batched ``fps`` filter from the clip's ``src_in`` offset, so
-    a trimmed clip starts the bound footage at the same moment). A static
-    ``placement`` (neighbor-side transform, validated by
-    :func:`_static_placement`) bakes the v1 fill/fit geometry into every
-    frame instead of the default stretch-to-canvas fit; ``None`` keeps the
-    historical stretch path byte-for-byte.
-    """
-    if kind == "image":
+                      side_label: str = "") -> Iterator[bytes]:
+    """Batch-decode to disk and fit one frame at a time for Chromium."""
+    def fit(path: Path) -> bytes:
         try:
-            raw = Path(asset).read_bytes()
+            raw = path.read_bytes()
         except OSError as exc:
-            raise err(
-                "MEDIA",
-                f"VCM clip {clip_id!r} cannot read frame port {port!r}: "
-                f"{exc.__class__.__name__}",
-                location={"clip_id": clip_id, "port": port,
-                          "asset_id": Path(asset).name},
-            ) from None
+            raise err("MEDIA", f"VCM clip {clip_id!r} cannot read frame port {port!r}",
+                      location={"clip_id": clip_id, "port": port}) from exc
         if placement is not None:
-            return [_fit_static_placement(raw, width, height, placement,
-                                          clip_id=clip_id,
-                                          side_label=side_label)] * duration
-        return [_fit_rgba(raw, width, height)] * duration
-    paths = _extract_slot_frames(
-        s, Path(asset), duration, project_fps, out_dir,
+            return _fit_static_placement(raw, width, height, placement,
+                                         clip_id=clip_id, side_label=side_label)
+        return _fit_rgba(raw, width, height)
+
+    if kind == "image":
+        return repeat(fit(asset), duration)
+    paths = ffmpeg_backend.extract_slot_frames(
+        s, asset, duration, project_fps, out_dir,
         start_sec=(start_sec if start_sec is not None
                    else _slot_start_sec(src_in, project_fps, asset_info)))
-    frames: list[bytes] = []
-    for decoded in paths:
-        try:
-            raw = decoded.read_bytes()
-        except OSError as exc:
-            raise err(
-                "MEDIA",
-                f"VCM clip {clip_id!r} cannot read decoded frame for port "
-                f"{port!r}: {exc.__class__.__name__}",
-                location={"clip_id": clip_id, "port": port},
-            ) from None
-        if placement is not None:
-            frames.append(_fit_static_placement(raw, width, height, placement,
-                                                clip_id=clip_id,
-                                                side_label=side_label))
-        else:
-            frames.append(_fit_rgba(raw, width, height))
-    return frames
+    return (fit(path) for path in paths)
 
 
 def _overlay_track_of(project: Project, clip: Any) -> Any | None:
@@ -1588,37 +1433,6 @@ def _check_marker_clip(clip_id: str, original: Any) -> None:
         )
 
 
-def _refuse_audible_sides(s: Settings, clip_id: str, left: Any,
-                          right: Any, bound_paths: dict,
-                          frame_ports: list) -> None:
-    """Refuse sides whose assets carry audio streams.
-
-    The H3 output is silent video: v1 dissolves side-camera audio across
-    the fold while the swap would leave a d-frame hole (separate music
-    beds are unaffected — they mix by delay in both paths). Audible
-    footage keeps the v1 native transition or a manual standalone mix
-    (timeline audio then continues untouched).
-    """
-    from vidcraft.media import probe as _probe
-
-    for port, side in ((frame_ports[0], left), (frame_ports[1], right)):
-        try:
-            has_audio = bool(_probe.probe(
-                s, bound_paths[port]).get("has_audio", False))
-        except Exception:  # noqa: BLE001 - undecodable fails at decode.
-            has_audio = False
-        if has_audio:
-            raise _unsupported_fx_contract(
-                clip_id,
-                "neighbor clip " + str(side.id) + " carries an audio "
-                "stream: the opaque H3 output is silent, so consuming "
-                "the fold would drop its mix while v1 dissolves it. "
-                "Use a v1 native transition, strip the sides to silent, "
-                "or bind assets manually (timeline audio then continues).",
-                {"side": str(side.id), "port": port},
-            )
-
-
 def _missing_neighbor_asset(clip_id: str, port: str,
                             asset_id: str) -> DomainError:
     """MEDIA error for an auto-bound neighbor asset that is gone."""
@@ -1790,6 +1604,8 @@ def _prepare_frame_fx(
             suggestions=[{"hint": "trim forward or set src_in to 0"}],
         )
 
+    # Primary video clips are picture-only in both v1 and H3. Explicit audio
+    # tracks preserve their mix on the folded output clock.
     # Resolve + digest every input before any browser starts. Manual binds
     # decode whole bound assets; neighbor auto-bind decodes the left tail
     # and right head through the same fps-filter clock (mixed-rate safe).
@@ -1872,9 +1688,13 @@ def _prepare_frame_fx(
             # sides, so existing cache entries keep their exact keys).
             + _neighbor_style_tag(placements)
         )
-        _refuse_audible_sides(s, clip_id, left, right, bound_paths,
-                              frame_ports)
 
+    media_clock = {
+        port: str(start if start is not None else
+                  _slot_start_sec(src, project_fps_frac, meta.get(asset_id) or {}))
+        for port, asset_id, _frames, src, start in decode_plan
+        if (meta.get(asset_id) or {}).get("kind") != "image"
+    }
     props = dict(ref.props or {})
     composition = _composition_dir(s, package, package_sha)
     author_js, author_sha = _read_author_js(
@@ -1892,6 +1712,7 @@ def _prepare_frame_fx(
         project_fps_frac,
         author_sha,
         neighbor_tag,
+        media_clock,
     )
     consumption: dict | None = None
     if neighbor is not None:
@@ -1920,14 +1741,14 @@ def _prepare_frame_fx(
             },
         }
     cache_dir = _cache_root(s) / key
-    cached = _cached_fx(cache_dir, key)
+    cached = _cached_movie(cache_dir, key, _FX_FILE)
     if cached is not None:
         return cached, key, False, consumption
 
     cache_dir.parent.mkdir(parents=True, exist_ok=True)
     staging = Path(tempfile.mkdtemp(prefix=".framefx-", dir=cache_dir.parent))
     try:
-        inputs: dict[str, list[bytes]] = {}
+        inputs: dict[str, Iterator[bytes]] = {}
         for port, asset_id, frames, src, start in decode_plan:
             info = meta.get(asset_id) or {}
             inputs[port] = _decode_fx_inputs(
@@ -1940,39 +1761,14 @@ def _prepare_frame_fx(
                 side_label=labels.get(port, ""))
         frame_dir = staging / "frames"
         frame_dir.mkdir(parents=True, exist_ok=True)
-        for index in range(duration):
-            progress = _fx_progress(index, duration)
-            if role == "effect":
-                result = render_frame_effect(FrameEffectSpec(
-                    frame=FrameInput(
-                        rgba=inputs[frame_ports[0]][index],
-                        width=width, height=height,
-                        fps_num=project_fps_frac.numerator,
-                        fps_den=project_fps_frac.denominator),
-                    author_js=author_js, progress=progress,
-                    props=props, seed=0))
-            else:
-                result = render_frame_transition(FrameTransitionSpec(
-                    a=FrameInput(
-                        rgba=inputs[frame_ports[0]][index],
-                        width=width, height=height,
-                        fps_num=project_fps_frac.numerator,
-                        fps_den=project_fps_frac.denominator),
-                    b=FrameInput(
-                        rgba=inputs[frame_ports[1]][index],
-                        width=width, height=height,
-                        fps_num=project_fps_frac.numerator,
-                        fps_den=project_fps_frac.denominator),
-                    progress=progress, author_js=author_js,
-                    props=props, seed=0))
-            if result.png is None:  # pragma: no cover - executor always captures
-                raise err(
-                    "BROWSER_RENDER_FAILED",
-                    f"H3 frame {index} did not produce a PNG capture",
-                    location={"clip_id": clip_id, "frame": index},
-                )
-            (frame_dir / f"frame_{index:06d}.png").write_bytes(result.png)
-        _encode_opaque_png_sequence(
+        fps = Rational(num=project_fps_frac.numerator, den=project_fps_frac.denominator)
+        slots = ("a",) if role == "effect" else ("a", "b")
+        with frame_fx_sequence(width, height, fps, author_js, slots, props) as render:
+            for index, frame_inputs in enumerate(zip(*(inputs[port] for port in frame_ports), strict=True)):
+                result = render(frame_inputs, _fx_progress(index, duration))
+                assert result.png is not None
+                (frame_dir / f"frame_{index:06d}.png").write_bytes(result.png)
+        ffmpeg_backend.encode_opaque_png_sequence(
             s, frame_dir, _FRAME_PATTERN,
             project_fps_frac.numerator, project_fps_frac.denominator,
             staging / _FX_FILE,
@@ -2004,13 +1800,11 @@ def _prepare_frame_fx(
         )
         shutil.rmtree(frame_dir, ignore_errors=True)
         shutil.rmtree(staging / "slots", ignore_errors=True)
-        if cache_dir.exists():
-            shutil.rmtree(cache_dir, ignore_errors=True)
-        staging.replace(cache_dir)
+        published = _publish_movie(staging, cache_dir, key, _FX_FILE)
     except BaseException:
         shutil.rmtree(staging, ignore_errors=True)
         raise
-    return cache_dir / _FX_FILE, key, True, consumption
+    return cache_dir / _FX_FILE, key, published, consumption
 
 
 def _consume_neighbor_transition(prepared: Project, consumption: dict,
@@ -2085,6 +1879,9 @@ def _consume_neighbor_transition(prepared: Project, consumption: dict,
                 "duration_frames": int(clip.duration_frames) - d,
             })
     r_start = int(right.start_frame)
+    from vidcraft.render.subtitles import remap_captions
+
+    prepared.tracks = remap_captions(prepared, [(r_start, d)]).tracks
     h3_id = consumption["marker_id"] + "~xfade"
     # Post-fold clock (mirrors the v1 _xfade_shift rule): content at or
     # after the right boundary sits d frames earlier; visual clips whose
@@ -2092,6 +1889,8 @@ def _consume_neighbor_transition(prepared: Project, consumption: dict,
     # and stay v1. Audio mixes by delay, so positioned beds shift with the
     # same rule and spanning beds ride through untouched.
     for other_track in prepared.tracks:
+        if other_track.type == "text" or other_track.muted:
+            continue
         for index, clip in enumerate(other_track.clips):
             if clip.id in (left.id, right.id, consumption["marker_id"],
                            h3_id) or not clip.enabled:
@@ -2173,6 +1972,133 @@ def _replace_vcm_clip(prepared: Project, track: Any, original: Any,
 # ------------------------------------------------------------------- public
 
 
+@contextmanager
+def _verified_module(
+    s: Settings, project: Project, clip: Clip, store: TrustStore, *, require_browser: bool = True,
+) -> Iterator[tuple[Path, str, CompositionManifest, Entrypoint, str]]:
+    ref = clip.vcm
+    assert ref is not None
+    module_hash = _hash_hex(ref.module_hash)
+    if not module_hash:
+        raise _module_missing(ref.module_id, ref.module_hash)
+    package, info, temp = _locate_module(s, project, ref.module_id, module_hash)
+    try:
+        package_sha = _hash_hex(info.get("sha256", ""))
+        if not package_sha or not store.is_trusted(package_sha):
+            raise _module_untrusted(ref.module_id, package_sha or module_hash)
+        if require_browser:
+            capability = probe_render()
+            if not capability.get("configured"):
+                raise _needs_extra(capability.get("reason", "not configured"))
+        manifest = info["manifest"]
+        entrypoints = {ep.id: ep for ep in manifest.entrypoints}
+        entrypoint = entrypoints.get(ref.entrypoint)
+        if entrypoint is None:
+            raise _entrypoint_missing(ref.module_id, ref.entrypoint, sorted(entrypoints))
+        validate_entrypoint_contract(manifest, entrypoint, clip_id=clip.id)
+        check_required_props(entrypoint, ref.props, clip_id=clip.id)
+        from vidcraft.codevideo.model_scene import validate_orbit_props
+
+        validate_orbit_props(entrypoint, ref.props, manifest.canvas.duration_frames)
+        role = str(getattr(entrypoint.role, "value", entrypoint.role))
+        yield package, package_sha, manifest, entrypoint, role
+    finally:
+        if temp is not None:
+            temp.cleanup()
+
+
+def preflight_model_bindings(
+    s: Settings, project: Project, clip: Clip, trust_store: TrustStore,
+    assets: dict, meta: dict, *, require_browser: bool = True,
+) -> None:
+    from vidcraft.render.videoslot import bind_slots
+
+    ref = clip.vcm
+    assert ref is not None
+    with _verified_module(s, project, clip, trust_store, require_browser=require_browser) as (
+        _, _, manifest, _, _,
+    ):
+        slots = [slot for slot in manifest.media_bindings if slot.type == "model_slot"]
+        if not slots:
+            raise err("PORT_MISMATCH", "The module has no model slot")
+        bindings = bind_slots(slots, ref.bindings, {aid: info.get("kind", "") for aid, info in meta.items()},
+                              clip_id=clip.id)
+        if len(bindings) > 2:
+            raise err("MEDIA", "A module can bind at most two GLBs")
+        for binding in bindings:
+            path = assets.get(binding.asset_id)
+            if (meta.get(binding.asset_id, {}).get("kind") != "model_3d"
+                    or not path or not Path(path).is_file() or not is_path_allowed(s, Path(path))):
+                raise err("MEDIA", "Bound project GLB is missing or offline",
+                          location={"clip_id": clip.id, "asset_id": binding.asset_id,
+                                    "port": binding.name},
+                          suggestions=[{"action": "project_maintain",
+                                        "params": {"project_id": project.project_id,
+                                                   "action": "relink"}}])
+        fps = Fraction(project.timebase.fps_num, project.timebase.fps_den)
+        comp_fps = Fraction(manifest.canvas.fps.num, manifest.canvas.fps.den)
+        first = ref.local_offset_frames + _local_frame(0, clip.src_in, comp_fps, fps)
+        last = ref.local_offset_frames + _local_frame(clip.duration_frames - 1, clip.src_in, comp_fps, fps)
+        limit = manifest.canvas.duration_frames
+        if first < 0 or (limit > 0 and last >= limit):
+            raise _frame_range_outside(clip.id, first, last, limit, ref.module_id)
+
+
+def capture_overlay_frame(
+    s: Settings, project: Project, clip: Clip, frame: int,
+    *, trust_store: TrustStore | None = None, assets: dict | None = None, meta: dict | None = None,
+) -> Image.Image:
+    """Capture a deterministic overlay with optional static model slots."""
+    ref = clip.vcm
+    assert ref is not None
+    with _verified_module(s, project, clip, trust_store or TrustStore()) as (
+        package, package_sha, manifest, entrypoint, role,
+    ):
+        if (role in FRAME_FX_ROLES or any(slot.type != "model_slot" for slot in manifest.media_bindings)
+                or (ref.bindings and not manifest.media_bindings)
+                or not manifest.runtime.deterministic or not manifest.runtime.offline
+                or manifest.runtime.seek_api != "window.VidCraft.seek"
+                or any(getattr(item, "sequential_only", False)
+                       for item in (manifest, manifest.runtime, entrypoint))):
+            raise _unsupported_contract(clip.id, "module requires the reference preview", {})
+        timebase = project.timebase
+        fps = Fraction(timebase.fps_num, timebase.fps_den)
+        comp_fps = Fraction(manifest.canvas.fps.num, manifest.canvas.fps.den)
+        offset = ref.local_offset_frames
+        first = offset + _local_frame(0, clip.src_in, comp_fps, fps)
+        last = offset + _local_frame(clip.duration_frames - 1, clip.src_in, comp_fps, fps)
+        limit = manifest.canvas.duration_frames
+        if last >= limit:
+            raise _frame_range_outside(clip.id, first, last, limit, ref.module_id)
+        local = offset + _local_frame(frame - clip.start_frame, clip.src_in, comp_fps, fps)
+        composition = _composition_dir(s, package, package_sha)
+        with BrowserExecutor(
+            composition, entrypoint.entry, width=project.canvas.width,
+            height=project.canvas.height, fps=Rational(num=fps.numerator, den=fps.denominator),
+        ) as browser:
+            if manifest.media_bindings:
+                from vidcraft.render.model_slots import inject_models, load_model_slot
+                from vidcraft.render.videoslot import bind_slots
+
+                info = meta or {}
+                slots = bind_slots(manifest.media_bindings, ref.bindings,
+                                   {aid: row.get("kind", "") for aid, row in info.items()}, clip_id=clip.id)
+                if len(slots) > 2:
+                    raise err("MEDIA", "A module can bind at most two GLBs")
+                models = {}
+                for slot in slots:
+                    path = (assets or {}).get(slot.asset_id)
+                    models[slot.name], _ = load_model_slot(
+                        s, Path(path) if path else None, info.get(slot.asset_id, {}), slot.asset_id)
+                inject_models(browser, models)
+            png = browser.render(local, props=ref.props).png
+        if not png:
+            raise err("BROWSER_RENDER_FAILED", "overlay frame did not produce a PNG",
+                      location={"frame": frame})
+        with Image.open(io.BytesIO(png)) as image:
+            return image.convert("RGBA")
+
+
 def prepare_codevideo_project(
     s: Settings,
     project: Project,
@@ -2195,6 +2121,7 @@ def prepare_codevideo_project(
     vcm_clips = [
         (track, clip)
         for track in project.tracks
+        if not track.muted
         for clip in track.clips
         if clip.enabled and clip.vcm is not None
     ]
@@ -2220,33 +2147,9 @@ def prepare_codevideo_project(
         ref = original.vcm
         if ref is None:
             continue
-        module_hash = _hash_hex(ref.module_hash)
-        if not module_hash:
-            raise _module_missing(ref.module_id, ref.module_hash)
-
-        package, info, temp = _locate_module(s, project, ref.module_id, module_hash)
-        try:
-            package_sha = _hash_hex(info.get("sha256", ""))
-            if not package_sha or not store.is_trusted(package_sha):
-                raise _module_untrusted(ref.module_id, package_sha or module_hash)
-
-            capability = probe_render()
-            if not capability.get("configured"):
-                raise _needs_extra(capability.get("reason", "not configured"))
-
-            manifest = info["manifest"]
-            entrypoints = {ep.id: ep for ep in manifest.entrypoints}
-            entrypoint = entrypoints.get(ref.entrypoint)
-            if entrypoint is None:
-                raise _entrypoint_missing(
-                    ref.module_id, ref.entrypoint, sorted(entrypoints))
-            validate_entrypoint_contract(
-                manifest, entrypoint, clip_id=original.id)
-            check_required_props(
-                entrypoint, dict(ref.props or {}), clip_id=original.id)
-            role = str(getattr(getattr(entrypoint, "role", ""), "value",
-                               getattr(entrypoint, "role", "")))
-
+        with _verified_module(s, project, original, store) as (
+            package, package_sha, manifest, entrypoint, role,
+        ):
             # H3 frame-input roles render through the managed-Chromium frame
             # loop over host-decoded RGBA and encode opaque H.264 (never an
             # alpha overlay); every other role keeps the H1/H2 path below.
@@ -2290,6 +2193,7 @@ def prepare_codevideo_project(
 
             # Typed media bindings (H2): validate ports/kinds, then decode on
             # the host. Frame data reaches the page as data URIs only.
+            from vidcraft.render.model_slots import load_model_slot
             from vidcraft.render.videoslot import bind_slots
 
             slot_bindings = bind_slots(
@@ -2333,10 +2237,20 @@ def prepare_codevideo_project(
             # per-frame host decoding.
             from vidcraft.storage.store import sha256_file as _sha_file
 
-            media_digest: dict[str, str] = {}
-            bound_media: dict[str, tuple[Path, str]] = {}
+            media_digest: dict[str, tuple[str, str]] = {}
+            bound_media: dict[str, tuple[Path, Fraction | None]] = {}
+            bound_models: dict[str, bytes] = {}
+            model_names = {slot.name for slot in manifest.media_bindings if slot.type == "model_slot"}
+            if sum(slot.name in model_names for slot in slot_bindings) > 2:
+                raise err("MEDIA", "A module can bind at most two GLBs",
+                          location={"clip_id": original.id})
             for slot in slot_bindings:
                 asset_path = assets.get(slot.asset_id)
+                if slot.name in model_names:
+                    payload, digest = load_model_slot(s, asset_path, meta.get(slot.asset_id) or {}, slot.asset_id)
+                    bound_models[slot.name] = payload
+                    media_digest[slot.name] = (digest, "model_3d")
+                    continue
                 if asset_path is None or not Path(asset_path).exists():
                     raise err(
                         "MEDIA",
@@ -2351,12 +2265,10 @@ def prepare_codevideo_project(
                 info = meta.get(slot.asset_id) or {}
                 digest = str(info.get("sha256", "") or "") or _sha_file(
                     Path(asset_path))
-                media_digest[slot.name] = digest
-                bound_media[slot.name] = (Path(asset_path),
-                                          str(info.get("kind", "")))
-            # Port -> asset id for the stamped slot-clock lookup below.
-            slot_asset_ids = {slot.name: slot.asset_id
-                              for slot in slot_bindings}
+                start_sec = (None if info.get("kind") == "image" else
+                             _slot_start_sec(src_in, project_fps_frac, info))
+                media_digest[slot.name] = (digest, str(start_sec))
+                bound_media[slot.name] = (Path(asset_path), start_sec)
 
             key = _cache_key(
                 package_sha,
@@ -2371,7 +2283,7 @@ def prepare_codevideo_project(
                 media_digest,
             )
             cache_dir = _cache_root(s) / key
-            cached = _cached_overlay(cache_dir, key)
+            cached = _cached_movie(cache_dir, key, _OVERLAY_FILE)
             asset_id = f"vcm_{key[:12]}"
             if cached is not None:
                 overlay = cached
@@ -2382,16 +2294,14 @@ def prepare_codevideo_project(
                 staging = Path(tempfile.mkdtemp(prefix=".overlay-", dir=cache_dir.parent))
                 try:
                     media_frames: dict[str, list[Path]] = {}
-                    for port, (asset_path, kind) in bound_media.items():
-                        if kind == "image":
+                    for port, (asset_path, start_sec) in bound_media.items():
+                        if start_sec is None:
                             media_frames[port] = [asset_path] * duration
                         else:
-                            slot_info = meta.get(slot_asset_ids.get(port, "")) or {}
-                            media_frames[port] = _extract_slot_frames(
+                            media_frames[port] = ffmpeg_backend.extract_slot_frames(
                                 s, asset_path, duration, project_fps_frac,
                                 staging / "slots" / port,
-                                start_sec=_slot_start_sec(
-                                    src_in, project_fps_frac, slot_info))
+                                start_sec=start_sec)
                     overlay = _render_alpha_overlay(
                         s,
                         composition,
@@ -2403,6 +2313,7 @@ def prepare_codevideo_project(
                         props=dict(ref.props or {}),
                         out_dir=staging,
                         media_frames=media_frames or None,
+                        **({"models": bound_models} if bound_models else {}),
                     )
                     _write_meta(
                         staging / _META_FILE,
@@ -2422,19 +2333,16 @@ def prepare_codevideo_project(
                     )
                     shutil.rmtree(staging / "frames", ignore_errors=True)
                     shutil.rmtree(staging / "slots", ignore_errors=True)
-                    if cache_dir.exists():
-                        shutil.rmtree(cache_dir, ignore_errors=True)
-                    staging.replace(cache_dir)
+                    published = _publish_movie(staging, cache_dir, key, _OVERLAY_FILE)
                 except BaseException:
                     shutil.rmtree(staging, ignore_errors=True)
                     raise
-                report["rendered"] += 1
-                report["frames"] += duration
+                if published:
+                    report["rendered"] += 1
+                    report["frames"] += duration
+                else:
+                    report["cached"] += 1
                 overlay = cache_dir / _OVERLAY_FILE
-        finally:
-            if temp is not None:
-                temp.cleanup()
-
         # Replace the VCM source with the pre-rendered asset.
         _replace_vcm_clip(prepared, track, original, asset_id, overlay,
                           out_assets, out_meta, report, key,

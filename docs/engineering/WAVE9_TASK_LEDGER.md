@@ -1,5 +1,7 @@
 # WAVE 9 task ledger (interactive preview + strict preflight checkpoint)
 
+> Checkpoint record. See [current status](../STATUS.md) for supported behavior.
+
 Base: `d6255e7ea6cee8d08b2ff500e61ae4b265fc8ebe` (master after Wave 8).
 Worktrees: `/tmp/opencode/wt-wave9-preview` (`feat/wave9-preview`, commit
 `635e360`), `/tmp/opencode/wt-wave9-assets` (`feat/wave9-assets`, commits

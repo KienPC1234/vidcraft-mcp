@@ -48,6 +48,17 @@ class DomainError(Exception):
         return {"ok": False, "error": dict(self.payload)}
 
 
+def require_revision(project_id: str, current_revision: int,
+                     expected_revision: int | None) -> None:
+    if expected_revision is not None and expected_revision != current_revision:
+        raise err("CONFLICT", "Stale project revision",
+                  location={"project_id": project_id},
+                  details={"current_revision": current_revision,
+                           "base_revision": expected_revision},
+                  suggestions=[{"action": "timeline_get",
+                                "params": {"project_id": project_id}}])
+
+
 def err(
     code: str,
     message: str,

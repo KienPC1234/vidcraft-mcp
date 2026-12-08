@@ -178,3 +178,44 @@ def test_out_of_range_and_stateful_rejected():
     with pytest.raises(DomainError) as exc2:
         render_composition_frame(bad, 0, ctx)
     assert exc2.value.payload["code"] == "UNSUPPORTED"
+
+
+def test_precomp_windows_media_and_cues_seek_independently(tmp_path):
+    def media(ref, color):
+        buf = io.BytesIO()
+        Image.new("RGB", (2, 2), color).save(buf, "PNG")
+        return ref, buf.getvalue()
+
+    inner = Composition(id="inner", scenes=[
+        Scene(id="blue", duration_frames=2, layers=[
+            Layer(id="reuse", ref="blue", start_frame=0, duration_frames=2),
+            Layer(id="cue", kind="audio_cue", ref="music", start_frame=1, duration_frames=1),
+        ]),
+        Scene(id="green", duration_frames=2, layers=[
+            Layer(id="reuse", ref="green", start_frame=0, duration_frames=2),
+        ]),
+    ])
+    outer = Composition(id="outer", width=64, height=64, scenes=[
+        Scene(id="root", duration_frames=7, background="#ffffff", layers=[
+            Layer(id="nested", kind="precomp", ref="inner", start_frame=2, duration_frames=4),
+        ]),
+    ])
+    ctx = SceneRenderContext(library={"inner": inner}, cache_dir=tmp_path,
+                             media_frames=dict([media("blue", "blue"), media("green", "lime")]))
+    with CompositionSession(outer, ctx) as session:
+        work = session._work
+        expected = [(5, (0, 255, 0), []), (1, (255, 255, 255), []),
+                    (3, (0, 0, 255), ["music"]), (2, (0, 0, 255), []),
+                    (6, (255, 255, 255), [])]
+        for frame, rgb, cues in expected:
+            result = session.render_frame(frame)
+            assert _rgb(result).getpixel((32, 32)) == rgb
+            assert result.audio_cues == cues
+        cached = tmp_path / session.cache_key / "frame_000005.png"
+    assert not work.exists()
+    with CompositionSession(outer, ctx) as warm:
+        assert _rgb(warm.render_frame(5)).getpixel((32, 32)) == (0, 255, 0)
+        assert warm._executor is None
+        cached.write_bytes(b"corrupt png")
+        assert _rgb(warm.render_frame(5)).getpixel((32, 32)) == (0, 255, 0)
+        assert warm._executor is not None

@@ -28,6 +28,7 @@ from vidcraft.providers.contracts import (
     provider_policy_error,
     provider_schema_error,
     rate_limit_from_headers,
+    restricted_cc_license,
 )
 from vidcraft.providers.http import safe_fetch
 from vidcraft.settings import Settings
@@ -77,6 +78,8 @@ def _license(meta: dict[str, Any]) -> tuple[str, str, bool]:
     license_url = _text(meta.get("licenseurl"), 300)
     rights = _text(meta.get("rights"), 300)
     blob = f"{license_url} {rights}".lower()
+    if restricted_cc_license(blob):
+        return "DENIED", "CC restricted", True
     if "publicdomain/zero" in blob or "publicdomain/mark" in blob \
             or "public domain" in blob:
         return "ALLOWED", "public-domain/cc0", False

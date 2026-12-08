@@ -74,6 +74,7 @@ def test_compose_frames_are_not_retained(tmp_path: Path,
     assert max_live <= 2, f"{max_live} composed frames alive at once"
 
 
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="Linux ru_maxrss benchmark")
 def test_peak_rss_constant_in_timeline_length(tmp_path: Path) -> None:
     """Peak RSS for 5 s vs 30 s at 640x360 must not scale with the frame list.
 
@@ -146,12 +147,17 @@ def test_default_work_dir_is_private_and_removed(tmp_path: Path) -> None:
 
 
 def test_encoder_failure_propagates_and_publishes_nothing(
-        tmp_path: Path) -> None:
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """A dying encoder surfaces a RuntimeError and leaves no output file."""
-    fake = tmp_path / "ffmpeg"
-    fake.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
-    fake.chmod(0o755)
-    s = Settings(data_dir=tmp_path / "ws", ffmpeg_bin=str(fake))
+    original = v2v._encoder_cmd
+
+    def invalid_encoder(s, spec, dest):
+        cmd = original(s, spec, dest)
+        cmd[cmd.index("-c:v") + 1] = "vidcraft_fixture_unknown_codec"
+        return cmd
+
+    monkeypatch.setattr(v2v, "_encoder_cmd", invalid_encoder)
+    s = _settings(tmp_path)
     out = tmp_path / "broken.mp4"
     with pytest.raises(RuntimeError, match="ffmpeg"):
         v2v.render_slice(_slice(60, width=640, height=360), out, settings=s)

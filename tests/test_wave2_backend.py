@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import shutil
 import subprocess
+import sys
 
 import pytest
 
@@ -30,6 +31,19 @@ ffprobe = shutil.which("ffprobe")
 needs_ffmpeg = pytest.mark.skipif(
     not ffmpeg or not ffprobe, reason="needs real ffmpeg/ffprobe"
 )
+
+
+def test_runner_handles_large_stderr_and_reaps_the_child():
+    child = []
+    with pytest.raises(RuntimeError, match="render failure marker") as caught:
+        _be._run(
+            [sys.executable, "-c",
+             "import sys; sys.stderr.write('x' * 1048576 + 'render failure marker'); sys.exit(1)"],
+            timeout=5, on_proc=child.append,
+        )
+    assert len(str(caught.value)) < 2100
+    assert child[0].poll() == 1
+    assert child[-1] is None
 
 
 # ------------------------------------------------------------- builders ---

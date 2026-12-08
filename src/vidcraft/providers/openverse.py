@@ -208,7 +208,8 @@ def search(settings: Settings, request: SearchRequest, key: str) -> SearchResult
             f"Unsupported media_type {request.media_type!r}", provider=PROVIDER)
     limit = max(1, min(int(request.limit), 50))
     page = max(1, int(request.page))
-    endpoint = f"https://api.openverse.org/v1/{media}s/"
+    collection = "images" if media == "image" else "audio"
+    endpoint = f"https://api.openverse.org/v1/{collection}/"
     params = {"q": request.query, "page": str(page), "page_size": str(limit)}
     url = f"{endpoint}?{urllib.parse.urlencode(params)}"
     payload, headers = _api(url)

@@ -1,5 +1,7 @@
 # WAVE 8 task ledger — VCM hybrid incremental + benchmarks + release (Batch D)
 
+> Checkpoint record. See [current status](../STATUS.md) for supported behavior.
+
 > Scope: this batch owns ONLY `render/codevideo_render.py`,
 > `render/videoslot.py`, `render/compositing.py` (VCM incremental, no
 > renderer duplication), `bench/bench_*.py` + `tests/test_wave8_bench*.py`

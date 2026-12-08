@@ -1,15 +1,11 @@
-"""Asset discovery/acquisition MCP tool (thin delegation, one surface).
-
-Providers: Pexels/Pixabay (keyed) + Wikimedia Commons, Internet Archive and
-Openverse (keyless).  YouTube ripping is intentionally not implemented.
-"""
+"""MCP tool for licensed asset discovery and acquisition."""
 from __future__ import annotations
 
 from .common import fail, ok
 
 
 def asset_provider_impl(settings, inp) -> dict:
-    """Dispatch search/resolve/approve/acquire/status to the provider service.
+    """Dispatch typed actions to the provider service.
 
     The handler passes no URL and no secret. Provider keys are read inside
     ``providers.service`` from the OS credential store; every result/error is
@@ -25,10 +21,13 @@ def asset_provider_impl(settings, inp) -> dict:
 
     try:
         action = str(inp.action)
+        if action == "catalog":
+            return ok({"providers": [item.model_dump() for item in _svc.catalog()]})
         if action == "search":
             request = SearchRequest(
                 query=str(inp.query or "").strip(),
                 media_type=str(inp.media_type),
+                asset_role=inp.asset_role,
                 provider=str(inp.provider or ""),
                 orientation=str(inp.orientation or ""),
                 min_width=int(inp.min_width),
@@ -40,7 +39,7 @@ def asset_provider_impl(settings, inp) -> dict:
                 intended_use=str(inp.intended_use or "personal_noncommercial"),
                 license_policy=dict(inp.license_policy or {}),
             )
-            if not request.query:
+            if not request.query and not request.asset_role and request.media_type != "font":
                 return fail(err("SCHEMA", "query is required for search",
                                 location={"query": ""}))
             data = _svc.search(settings, request)
@@ -95,8 +94,7 @@ def asset_provider_impl(settings, inp) -> dict:
                 preferred_width=int(inp.preferred_width),
                 max_bytes=int(inp.max_bytes)))
             data = record.model_dump()
-            return ok(data, next_actions=["timeline_patch",
-                                          "preview"],
+            return ok(data, next_actions=["timeline_patch", "render_storyboard", "render_preview"],
                       warnings=["Provider license status is recorded; it is "
                                 "not a statement of ownership."])
         if action == "status":

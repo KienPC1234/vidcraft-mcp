@@ -1,8 +1,4 @@
-name: vidcraft-html-thumbnail
-description: >-
-  YouTube thumbnail stills with VIDCraft - compose, bind footage frames, export PNG/JPEG/WebP variants.
-compatibility:
-  - claude-code
-  - codex
-  - cursor
-  - opencode
+interface:
+  display_name: "VIDCraft HTML Thumbnail"
+  short_description: "Create still covers and thumbnail variants"
+  default_prompt: "Use $vidcraft-html-thumbnail to make thumbnail variants from this project footage."

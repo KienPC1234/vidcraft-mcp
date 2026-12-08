@@ -54,7 +54,10 @@ from .structure import (
     handle_add_track,
     handle_add_vcm_clip,
     handle_mount_sequence,
+    handle_move_track,
+    handle_remove_track,
     handle_set_lock,
+    handle_set_track_mute,
     handle_set_vcm_binding,
     handle_set_vcm_module,
     handle_set_vcm_props,
@@ -122,6 +125,12 @@ def apply_ops(project: Project, ops: list) -> tuple[Project, dict]:
                 handle_set_lock(ctx, op)
             elif kind == "add_track":
                 handle_add_track(ctx, op)
+            elif kind == "remove_track":
+                handle_remove_track(ctx, op)
+            elif kind == "move_track":
+                handle_move_track(ctx, op)
+            elif kind == "set_track_mute":
+                handle_set_track_mute(ctx, op)
             elif kind == "image_adjust":
                 handle_image_adjust(ctx, op)
             elif kind == "import_srt":

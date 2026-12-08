@@ -37,6 +37,7 @@ from typing import Any
 from pydantic import BaseModel, Field, field_validator
 
 from vidcraft.domain.errors import DomainError, ErrorDetail, err
+from vidcraft.domain.language import BCP47_PATTERN, DEFAULT_LANG
 
 # ---------------------------------------------------------------------------
 # Language tags + script-agnostic matching (no hardcoded locale)
@@ -46,9 +47,7 @@ from vidcraft.domain.errors import DomainError, ErrorDetail, err
 #: 2-8 alpha primary subtag followed by 2-8 alphanumerics. Case-insensitive;
 #: callers should pass through the original casing for display and compare
 #: casefolded. Good for en, vi, en-US, zh-Hant, ko, fr-CA, ...
-BCP47_RE = re.compile(r"^[A-Za-z]{2,8}(?:-[A-Za-z0-9]{2,8})*$")
-
-DEFAULT_LANG = "en"
+BCP47_RE = re.compile(BCP47_PATTERN)
 
 #: Manifest asset ids are opaque handles minted by ingest, never paths.
 ASSET_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
@@ -666,12 +665,12 @@ def compile_brief(
         layout.append({
             "op": "add_text", "track_id": "T1", "text": pcap.text,
             "start_frame": pcap.start_frame, "duration_frames": pcap.duration_frames,
-            "style_id": pcap.style_id,
+            "style_id": pcap.style_id, "lang": pcap.lang,
         })
     for pmark in plan_markers:
         layout.append({
             "op": "add_marker", "frame": pmark.frame,
-            "label": pmark.label, "color": pmark.color,
+            "label": pmark.label, "color": pmark.color, "lang": pmark.lang,
         })
     if brief.duck is not None:
         layout.append({

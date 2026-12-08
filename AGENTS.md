@@ -1,6 +1,6 @@
 # AGENTS.md — rules for every agent + contributor (vidcraft-mcp)
 
-Read `VIDCraft-MCP_MASTER_PLAN_v3.3_Effect_Packs.md` §12–§18, §28 before changing core.
+Read [the v3.3 master plan](docs/architecture/VIDCraft-MCP_MASTER_PLAN_v3.3_Effect_Packs.md) §12–§18, §28 before changing core. Use [current architecture](docs/architecture/README.md) for code boundaries and [current status](docs/STATUS.md) for verified capabilities.
 
 ## 0. Golden rules (never break)
 
@@ -41,9 +41,9 @@ Read `VIDCraft-MCP_MASTER_PLAN_v3.3_Effect_Packs.md` §12–§18, §28 before ch
 | Want to add | Put it here | Do not put here |
 |---|---|---|
 | New edit semantics (split, slip, cut_by_text) | `domain/operations.py` + `timeline/transaction.py` | MCP handler or ffmpeg string |
-| New visual/audio look | `effects/registry.py` + `adapters/` + `presets/effects.yaml` | New MCP tool per filter |
-| New output size/safe-area | `presets/formats.yaml` | Hardcode in render code |
-| New provider (Pexels…) | `providers/` (M3) + license check | `asset.ingest(url)` free fetch |
+| New visual/audio look | `effects/registry.py` + render implementation + `resources/effects.yaml` | New MCP tool per filter |
+| New output size/safe-area | `resources/formats.yaml` | Hardcode in render code |
+| New provider | `providers/` adapter and registry + license check | `asset.ingest(url)` free fetch |
 | New QA check | `render/qa.py` severity `block|fail|warn` | Silent `print` |
 
 ## 3. Effect contribution checklist (v3.3 §35)

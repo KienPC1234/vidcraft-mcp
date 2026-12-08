@@ -1,18 +1,23 @@
 """Project maintenance: relink, package, cleanup, health, retarget."""
 from __future__ import annotations
 
-import shutil
+import json
 import zipfile
+from contextlib import ExitStack
+from hashlib import sha256
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 from typing import Any, cast
 
 from vidcraft.app.assets import _resolve_asset, get_assets_manifest, save_assets_manifest
 from vidcraft.app.codevideo import list_codevideo_modules
-from vidcraft.domain.errors import DomainError, err
+from vidcraft.domain.errors import DomainError, err, require_revision
 from vidcraft.domain.models import Project
+from vidcraft.platforms import replace_file
 from vidcraft.settings import Settings, is_path_allowed
+from vidcraft.storage.atomic import copy_file, sync_directory
 from vidcraft.storage.locks import project_lock
-from vidcraft.storage.store import load_project, read_manifest, write_manifest
+from vidcraft.storage.store import load_project, sha256_file
 
 
 def relink_project(s: Settings, project_id: str,
@@ -46,8 +51,9 @@ def relink_project(s: Settings, project_id: str,
     roots += [p for p in s.allowed_roots]
     manifest = get_assets_manifest(s, project_id)
     relinked, still_missing, hash_mismatch = [], [], []
+    candidates: dict[str, Path] = {}
     for aid, info in manifest.items():
-        if _resolve_asset(s, project_id, info).exists():
+        if _resolve_asset(s, project_id, info).is_file():
             continue
         target = Path(info.get("source_path", "")).name or Path(info.get("path", "")).name
         size = int(info.get("size", 0))
@@ -63,31 +69,42 @@ def relink_project(s: Settings, project_id: str,
         if not is_path_allowed(s, found):
             still_missing.append(aid)
             continue
-        if info.get("media_mode") == "copy":
-            dest = s.project_dir(project_id) / "source" / f"{aid}{Path(target).suffix.lower()}"
-            shutil.copyfile(found, dest)
-            if want:
-                from vidcraft.storage.store import sha256_file
-
-                got = sha256_file(dest)
-                if got != want:
-                    try:
-                        dest.unlink()
-                    except OSError:
-                        pass
-                    hash_mismatch.append(aid)
+        candidates[aid] = found.resolve()
+    if candidates:
+        with project_lock(s, project_id):
+            current = get_assets_manifest(s, project_id)
+            for aid, found in candidates.items():
+                info = current.get(aid)
+                if info is None or _resolve_asset(s, project_id, info).is_file():
+                    continue
+                prior = manifest[aid]
+                if any(prior.get(key) != info.get(key)
+                       for key in ("sha256", "path", "rel", "media_mode")):
                     still_missing.append(aid)
                     continue
-                info["sha256"] = got
-            info["path"] = str(dest)
-            info["rel"] = f"source/{dest.name}"
-        else:
-            info["path"] = str(found.resolve())
-            info["source_path"] = str(found.resolve())
-        relinked.append(aid)
-    if relinked:
-        with project_lock(s, project_id):
-            save_assets_manifest(s, project_id, manifest)
+                if not is_path_allowed(s, found) or not found.is_file():
+                    still_missing.append(aid)
+                    continue
+                if info.get("media_mode") == "copy":
+                    dest = _resolve_asset(s, project_id, info)
+                    source = s.project_dir(project_id).resolve() / "source"
+                    legacy = s.project_dir(project_id).resolve() / "assets" / "originals"
+                    if dest.resolve().parent not in (source, legacy) or dest.exists():
+                        still_missing.append(aid)
+                        continue
+                    copy_file(found, dest)
+                    want = str(info.get("sha256") or "")
+                    if want and sha256_file(dest) != want:
+                        dest.unlink(missing_ok=True)
+                        hash_mismatch.append(aid)
+                        still_missing.append(aid)
+                        continue
+                else:
+                    info["path"] = str(found)
+                    info["source_path"] = str(found)
+                relinked.append(aid)
+            if relinked:
+                save_assets_manifest(s, project_id, current)
     report: dict[str, Any] = {"relinked": relinked, "still_missing": still_missing}
     if hash_mismatch:
         report["hash_mismatch"] = sorted(set(hash_mismatch))
@@ -102,8 +119,6 @@ def _search_file_verified(roots: list[Path], filename: str, size: int,
     """Return (verified_path | None, saw_size_match_with_bad_hash)."""
     if not filename:
         return None, False
-    from vidcraft.storage.store import sha256_file
-
     seen: set[Path] = set()
     saw_bad_hash = False
     for root in roots:
@@ -142,7 +157,8 @@ def _search_file(roots: list[Path], filename: str, size: int) -> Path | None:
     return found
 
 
-def package_project(s: Settings, project_id: str, dest: str = "") -> dict:
+def package_project(s: Settings, project_id: str, dest: str = "", *,
+                    base_revision: int | None = None) -> dict:
     """Zip a portable project (excludes rebuildable caches).
 
     An explicit ``dest`` is resolved and must sit inside the approved
@@ -151,8 +167,19 @@ def package_project(s: Settings, project_id: str, dest: str = "") -> dict:
     The default stays ``<workspace>/<id>.zip`` next to the project dir.
     """
     root = s.project_dir(project_id)
-    if not root.exists():
-        raise err("NOT_FOUND", f"Project {project_id} not found", location={"project_id": project_id})
+    if root.resolve() != s.data_dir.resolve() / project_id:
+        raise err("POLICY", "Project folder resolves outside its workspace location",
+                  location={"project_id": project_id})
+    root = root.resolve()
+    from vidcraft.app.sequences import check_project
+
+    try:
+        with project_lock(s, project_id):
+            project = load_project(s, project_id)
+            require_revision(project_id, project.revision, base_revision)
+    except FileNotFoundError:
+        raise err("NOT_FOUND", f"Project {project_id} not found",
+                  location={"project_id": project_id}) from None
     if dest:
         try:
             out = Path(dest).expanduser().resolve()
@@ -163,21 +190,85 @@ def package_project(s: Settings, project_id: str, dest: str = "") -> dict:
             raise err("POLICY", f"Package dest outside approved roots: {dest}",
                        location={"dest": dest},
                        suggestions=[{"hint": "package inside the workspace or set VIDCRAFT_ALLOWED_ROOTS"}])
-        out.parent.mkdir(parents=True, exist_ok=True)
     else:
         out = root.parent / f"{project_id}.zip"
-    skipped = 0
-    with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as z:
-        for p in sorted(root.rglob("*")):
-            rel = p.relative_to(root)
-            parts = set(rel.parts)
-            if p.is_dir():
-                continue
-            if "cache" in parts or "_segments" in parts or p.suffix == ".tmp":
-                skipped += 1
-                continue
-            z.write(p, rel.as_posix())
-    return {"package": str(out), "bytes": out.stat().st_size, "skipped_cache_files": skipped}
+        if out.is_symlink():
+            raise err("POLICY", "Package destination must not be a symlink")
+    if out.suffix.lower() != ".zip":
+        raise err("SCHEMA", "Package destination must end in .zip")
+    out.parent.mkdir(parents=True, exist_ok=True)
+    closure = check_project(s, project)
+    manifests = {pid: get_assets_manifest(s, pid) for pid in closure}
+    bundle = len(closure) > 1
+    handoff: dict[str, Any] = {"root_project_id": project_id,
+                               "layout": "workspace" if bundle else "project",
+                               "projects": {}}
+    skipped_cache = skipped_links = 0
+    with NamedTemporaryFile(dir=out.parent, prefix=f".{out.stem}-",
+                            suffix=".tmp", delete=False) as handle:
+        staging = Path(handle.name)
+    try:
+        with zipfile.ZipFile(staging, "w", zipfile.ZIP_DEFLATED) as z:
+            for pid, item in sorted(closure.items()):
+                folder = s.project_dir(pid).resolve()
+                if folder != s.data_dir.resolve() / pid:
+                    raise err("POLICY", "Mounted project resolves outside its workspace folder")
+                prefix = Path(pid) if bundle else Path()
+                assets: dict[str, dict] = {}
+                source_records: dict[Path, list[dict]] = {}
+                for aid, meta in manifests[pid].items():
+                    source = _resolve_asset(s, pid, meta)
+                    is_link = meta.get("media_mode") == "link"
+                    entry = {"sha256": meta.get("sha256", ""), "linked": is_link,
+                             "filename": source.name, "archive_path": None}
+                    assets[aid] = entry
+                    if not is_link and source.is_file() and source.resolve().is_relative_to(folder):
+                        source_records.setdefault(source.resolve(), []).append(entry)
+                handoff["projects"][pid] = {"revision": item.revision, "assets": assets}
+                for p in sorted(folder.rglob("*")):
+                    rel = p.relative_to(folder)
+                    if p.is_symlink() or not p.resolve().is_relative_to(folder):
+                        skipped_links += 1
+                        continue
+                    if not p.is_file() or p == out or p == staging or rel.as_posix() == "vidcraft-handoff.json":
+                        continue
+                    if {"cache", "_segments", "proxies"}.intersection(rel.parts) or p.suffix == ".tmp":
+                        skipped_cache += 1
+                        continue
+                    arc = (prefix / rel).as_posix()
+                    records = source_records.get(p)
+                    if records:
+                        digest = sha256()
+                        with z.open(arc, "w", force_zip64=True) as entry_fp, p.open("rb") as source_fp:
+                            for chunk in iter(lambda: source_fp.read(1024 * 1024), b""):
+                                digest.update(chunk)
+                                entry_fp.write(chunk)
+                        for entry in records:
+                            if entry["sha256"] and entry["sha256"] != digest.hexdigest():
+                                raise err("MEDIA", "Original changed since ingest",
+                                          location={"project_id": pid, "filename": p.name})
+                            entry.update(sha256=digest.hexdigest(), archive_path=arc)
+                    else:
+                        z.write(p, arc)
+            z.writestr("vidcraft-handoff.json", json.dumps(handoff, ensure_ascii=False, indent=2))
+        with ExitStack() as locks:
+            for pid in sorted(closure):
+                locks.enter_context(project_lock(s, pid))
+                require_revision(pid, load_project(s, pid).revision, closure[pid].revision)
+                if get_assets_manifest(s, pid) != manifests[pid]:
+                    raise err("CONFLICT", "Asset library changed during packaging",
+                              location={"project_id": pid},
+                              suggestions=[{"action": "retry packaging"}])
+            replace_file(staging, out)
+            sync_directory(out.parent)
+    finally:
+        staging.unlink(missing_ok=True)
+    return {"package": str(out), "bytes": out.stat().st_size,
+            "revision": project.revision,
+            "linked_asset_ids": [aid for aid, info in manifests[project_id].items()
+                                 if info.get("media_mode") == "link"],
+            "handoff": handoff,
+            "skipped_links": skipped_links, "skipped_cache_files": skipped_cache}
 
 
 def cleanup_project(s: Settings, project_id: str) -> dict:
@@ -363,41 +454,45 @@ def project_health(s: Settings, project_id: str) -> dict:
             "codevideo": codevideo}
 
 
-def retarget_project(s: Settings, project_id: str, profile: str) -> dict:
+def retarget_project(s: Settings, project_id: str, profile: str, *,
+                     base_revision: int | None = None, dry_run: bool = False) -> dict:
     """Switch output canvas/profile. Same-FPS only (P0 scope); frame counts
     are untouched, overlays/titles keep timeline positions."""
     from vidcraft.app.projects import _formats
     from vidcraft.domain.models import Canvas
-    from vidcraft.storage import registry as _reg
     from vidcraft.storage.store import save_revision
 
-    try:
-        p = load_project(s, project_id)
-    except FileNotFoundError:
-        raise err("NOT_FOUND", f"Project {project_id} not found",
-                  location={"project_id": project_id})
     fmts = _formats()
     if profile not in fmts:
         raise err("SCHEMA", f"Unknown profile {profile}",
                   location={"profile": profile},
                   suggestions=[{"profile": k} for k in sorted(fmts)][:5])
     f = fmts[profile]
-    if int(f.get("fps_num", 30)) != p.timebase.fps_num or \
-            int(f.get("fps_den", 1)) != p.timebase.fps_den:
-        raise err("UNSUPPORTED", "retarget across frame rates is P2 (retime policy)",
-                  location={"profile": profile},
-                  suggestions=[{"hint": "pick a profile with the same fps"}])
-    old = (p.canvas.width, p.canvas.height)
-    p.canvas = Canvas(width=int(f.get("width", 1080)), height=int(f.get("height", 1080)))
-    p.profile_id = profile
-    p.revision += 1
+    canvas = Canvas(width=int(f.get("width", 1080)), height=int(f.get("height", 1080)))
     with project_lock(s, project_id):
-        save_revision(s, p)
-        m = read_manifest(s, project_id)
-        write_manifest(s, project_id, {**m, "profile_id": profile,
-            "canvas": {"width": p.canvas.width, "height": p.canvas.height},
-            "current_revision": p.revision})
-    _reg.upsert(s, project_id, m.get("name", project_id),
-                m.get("media_mode", "copy"), profile, p.revision)
-    return {"project_id": project_id, "revision": p.revision,
-            "canvas_from": list(old), "canvas_to": [p.canvas.width, p.canvas.height]}
+        try:
+            p = load_project(s, project_id)
+        except FileNotFoundError:
+            raise err("NOT_FOUND", f"Project {project_id} not found",
+                      location={"project_id": project_id}) from None
+        require_revision(project_id, p.revision, base_revision)
+        if (int(f.get("fps_num", 30)), int(f.get("fps_den", 1))) != (
+                p.timebase.fps_num, p.timebase.fps_den):
+            raise err("UNSUPPORTED", "Retarget requires a profile with the same frame rate",
+                      location={"profile": profile},
+                      details={"timebase": p.timebase.model_dump()})
+        changed = p.profile_id != profile or p.canvas != canvas
+        target_revision = p.revision + int(changed)
+        report = {"project_id": project_id, "revision": p.revision,
+                  "profile_from": p.profile_id, "profile_to": profile,
+                  "canvas_from": [p.canvas.width, p.canvas.height],
+                  "canvas_to": [canvas.width, canvas.height],
+                  "dry_run": dry_run, "changed": changed,
+                  "would_be_revision": target_revision}
+        if changed and not dry_run:
+            p.canvas = canvas
+            p.profile_id = profile
+            p.revision = target_revision
+            save_revision(s, p)
+            report["revision"] = p.revision
+        return report

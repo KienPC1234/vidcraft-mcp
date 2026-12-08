@@ -73,39 +73,41 @@ def remove(s: Settings, project_id: str) -> None:
         pass
 
 
-def rebuild_from_workspace(s: Settings) -> int:
-    """Rescan workspace folders for .vidcraft manifests. Returns projects found.
+def scan_workspace(s: Settings) -> list[dict[str, Any]]:
+    """Discover portable and legacy projects independently of SQLite."""
+    from vidcraft.domain.errors import DomainError
+    from vidcraft.storage.project_id import is_valid_project_id
+    from vidcraft.storage.store import load_project, read_manifest, timeline_path
 
-    Legacy v1 folders (timeline.json at root, no manifest) are adopted:
-    a manifest is synthesized so open/list/relink work uniformly.
-    """
-    from vidcraft.storage.store import read_manifest, sync_manifest_revision
-
-    count = 0
+    rows: list[dict[str, Any]] = []
     if not s.data_dir.exists():
-        return 0
-    for child in sorted(s.data_dir.iterdir()):
-        if not child.is_dir() or child.name.startswith((".", "cache")) or child.suffix:
-            continue
-        from vidcraft.storage.project_id import is_valid_project_id
-
-        if not is_valid_project_id(child.name):
+        return rows
+    for child in s.data_dir.iterdir():
+        if not is_valid_project_id(child.name) or child.is_symlink() or not child.is_dir():
             continue
         try:
-            m = read_manifest(s, child.name)
-        except Exception:  # noqa: BLE001 — invalid/unreadable manifest: skip
-            continue
-        if not m and (child / "timeline.json").exists():
-            try:
-                from vidcraft.storage.store import load_project as _load
-                proj = _load(s, child.name)
-                sync_manifest_revision(s, proj, {"name": child.name, "media_mode": "copy"})
-                m = read_manifest(s, child.name)
-            except Exception:  # noqa: BLE001
+            timeline = timeline_path(s, child.name)
+            if not timeline.is_file() or not timeline.resolve().is_relative_to(child.resolve()):
                 continue
-        if m:
-            upsert(s, child.name, m.get("name", child.name),
-                   m.get("media_mode", "copy"), m.get("profile_id", ""),
-                   int(m.get("current_revision", 1)))
-            count += 1
-    return count
+            p = load_project(s, child.name, recover=False)
+            m = read_manifest(s, child.name)
+            updated = datetime.fromtimestamp(timeline.stat().st_mtime, timezone.utc)
+        except (DomainError, OSError, ValueError):
+            continue
+        rows.append({"project_id": child.name, "name": m.get("name", child.name),
+                     "path": str(child), "media_mode": m.get("media_mode", "copy"),
+                     "profile_id": p.profile_id, "revision": p.revision,
+                     "updated_at": updated.isoformat()})
+    return sorted(rows, key=lambda row: (row["updated_at"], row["project_id"]), reverse=True)
+
+
+def rebuild_from_workspace(s: Settings) -> int:
+    rows = scan_workspace(s)
+    found = {row["project_id"] for row in rows}
+    for old in list_all(s):
+        if old["project_id"] not in found:
+            remove(s, old["project_id"])
+    for row in rows:
+        upsert(s, row["project_id"], row["name"], row["media_mode"],
+               row["profile_id"], row["revision"])
+    return len(rows)

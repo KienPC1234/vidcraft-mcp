@@ -186,7 +186,8 @@ def test_summary_transitions_markers_and_inspect_filter(monkeypatch, tmp_path):
     assert got["data"]["transitions"] == [{"id": "transition.crossfade",
                                            "left": clips[0], "right": clips[1],
                                            "dur": 6}]
-    assert got["data"]["markers"] == [{"frame": 5, "label": "beat", "color": "blue"}]
+    assert got["data"]["markers"] == [
+        {"frame": 5, "label": "beat", "color": "blue", "lang": "en"}]
     all_assets = m.asset_inspect(p.project_id)
     assert any(a["kind"] == "image" for a in all_assets["data"]["assets"])
     fonts_only = m.asset_inspect(p.project_id, kind="font")

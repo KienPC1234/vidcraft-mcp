@@ -1,5 +1,7 @@
 # WAVE 8 release gates (Batch D: VCM hybrid + benchmarks + release)
 
+> Checkpoint record. See [current status](../STATUS.md) for supported behavior.
+
 Base: `3012994` (Wave 7 closeout). Verdict scale: IMPLEMENTED / VERIFIED /
 PARTIALLY_VERIFIED / BLOCKED / NOT_IMPLEMENTED / NOT_VERIFIED.
 Only VERIFIED counts toward release. Wave 7 gate verdicts are history
