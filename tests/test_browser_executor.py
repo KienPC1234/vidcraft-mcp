@@ -8,7 +8,9 @@ Chromium per fixture and always close it.
 from __future__ import annotations
 
 import io
+import os
 from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
 from PIL import Image
@@ -378,6 +380,34 @@ def test_network_is_blocked_by_default(network_executor):
 
 
 # --- paths and failures ----------------------------------------------------
+
+
+def test_chromium_launch_receives_only_allowed_host_variables(monkeypatch, composition):
+    from playwright import sync_api
+
+    driver = Mock()
+    manager = Mock(start=lambda: driver)
+    monkeypatch.setattr(sync_api, "sync_playwright", lambda: manager)
+    monkeypatch.setattr(BrowserExecutor, "_open_context", lambda _: None)
+    monkeypatch.setenv("VIDCRAFT_PRIVATE_MATERIAL", "fixture-private-value")
+    monkeypatch.setenv("https_proxy", "http://invalid.example")
+    monkeypatch.setenv("NODE_OPTIONS", "--fixture-flag")
+    monkeypatch.setenv("TMPDIR", str(composition))
+    monkeypatch.setenv("LC_CTYPE", "C")
+    monkeypatch.setenv("FONTCONFIG_PATH", str(composition))
+    monkeypatch.setenv("SystemRoot", "fixture-system-root")
+
+    with _new_executor(composition, "index.html"):
+        env = driver.chromium.launch.call_args.kwargs["env"]
+        assert env["PATH"] == os.environ["PATH"]
+        assert env["TMPDIR"] == str(composition)
+        assert env["LC_CTYPE"] == "C"
+        assert env["FONTCONFIG_PATH"] == str(composition)
+        assert {key.upper() for key in env}.isdisjoint({
+            "VIDCRAFT_PRIVATE_MATERIAL", "HTTPS_PROXY", "NODE_OPTIONS",
+        })
+        system_root = next((value for key, value in env.items() if key.upper() == "SYSTEMROOT"), None)
+        assert system_root == ("fixture-system-root" if os.name == "nt" else None)
 
 
 def test_entry_outside_composition_dir_is_rejected_before_launch(composition):

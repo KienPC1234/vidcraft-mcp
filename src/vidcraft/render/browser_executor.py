@@ -18,6 +18,8 @@ Security posture
 * The Playwright driver and Chromium are stopped on every failure and by
   :meth:`BrowserExecutor.close` (idempotent). Runtime envelopes describe the
   failure stage without embedding browser logs or composition exception text.
+* The Chromium child receives an explicit set of host variables for path,
+  temporary directories, fonts, locale and platform startup.
 * The process model stays one Chromium per executor (one browser per job), as
   required by master plan v3.6 §9/§38.  The executor is synchronous and must be
   driven by the thread/process that created it.
@@ -102,6 +104,27 @@ _LAUNCH_ARGS: tuple[str, ...] = (
     "--disable-features=CalculateNativeWinOcclusion",
     "--disable-dev-shm-usage",
 )
+
+_CHROMIUM_ENV = frozenset({
+    "PATH", "HOME", "TEMP", "TMP", "TMPDIR",
+    "LANG", "LANGUAGE", "LC_ALL", "LC_ADDRESS", "LC_COLLATE", "LC_CTYPE",
+    "LC_IDENTIFICATION", "LC_MEASUREMENT", "LC_MESSAGES", "LC_MONETARY", "LC_NAME",
+    "LC_NUMERIC", "LC_PAPER", "LC_TELEPHONE", "LC_TIME", "TZ",
+    "FONTCONFIG_FILE", "FONTCONFIG_PATH", "XDG_CACHE_HOME", "XDG_CONFIG_DIRS",
+    "XDG_CONFIG_HOME", "XDG_DATA_DIRS", "XDG_DATA_HOME", "XDG_RUNTIME_DIR",
+})
+_CHROMIUM_WINDOWS_ENV = frozenset({
+    "SYSTEMROOT", "WINDIR", "SYSTEMDRIVE", "USERPROFILE", "LOCALAPPDATA", "APPDATA", "PROGRAMDATA",
+})
+
+
+def _chromium_env() -> dict[str, str | float | bool]:
+    """Build the environment Chromium inherits from Playwright's launch call."""
+    if os.name == "nt":
+        allowed = _CHROMIUM_ENV | _CHROMIUM_WINDOWS_ENV
+        return {key: value for key, value in os.environ.items() if key.upper() in allowed}
+    return {key: value for key, value in os.environ.items() if key in _CHROMIUM_ENV}
+
 
 _CONTRACT_JS = (
     "() => !!(window.VidCraft && typeof window.VidCraft.seek === 'function')"
@@ -774,6 +797,7 @@ class BrowserExecutor:
             self._browser = self._driver.chromium.launch(
                 headless=True,
                 executable_path=managed,
+                env=_chromium_env(),
                 chromium_sandbox=os.environ.get("VIDCRAFT_CHROMIUM_SANDBOX", "").strip().lower()
                 in {"1", "true", "yes", "on"},
                 args=list(_LAUNCH_ARGS),
