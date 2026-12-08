@@ -16,9 +16,13 @@
    hash locally with `vidcraft codevideo trust <hash>`. Send
    `data.preview_request` to `codevideo` and vary its `frame` field to
    review the orbit. The props cover yaw, camera pitch and distance,
-   key light and fill light. `keyframes` accepts up to 64 ordered
+   key light, fill light, and Product Orbit v3 object transforms.
+   `object_x` and `object_y` translate the model in scene units from −1 to 1.
+   The model's longest side is normalized to 2 units before applying
+   `object_scale` from 0.25 to 1.5. `keyframes` accepts up to 64 ordered
    module-local frame entries with any of those values. Each field
-   interpolates independently and holds its last keyed value.
+   interpolates independently and holds its last keyed value. Older packages
+   need a rebuild and exact-hash approval for the new controls.
 4. Send `data.draft_patch` to `timeline_patch`. It creates a new overlay
    track and places the model without moving existing clips. The dry-run
    validates the binding, props and local frame window. Commit the same ops
@@ -34,7 +38,7 @@ meshes/textures require additional support. The template uses the model's
 static pose. Frame preview needs managed Chromium with WebGL2. For a scene
 capture, read the preview response's `image_uri`. For a composite
 screenshot, use `preview(action="frame", debug=true)` on the committed
-timeline. One compatible model overlay can render directly over the
+timeline. Up to two compatible overlays can render directly over the
 requested base frame. More complex timelines use the reference path.
 
 The offline renderer bundle uses Three.js 0.180.0 and GLTFLoader under MIT.
@@ -62,7 +66,7 @@ stayed transparent. This verifies the browser path for that scene.
 | Workflow | Current reference | VIDCraft gap |
 |---|---|---|
 | Programmatic 3D video | Remotion connects React Three Fiber to the frame clock and provides a project template. [Three integration](https://www.remotion.dev/docs/three) · [Template](https://www.remotion.dev/templates/three) | Expand beyond Product Orbit to multiple scene templates, richer animation and reusable scene controls |
-| Product animation | Spline exposes keyframed transforms and materials and exports the chosen timeline as video. [Timeline animation](https://docs.spline.design/designing-in-3-d/animation/timeline-animation) | Per-frame camera and light keyframes, animated object transforms, material editing, and an environment-lighting workflow |
+| Product animation | Spline exposes keyframed transforms and materials and exports the chosen timeline as video. [Timeline animation](https://docs.spline.design/designing-in-3-d/animation/timeline-animation) | Material editing and an environment-lighting workflow |
 | Live-action VFX | Autodesk Flow Studio exposes camera tracking, clean plates, masks and character passes. [Flow Studio features](https://www.autodesk.com/eu/products/flow-studio/features) | A solved 3D camera, occlusion/depth data, and pass-based compositing. Existing footage tracking supplies 2D evidence |
 
 ## Next verification and features
