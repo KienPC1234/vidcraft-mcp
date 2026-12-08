@@ -406,6 +406,8 @@ class TranscriptTranscribeIn(BaseModel):
     max_sec: float = Field(default=600.0, ge=1, le=3600)
     source_range: SttSourceRange | None = Field(
         default=None, description="Source milliseconds; bounded cue preview in job artifacts without attachment")
+    chunked: bool = Field(default=False,
+                          description="Resume whole-source CPU Whisper analysis in bounded windows; resubmit to resume")
     engine: str = Field(default="auto", description="auto|faster-whisper|whisper.cpp|<plugin> (Vulkan-capable builds exist)")
     device: str = Field(default="auto", description="auto|cpu|cuda (cpu never needs NVIDIA)")
     binary: str = Field(default="", description="Legacy field. Configure WHISPER_CPP_BIN on the host.")

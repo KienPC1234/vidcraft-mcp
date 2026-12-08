@@ -197,6 +197,8 @@ def transcript_transcribe_impl(settings, inp) -> dict:
 
         if inp.binary:
             return fail_code("POLICY", "Configure the whisper.cpp binary on the host")
+        if inp.chunked and inp.source_range is not None:
+            return fail_code("SCHEMA", "Chunked transcription cannot be combined with a source range")
         if inp.source_range is not None and inp.replace_existing:
             return fail_code("SCHEMA", "Source-range transcription cannot replace the attached transcript")
         if not inp.replace_existing:
@@ -226,7 +228,7 @@ def transcript_transcribe_impl(settings, inp) -> dict:
                                      speech_pad_ms=inp.speech_pad_ms or None,
                                      initial_prompt=inp.initial_prompt or None, ctx=ctx,
                                      mixed_language=inp.mixed_language, hotwords=inp.hotwords,
-                                     source_range=inp.source_range)
+                                     source_range=inp.source_range, chunked=inp.chunked)
             ctx.check()
             if inp.source_range is not None:
                 return report

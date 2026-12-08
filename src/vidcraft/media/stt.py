@@ -16,7 +16,7 @@ from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
-from vidcraft.ai.options import SttSourceRange
+from vidcraft.ai.options import SttOptions, SttSourceRange
 from vidcraft.domain.errors import err
 from vidcraft.domain.language import normalize_tag
 from vidcraft.settings import Settings
@@ -76,6 +76,23 @@ def _pick_device(prefer: str | None = None) -> tuple[str, str]:
     return "cpu", "int8"
 
 
+def _local_model_path(want: str) -> Path:
+    lp = Path(want).expanduser()
+    if not lp.is_dir():
+        try:
+            from faster_whisper.utils import download_model
+
+            lp = Path(download_model(want, local_files_only=True))
+        except (OSError, ValueError, RuntimeError) as exc:
+            raise err("NEEDS_MODEL", "Whisper model is unavailable in the local cache",
+                      location={"model": want},
+                      suggestions=[{"hint": "vidcraft models fetch --stt tiny or configure a local model"}]) from exc
+    if not (lp / "tokenizer.json").is_file():
+        raise err("NEEDS_MODEL", "The local Whisper model is missing tokenizer.json",
+                  location={"model": want})
+    return lp.resolve()
+
+
 def _load_model(s: Settings, model: str | None, device: str | None = None,
                 compute_type: str | None = None):
     # cheap local validation first: bad device fails before any heavy import.
@@ -96,25 +113,13 @@ def _load_model(s: Settings, model: str | None, device: str | None = None,
     want = model or s.whisper_model or "tiny"
     allow_cpu = (device or "auto").strip().lower() != "cuda"
     ct_key = (compute_type or "").strip().lower()
-    from vidcraft.domain.errors import err
-
-    lp = Path(str(want)).expanduser()
-    if not lp.is_dir():
-        try:
-            from faster_whisper.utils import download_model
-
-            lp = Path(download_model(want, local_files_only=True))
-        except (OSError, ValueError, RuntimeError) as exc:
-            raise err("NEEDS_MODEL", "Whisper model is unavailable in the local cache",
-                      location={"model": want},
-                      suggestions=[{"hint": "vidcraft models fetch --stt tiny or configure a local model"}]) from exc
-    tokenizer = lp / "tokenizer.json"
-    if not tokenizer.is_file():
-        raise err("NEEDS_MODEL", "The local Whisper model is missing tokenizer.json",
-                  location={"model": want})
-    weights = lp / "model.bin"
-    stat = weights.stat() if weights.is_file() else tokenizer.stat()
-    key = ("fw", str(lp.resolve()), stat.st_size, stat.st_mtime_ns, dev, ct_key)
+    lp = _local_model_path(want)
+    # Changing vocabulary or config must invalidate a previously loaded model.
+    files = (lp / name for name in ("model.bin", "tokenizer.json", "config.json",
+                                    "vocabulary.json", "vocabulary.txt", "preprocessor_config.json"))
+    stamps = tuple((file.name, st.st_size, st.st_mtime_ns, st.st_ctime_ns, st.st_ino)
+                   for file in files if file.is_file() for st in (file.stat(),))
+    key = ("fw", str(lp), stamps, dev, ct_key)
     model_obj, ref = _mc.get_or_load(
         key, lambda: _init_with_fallback(WhisperModel, str(lp), dev,
                                         allow_cpu=allow_cpu, compute_type=compute_type))
@@ -277,14 +282,13 @@ def _stt_opts(*, model: str | None = None, language: str | None = None,
               min_silence_ms: int | None = None,
               speech_pad_ms: int | None = None,
               initial_prompt: str | None = None, mixed_language: bool | None = None,
-              hotwords: list[str] | None = None) -> Any:
+              hotwords: list[str] | None = None) -> tuple[SttOptions, Any]:
     """Build typed SttOptions, resolving named model presets first.
 
     A preset name (from the user models file) wins over a raw path; raw paths
     and HF cache names pass through unchanged. Backend-specific extras ride
     in preset options and are merged with explicit kwargs winning.
     """
-    from vidcraft.ai import SttOptions
     from vidcraft.ai import models as _models
 
     preset, model_arg = _models.resolve_for("stt", (model or "").strip())
@@ -397,11 +401,12 @@ def run_faster_whisper(s: Settings, wav: str, opts: Any) -> dict:
     if opts.hotwords:
         gen["hotwords"] = ", ".join(opts.hotwords)
     decode = True
-    if opts.mixed_language and opts.vad:
+    if (opts.mixed_language or opts.vad_separate_windows) and opts.vad:
         from faster_whisper.vad import VadOptions, get_speech_timestamps
 
-        # The default VAD joins speech across pauses. Keep separate source
-        # windows so a short language change can trigger fresh detection.
+        # Separate the source windows to preserve long pauses and give
+        # mixed-language requests fresh detection at each speech boundary.
+        gen["condition_on_previous_text"] = False
         windows = get_speech_timestamps(audio, VadOptions(**gen.pop("vad_parameters")))
         decode = bool(windows)
         gen["clip_timestamps"] = [position / audio_sr for cue in windows
@@ -511,6 +516,42 @@ def _source_range_cues(cues: list[dict], window: SttSourceRange, samples: int) -
     return result
 
 
+def _decode_stt(s: Settings, source: Path, opts: SttOptions, source_range: SttSourceRange | None,
+                ctx: JobContext | None, *, report_progress: bool = True) -> dict:
+    import tempfile
+
+    from vidcraft.ai.registry import registry
+    from vidcraft.render.ffmpeg_backend import extract_analysis_audio
+
+    with tempfile.TemporaryDirectory(prefix="vidcraft_stt_") as td:
+        wav = Path(td) / "in.wav"
+        if ctx is not None and report_progress:
+            ctx.progress("extracting_audio", 0, 2)
+        bounds = (source_range.start_ms, source_range.end_ms) if source_range is not None else None
+        extract_analysis_audio(s, source, wav, opts.max_sec, ctx, source_range_ms=bounds)
+        samples = 0
+        if source_range is not None:
+            try:
+                with wave.open(str(wav), "rb") as buffer:
+                    samples = buffer.getnframes()
+            except (OSError, EOFError, wave.Error) as exc:
+                raise err("MEDIA", "The requested source audio window could not be decoded") from exc
+        if ctx is not None:
+            ctx.check()
+            if report_progress:
+                ctx.progress("transcribing", 1, 2)
+        plugin = registry.resolve("stt", opts.backend)
+        if source_range is not None and samples == 0:
+            return {"cues": [], "words": 0, "note": "No audio samples in the source range. "}
+        result = plugin.handler.transcribe(s, str(wav), opts)
+        if ctx is not None:
+            ctx.check()
+        if source_range is not None:
+            result["cues"] = _source_range_cues(result["cues"], source_range, samples)
+            result["words"] = sum(len(cue["words"]) for cue in result["cues"])
+        return result
+
+
 def transcribe(s: Settings, project_id: str, asset_id: str,
                model: str | None = None, language: str | None = None,
                max_sec: float = MAX_SEC_DEFAULT,
@@ -526,6 +567,7 @@ def transcribe(s: Settings, project_id: str, asset_id: str,
                initial_prompt: str | None = None, *, mixed_language: bool | None = None,
                hotwords: list[str] | None = None,
                source_range: SttSourceRange | None = None,
+               chunked: bool = False,
                ctx: JobContext | None = None) -> dict:
     """Transcribe an ingested audio/video asset to timed cues (local only).
 
@@ -541,14 +583,13 @@ def transcribe(s: Settings, project_id: str, asset_id: str,
     values. No engine ever downloads weights. A source range returns review
     cues on the full source clock and cannot be attached as a whole transcript.
     """
-    import tempfile
-
     from vidcraft.app.assets import _resolve_asset, get_assets_manifest
     from vidcraft.media import probe as _probe
-    from vidcraft.render.ffmpeg_backend import extract_analysis_audio
     from vidcraft.settings import is_path_allowed
     from vidcraft.storage.store import sha256_file
 
+    if chunked and source_range is not None:
+        raise err("SCHEMA", "Chunked transcription cannot be combined with a source range")
     manifest = get_assets_manifest(s, project_id)
     info = manifest.get(asset_id)
     if info is None:
@@ -589,7 +630,7 @@ def transcribe(s: Settings, project_id: str, asset_id: str,
 
         raise _err("SCHEMA", f"Asset {asset_id} has no audio track to transcribe",
                    location={"asset_id": asset_id})
-    opts, _preset = _stt_opts(
+    opts, preset = _stt_opts(
         model=model, language=language, max_sec=max_sec, device=device,
         engine=engine, binary=binary, compute_type=compute_type,
         beam_size=beam_size, vad=vad, word_timestamps=word_timestamps,
@@ -602,58 +643,40 @@ def transcribe(s: Settings, project_id: str, asset_id: str,
     if eng == "whisper.cpp" and (opts.task == "translate" or opts.mixed_language or opts.hotwords):
         raise err("UNSUPPORTED", "Translation, mixed-language decoding and hotwords require faster-whisper")
     source_stat = src.stat()
-    if not info.get("rel") and info.get("sha256") and sha256_file(src) != info["sha256"]:
+    source_sha = info.get("sha256", "")
+    if chunked:
+        from vidcraft.media.stt_chunks import transcribe_chunks
+
+        return transcribe_chunks(
+            s, project_id, asset_id, src, source_stat, source_sha, int(Decimal(str(duration)) * 1000),
+            opts, eng, allow_registered_path=preset is not None or not opts.model, ctx=ctx,
+        )
+    if not info.get("rel") and source_sha and sha256_file(src) != source_sha:
         raise err("CONFLICT", "Linked media differs from the ingested source",
                   location={"asset_id": asset_id},
                   suggestions=[{"action": "project_maintain(relink)"}])
-    with tempfile.TemporaryDirectory(prefix="vidcraft_stt_") as td:
-        wav = Path(td) / "in.wav"
-        if ctx is not None:
-            ctx.progress("extracting_audio", 0, 2)
-        bounds = (source_range.start_ms, source_range.end_ms) if source_range is not None else None
-        extract_analysis_audio(s, src, wav, max_sec, ctx, source_range_ms=bounds)
-        samples = 0
-        if source_range is not None:
-            try:
-                with wave.open(str(wav), "rb") as buffer:
-                    samples = buffer.getnframes()
-            except (OSError, EOFError, wave.Error) as exc:
-                raise err("MEDIA", "The requested source audio window could not be decoded") from exc
-        if ctx is not None:
-            ctx.check()
-            ctx.progress("transcribing", 1, 2)
-        from vidcraft.ai.registry import registry as _reg
-
-        plugin = _reg.resolve("stt", opts.backend)
-        if source_range is not None and samples == 0:
-            rep: dict = {"cues": [], "words": 0, "note": "No audio samples in the source range. "}
-        else:
-            rep = plugin.handler.transcribe(s, str(wav), opts)
-        if ctx is not None:
-            ctx.check()
-        final_stat = src.stat()
-        if (final_stat.st_size, final_stat.st_mtime_ns, final_stat.st_ino) != (
-                source_stat.st_size, source_stat.st_mtime_ns, source_stat.st_ino):
-            raise err("CONFLICT", "Media changed while transcribing", location={"asset_id": asset_id})
-        rep["source_sha256"] = info.get("sha256", "")
-        rep["task"] = opts.task
-        rep["asset_id"] = asset_id
-        rep["engine"] = eng
-        if source_range is not None:
-            rep["cues"] = _source_range_cues(rep["cues"], source_range, samples)
-            rep["words"] = sum(len(cue["words"]) for cue in rep["cues"])
-            rep["source_range"] = source_range.model_dump()
-            rep["attached"] = False
-            rep["requires_review"] = bool(rep["cues"])
-        detected = rep.pop("detected", "") if rep["cues"] else ""
-        rep["language"] = "mul" if opts.mixed_language and rep["cues"] else lang_tag(opts.language, detected)
-        rep["language_mode"] = "mixed" if opts.mixed_language else ("hint" if opts.language else "auto")
-        rep["detected_language"] = lang_tag(detected) if not opts.language else None
-        rep["model"] = str(rep.get("model") or "")
-        rep.setdefault("note", "")
-        rep["note"] = (rep["note"] +
-                       "machine transcript, unverified — review before captioning").strip()
-        if source_range is not None and len(json.dumps(rep, ensure_ascii=False).encode("utf-8")) > 256 * 1024:
-            raise err("SCHEMA", "The source-range transcript exceeds the response limit",
-                      suggestions=[{"action": "request a shorter source range"}])
-        return rep
+    rep = _decode_stt(s, src, opts, source_range, ctx)
+    final_stat = src.stat()
+    if (final_stat.st_size, final_stat.st_mtime_ns, final_stat.st_ino) != (
+            source_stat.st_size, source_stat.st_mtime_ns, source_stat.st_ino):
+        raise err("CONFLICT", "Media changed while transcribing", location={"asset_id": asset_id})
+    rep["source_sha256"] = source_sha
+    rep["task"] = opts.task
+    rep["asset_id"] = asset_id
+    rep["engine"] = eng
+    if source_range is not None:
+        rep["source_range"] = source_range.model_dump()
+        rep["attached"] = False
+        rep["requires_review"] = bool(rep["cues"])
+    detected = rep.pop("detected", "") if rep["cues"] else ""
+    rep["language"] = "mul" if opts.mixed_language and rep["cues"] else lang_tag(opts.language, detected)
+    rep["language_mode"] = "mixed" if opts.mixed_language else ("hint" if opts.language else "auto")
+    rep["detected_language"] = lang_tag(detected) if not opts.language else None
+    rep["model"] = str(rep.get("model") or "")
+    rep.setdefault("note", "")
+    rep["note"] = (rep["note"] +
+                   "machine transcript, unverified — review before captioning").strip()
+    if source_range is not None and len(json.dumps(rep, ensure_ascii=False).encode("utf-8")) > 256 * 1024:
+        raise err("SCHEMA", "The source-range transcript exceeds the response limit",
+                  suggestions=[{"action": "request a shorter source range"}])
+    return rep
