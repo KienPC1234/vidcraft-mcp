@@ -6,8 +6,8 @@ integration and Linux and Windows core checks for commit `8d9f15b` on the
 second attempt.
 [CI run](https://github.com/KienPC1234/vidcraft-mcp/actions/runs/47858319787)
 
-Native Windows browser and delivery verification is still pending for
-this checkout. [Regression commands](../CONTRIBUTING.md#checklist-before-pr)
+Native Windows browser and delivery checks run in the manual integration
+workflow. [Regression commands](../CONTRIBUTING.md#checklist-before-pr)
 
 | Workflow | Verified behavior | Boundary |
 |---|---|---|

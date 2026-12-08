@@ -95,7 +95,7 @@ Parity matrix (v1 ``compiler`` + ``ffmpeg_backend`` vs this slice)
 * ``cache`` — content-addressed output cache (name hit + non-empty +
   ffprobe-decodable, else re-render).
 * ``cancel-cleanup`` — ``Cancelled`` on request; partials removed, never
-  presented as done (atomic publish via tmp + ``os.replace``).
+  presented as done (atomic publish from a staged file).
 
 ``UNSUPPORTED`` (typed ``DomainError``, never silently rendered wrong):
 
@@ -128,7 +128,6 @@ import hashlib
 import io
 import json
 import math
-import os
 import subprocess
 import tempfile
 import threading
@@ -144,6 +143,7 @@ from pydantic import BaseModel, Field
 
 from vidcraft.domain.errors import DomainError, err
 from vidcraft.domain.models import Timebase
+from vidcraft.platforms import replace_file
 from vidcraft.render import executor_v2, ir_v2
 from vidcraft.settings import Settings
 from vidcraft.storage.jobs import Cancelled
@@ -2142,11 +2142,6 @@ def _cache_usable(s: Settings, path: Path, expect_frames: int,
     return abs(float(info["duration"]) - expect) <= tolerance
 
 
-def _atomic_publish(src: Path, final: Path) -> None:
-    """Atomically publish ``src`` as ``final`` (``os.replace`` is atomic)."""
-    os.replace(src, final)
-
-
 # ---------------------------------------------------------------------------
 # Entry points
 # ---------------------------------------------------------------------------
@@ -2315,14 +2310,14 @@ def render_slice(spec: VideoSliceSpec, out: Path, *,
                     final_tmp.unlink()
             except OSError:
                 pass
-            os.replace(staged, final_tmp)
+            replace_file(staged, final_tmp)
             staged = final_tmp
         try:
             probe_streams(s, staged)
         except Exception as exc:  # noqa: BLE001 — keep an existing output on a probe error
             raise RuntimeError(f"v2 video render produced no decodable file: {exc}") from exc
         out.parent.mkdir(parents=True, exist_ok=True)
-        _atomic_publish(staged, out)
+        replace_file(staged, out)
     except Cancelled:
         if encoder is not None:
             _encoder_stderr(encoder)
@@ -2380,7 +2375,7 @@ def render_slice_cached(spec: VideoSliceSpec, out_dir: Path, *,
         if not _cache_usable(s, staging, total, spec.fps_num, spec.fps_den,
                              spec.width, spec.height):
             raise RuntimeError("v2 render did not produce a valid staged file")
-        os.replace(staging, cached)
+        replace_file(staging, cached)
         result.path = cached
         result.cache_hit = False
         return result
