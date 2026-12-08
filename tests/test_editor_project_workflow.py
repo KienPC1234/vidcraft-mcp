@@ -193,6 +193,7 @@ def test_storyboard_reuses_only_preview_from_current_nested_revision(editor, mon
 
 def test_storyboard_ignores_preview_from_old_nested_vcm_runtime(editor, monkeypatch):
     from vidcraft.render.codevideo_render import FX_RENDERER_VERSION, RENDERER_VERSION
+    from vidcraft.render.ffmpeg_backend import VCM_OVERLAY_CLOCK_VERSION
 
     s, pid = editor
     p = load_project(s, pid)
@@ -218,6 +219,9 @@ def test_storyboard_ignores_preview_from_old_nested_vcm_runtime(editor, monkeypa
 
     assert find_existing_preview(s, pid, p, {}, seq) is None
     signature["key"] += f"|vcm_runtime:{RENDERER_VERSION},{FX_RENDERER_VERSION}"
+    sidecar.write_text(json.dumps(signature), encoding="utf-8")
+    assert find_existing_preview(s, pid, p, {}, seq) is None
+    signature["key"] += f",{VCM_OVERLAY_CLOCK_VERSION}"
     sidecar.write_text(json.dumps(signature), encoding="utf-8")
     assert find_existing_preview(s, pid, p, {}, seq) == preview
 
