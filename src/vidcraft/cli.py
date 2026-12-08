@@ -333,36 +333,58 @@ def speech_grp() -> None:
     """Synthesize speech with an installed local backend."""
 
 
+def _read_speech_input(path: Path) -> bytes:
+    try:
+        with path.open("rb") as handle:
+            data = handle.read(256 * 1024 + 1)
+    except OSError as exc:
+        raise click.ClickException("Speech input could not be read") from exc
+    if len(data) > 256 * 1024:
+        raise click.ClickException("Speech input exceeds 256 KiB")
+    return data
+
+
 @speech_grp.command("synthesize")
 @click.argument("request_file", type=click.Path(exists=True, dir_okay=False, path_type=Path))
 @click.argument("output", type=click.Path(dir_okay=False, path_type=Path))
 @click.option("--backend", default="auto", help="Use vidcraft models backends to list engines.")
-def speech_synthesize_cmd(request_file: Path, output: Path, backend: str) -> None:
+@click.option("--profile", "profile_file", type=click.Path(exists=True, dir_okay=False, path_type=Path),
+              help="Use a pinned voice profile JSON. The request then contains only language spans.")
+def speech_synthesize_cmd(request_file: Path, output: Path, backend: str,
+                          profile_file: Path | None) -> None:
     """Render an explicit language-span JSON request into a PCM WAV."""
     from pydantic import ValidationError
 
-    from vidcraft.ai import TtsRequest, synthesize_speech
+    from vidcraft.ai.tts import (
+        TtsRequest,
+        VoiceProfile,
+        VoiceProfileScript,
+        synthesize_speech,
+        synthesize_with_profile,
+    )
     from vidcraft.domain.errors import DomainError
 
     if output.suffix.lower() != ".wav":
         raise click.ClickException("Speech output must have a .wav extension")
-    if request_file.resolve() == output.resolve():
-        raise click.ClickException("Speech output must differ from its request file")
+    inputs = (request_file,) if profile_file is None else (request_file, profile_file)
+    if any(path.resolve() == output.resolve() for path in inputs):
+        raise click.ClickException("Speech output must differ from its inputs")
+    data = _read_speech_input(request_file)
     try:
-        with request_file.open("rb") as handle:
-            data = handle.read(256 * 1024 + 1)
-    except OSError as exc:
-        raise click.ClickException("Speech request could not be read") from exc
-    if len(data) > 256 * 1024:
-        raise click.ClickException("Speech request exceeds 256 KiB")
-    try:
-        request = TtsRequest.model_validate_json(data)
-        result = synthesize_speech(request, output, backend=backend)
+        if profile_file is None:
+            request = TtsRequest.model_validate_json(data)
+            result = synthesize_speech(request, output, backend=backend)
+        else:
+            profile = VoiceProfile.model_validate_json(_read_speech_input(profile_file))
+            if backend not in ("auto", profile.backend):
+                raise click.ClickException("Speech backend does not match the voice profile")
+            script = VoiceProfileScript.model_validate_json(data)
+            result = synthesize_with_profile(profile, script, output)
     except ValidationError as exc:
         raise click.ClickException(f"Invalid speech request ({exc.error_count()} validation errors)") from exc
     except DomainError as exc:
         raise click.ClickException(f"{exc.payload['code']}: {exc.payload['message']}") from exc
-    click.echo(result.model_dump_json(exclude={"spans": {"__all__": {"text"}}}))
+    click.echo(result.model_dump_json(exclude_none=True, exclude={"spans": {"__all__": {"text"}}}))
 
 
 @main.command("font-attach")
