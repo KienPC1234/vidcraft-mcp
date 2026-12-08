@@ -64,7 +64,10 @@ from typing import Any
 from vidcraft.domain.errors import DomainError, err
 from vidcraft.render.cache_keys import hash_key
 from vidcraft.settings import Settings, is_path_allowed
+from vidcraft.storage.atomic import copy_file
+from vidcraft.storage.locks import project_lock
 
+from .authoring import SCRIPT_EXTENSIONS, freeze_source, store_source
 from .manifest import dump_manifest, load_manifest
 from .package import build_package, inspect_package
 from .runtime import probe_build
@@ -91,7 +94,7 @@ _CONTROLLED_COMPILER = {
 #: Source extensions the controlled worker compiles (never packaged as-is:
 #: the ``.vcm`` extension allow-list rejects them, so they are replaced by
 #: the compiled ``dist/`` outputs in the staged tree).
-_WORKER_SOURCE_EXTENSIONS: tuple[str, ...] = (".ts", ".tsx", ".jsx")
+_WORKER_SOURCE_EXTENSIONS = SCRIPT_EXTENSIONS
 
 _CONFIG_PREFIXES: tuple[str, ...] = ("tailwind.config.", "vite.config.", "postcss.config.")
 _SCRIPT_EXTENSIONS: tuple[str, ...] = (".ts", ".tsx", ".jsx")
@@ -455,6 +458,7 @@ def build_module(
     out_path: str | Path | None = None,
     project_id: str = "",
     force: bool = False,
+    retain_source: bool = False,
 ) -> dict:
     """Build a module into a deterministic ``.vcm``.
 
@@ -490,7 +494,50 @@ def build_module(
     project = project_id.strip()
     if project:
         _require_project(s, project)
+    if retain_source:
+        if not project or force or out_path is not None:
+            raise err("SCHEMA", "retain_source requires project_id and uses immutable project module paths")
+        return _build_retained(s, source, project)
+    return _build_source(s, source, out_path=out_path, project=project, force=force)
 
+
+def _build_retained(s: Settings, source: Path, project: str) -> dict:
+    workspace = s.data_dir.resolve()
+    modules = s.project_dir(project) / ".vidcraft" / "modules"
+    if (not is_path_allowed(s, modules) or modules.resolve() != workspace / project / ".vidcraft" / "modules"
+            or workspace.is_relative_to(source) or modules.resolve().is_relative_to(source)):
+        raise err("POLICY", "Editable VCM sources or module destination overlap an invalid workspace path")
+
+    staging = workspace if is_path_allowed(s, workspace) else modules.parent / "cache"
+    if not is_path_allowed(s, staging) or not staging.resolve().is_relative_to(workspace):
+        raise err("POLICY", "Editable VCM staging path resolves outside the workspace")
+    staging.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix=".vidcraft-authoring-", dir=staging) as tmp:
+        work = Path(tmp)
+        snapshot = work / "source"
+        files = ((rel, path) for rel, path in _iter_source_files(source, DEFAULT_EXCLUDED_DIRS)
+                 if rel != LOCK_NAME)
+        try:
+            freeze_source(files, source, snapshot)
+        except OSError as exc:
+            raise err("POLICY", "Could not snapshot editable VCM sources",
+                      details={"reason": type(exc).__name__}) from None
+        output = work / "module.vcm"
+        result = _build_source(s, snapshot, out_path=output, project=project,
+                               force=False, retain_source=True)
+        target = modules / f"{result['sha256']}.vcm"
+        with project_lock(s, project):
+            if (target.is_symlink() or target.resolve() != workspace / project / ".vidcraft" / "modules" / target.name
+                    or target.exists() and (not target.is_file() or _sha256_file(target) != result["sha256"])):
+                raise err("CONFLICT", "The immutable VCM destination already has different content")
+            if not target.exists():
+                copy_file(output, target)
+        return {**result, "name": target.name, "path_kind": "project_module",
+                "source_retained": True}
+
+
+def _build_source(s: Settings, source: Path, *, out_path: str | Path | None,
+                  project: str, force: bool, retain_source: bool = False) -> dict:
     manifest_path = source / "manifest.json"
     manifest = load_manifest(manifest_path)
     try:
@@ -527,41 +574,25 @@ def build_module(
 
     with tempfile.TemporaryDirectory(prefix="vidcraft-vcm-build-") as temp_dir:
         staged = Path(temp_dir)
+        worker = None
         if controlled:
             files = _stage_controlled(source, staged, reasons)
             worker = files.pop("__worker__")
             assert isinstance(worker, dict)
-            tree_hash, hashes = source_tree_hash(staged)
-            if hashes != files:  # defensive: staging must be what we hashed
-                raise _policy(
-                    "staged source tree changed while building",
-                    reason="staging_mismatch",
-                )
-            lock = _write_lock(
-                staged,
-                tree_hash=tree_hash,
-                files=files,
-                runtime=manifest.runtime.model_dump(mode="json"),
-                manifest_sha256=_sha256_bytes(manifest_bytes),
-                compiler=dict(_CONTROLLED_COMPILER),
-                toolchain=dict(worker["tools"]),
-                compiled=dict(worker["compiled"]),
-            )
         else:
             files = _stage(source, staged)
-            tree_hash, hashes = source_tree_hash(staged)
-            if hashes != files:  # defensive: staging must be what we hashed
-                raise _policy(
-                    "staged source tree changed while building",
-                    reason="staging_mismatch",
-                )
-            lock = _write_lock(
-                staged,
-                tree_hash=tree_hash,
-                files=files,
-                runtime=manifest.runtime.model_dump(mode="json"),
-                manifest_sha256=_sha256_bytes(manifest_bytes),
-            )
+        if retain_source:
+            files.update(store_source(source, staged))
+        tree_hash, hashes = source_tree_hash(staged)
+        if hashes != files:
+            raise _policy("staged source tree changed while building", reason="staging_mismatch")
+        lock = _write_lock(
+            staged, tree_hash=tree_hash, files=files, runtime=manifest.runtime.model_dump(mode="json"),
+            manifest_sha256=_sha256_bytes(manifest_bytes),
+            compiler=_CONTROLLED_COMPILER if worker is not None else None,
+            toolchain=worker["tools"] if worker is not None else None,
+            compiled=worker["compiled"] if worker is not None else None,
+        )
         build_package(staged, output)
         info = inspect_package(output)
 

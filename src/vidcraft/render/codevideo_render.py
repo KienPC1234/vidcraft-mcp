@@ -713,7 +713,7 @@ def _composition_dir(s: Settings, package: Path, package_sha: str) -> Path:
         verified = staging / "package.vcm"
         copy_verified_package(package, verified, package_sha)
         composition = staging / "composition"
-        extract_package(verified, composition)
+        extract_package(verified, composition, include_authoring=False)
         target.parent.mkdir(parents=True, exist_ok=True)
         try:
             composition.rename(target)

@@ -57,6 +57,7 @@ class CodeVideoIn(BaseModel):
     path: str = ""
     out_path: str = ""
     force: bool = False
+    retain_source: bool = Field(default=False, description="Preserve editable source in an immutable project VCM")
     hash: str = ""  # sha256 of a built .vcm (trust_request)
     package_id: str = ""  # module/package identity (trust_request)
     level: str = "third_party"  # reserved label; approval is CLI-only

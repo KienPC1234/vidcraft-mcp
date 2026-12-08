@@ -54,6 +54,10 @@ MAX_FILE = 128 * 1024 * 1024
 MAX_RATIO = 200
 MAX_MANIFEST = 1024 * 1024
 MAX_PATH = 180
+AUTHORING_PREFIX = "vidcraft-authoring-v1"
+AUTHORING_MARKER = f"{AUTHORING_PREFIX}/format.json"
+AUTHORING_MANIFEST = f"{AUTHORING_PREFIX}/manifest.json.txt"
+AUTHORING_FORMAT = b'{"format":"vidcraft.editable-source","version":1}\n'
 
 ALLOWED_EXTENSIONS = frozenset(
     {
@@ -415,6 +419,18 @@ def _inspect_zip(
 
     manifest = parse_manifest(manifest_bytes, source_file="manifest.json")
     available = set(files)
+    if _has_authoring_source(archive):
+        if archive.getinfo(AUTHORING_MANIFEST).file_size > limits["max_manifest"]:
+            raise _policy("editable manifest exceeds the manifest size limit", source_file=source_file,
+                          entry=AUTHORING_MANIFEST, limit_name="max_manifest", limit_value=limits["max_manifest"])
+        for name in files:
+            if _canonical_entry(name).startswith(f"{AUTHORING_PREFIX}/"):
+                if not name.startswith(f"{AUTHORING_PREFIX}/") or (
+                    _canonical_entry(name) == AUTHORING_MANIFEST and name != AUTHORING_MANIFEST
+                ):
+                    raise _policy("editable source namespace must use its canonical spelling",
+                                  source_file=source_file, entry=name)
+                available.remove(name)
     referenced = [manifest.runtime.entry]
     referenced.extend(entrypoint.entry for entrypoint in manifest.entrypoints)
     if manifest.design_tokens is not None:
@@ -435,6 +451,20 @@ def _inspect_zip(
             ],
         )
     return manifest, sorted(files), total_bytes
+
+
+def _has_authoring_source(archive: zipfile.ZipFile) -> bool:
+    try:
+        marker = archive.getinfo(AUTHORING_MARKER)
+        archive.getinfo(AUTHORING_MANIFEST)
+    except KeyError:
+        return False
+    if marker.file_size != len(AUTHORING_FORMAT):
+        return False
+    try:
+        return archive.read(marker) == AUTHORING_FORMAT
+    except (zipfile.BadZipFile, RuntimeError, OSError, zlib.error):
+        raise err("POLICY", "Editable source format marker could not be read") from None
 
 
 def _open_archive(path: Path) -> zipfile.ZipFile:
@@ -492,6 +522,7 @@ def inspect_package(path: str | Path, *, limits: dict[str, int] | None = None) -
     limit_values = _normalize_limits(limits)
     with _open_archive(package_path) as archive:
         manifest, files, total_bytes = _inspect_zip(archive, limit_values, package_path.name)
+        source_retained = _has_authoring_source(archive)
 
     try:
         digest = _sha256_file(package_path)
@@ -506,6 +537,7 @@ def inspect_package(path: str | Path, *, limits: dict[str, int] | None = None) -
         "manifest": manifest,
         "files": files,
         "total_bytes": total_bytes,
+        "source_retained": source_retained,
         "sha256": digest,
         "warnings": [],
     }
@@ -524,6 +556,7 @@ def extract_package(
     dest: str | Path,
     *,
     limits: dict[str, int] | None = None,
+    include_authoring: bool = True,
 ) -> Path:
     """Validate then atomically extract a ``.vcm`` into a new directory."""
     package_path = Path(path)
@@ -533,6 +566,7 @@ def extract_package(
 
     with _open_archive(package_path) as archive:
         _inspect_zip(archive, limit_values, source_file)
+        omit_authoring = not include_authoring and _has_authoring_source(archive)
 
         if dest_path.is_symlink() or (dest_path.exists() and not dest_path.is_dir()):
             raise _policy(
@@ -571,6 +605,8 @@ def extract_package(
             resolved_root = temp_root.resolve()
             for info in archive.infolist():
                 if info.is_dir() or info.filename.endswith("/"):
+                    continue
+                if omit_authoring and info.filename.startswith(f"{AUTHORING_PREFIX}/"):
                     continue
                 # Normalize Windows separators before path ops: a backslash
                 # must never become a live filename component on extraction.

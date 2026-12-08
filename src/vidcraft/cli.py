@@ -449,6 +449,22 @@ def codevideo_trust_status_cmd() -> None:
     click.echo(json.dumps(TrustStore().status(), indent=2, ensure_ascii=False))
 
 
+@codevideo_grp.command("restore-source")
+@click.argument("package", type=click.Path(path_type=Path, exists=True, dir_okay=False))
+@click.argument("destination", type=click.Path(path_type=Path))
+def codevideo_restore_source_cmd(package: Path, destination: Path) -> None:
+    """Restore editable VCM files into a new local directory."""
+    from vidcraft.codevideo.authoring import restore_source
+    from vidcraft.domain.errors import DomainError
+    from vidcraft.settings import SETTINGS
+
+    try:
+        result = restore_source(SETTINGS, package, destination)
+    except DomainError as exc:
+        raise click.ClickException(exc.payload["message"]) from exc
+    click.echo(str(result))
+
+
 @main.command("diagnostics")
 def diagnostics_cmd() -> None:
     """Hardware, ffmpeg capabilities, storage, quick encode benchmark."""

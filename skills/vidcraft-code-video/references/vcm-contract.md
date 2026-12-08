@@ -55,3 +55,15 @@ field identifies UTF-8 bytes for esbuild or UTF-16 code units for Tailwind.
 Inspect or validate the built package, then request trust for its exact
 `hash`. A person approves it locally with `vidcraft codevideo trust <hash>`.
 Capture uses managed Chromium with network disabled.
+
+For a portable editable build, set `retain_source=true` with `project_id`
+on `codevideo(action="build")`. The result names an immutable project
+module by its package digest. Project handoff includes that file.
+`codevideo(action="library")` reports which packages retain source.
+
+To revise a received module, run `vidcraft codevideo restore-source MODULE.vcm NEW_DIRECTORY`.
+Edit the restored files and build with `retain_source=true` again. Request
+approval for the new digest, preview frames, and use `set_vcm_module` in a
+revision-pinned dry-run and commit. To revert, use timeline history. Retained
+source is omitted from the browser working directory. Share a retained module
+only when you intend to share its source and assets.
