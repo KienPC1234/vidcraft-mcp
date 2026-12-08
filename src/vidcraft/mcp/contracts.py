@@ -61,6 +61,7 @@ class CodeVideoIn(BaseModel):
     hash: str = ""  # sha256 of a built .vcm (trust_request)
     package_id: str = ""  # module/package identity (trust_request)
     level: str = "third_party"  # reserved label; approval is CLI-only
+    require_os_isolation: bool = Field(default=False, description="Require Linux OS isolation for standalone VCM preview")
     frame: int = 0  # preview: non-negative integer local frame
     entrypoint: str = ""  # preview: entrypoint id (default: scene, else first)
     duration_frames: int | None = Field(default=None, ge=1, le=900)

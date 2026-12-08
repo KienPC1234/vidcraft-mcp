@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import base64
+import hashlib
 import os
 import uuid
 from pathlib import Path
@@ -12,8 +13,14 @@ from .common import fail, ok, seq_context
 MAX_INLINE_BYTES = 8 * 1024 * 1024
 
 
-def _write_frame_artifact(settings, project_id: str, result) -> Path:
-    root = settings.project_dir(project_id) / "renders" / "preview_frames"
+def _write_frame_artifact(settings, project_id: str, result, module_hashes: list[str]) -> Path:
+    from vidcraft.domain.errors import err
+    from vidcraft.storage.store import write_json
+
+    project = settings.project_dir(project_id).resolve()
+    root = project / "renders" / "preview_frames"
+    if project != settings.data_dir.resolve() / project_id or root.resolve() != root:
+        raise err("POLICY", "Timeline frame output directory escapes the workspace")
     root.mkdir(parents=True, exist_ok=True)
     final = root / (f"frame_r{result.revision}_f{result.frame_index}_"
                     f"{result.quality}_{result.cache_key[:12]}.png")
@@ -22,6 +29,10 @@ def _write_frame_artifact(settings, project_id: str, result) -> Path:
     try:
         tmp.write_bytes(result.png_bytes)
         os.replace(tmp, final)
+        write_json(final.with_suffix(".json"), {
+            "sha256": hashlib.sha256(result.png_bytes).hexdigest(),
+            "vcm_hashes": module_hashes,
+        })
     finally:
         try:
             if tmp.exists():
@@ -36,6 +47,7 @@ def _write_frame_artifact(settings, project_id: str, result) -> Path:
         for old in pngs[256:]:
             try:
                 old.unlink(missing_ok=True)
+                old.with_suffix(".json").unlink(missing_ok=True)
             except OSError:
                 pass
     except OSError:
@@ -103,6 +115,12 @@ def preview_impl(settings, trust_store, inp) -> dict:
             merged_meta = dict(meta)
             merged_meta.update(seq["meta"])
             assets, meta = merged_assets, merged_meta
+        dependencies = [p, *(seq["projects"].values() if seq else [])]
+        module_hashes = sorted({
+            trust_store.require_trusted(clip.vcm.module_hash)
+            for dependency in dependencies for track in dependency.tracks
+            if not track.muted for clip in track.clips if clip.enabled and clip.vcm is not None
+        })
         ctx = PreviewContext(
             request_id=inp.request_id,
             session_id=inp.session_id,
@@ -113,7 +131,9 @@ def preview_impl(settings, trust_store, inp) -> dict:
             p, assets, meta, int(inp.frame), quality=inp.quality,
             context=ctx, trust_store=trust_store,
             sequences=seq["projects"] if seq else None)
-        artifact = _write_frame_artifact(settings, inp.project_id, result)
+        for module_hash in module_hashes:
+            trust_store.require_trusted(module_hash)
+        artifact = _write_frame_artifact(settings, inp.project_id, result, module_hashes)
         data = result.model_dump(mode="json")
         data["path"] = str(artifact)
         data["image_uri"] = f"vidcraft://frames/{inp.project_id}/timeline/{artifact.name}"

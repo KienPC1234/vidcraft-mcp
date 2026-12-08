@@ -34,6 +34,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import tempfile
 import threading
 from pathlib import Path
@@ -50,7 +51,7 @@ from vidcraft.codevideo.package import (
 from vidcraft.codevideo.runtime import probe_build
 from vidcraft.codevideo.trust import TrustStore
 from vidcraft.domain.errors import DomainError, err
-from vidcraft.render.browser_executor import BrowserExecutor, Rational
+from vidcraft.render.browser_executor import BrowserExecutor, Rational, SandboxProfile
 from vidcraft.render.cache_store import CacheStore
 from vidcraft.settings import Settings, is_path_allowed
 
@@ -206,7 +207,7 @@ def _preview_frame_error(frame: object, duration_frames: int) -> DomainError | N
 
 
 def _preview_output(
-    s: Settings, package_name: str, frame: int, project_id: str,
+    s: Settings, filename: str, project_id: str,
 ) -> Path:
     project = project_id.strip()
     if project:
@@ -218,11 +219,17 @@ def _preview_output(
         if (
             project_root is not None
             and project_root != data_root
-            and data_root in project_root.parents
+            and project_root == data_root / project
             and project_root.is_dir()
         ):
-            return project_root / "renders" / "codevideo" / f"{package_name}_f{frame}.png"
-    return s.shared_cache_dir / "codevideo-preview" / f"{package_name}_f{frame}.png"
+            root = project_root / "renders" / "codevideo"
+        else:
+            root = s.shared_cache_dir.resolve() / "codevideo-preview"
+    else:
+        root = s.shared_cache_dir.resolve() / "codevideo-preview"
+    if root.resolve() != root or not root.is_relative_to(s.data_dir.resolve()):
+        raise err("POLICY", "Code Video preview output directory escapes the workspace")
+    return root / filename
 
 
 def _render_package_preview(
@@ -238,6 +245,7 @@ def _render_package_preview(
     entrypoint_id: str = "",
     bindings: dict[str, str] | None = None,
     props: dict | None = None,
+    require_os_isolation: bool = False,
 ) -> dict:
     info = inspect_package(package_path)
     manifest = info["manifest"]
@@ -313,6 +321,7 @@ def _render_package_preview(
                 height=out_height,
                 fps=fps,
                 seed=0,
+                sandbox=SandboxProfile(max_processes=4096) if require_os_isolation else None,
             )
             try:
                 executor.start()
@@ -328,18 +337,25 @@ def _render_package_preview(
                 f"frame {frame} did not produce a PNG capture",
                 location={"frame": frame},
             )
-        if bindings or props:
-            package_name = f"{package_name}-{hashlib.sha256(png).hexdigest()[:12]}"
-        output = _preview_output(s, package_name, frame, project_id)
+        if not store.is_trusted(sha256):
+            raise _untrusted_package(sha256, package_name)
+        digest = hashlib.sha256(png).hexdigest()
+        capture = "linux-bwrap" if require_os_isolation else "approved"
+        filename = f"{sha256}_{frame}_{digest}_{capture}.png"
+        output = _preview_output(s, filename, project_id)
         output.parent.mkdir(parents=True, exist_ok=True)
-        output.write_bytes(png)
+        with tempfile.TemporaryDirectory(prefix=".vcm-frame-", dir=output.parent) as temp:
+            staged_png = Path(temp) / "frame.png"
+            staged_png.write_bytes(png)
+            os.replace(staged_png, output)
 
     return {
         "frame": frame,
         "width": result.width,
         "height": result.height,
         "path": str(output),
-        "sha256": hashlib.sha256(png).hexdigest(),
+        "sha256": digest,
+        "isolation": capture,
         "package_id": manifest.id,
         "entrypoint": entrypoint.id,
         "cached": False,
@@ -358,6 +374,7 @@ def preview_codevideo(
     entrypoint: str = "",
     bindings: dict[str, str] | None = None,
     props: dict | None = None,
+    require_os_isolation: bool = False,
 ) -> dict:
     """Render one deterministic preview frame from a trusted `.vcm` package.
 
@@ -383,6 +400,8 @@ def preview_codevideo(
     p = raw.resolve()
 
     if p.is_dir():
+        if require_os_isolation:
+            raise err("SCHEMA", "OS-isolated preview requires an approved .vcm package")
         reasons = requires_toolchain(p)
         if reasons:
             raise _build_needs_extra(reasons, probe_build())
@@ -417,6 +436,7 @@ def preview_codevideo(
             entrypoint_id=entrypoint,
             bindings=bindings,
             props=props,
+            require_os_isolation=require_os_isolation,
         )
 
     raise _schema_needs_vcm()
