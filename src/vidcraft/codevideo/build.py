@@ -415,6 +415,8 @@ def _stage_controlled(
     source_dir: Path,
     staged: Path,
     reasons: list[str],
+    *,
+    draft: bool = False,
 ) -> dict[str, Any]:
     """Stage a controlled worker build; return files plus ``__worker__`` record.
 
@@ -433,6 +435,19 @@ def _stage_controlled(
     from vidcraft.codevideo.worker import compiler as _compiler
 
     _compiler.refuse_lifecycle_scripts(source_dir)
+    if draft and _compiler.plan_sources(source_dir)["styles"]:
+        raise err(
+            "UNSUPPORTED", "Draft TSX builds require pre-authored CSS under dist/",
+            location={"stage": "build"}, details={"reason": "draft_tailwind_unavailable"},
+            suggestions=[{"action": "use_plain_css_under_dist"}],
+        )
+    if draft and any(path.name.casefold() == "tsconfig.json"
+                     for _, path in _iter_source_files(source_dir, DEFAULT_EXCLUDED_DIRS)):
+        raise err(
+            "UNSUPPORTED", "Draft TSX builds use a fixed compiler configuration",
+            location={"stage": "build"}, details={"reason": "draft_tsconfig_unavailable"},
+            suggestions=[{"action": "remove_tsconfig_from_draft"}],
+        )
     files = _stage(source_dir, staged, skip_suffixes=_WORKER_SOURCE_EXTENSIONS)
     probe = probe_build()
     esbuild_bin = probe.get("esbuild")
@@ -443,7 +458,8 @@ def _stage_controlled(
         source_dir,
         staged,
         esbuild_bin=esbuild_bin,
-        tailwind_bin=tailwind_bin,
+        tailwind_bin=tailwind_bin if not draft else None,
+        ignore_tsconfig=draft,
     )
     for rel in worker["compiled"]:
         files[rel] = _sha256_file(staged.joinpath(*PurePosixPath(rel).parts))
@@ -537,7 +553,8 @@ def _build_retained(s: Settings, source: Path, project: str) -> dict:
 
 
 def _build_source(s: Settings, source: Path, *, out_path: str | Path | None,
-                  project: str, force: bool, retain_source: bool = False) -> dict:
+                  project: str, force: bool, retain_source: bool = False,
+                  draft: bool = False) -> dict:
     manifest_path = source / "manifest.json"
     manifest = load_manifest(manifest_path)
     try:
@@ -576,7 +593,7 @@ def _build_source(s: Settings, source: Path, *, out_path: str | Path | None,
         staged = Path(temp_dir)
         worker = None
         if controlled:
-            files = _stage_controlled(source, staged, reasons)
+            files = _stage_controlled(source, staged, reasons, draft=draft)
             worker = files.pop("__worker__")
             assert isinstance(worker, dict)
         else:
