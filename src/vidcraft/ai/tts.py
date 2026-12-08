@@ -47,7 +47,7 @@ class TtsCapabilities(BaseModel):
     ssml: bool = False
     ipa: bool = False
     word_timestamps: bool = False
-    quality: Literal["comparison", "production"]
+    quality: Literal["comparison", "experimental", "production"]
 
 
 class TtsSpan(BaseModel):
@@ -230,7 +230,9 @@ def synthesize_speech(request: TtsRequest, destination: Path, *, backend: str = 
         except (OSError, EOFError, ValueError, wave.Error) as exc:
             raise err("MEDIA", "Speech output could not be verified and published") from exc
     warnings: tuple[str, ...] = ("comparison_voice",) if capabilities.quality == "comparison" else ()
-    if len({span.lang for span in request.spans}) > 1 and capabilities.quality == "comparison":
+    if capabilities.quality == "experimental":
+        warnings += ("experimental_voice",)
+    if len({span.lang for span in request.spans}) > 1 and capabilities.quality != "production":
         warnings += ("voice_continuity_unverified",)
     return TtsResult(path=destination, sha256=digest, samples=samples, sample_rate=rate,
                      channels=channels, backend=selected.name, model=capabilities.model,

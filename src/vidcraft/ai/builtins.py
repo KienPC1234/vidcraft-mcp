@@ -12,6 +12,7 @@ from typing import Any
 
 from vidcraft.ai.registry import Backend, Registry
 from vidcraft.ai.tts_espeak import EspeakNgTts
+from vidcraft.ai.tts_vieneu import VieneuTurboTts
 
 
 def _has(mod: str) -> bool:
@@ -150,3 +151,7 @@ def register_defaults(reg: Registry) -> None:
     reg.register(Backend(kind="tts", name="espeak-ng", priority=10, requires=(),
                          handler=EspeakNgTts(),
                          description="Local eSpeak NG formant voice for comparison"))
+
+    reg.register(Backend(kind="tts", name="vieneu-turbo", priority=5, requires=("vieneu",),
+                         handler=VieneuTurboTts(),
+                         description="Optional offline VieNeu v3 Turbo neural preset (ONNX/CPU)"))
