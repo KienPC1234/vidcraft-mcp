@@ -50,3 +50,30 @@ Base `9b4f2e94af2776847f2f9aa62c4845feb68cfae2`. Tích hợp cục bộ trên
 | W11-08 | Authoring / coordinator | Đối chứng MMS tiếng Việt từ weights cục bộ. Giấy phép phi thương mại và phạm vi một ngôn ngữ; backend chưa đăng ký trong ứng dụng. |
 | W11-14 | Coordinator / authoring | Ca TSX 8 frame phát hiện V1 xuất 9 frame. Ca gap phát hiện chín frame đen thay vì tám. Giới hạn phần hình và gap theo số frame nguyên, cache mới gắn với timebase. |
 | W11-15 | Preview / coordinator | Kiểm thử environment của tiến trình Chromium. Native OS sandbox, driver isolation, giới hạn cứng và Windows vẫn cần bằng chứng. |
+
+## Wave 11 completion
+
+Base local và remote `c0997294eae903db2e8bf51ff44e5198914c964d`.
+Master sạch. Run [48026205712](https://github.com/KienPC1234/vidcraft-mcp/actions/runs/48026205712)
+hoàn thành 6/6 ở lần hai, gồm Linux và Windows core, bốn shard Linux
+integration. Baseline Linux 1.534 pass, 4 skip. Lock, frozen sync, Ruff,
+mypy, build và doctor đạt. Nhánh tích hợp cục bộ `feat/wave11-completion`
+ở `/tmp/vidcraft-wave11-completion`. Các nhánh độc lập dùng SHA gốc, trừ voice profiles nối tiếp checkpoint
+VieNeu, narration nối tiếp Director, và TTS jobs nối tiếp nhánh tích hợp.
+
+| ID | Phân loại trước thay đổi | Nhánh / chủ trì | Phạm vi, phụ thuộc và bằng chứng |
+|---|---|---|---|
+| W11-19 | PARTIALLY_IMPLEMENTED | `feat/wave11-completion`, coordinator | Chromium launcher Linux, Code Video preview và ảnh MCP. Giữ trust chính xác theo hash; phần giới hạn vẫn mở trong [Security](WAVE11_SECURITY_REVIEW.md). Reviewer drafts. |
+| W11-20 | CONFIRMED_GAP | `feat/wave11-drafts`, drafts | Draft service, CLI và hooks chính sách build. Preview cần build đã duyệt theo W11-19; [lệnh và evidence](WAVE11_CAPABILITY_MATRIX.md). |
+| W11-21 | CONFIRMED_BUG | `feat/wave11-render-evidence`, render_evidence | Backend FFmpeg và cache v1. Sai cửa sổ VCM khi fold crossfade; thêm typed refusal cho cửa sổ bị mất hết. Reviewer drafts, có reproduction độc lập. |
+| W11-22 | PARTIALLY_IMPLEMENTED | Cùng nhánh với W11-21 | Fixture V1 30/30000÷1001 với caption, alpha, trims, transition và âm thanh, 27 regression tests. [Parity](WAVE11_RENDER_PARITY.md) |
+| W11-23 | CONFIRMED_GAP | `feat/wave11-speech-completion`, speech_completion | VieNeu CPU ONNX trong registry với môi trường và weights do operator quản lý. Nhánh tiếp theo `feat/wave11-tts-jobs` nối API vào worker hiện có. Review chéo render_evidence và speech_completion kiểm WAV, hủy và lỗi ghi journal. Chờ nghe đánh giá. |
+| W11-24 | CONFIRMED_GAP | `feat/wave11-voice-profiles`, speech_completion | Voice preset JSON cục bộ có identity/digest; lexicon không sửa lời phụ đề. Reviewer render_evidence. Voice reference còn thiếu quyền và kiểm chứng. |
+| W11-25 | CONFIRMED_GAP | `feat/wave11-narration-slots`, drafts | app/narration.py và typed Director plan. PCM pin hash, ceil frame, thay WAV/caption trong slot và giữ clip khác. Reviewer speech_completion. Timing từ/cue vẫn mở. |
+| W11-26 | PARTIALLY_IMPLEMENTED | `feat/wave11-stt-chunks`, speech_completion | Thêm resume, kiểm artifact model, VAD và seam flags. Reviewer render_evidence. Cần kiểm phẩm tiếng người, xem [Speech](WAVE11_SPEECH_EVAL.md). |
+| W11-27 | CONFIRMED_GAP | `feat/wave11-director-qa`, coordinator | Action `revision_plan`, QA nền và patch dry-run. Reviewer drafts. Thẩm định phát âm, hoạt họa và bản dựng sau thay đổi cần bằng chứng riêng. |
+| W11-28 | PARTIALLY_IMPLEMENTED | `feat/wave11-director-evidence`, coordinator | Runner Demo C 45 giây, nguồn Canvas/SVG, hai revision đã xuất MP4 và ZIP. Reviewer render_evidence kiểm độc lập timeline, SHA từng gói và stream. [Benchmark](WAVE11_AGENT_BENCHMARK.md) |
+
+Các thay đổi này dùng lại managed Chromium và trust store, V1 FFmpeg,
+timeline revision và idempotency, registry AI, job worker, manifest
+asset và ZIP handoff. Chi tiết triển khai và evidence ở các mục trên.

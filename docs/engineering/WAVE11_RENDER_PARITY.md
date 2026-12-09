@@ -64,3 +64,30 @@ giới hạn đầu ra cùng timebase theo số frame, FFprobe đếm đúng 8 f
 ở giữa từng xuất 8/9/7 frame. Sau khi gap được cắt theo số frame nguyên,
 kết quả là 8/8/8 ở cả 30 và 30000/1001 fps. Hai ca này kiểm tra nhịp V1
 và bảo toàn điểm cắt qua gap.
+
+## W11-21/22 · Crossfade gốc với VCM và caption
+
+Fixture `tests/test_wave11_render_parity.py` dùng hai nguồn CFR có audio,
+source trims, crossfade 8 frame, overlay RGBA, caption và timeline 30 hoặc
+30000/1001 fps. VCM chạy 60 hoặc 60000/1001 fps. Mỗi MP4 xuất đúng 40 frame,
+PTS được kiểm toàn clip. So 17 frame chọn ngoài thứ tự, gồm biên crossfade
+và nội đoạn. Sai số trung bình tuyệt đối theo kênh lớn nhất lần lượt
+2,307/255 và 2,281/255. Kiểm hai tần số trong overlap và một ở mỗi phía.
+AAC cho phép tối đa một packet padding.
+
+FFmpeg lấy PTS nguyên cho overlay sau khi fold và dùng cửa sổ half-open.
+Overlay kết thúc đúng biên outgoing vẫn hiện trên phần outgoing có hình.
+Cửa sổ bị fold làm rỗng trả `UNSUPPORTED`. Ca crossing còn frame giữ
+semantics V1 hiện hành. V2 từ chối tổ hợp này và MCP báo V1 reference rõ ràng.
+
+| Đo trên Linux, một lượt mỗi FPS | 30 | 30000/1001 |
+|---|---:|---:|
+| Cold V1 reference | 1.010,97 ms | 963,47 ms |
+| Median seek mới dùng lại V1 reference | 208,07 ms | 202,72 ms |
+| Warm PNG | 20,79 ms | 19,01 ms |
+
+Fixture đã thất bại trước bản sửa ở cả hai FPS. Bộ regression đạt 27 test;
+review độc lập kiểm thêm trường hợp hai fold rời nhau với seek/trim studio.
+Bằng chứng ở `/tmp/vidcraft-wave11-parity-final`, báo cáo JUnit cùng tên
+và `/tmp/vidcraft-render-review-final`. Alpha/luma mattes, VFR và 3D trong
+cùng project preview trực tiếp vẫn cần phép đo riêng.

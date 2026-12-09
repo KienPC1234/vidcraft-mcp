@@ -47,3 +47,56 @@ uv run python bench/bench_wave9_preview.py --width 1920 --height 1080 --work /tm
 
 Báo cáo JSON đã chạy nằm ở `/tmp/vidcraft-wave11-preview-bench.json`.
 Fixture và câu lệnh parity ở [báo cáo render](WAVE11_RENDER_PARITY.md).
+
+## W11-28 · Watershed field notes
+
+Brief gốc là phim minh họa 45 giây về mưa, hợp dòng và lưu lượng. Ba cảnh
+Canvas/SVG dùng HTML/CSS/JS và dữ liệu minh họa, có props riêng từng clip.
+Qua MCP stdio, source VCM được build giữ mã nguồn. Lượt chạy duyệt hai hash
+fixture do repo kiểm soát trong trust store riêng. Agent sửa tiêu đề cảnh 2
+qua props và palette cảnh 3 qua hash module mới. Review độc lập đối chiếu
+timeline r2/r3/r4, xác nhận cảnh 1 và timing giữ nguyên. ZIP đạt CRC, chứa
+cả hai .vcm đúng SHA với từng tệp nguồn trùng byte.
+
+```bash
+uv run python bench/wave11_mcp_motion.py --out /tmp/vidcraft-wave11-motion-new
+```
+
+Linux xuất H.264/yuv420p 640×360, 24 fps, đúng 1.080 frame và 45,000 giây.
+Phim câm theo brief. Strict postflight 0 block, 0 warning. Wall 198,546 s,
+117 lệnh MCP gồm 95 poll và max RSS 1.380.160 KiB theo GNU time. Sáu seek
+VCM độc lập mất 790–884 ms; SHA cảnh 1 trùng khi seek lại, hai cảnh sửa có
+SHA mới. Một lượt đầu thất bại vì runner tìm sai thư mục gói VCM, đã sửa.
+MP4, PNG, ZIP, nguồn, trace và report ở `/tmp/vidcraft-wave11-motion-verified`.
+
+Xác nhận được sản xuất đồ họa gốc và hai revision có thể bàn giao. Cần bổ
+sung mô hình TSX và timeline lồng nhau cho toàn bộ Demo C, đo thời gian
+preview/export cấp timeline, và kiểm creative độc lập. Demo A, B, D và
+đối chiếu công cụ khác chưa chạy đủ. Mẫu không dùng footage ngoài nên
+provenance tài sản chỉ gồm đồ họa và dữ liệu minh họa gốc.
+
+Lượt chạy kế tiếp dùng hai đề xuất Director trước khi commit các revision.
+Linux vẫn xuất chính xác 1.080 frame, 45 giây và kiểm ZIP/QA. Trace 124 lệnh,
+212,935 giây wall. Peak RSS 1.381.840 KiB. Sáu seek standalone 809–918 ms.
+Bằng chứng lượt này ở `/tmp/vidcraft-wave11-motion-director-final`.
+
+## W11-28 · Từ hạt mưa đến dòng sông
+
+Phim giáo dục dài 60 giây gồm bốn cảnh và narration Viet–Anh từ VieNeu
+Turbo cục bộ. Kịch bản, font hệ thống và đồ họa giữ bản chỉnh sửa.
+Trong revision cuối, narration cảnh 3 thay đoạn lời và dùng lexicon
+để đọc `hydrograph`. SRT vẫn giữ nguyên thuật ngữ gốc. Kiểm snapshot r6
+và r7 cho thấy chỉ record audio `voice_2` và caption `caption_2` đổi.
+Độ dài WAV của đoạn tăng từ 8,08 lên 8,88 giây. Timing caption thay
+194 thành 214 frame tại 24 fps. Các mốc của cảnh khác giữ nguyên.
+
+H.264 640×360, 1.440 frame và AAC mono 48 kHz, hai stream dài 60,000 giây.
+Strict postflight không ghi block hoặc warning. Ảnh đại diện, MP4, SRT,
+ZIP, source và trace nằm trong `/data/vidcraft-wave11-evidence/education`;
+cách tái lập và SHA-256 chung nằm trong thư mục cha. Timing mức đoạn và
+đọc lexicon đã có evidence. Word-aligned captions, điều khiển animation
+theo lời và đánh giá nghe độc lập còn mở.
+
+Lượt giao bản có 171 lệnh MCP gồm 142 poll, 290,786 giây wall và 1.369.644
+KiB peak RSS. Kiểm ảnh thủ công phát hiện preset giữa màn hình che đồ họa
+ở bản đầu. Bản giao dùng lower-third và để vùng riêng dưới đồ họa.
