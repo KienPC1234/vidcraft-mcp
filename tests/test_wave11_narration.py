@@ -301,7 +301,9 @@ def test_real_preview_and_delivery_after_localized_narration_revision(setup, tmp
         samples = np.frombuffer(_run([settings.ffmpeg_bin, "-v", "error", "-i", str(path), "-vn",
                                       "-ac", "1", "-ar", "48000", "-f", "f32le", "-"]), dtype="<f4")
         assert abs(len(samples) - round(2 * SHOT / FPS * 48000)) <= 1024
-        first_audible = int(np.flatnonzero(np.abs(samples) > .025)[0])
+        # Detect the start of the tone below the intentional limiter edge
+        # fade. A full-amplitude gate also measures the rise of that fade.
+        first_audible = int(np.flatnonzero(np.abs(samples) > .008)[0])
         assert abs(first_audible / 48000 - float(4 / FPS)) < .008
         audio.append(samples)
     assert [_frequency(_window(src, Fraction(1, 4), Fraction(9, 20))) for src in audio] == [440, 680]
