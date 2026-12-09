@@ -76,9 +76,11 @@ Cache entries contain no host paths and are safe to delete.
 
 Known limits
 ------------
-* H1/H2 composite transparent module output over raw footage. Premultiplied
-  alpha and non-sRGB canvases are rejected as ``UNSUPPORTED`` instead of
-  being rendered wrong.
+* H1/H2 composite transparent module output over raw footage. Both
+  ``straight`` and ``premultiplied`` sRGB canvases are accepted and
+  normalized to canonical straight RGBA before QTRLE encoding or preview
+  return; non-sRGB canvases stay ``UNSUPPORTED`` instead of being rendered
+  wrong.
 * A VCM clip is intended for an overlay track. On a plain video track the
   alpha movie decodes over black, which is correct for an opaque scene but
   not a substitute for slot compositing.
@@ -112,9 +114,10 @@ import hashlib
 import io
 import json
 import math
+import os
 import shutil
 import tempfile
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from fractions import Fraction
 from itertools import repeat
@@ -132,13 +135,20 @@ from vidcraft.codevideo.trust import TrustStore
 from vidcraft.domain.errors import DomainError, err
 from vidcraft.domain.models import Clip, Project
 from vidcraft.render import ffmpeg_backend
-from vidcraft.render.browser_executor import BrowserExecutor, Rational
+from vidcraft.render.browser_executor import (
+    BrowserExecutor,
+    Rational,
+    SandboxProfile,
+    resolve_browser_sandbox,
+    sandbox_status,
+)
 from vidcraft.render.cache_keys import hash_key
 from vidcraft.render.vcm_frame_fx import frame_fx_sequence
 from vidcraft.settings import Settings, is_path_allowed
+from vidcraft.storage.jobs import Cancelled
 from vidcraft.storage.locks import file_lock
 
-__all__ = ["capture_overlay_frame", "prepare_codevideo_project"]
+__all__ = ["capture_overlay_frame", "preflight_vcm_bindings", "prepare_codevideo_project"]
 
 #: Bump when the browser/encoder pipeline changes enough to invalidate cached
 #: alpha movies.  Part of every H1/H2 overlay cache key.
@@ -401,13 +411,21 @@ def _required_frame_ports(entrypoint: Any) -> list[str]:
 
 
 def _check_canvas_contract(manifest: Any, entrypoint: Any,
-                           *, clip_id: str) -> None:
-    """Shared H1/H3 canvas gate: straight-alpha sRGB only (typed)."""
-    if manifest.canvas.alpha_mode == "premultiplied":
+                           *, clip_id: str,
+                           allow_premultiplied: bool = True) -> None:
+    """Shared H1/H3 canvas gate: straight/premultiplied-alpha sRGB only (typed)."""
+    if manifest.canvas.alpha_mode == "premultiplied" and not allow_premultiplied:
         raise _unsupported_contract(
             clip_id,
             "premultiplied alpha output is not converted to the straight "
             "alpha contract yet",
+            {"alpha_mode": manifest.canvas.alpha_mode},
+        )
+    if manifest.canvas.alpha_mode not in ("straight", "premultiplied"):
+        raise _unsupported_contract(
+            clip_id,
+            f"canvas alpha_mode {manifest.canvas.alpha_mode!r} is not "
+            "supported for alpha compositing",
             {"alpha_mode": manifest.canvas.alpha_mode},
         )
     if manifest.canvas.color_space != "srgb":
@@ -429,18 +447,20 @@ def validate_entrypoint_contract(
     entrypoint: Any,
     *,
     clip_id: str,
+    allow_premultiplied: bool = False,
 ) -> None:
     """Reject entrypoints no executor can run (typed, never silent).
 
     Only roles with an executor (see :func:`role_capability`) pass; the
     entrypoint must expose a ``video_frame`` output and the canvas must be
-    straight-alpha sRGB. Overlay roles take no required frame inputs (the
-    H1 path composites transparent module output). Pixel-input roles take a
-    fixed count instead: exactly one required frame input for ``effect``,
-    exactly two for ``transition``. A transition clip with no manual
-    bindings is resolved at prepare time against the timeline (neighbor
-    auto-bind); anything else unmatched is ``UNSUPPORTED`` with a reason
-    naming the gap, so callers never have to guess which contract failed.
+    straight-alpha sRGB (or premultiplied when normalized by the runtime).
+    Overlay roles take no required frame inputs (the H1 path composites
+    transparent module output). Pixel-input roles take a fixed count instead:
+    exactly one required frame input for ``effect``, exactly two for
+    ``transition``. A transition clip with no manual bindings is resolved at
+    prepare time against the timeline (neighbor auto-bind); anything else
+    unmatched is ``UNSUPPORTED`` with a reason naming the gap, so callers
+    never have to guess which contract failed.
     """
     role = str(getattr(getattr(entrypoint, "role", ""), "value",
                        getattr(entrypoint, "role", "")))
@@ -469,7 +489,10 @@ def validate_entrypoint_contract(
                 {"entrypoint": entrypoint.id, "role": role,
                  "frame_ports": frame_ports, "need": need},
             )
-        _check_canvas_contract(manifest, entrypoint, clip_id=clip_id)
+        _check_canvas_contract(
+            manifest, entrypoint, clip_id=clip_id,
+            allow_premultiplied=allow_premultiplied,
+        )
         return
     capability = role_capability(getattr(entrypoint, "role", ""))
     if not capability["advertised"]:
@@ -487,7 +510,10 @@ def validate_entrypoint_contract(
             f"path ({', '.join(frame_inputs)})",
             {"entrypoint": entrypoint.id, "ports": frame_inputs},
         )
-    _check_canvas_contract(manifest, entrypoint, clip_id=clip_id)
+    _check_canvas_contract(
+        manifest, entrypoint, clip_id=clip_id,
+        allow_premultiplied=allow_premultiplied,
+    )
 
 
 def _unsupported_fx_contract(clip_id: str, reason: str,
@@ -545,14 +571,152 @@ def _local_frame(index: int, src_in: int, comp_fps: Fraction,
     return value.numerator // value.denominator
 
 
+def _check_cancelled(cancel: Callable[[], bool] | None) -> None:
+    """Abort cooperatively between browser/encode stages without publishing partials."""
+    if cancel is not None and cancel():
+        raise Cancelled("codevideo render was cancelled")
+
+
+def _is_sandbox_isolated(sandbox: SandboxProfile | None) -> bool:
+    return sandbox is not None and sandbox.helper.strip().lower() != "none"
+
+
+def _is_info_enforced(info: dict[str, Any] | None) -> bool:
+    if not info:
+        return False
+    return bool(info.get("enforced", info.get("isolated", False)))
+
+
+def _resolve_isolation(
+    s: Settings,
+    sandbox: SandboxProfile | None,
+) -> tuple[SandboxProfile | None, dict[str, Any]]:
+    """Resolve the active SandboxProfile and normalized isolation summary."""
+    if sandbox is None:
+        return resolve_browser_sandbox(s)
+    settings_policy = getattr(s, "browser_isolation", "ISOLATION_BEST_EFFORT")
+    sandbox_policy = getattr(sandbox, "policy", None)
+    required = (
+        settings_policy == "ISOLATION_REQUIRED"
+        or sandbox_policy == "ISOLATION_REQUIRED"
+    )
+    helper = sandbox.helper.strip().lower()
+    if helper == "none":
+        if required:
+            raise err(
+                "SANDBOX_UNAVAILABLE",
+                "OS sandbox is required by ISOLATION_REQUIRED policy; "
+                "explicit helper='none' cannot bypass isolation",
+                location={"helper": sandbox.helper},
+                details={"policy": "ISOLATION_REQUIRED", "helper": sandbox.helper},
+                recoverable=True,
+                suggestions=[{
+                    "action": "install_os_sandbox",
+                    "reason": "provide bubblewrap on Linux or omit helper='none'",
+                }],
+            )
+        return None, {
+            "policy": str(settings_policy),
+            "mode": "unisolated",
+            "enforced": False,
+            "isolated": False,
+            "helper": "none",
+            "limits": "none",
+        }
+    status = sandbox_status(sandbox)
+    is_root = hasattr(os, "geteuid") and os.geteuid() == 0
+    enforced = (
+        _is_sandbox_isolated(sandbox)
+        and bool(status.get("available"))
+        and not is_root
+    )
+    if required and not enforced:
+        reason = (
+            "The Chromium namespace requires a non-root Linux process"
+            if is_root
+            else str(status.get("reason") or "OS sandbox helper is unavailable")
+        )
+        raise err(
+            "SANDBOX_UNAVAILABLE",
+            f"OS sandbox is not available for this composition run: {reason}",
+            location={"helper": str(status.get("helper", sandbox.helper))},
+            details={
+                "policy": "ISOLATION_REQUIRED",
+                "helper": str(status.get("helper", sandbox.helper)),
+                "reason": reason,
+            },
+            recoverable=True,
+            suggestions=[{
+                "action": "install_os_sandbox",
+                "reason": "provide bubblewrap on Linux before running "
+                          "untrusted compositions with OS isolation",
+            }],
+        )
+    if not enforced:
+        return None, {
+            "policy": str(settings_policy),
+            "mode": "unisolated_fallback",
+            "enforced": False,
+            "isolated": False,
+            "helper": "none",
+            "limits": "none",
+        }
+    effective_policy = (
+        "ISOLATION_REQUIRED"
+        if required
+        else str(sandbox_policy or settings_policy)
+    )
+    return sandbox, {
+        "policy": effective_policy,
+        "mode": "linux-bwrap",
+        "enforced": True,
+        "isolated": True,
+        "helper": str(status.get("helper", sandbox.helper)),
+        "limits": str(status.get("limits", "none")),
+    }
+
+
+def _sanitize_isolation_meta(info: dict[str, Any] | None) -> dict[str, Any]:
+    """Strip any non-scalar or host-specific fields before writing cache sidecars."""
+    raw = info or {}
+    enforced = _is_info_enforced(raw)
+    return {
+        "policy": str(raw.get("policy", "")),
+        "mode": str(raw.get("mode", "")),
+        "enforced": enforced,
+        "isolated": enforced,
+        "helper": str(raw.get("helper", "none")),
+        "limits": str(raw.get("limits", "none")),
+    }
+
+
+def _isolation_tag(
+    sandbox: SandboxProfile | None,
+    isolation_info: dict[str, Any] | None = None,
+) -> str:
+    enforced = (
+        _is_info_enforced(isolation_info)
+        if isolation_info is not None
+        else _is_sandbox_isolated(sandbox)
+    )
+    helper = str(
+        (isolation_info or {}).get("helper")
+        or (sandbox.helper if sandbox is not None else "none")
+    ).strip().lower()
+    return f"isolated:{int(enforced)}:helper:{helper}"
+
+
 def _cache_key(module_hash: str, entry: str, entrypoint: str, props: dict,
                frames: list[int], width: int, height: int,
                comp_fps: Fraction, project_fps: Fraction,
-               media: dict | None = None) -> str:
+               media: dict | None = None,
+               isolation: str = "",
+               alpha_mode: str = "straight") -> str:
     # The exact local frame list (not just min/max) is hashed so two different
-    # sampling windows can never share an alpha movie. Bound media digests are
-    # part of the key: rebinding or re-ingesting an asset invalidates frames.
-    return hash_key(
+    # sampling windows can never share an alpha movie. Bound media digests and
+    # isolation mode are part of the key: rebinding, re-ingesting, or tightening
+    # sandbox policy invalidates cached outputs.
+    parts: list[Any] = [
         "vcm_alpha_overlay",
         RENDERER_VERSION,
         module_hash,
@@ -565,15 +729,20 @@ def _cache_key(module_hash: str, entry: str, entrypoint: str, props: dict,
         f"{comp_fps.numerator}/{comp_fps.denominator}",
         f"{project_fps.numerator}/{project_fps.denominator}",
         media or {},
-    )
+        isolation,
+    ]
+    if alpha_mode != "straight":
+        parts.append(f"alpha:{alpha_mode}")
+    return hash_key(*parts)
 
 
 def _cache_root(s: Settings) -> Path:
     return s.shared_cache_dir / "render" / "vcm"
 
 
-def _cached_movie(cache_dir: Path, key: str, filename: str) -> Path | None:
-    """Validate the recorded identity and size of a derived VCM movie."""
+def _cached_movie(cache_dir: Path, key: str, filename: str,
+                  *, require_isolated: bool = False) -> Path | None:
+    """Validate the recorded identity, size, and isolation posture of a derived VCM movie."""
     movie = cache_dir / filename
     meta_path = cache_dir / _META_FILE
     try:
@@ -587,6 +756,10 @@ def _cached_movie(cache_dir: Path, key: str, filename: str) -> Path | None:
     if (not isinstance(meta, dict) or meta.get("key") != key or size <= 0
             or meta.get("movie_bytes") != size):
         return None
+    if require_isolated:
+        iso = meta.get("isolation")
+        if not isinstance(iso, dict) or not _is_info_enforced(iso):
+            return None
     return movie
 
 
@@ -607,7 +780,8 @@ def _publish_movie(staging: Path, target: Path, key: str, filename: str) -> bool
 def _write_meta(path: Path, key: str, *, module_id: str, module_hash: str,
                 entry: str, entrypoint: str, props: dict, first_frame: int,
                 last_frame: int, count: int, width: int, height: int,
-                comp_fps: Fraction, project_fps: Fraction) -> None:
+                comp_fps: Fraction, project_fps: Fraction,
+                isolation: dict[str, Any] | None = None) -> None:
     """Write a small, host-path-free cache record (UTF-8, stable order)."""
     payload = {
         "key": key,
@@ -626,6 +800,7 @@ def _write_meta(path: Path, key: str, *, module_id: str, module_hash: str,
         "codec": "qtrle",
         "pix_fmt": "argb",
         "alpha": True,
+        "isolation": _sanitize_isolation_meta(isolation),
     }
     with path.open("w", encoding="utf-8", newline="\n") as handle:
         json.dump(payload, handle, sort_keys=True, ensure_ascii=False, indent=2)
@@ -644,6 +819,20 @@ def _package_matches(package: Path, module_id: str, module_hash: str) -> dict | 
     if _hash_hex(info.get("sha256", "")) != module_hash:
         return None
     return info
+
+
+def has_local_vcm_module(s: Settings, project: Project,
+                         module_id: str, module_hash: str) -> bool:
+    """Return True when a matching ``.vcm`` package or source dir is present."""
+    temp: tempfile.TemporaryDirectory | None = None
+    try:
+        _, _, temp = _locate_module(s, project, module_id, module_hash)
+        return True
+    except DomainError:
+        return False
+    finally:
+        if temp is not None:
+            temp.cleanup()
 
 
 def _locate_module(s: Settings, project: Project, module_id: str,
@@ -756,6 +945,17 @@ def _slot_start_sec(src_in: int, project_fps: Fraction,
     return Fraction(int(src_in), 1) / project_fps
 
 
+def _write_normalized_frame_png(png_bytes: bytes, dest: Path, alpha_mode: str) -> None:
+    """Persist a captured PNG frame, converting premultiplied alpha to straight RGBA."""
+    if alpha_mode == "premultiplied":
+        from vidcraft.render.compositing import from_premultiplied
+
+        with Image.open(io.BytesIO(png_bytes)) as captured:
+            from_premultiplied(captured).save(dest, format="PNG")
+    else:
+        dest.write_bytes(png_bytes)
+
+
 def _render_alpha_overlay(
     s: Settings,
     composition: Path,
@@ -770,6 +970,9 @@ def _render_alpha_overlay(
     out_dir: Path,
     media_frames: dict[str, list[Path]] | None = None,
     models: dict[str, bytes] | None = None,
+    alpha_mode: str = "straight",
+    sandbox: SandboxProfile | None = None,
+    cancel: Callable[[], bool] | None = None,
 ) -> Path:
     """Render local frames sequentially and encode them to QTRLE alpha.
 
@@ -777,6 +980,9 @@ def _render_alpha_overlay(
     (same order as ``frames``); each is inlined as a data URI and injected
     as ``window.__VCM_MEDIA__`` / ``<img data-vc-slot="port">``.
     """
+    _check_cancelled(cancel)
+    resolved_sandbox, _ = _resolve_isolation(s, sandbox)
+    _check_cancelled(cancel)
     frame_dir = out_dir / "frames"
     frame_dir.mkdir(parents=True, exist_ok=True)
     executor = BrowserExecutor(
@@ -786,30 +992,41 @@ def _render_alpha_overlay(
         height=height,
         fps=composition_fps,
         seed=0,
+        sandbox=resolved_sandbox,
+        cancel=cancel,
     )
     try:
+        _check_cancelled(cancel)
         executor.start()
+        _check_cancelled(cancel)
         if models:
             from vidcraft.render.model_slots import inject_models
 
             inject_models(executor, models)
         for index, local_frame in enumerate(frames):
+            _check_cancelled(cancel)
             media = {}
             if media_frames:
                 for port, paths in media_frames.items():
                     if paths:
                         media[port] = _data_uri(paths[min(index, len(paths) - 1)])
             result = executor.render(local_frame, props=props, media=media or None)
+            _check_cancelled(cancel)
             if result.png is None:
                 raise err(
                     "BROWSER_RENDER_FAILED",
                     f"frame {local_frame} did not produce a PNG capture",
                     location={"frame": local_frame},
                 )
-            (frame_dir / f"frame_{index:06d}.png").write_bytes(result.png)
+            _write_normalized_frame_png(
+                result.png,
+                frame_dir / f"frame_{index:06d}.png",
+                alpha_mode,
+            )
     finally:
         executor.close()
 
+    _check_cancelled(cancel)
     overlay = out_dir / _OVERLAY_FILE
     ffmpeg_backend.encode_alpha_png_sequence(
         s,
@@ -820,6 +1037,7 @@ def _render_alpha_overlay(
         overlay,
         timeout=max(600, len(frames) * 30),
     )
+    _check_cancelled(cancel)
     return overlay
 
 
@@ -983,7 +1201,8 @@ def _fx_cache_key(module_hash: str, entry: str, entrypoint: str,
                   src_in: int, width: int, height: int,
                   project_fps: Fraction, author_sha256: str,
                   neighbor_tag: str = "",
-                  media_clock: dict[str, str] | None = None) -> str:
+                  media_clock: dict[str, str] | None = None,
+                  isolation: str = "") -> str:
     # The exact clip frame list (not just the count) plus src_in is hashed
     # so two trims of one asset never share opaque bytes; the author source
     # hash invalidates on any module edit even when props are unchanged.
@@ -1003,6 +1222,7 @@ def _fx_cache_key(module_hash: str, entry: str, entrypoint: str,
         author_sha256,
         neighbor_tag,
         media_clock or {},
+        isolation,
     )
 
 
@@ -1012,7 +1232,8 @@ def _write_fx_meta(path: Path, key: str, *, module_id: str, module_hash: str,
                    duration: int, src_in: int, width: int, height: int,
                    project_fps: Fraction,
                    media_digest: dict,
-                   neighbor: dict | None = None) -> None:
+                   neighbor: dict | None = None,
+                   isolation: dict[str, Any] | None = None) -> None:
     """Write a small, host-path-free H3 cache record (UTF-8, stable order)."""
     payload = {
         "key": key,
@@ -1036,6 +1257,7 @@ def _write_fx_meta(path: Path, key: str, *, module_id: str, module_hash: str,
         "codec": "h264",
         "pix_fmt": "yuv420p",
         "alpha": False,
+        "isolation": _sanitize_isolation_meta(isolation),
     }
     with path.open("w", encoding="utf-8", newline="\n") as handle:
         json.dump(payload, handle, sort_keys=True, ensure_ascii=False, indent=2)
@@ -1463,6 +1685,9 @@ def _prepare_frame_fx(
     project_fps_frac: Fraction,
     width: int,
     height: int,
+    sandbox: SandboxProfile | None = None,
+    isolation_info: dict[str, Any] | None = None,
+    cancel: Callable[[], bool] | None = None,
 ) -> tuple[Path, str, bool, dict | None]:
     """Render one frame-input VCM clip.
 
@@ -1697,6 +1922,13 @@ def _prepare_frame_fx(
         if (meta.get(asset_id) or {}).get("kind") != "image"
     }
     props = dict(ref.props or {})
+    if isolation_info is None:
+        resolved_sandbox, resolved_iso = _resolve_isolation(s, sandbox)
+    else:
+        resolved_sandbox, resolved_iso = sandbox, isolation_info
+    iso_tag = _isolation_tag(resolved_sandbox, resolved_iso)
+    require_isolated = _is_info_enforced(resolved_iso)
+    _check_cancelled(cancel)
     composition = _composition_dir(s, package, package_sha)
     author_js, author_sha = _read_author_js(
         composition, entrypoint.entry, clip_id=clip_id)
@@ -1714,6 +1946,7 @@ def _prepare_frame_fx(
         author_sha,
         neighbor_tag,
         media_clock,
+        iso_tag,
     )
     consumption: dict | None = None
     if neighbor is not None:
@@ -1742,15 +1975,18 @@ def _prepare_frame_fx(
             },
         }
     cache_dir = _cache_root(s) / key
-    cached = _cached_movie(cache_dir, key, _FX_FILE)
+    cached = _cached_movie(cache_dir, key, _FX_FILE,
+                           require_isolated=require_isolated)
     if cached is not None:
         return cached, key, False, consumption
 
+    _check_cancelled(cancel)
     cache_dir.parent.mkdir(parents=True, exist_ok=True)
     staging = Path(tempfile.mkdtemp(prefix=".framefx-", dir=cache_dir.parent))
     try:
         inputs: dict[str, Iterator[bytes]] = {}
         for port, asset_id, frames, src, start in decode_plan:
+            _check_cancelled(cancel)
             info = meta.get(asset_id) or {}
             inputs[port] = _decode_fx_inputs(
                 s, bound_paths[port], str(info.get("kind", "") or ""),
@@ -1764,17 +2000,28 @@ def _prepare_frame_fx(
         frame_dir.mkdir(parents=True, exist_ok=True)
         fps = Rational(num=project_fps_frac.numerator, den=project_fps_frac.denominator)
         slots = ("a",) if role == "effect" else ("a", "b")
-        with frame_fx_sequence(width, height, fps, author_js, slots, props) as render:
+        with frame_fx_sequence(
+            width, height, fps, author_js, slots, props,
+            sandbox=resolved_sandbox, cancel=cancel,
+        ) as render:
             for index, frame_inputs in enumerate(zip(*(inputs[port] for port in frame_ports), strict=True)):
+                _check_cancelled(cancel)
                 result = render(frame_inputs, _fx_progress(index, duration))
+                _check_cancelled(cancel)
                 assert result.png is not None
-                (frame_dir / f"frame_{index:06d}.png").write_bytes(result.png)
+                _write_normalized_frame_png(
+                    result.png,
+                    frame_dir / f"frame_{index:06d}.png",
+                    str(getattr(manifest.canvas, "alpha_mode", "straight") or "straight"),
+                )
+        _check_cancelled(cancel)
         ffmpeg_backend.encode_opaque_png_sequence(
             s, frame_dir, _FRAME_PATTERN,
             project_fps_frac.numerator, project_fps_frac.denominator,
             staging / _FX_FILE,
             timeout=max(600, duration * 30),
         )
+        _check_cancelled(cancel)
         _write_fx_meta(
             staging / _META_FILE,
             key,
@@ -1798,6 +2045,7 @@ def _prepare_frame_fx(
                 "right_id": str(neighbor[3].id),
                 "duration_frames": int(original.duration_frames),
             }),
+            isolation=resolved_iso,
         )
         shutil.rmtree(frame_dir, ignore_errors=True)
         shutil.rmtree(staging / "slots", ignore_errors=True)
@@ -1996,7 +2244,9 @@ def _verified_module(
         entrypoint = entrypoints.get(ref.entrypoint)
         if entrypoint is None:
             raise _entrypoint_missing(ref.module_id, ref.entrypoint, sorted(entrypoints))
-        validate_entrypoint_contract(manifest, entrypoint, clip_id=clip.id)
+        validate_entrypoint_contract(
+            manifest, entrypoint, clip_id=clip.id, allow_premultiplied=True,
+        )
         check_required_props(entrypoint, ref.props, clip_id=clip.id)
         from vidcraft.codevideo.model_scene import validate_orbit_props
 
@@ -2012,6 +2262,7 @@ def preflight_model_bindings(
     s: Settings, project: Project, clip: Clip, trust_store: TrustStore,
     assets: dict, meta: dict, *, require_browser: bool = True,
 ) -> None:
+    """Validate GLB model slots (plus any paired H2 media slots on the same module)."""
     from vidcraft.render.videoslot import bind_slots
 
     ref = clip.vcm
@@ -2022,20 +2273,35 @@ def preflight_model_bindings(
         slots = [slot for slot in manifest.media_bindings if slot.type == "model_slot"]
         if not slots:
             raise err("PORT_MISMATCH", "The module has no model slot")
-        bindings = bind_slots(slots, ref.bindings, {aid: info.get("kind", "") for aid, info in meta.items()},
-                              clip_id=clip.id)
-        if len(bindings) > 2:
+        bindings = bind_slots(
+            manifest.media_bindings,
+            ref.bindings,
+            {aid: info.get("kind", "") for aid, info in meta.items()},
+            clip_id=clip.id,
+        )
+        model_names = {slot.name for slot in slots}
+        if sum(1 for binding in bindings if binding.name in model_names) > 2:
             raise err("MEDIA", "A module can bind at most two GLBs")
         for binding in bindings:
             path = assets.get(binding.asset_id)
-            if (meta.get(binding.asset_id, {}).get("kind") != "model_3d"
-                    or not path or not Path(path).is_file() or not is_path_allowed(s, Path(path))):
-                raise err("MEDIA", "Bound project GLB is missing or offline",
-                          location={"clip_id": clip.id, "asset_id": binding.asset_id,
-                                    "port": binding.name},
-                          suggestions=[{"action": "project_maintain",
-                                        "params": {"project_id": project.project_id,
-                                                   "action": "relink"}}])
+            if binding.name in model_names:
+                if (meta.get(binding.asset_id, {}).get("kind") != "model_3d"
+                        or not path or not Path(path).is_file() or not is_path_allowed(s, Path(path))):
+                    raise err("MEDIA", "Bound project GLB is missing or offline",
+                              location={"clip_id": clip.id, "asset_id": binding.asset_id,
+                                        "port": binding.name},
+                              suggestions=[{"action": "project_maintain",
+                                            "params": {"project_id": project.project_id,
+                                                       "action": "relink"}}])
+            else:
+                if not path or not Path(path).is_file() or not is_path_allowed(s, Path(path)):
+                    raise err("MISSING_ASSET",
+                              f"VCM clip {clip.id!r} binds media slot {binding.name!r} to missing or offline asset {binding.asset_id!r}",
+                              location={"clip_id": clip.id, "asset_id": binding.asset_id,
+                                        "port": binding.name},
+                              suggestions=[{"action": "project_maintain",
+                                            "params": {"project_id": project.project_id,
+                                                       "action": "relink"}}])
         fps = Fraction(project.timebase.fps_num, project.timebase.fps_den)
         comp_fps = Fraction(manifest.canvas.fps.num, manifest.canvas.fps.den)
         first = ref.local_offset_frames + _local_frame(0, clip.src_in, comp_fps, fps)
@@ -2045,16 +2311,168 @@ def preflight_model_bindings(
             raise _frame_range_outside(clip.id, first, last, limit, ref.module_id)
 
 
+def preflight_vcm_bindings(
+    s: Settings, project: Project, clip: Clip, trust_store: TrustStore,
+    assets: dict, meta: dict, *, require_browser: bool = False,
+) -> None:
+    """Validate VCM bindings across model slots, H2 video/image slots, and H3 frame ports."""
+    from vidcraft.render.videoslot import bind_slots
+
+    ref = clip.vcm
+    assert ref is not None
+    with _verified_module(s, project, clip, trust_store, require_browser=require_browser) as (
+        _, _, manifest, entrypoint, role,
+    ):
+        if role in FRAME_FX_ROLES:
+            frame_ports = _required_frame_ports(entrypoint)
+            bound = {
+                str(name): str(asset_id)
+                for name, asset_id in (ref.bindings or {}).items()
+                if str(asset_id or "")
+            }
+            declared_slots = sorted(
+                str(binding.name) for binding in (manifest.media_bindings or [])
+            )
+            if declared_slots:
+                raise _unsupported_fx_contract(
+                    clip.id,
+                    f"entrypoint {entrypoint.id!r} declares host-composite media "
+                    f"bindings ({', '.join(declared_slots)}) alongside frame-input "
+                    "ports; H3 v1 cannot stage media slots",
+                    {"entrypoint": entrypoint.id, "media_bindings": declared_slots},
+                )
+            if int(ref.local_offset_frames or 0) != 0:
+                raise _unsupported_fx_contract(
+                    clip.id,
+                    f"local_offset_frames={ref.local_offset_frames} has no module "
+                    "timeline to offset in the progress-driven H3 path; trim the "
+                    "input asset instead",
+                    {"entrypoint": entrypoint.id, "local_offset_frames": ref.local_offset_frames},
+                )
+            width, height = int(project.canvas.width), int(project.canvas.height)
+            if width % 2 or height % 2:
+                raise _unsupported_fx_contract(
+                    clip.id,
+                    f"the opaque H.264 encode needs even canvas dims (yuv420p); got {width}x{height}",
+                    {"canvas": [width, height]},
+                )
+            if role == "transition" and not bound:
+                candidates = _find_neighbor_transition(project, clip)
+                if len(candidates) > 1:
+                    raise _unsupported_fx_contract(
+                        clip.id,
+                        f"ambiguous transition marker matches {len(candidates)} timeline overlaps",
+                        {"entrypoint": entrypoint.id, "role": role},
+                    )
+                if candidates:
+                    _, _, left, right = candidates[0]
+                    _check_marker_clip(clip.id, clip)
+                    _check_neighbor_sides(clip.id, left, right, int(clip.duration_frames))
+                    for port, side in zip(frame_ports, (left, right), strict=True):
+                        aid = str(side.asset_id)
+                        path = assets.get(aid)
+                        if not path or not Path(path).is_file() or not is_path_allowed(s, Path(path)):
+                            raise err(
+                                "MISSING_ASSET",
+                                f"VCM clip {clip.id!r} auto-binds frame port {port!r} to missing asset {aid!r}",
+                                location={"clip_id": clip.id, "port": port, "asset_id": aid},
+                            )
+                    return
+            missing = sorted(set(frame_ports) - set(bound))
+            extra = sorted(set(bound) - set(frame_ports))
+            if extra:
+                raise err(
+                    "PORT_MISMATCH",
+                    f"VCM clip {clip.id!r} binds unknown frame port(s): {', '.join(extra)}",
+                    location={"clip_id": clip.id, "ports": extra},
+                    details={"clip_id": clip.id, "unknown": extra, "declared": frame_ports},
+                )
+            if missing:
+                raise _unsupported_fx_contract(
+                    clip.id,
+                    f"entrypoint {entrypoint.id!r} role {role!r} needs bound "
+                    f"video_frame input(s): missing {', '.join(missing)}",
+                    {"entrypoint": entrypoint.id, "role": role, "missing": missing},
+                )
+            for port in frame_ports:
+                aid = bound[port]
+                path = assets.get(aid)
+                info = (meta or {}).get(aid) or {}
+                if not path or not Path(path).is_file() or not is_path_allowed(s, Path(path)):
+                    raise err(
+                        "MISSING_ASSET",
+                        f"VCM clip {clip.id!r} binds frame port {port!r} to missing asset {aid!r}",
+                        location={"clip_id": clip.id, "port": port, "asset_id": aid},
+                    )
+                kind = str(info.get("kind", "") or "")
+                if kind not in ("video", "image"):
+                    raise err(
+                        "PORT_MISMATCH",
+                        f"VCM clip {clip.id!r} binds {aid!r} ({kind or 'unknown'}) to "
+                        f"video_frame port {port!r}, which needs a video or image asset",
+                        location={"clip_id": clip.id, "port": port, "asset_id": aid},
+                    )
+            return
+
+        slot_bindings = bind_slots(
+            manifest.media_bindings,
+            dict(ref.bindings or {}),
+            {aid: str((meta.get(aid) or {}).get("kind", "")) for aid in (ref.bindings or {}).values()},
+            clip_id=clip.id,
+        )
+        slot_types = {slot.name: slot.type for slot in manifest.media_bindings}
+        if sum(1 for binding in slot_bindings if slot_types.get(binding.name) == "model_slot") > 2:
+            raise err("MEDIA", "A module can bind at most two GLBs", location={"clip_id": clip.id})
+        for binding in slot_bindings:
+            aid = binding.asset_id
+            slot_type = slot_types.get(binding.name, "")
+            path = assets.get(aid)
+            info = (meta or {}).get(aid) or {}
+            if not path or not Path(path).is_file() or not is_path_allowed(s, Path(path)):
+                raise err(
+                    "MISSING_ASSET",
+                    f"VCM clip {clip.id!r} binds {slot_type or 'media'} port "
+                    f"{binding.name!r} to missing or offline asset {aid!r}",
+                    location={"clip_id": clip.id, "port": binding.name, "asset_id": aid},
+                    suggestions=[{"action": "project_maintain",
+                                  "params": {"project_id": project.project_id, "action": "relink"}}],
+                )
+            expected_kind = {
+                "model_slot": "model_3d",
+                "video_slot": "video",
+                "image_slot": "image",
+            }.get(slot_type)
+            actual_kind = str(info.get("kind", "") or "")
+            if expected_kind and actual_kind != expected_kind:
+                raise err(
+                    "PORT_MISMATCH",
+                    f"VCM clip {clip.id!r} binds {aid!r} ({actual_kind or 'unknown'}) to "
+                    f"{slot_type} port {binding.name!r}, which needs a {expected_kind} asset",
+                    location={"clip_id": clip.id, "port": binding.name, "asset_id": aid},
+                )
+        fps = Fraction(project.timebase.fps_num, max(project.timebase.fps_den, 1))
+        comp_fps = Fraction(manifest.canvas.fps.num, max(manifest.canvas.fps.den, 1))
+        first = int(ref.local_offset_frames) + _local_frame(0, clip.src_in, comp_fps, fps)
+        last = int(ref.local_offset_frames) + _local_frame(clip.duration_frames - 1, clip.src_in, comp_fps, fps)
+        limit = int(manifest.canvas.duration_frames)
+        if first < 0 or (limit > 0 and last >= limit):
+            raise _frame_range_outside(clip.id, first, last, limit, ref.module_id)
+
+
 def capture_overlay_frame(
     s: Settings, project: Project, clip: Clip, frame: int,
     *, trust_store: TrustStore | None = None, assets: dict | None = None, meta: dict | None = None,
+    sandbox: SandboxProfile | None = None, cancel: Callable[[], bool] | None = None,
 ) -> Image.Image:
     """Capture a deterministic overlay with optional static model slots."""
+    _check_cancelled(cancel)
     ref = clip.vcm
     assert ref is not None
     with _verified_module(s, project, clip, trust_store or TrustStore()) as (
         package, package_sha, manifest, entrypoint, role,
     ):
+        _check_cancelled(cancel)
+        resolved_sandbox, _ = _resolve_isolation(s, sandbox)
         if (role in FRAME_FX_ROLES or any(slot.type != "model_slot" for slot in manifest.media_bindings)
                 or (ref.bindings and not manifest.media_bindings)
                 or not manifest.runtime.deterministic or not manifest.runtime.offline
@@ -2072,12 +2490,15 @@ def capture_overlay_frame(
         if last >= limit:
             raise _frame_range_outside(clip.id, first, last, limit, ref.module_id)
         local = offset + _local_frame(frame - clip.start_frame, clip.src_in, comp_fps, fps)
+        _check_cancelled(cancel)
         composition = _composition_dir(s, package, package_sha)
         with BrowserExecutor(
             composition, entrypoint.entry, width=project.canvas.width,
             height=project.canvas.height,
             fps=Rational(num=manifest.canvas.fps.num, den=manifest.canvas.fps.den),
+            sandbox=resolved_sandbox, cancel=cancel,
         ) as browser:
+            _check_cancelled(cancel)
             if manifest.media_bindings:
                 from vidcraft.render.model_slots import inject_models, load_model_slot
                 from vidcraft.render.videoslot import bind_slots
@@ -2093,12 +2514,19 @@ def capture_overlay_frame(
                     models[slot.name], _ = load_model_slot(
                         s, Path(path) if path else None, info.get(slot.asset_id, {}), slot.asset_id)
                 inject_models(browser, models)
+            _check_cancelled(cancel)
             png = browser.render(local, props=ref.props).png
+            _check_cancelled(cancel)
         if not png:
             raise err("BROWSER_RENDER_FAILED", "overlay frame did not produce a PNG",
                       location={"frame": frame})
         with Image.open(io.BytesIO(png)) as image:
-            return image.convert("RGBA")
+            rgba_img = image.convert("RGBA")
+        if manifest.canvas.alpha_mode == "premultiplied":
+            from vidcraft.render.compositing import from_premultiplied
+
+            return from_premultiplied(rgba_img)
+        return rgba_img
 
 
 def prepare_codevideo_project(
@@ -2108,6 +2536,8 @@ def prepare_codevideo_project(
     meta: dict,
     *,
     trust_store: TrustStore | None = None,
+    sandbox: SandboxProfile | None = None,
+    cancel: Callable[[], bool] | None = None,
 ) -> tuple[Project, dict[str, Path], dict, dict]:
     """Replace enabled VCM clips with cached pre-rendered video assets.
 
@@ -2120,6 +2550,7 @@ def prepare_codevideo_project(
     that consumes a timeline overlap additionally trims the sides, swaps
     the fold for the rendered output, and drops the transition.
     """
+    _check_cancelled(cancel)
     vcm_clips = [
         (track, clip)
         for track in project.tracks
@@ -2133,10 +2564,19 @@ def prepare_codevideo_project(
         "frames": 0,
         "assets": [],
         "cache_keys": [],
+        "isolation": {
+            "policy": str(getattr(s, "browser_isolation", "ISOLATION_BEST_EFFORT")),
+            "mode": "unused",
+            "enforced": False,
+            "isolated": False,
+            "helper": "none",
+        },
     }
     if not vcm_clips:
         return project, assets, meta, report
 
+    resolved_sandbox: SandboxProfile | None = sandbox
+    isolation_info: dict[str, Any] | None = None
     store = trust_store if trust_store is not None else TrustStore()
     prepared = project.model_copy(deep=True)
     out_assets = dict(assets)
@@ -2146,12 +2586,18 @@ def prepare_codevideo_project(
                            den=max(project.timebase.fps_den, 1))
 
     for track, original in vcm_clips:
+        _check_cancelled(cancel)
         ref = original.vcm
         if ref is None:
             continue
         with _verified_module(s, project, original, store) as (
             package, package_sha, manifest, entrypoint, role,
         ):
+            if isolation_info is None:
+                resolved_sandbox, isolation_info = _resolve_isolation(s, sandbox)
+                report["isolation"] = _sanitize_isolation_meta(isolation_info)
+            iso_tag = _isolation_tag(resolved_sandbox, isolation_info)
+            require_isolated = _is_info_enforced(isolation_info)
             # H3 frame-input roles render through the managed-Chromium frame
             # loop over host-decoded RGBA and encode opaque H.264 (never an
             # alpha overlay); every other role keeps the H1/H2 path below.
@@ -2175,6 +2621,9 @@ def prepare_codevideo_project(
                     project_fps_frac=project_fps_frac,
                     width=int(project.canvas.width),
                     height=int(project.canvas.height),
+                    sandbox=resolved_sandbox,
+                    isolation_info=isolation_info,
+                    cancel=cancel,
                 )
                 fx_asset_id = f"vcm_{fx_key[:12]}"
                 fx_duration = int(original.duration_frames)
@@ -2272,6 +2721,7 @@ def prepare_codevideo_project(
                 media_digest[slot.name] = (digest, str(start_sec))
                 bound_media[slot.name] = (Path(asset_path), start_sec)
 
+            alpha_mode = str(getattr(manifest.canvas, "alpha_mode", "straight") or "straight")
             key = _cache_key(
                 package_sha,
                 entry,
@@ -2283,20 +2733,25 @@ def prepare_codevideo_project(
                 comp_fps,
                 project_fps_frac,
                 media_digest,
+                iso_tag,
+                alpha_mode=alpha_mode,
             )
             cache_dir = _cache_root(s) / key
-            cached = _cached_movie(cache_dir, key, _OVERLAY_FILE)
+            cached = _cached_movie(cache_dir, key, _OVERLAY_FILE,
+                                   require_isolated=require_isolated)
             asset_id = f"vcm_{key[:12]}"
             if cached is not None:
                 overlay = cached
                 report["cached"] += 1
             else:
+                _check_cancelled(cancel)
                 composition = _composition_dir(s, package, package_sha)
                 cache_dir.parent.mkdir(parents=True, exist_ok=True)
                 staging = Path(tempfile.mkdtemp(prefix=".overlay-", dir=cache_dir.parent))
                 try:
                     media_frames: dict[str, list[Path]] = {}
                     for port, (asset_path, start_sec) in bound_media.items():
+                        _check_cancelled(cancel)
                         if start_sec is None:
                             media_frames[port] = [asset_path] * duration
                         else:
@@ -2317,6 +2772,9 @@ def prepare_codevideo_project(
                         props=dict(ref.props or {}),
                         out_dir=staging,
                         media_frames=media_frames or None,
+                        alpha_mode=alpha_mode,
+                        sandbox=resolved_sandbox,
+                        cancel=cancel,
                         **({"models": bound_models} if bound_models else {}),
                     )
                     _write_meta(
@@ -2334,6 +2792,7 @@ def prepare_codevideo_project(
                         height=int(project.canvas.height),
                         comp_fps=comp_fps,
                         project_fps=project_fps_frac,
+                        isolation=isolation_info,
                     )
                     shutil.rmtree(staging / "frames", ignore_errors=True)
                     shutil.rmtree(staging / "slots", ignore_errors=True)

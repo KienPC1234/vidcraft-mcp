@@ -208,10 +208,41 @@ def _validate_words(raw: object, st: float, en: float, index: int) -> list[dict]
         wt = str(w.get("text", "")).strip()
         if not wt or not all(map(math.isfinite, (ws, we))) or we <= ws:
             continue
-        clean.append({"start_ms": max(ws, st), "end_ms": min(we, en), "text": wt})
-    clean = [w for w in clean if w["end_ms"] > w["start_ms"]]
-    clean.sort(key=lambda w: w["start_ms"])
-    return clean
+        cs, ce = max(ws, st), min(we, en)
+        if ce <= cs:
+            continue
+        entry: dict[str, Any] = {"start_ms": cs, "end_ms": ce, "text": wt}
+        conf = w.get("confidence")
+        if isinstance(conf, (int, float)) and not isinstance(conf, bool) and math.isfinite(conf):
+            entry["confidence"] = round(max(0.0, min(1.0, float(conf))), 4)
+        w_lang = w.get("lang")
+        if isinstance(w_lang, str) and w_lang.strip():
+            try:
+                entry["lang"] = normalize_tag(w_lang)
+            except ValueError:
+                pass
+        aligned = w.get("aligned")
+        if isinstance(aligned, bool):
+            entry["aligned"] = aligned
+        flags = w.get("review_flags")
+        if isinstance(flags, list):
+            clean_flags = list(dict.fromkeys(
+                str(f).strip() for f in flags if isinstance(f, str) and f.strip()
+            ))
+            if clean_flags:
+                entry["review_flags"] = clean_flags
+        clean.append(entry)
+    clean.sort(key=lambda w: (w["start_ms"], w["end_ms"]))
+    out: list[dict[str, Any]] = []
+    prev_end = st
+    for w in clean:
+        ws_adj = max(w["start_ms"], prev_end)
+        if w["end_ms"] <= ws_adj:
+            continue
+        w["start_ms"] = ws_adj
+        out.append(w)
+        prev_end = w["end_ms"]
+    return out
 
 
 def _load_transcript(s: Settings, project_id: str, asset_id: str, *,

@@ -1,9 +1,11 @@
 # Current capabilities and release status
 
-The local Wave 11 completion candidate passed 1,585 tests with 7 skipped
-across four Linux shards on 2026-12-09. The baseline at `c099729` passed four
-Linux integration shards and Linux and Windows core on the second CI attempt.
-The new candidate awaits Windows integration. [CI baseline](https://github.com/KienPC1234/vidcraft-mcp/actions/runs/48026205712)
+The Wave 12 Linux integration candidate on `feat/wave12-production` passed
+1,671 tests with 7 skipped (0 failures) across four Linux shards on
+2026-12-09. The prior Wave 11 baseline at `39c7d5f` (`c099729` CI) passed
+Linux and Windows CI integration. Wave 12 awaits native Windows CI
+verification and human listening evaluation (`CANDIDATE_WITH_LIMITATIONS`).
+[CI baseline](https://github.com/KienPC1234/vidcraft-mcp/actions/runs/48026205712)
 
 Native Windows browser and delivery checks run in the manual integration
 workflow. [Regression commands](../CONTRIBUTING.md#checklist-before-pr)
@@ -13,28 +15,32 @@ workflow. [Regression commands](../CONTRIBUTING.md#checklist-before-pr)
 | Core edit | Atomic typed patches and history, rational frame timing, immutable media ingest, nested sequences and manual multicam | Inspect the current revision and use dry-run before commit |
 | Workspace handoff | Portable project discovery, revision-aware retarget and revert, and ZIP handoff for transitive mounts with per-project checksums | Relink external media in the receiving workspace |
 | Production delivery | V1 FFmpeg renders preview and final video, plus audio-only output and SRT. Commercial rights checks run before queueing. QA can pin timeline and manifest inputs with a review token | Host codec, font and acceleration support comes from capability checks |
-| Interactive preview | MCP PNG screenshots and frame diagnostics for editable 2D and compatible 3D overlays. V2 renders eligible frames directly, including up to two simple VCM overlay layers | Complex scenes use the V1 reference preview. Use a preview video for audio and motion |
-| RenderIR v2 slice | Opt-in cuts, crossfades, constant speed, exact VFR frame selection, static image overlays, gain, supported duck/loudness, static timed captions and attached fonts | Production delivery still uses v1. Dynamic grades, masks, motion, HDR, browser VCM nodes and karaoke remain outside the slice subset |
-| Code Video | Managed Chromium renders approved artifacts. VCM alpha overlays, host-bound media slots and frame-input effects/transitions work with the required bindings. Project builds can retain editable source in handoffs, and a local draft workflow can version source before exact-hash approval | Plain Chromium requires the local runtime. Clip speed/effect stacks on VCM, dynamic neighbor styles and shared transition sides remain gated |
+| Interactive preview | MCP PNG screenshots and frame diagnostics for editable 2D and compatible 3D overlays. V2 renders eligible frames directly, including up to two simple VCM overlay layers; mattes and complex scenes route explicitly to `v1-preview` | Complex scenes, track mattes, dynamic motion/grades, and captions use the V1 reference preview. Use a preview video for audio and motion |
+| RenderIR v2 slice | Opt-in cuts, crossfades, constant speed, exact VFR frame selection, static image overlays, gain, supported duck/loudness, static timed captions and attached fonts | Production delivery still uses v1. Track mattes, dynamic grades, masks, motion, HDR, browser VCM nodes and karaoke remain outside the slice subset |
+| Code Video | Managed Chromium renders approved artifacts under unified isolation (`ISOLATION_REQUIRED`, `ISOLATION_BEST_EFFORT`, `TRUSTED_LOCAL_ONLY`). Straight and premultiplied sRGB alpha, H2 media slots, frame-input effects/transitions, mixed GLB+footage bindings, and alpha/luma track mattes (`set_clip_matte`) work with required bindings and exact-hash approval | Plain Chromium requires the local runtime. Clip speed/effect stacks on VCM, non-sRGB color spaces, and overlapping sequential shared-clip transitions stay gated |
 | 3D Code Video | Product Orbit supplies preview and dry-run inputs for a bound GLB with frame-indexed camera, yaw, lighting, translation and scale. The keyless Khronos provider offers five pinned CC0 models | Requires WebGL2 and supported embedded GLB textures. Model meshes use their static pose. Object transforms require a v3 Product Orbit package |
 | VCM neighbor transition | One overlay marker can consume one matching native overlap. Static side placement and explicit audio-track timing work | Primary video supplies picture. Route audible source material through an explicit audio track |
-| Thumbnails | Pillow stills and managed-browser HTML/TSX capture, editable variants and footage frame binding | Browser capture needs managed Chromium; TSX and Tailwind also need their build toolchain |
+| Thumbnails | Pillow stills and managed-browser HTML/TSX capture, editable variants and footage frame binding under unified browser isolation | Browser capture needs managed Chromium; TSX and Tailwind also need their build toolchain |
 | Asset acquisition | Live examples for Wikimedia Commons, Internet Archive, Openverse and Production Library. Google Fonts provides a locally searchable pinned OFL catalog. Provider provenance and export credits are recorded | Pexels/Pixabay live verification needs local keys. Review-required and unsupported sources remain subject to license policy |
-| Optional media analysis | Local multilingual speech and cross-language transcript search, timestamped CLIP matches, YOLO boxes, classical signals and CPU speech cleanup. Review source frames through MCP PNG resources and speech through paged transcripts or bounded source-window jobs | Configure weights explicitly. Visual semantic coverage depends on sample density. Mixed-language speech keeps a transcript-level tag and requires review |
-| Local speech | `speech_synthesize` queues verified WAV synthesis. eSpeak NG is a comparison voice. Optional offline VieNeu Turbo CPU produces Vietnamese, English and mixed narration with preset profiles and approved readings | Separate local runtimes and an operator-managed model cache are required. Listening quality and word timing are open |
-| Director revisions | Agent proposals and verified PCM narration slots use strict baseline QA, a dry-run patch and the existing revision history | Narration fits within a fixed scene slot. Captions use measured segment timing |
-| Resumable STT | Local Faster Whisper CPU can checkpoint bounded windows and attach the complete transcript for paginated review | Long-form natural-speech accuracy and forced alignment remain unverified |
+| Optional media analysis | Local multilingual speech and cross-language transcript search, timestamped CLIP matches, YOLO boxes, classical signals, CPU speech cleanup, and offline Faster Whisper forced alignment (`media/align.py`) | Configure weights explicitly. Synthetic evaluation only (`human_naturalness_claim: false`); human multi-accent recordings remain unverified |
+| Local speech | `speech_synthesize` queues verified WAV synthesis with process-tree cancellation. eSpeak NG is a comparison voice. Optional offline VieNeu Turbo CPU runs via a persistent warm isolated worker (`3.32x` benchmark speedup, stat+SHA256 guarded, crash auto-recovery) | Separate local runtimes and an operator-managed model cache are required. Human listening evaluation of naturalness and prosody remains open |
+| Director revisions | `revision_plan` evaluates projected post-edit preflight (including `image_adjust`), `narration_plan` drives karaoke captions and VCM `animation_cues` from verified alignment, `post_edit_qa` checks samples/diffs/`post_export`, and `attach_creative_review` stores separated subjective reviews | Engine does not judge aesthetics autonomously; narration rejects overflow conflicts cleanly instead of auto-stretching |
+| MCP job efficiency | `job_get(..., wait_ms=...)` uses condition-variable waiting with FastMCP progress notifications, `vidcraft://jobs/...` resource updates, and synchronous zero-poll cache hits (`84.55%` poll reduction measured) | Non-subscribing clients use bounded `wait_ms` polling |
+| Resumable STT | Local Faster Whisper CPU can checkpoint bounded windows and attach the complete transcript for paginated review, preserving word confidence and non-overlapping timestamps | Long-form natural-speech accuracy and human listening evaluation remain open |
 
 ## Isolation and platform coverage
 
-Approved package hashes, managed Chromium and browser request guards apply
-to Code Video rendering. Bubblewrap can isolate the Linux build worker.
-Standalone Code Video preview can require the Linux bubblewrap profile on
-an approved VCM. The Linux test confirmed separate process, mount and
-network namespaces for Chromium. The native sandbox, Playwright driver
-isolation, and full process-tree budgets remain unverified. A requested
-wrapper on Windows returns `SANDBOX_UNAVAILABLE`.
-See the [Wave 11 security review](engineering/WAVE11_SECURITY_REVIEW.md).
+Approved package hashes, managed Chromium, unified isolation policy
+(`VIDCRAFT_BROWSER_ISOLATION`), and browser request/WebSocket guards apply across
+Code Video preview, timeline delivery, VCM frame-fx, thumbnails, and scene
+runtime. On Linux, `bwrap`, `prlimit`, and user `systemd-run` cgroup v2 scopes
+isolate Chromium namespaces and enforce memory/task/CPU/wall budgets with
+process-group teardown (`Driver` runs outside `bwrap` with scrubbed env).
+Windows ships `WindowsJobObject`, 64-bit Win32 memory queries, and
+process-tree kill, while AppContainer remains unimplemented and
+`ISOLATION_REQUIRED` fails closed with `SANDBOX_UNAVAILABLE`. macOS remains
+`NOT_VERIFIED`. See the [Wave 12 security review](engineering/WAVE12_SECURITY_REVIEW.md)
+and [Wave 12 release gates](engineering/WAVE12_RELEASE_GATES.md).
 
 CI includes core tests on Linux and Windows. The automatic integration
 suite is sharded on Linux with managed Chromium. Manual CI dispatch runs

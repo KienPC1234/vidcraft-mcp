@@ -56,7 +56,11 @@ from vidcraft.preview.signature import (
     project_content_signature,
     reference_preview_signature,
 )
-from vidcraft.render.browser_executor import FRAME_CONTEXT_VERSION
+from vidcraft.render.browser_executor import (
+    FRAME_CONTEXT_VERSION,
+    SandboxProfile,
+    resolve_browser_sandbox,
+)
 from vidcraft.render.ffmpeg_backend import VCM_OVERLAY_CLOCK_VERSION
 from vidcraft.render.executor_v2_video import (
     RENDERER_VERSION as V2_RENDERER_VERSION,
@@ -68,6 +72,7 @@ from vidcraft.render.executor_v2_video import (
 from vidcraft.render.lowering import lower_project
 from vidcraft.render.plan_to_slice import plan_to_slice
 from vidcraft.settings import Settings
+from vidcraft.storage.jobs import Cancelled
 from vidcraft.storage.store import timeline_path
 
 #: Bump when the v1 reference preview semantics change.
@@ -262,7 +267,7 @@ def _video_frame_count(settings: Settings, path: Path,
 
 
 def _ref_usable(settings: Settings, path: Path, sidecar: Path,
-                signature: str) -> dict | None:
+                signature: str, *, require_isolated: bool = False) -> dict | None:
     try:
         meta = json.loads(sidecar.read_text(encoding="utf-8"))
     except Exception:  # noqa: BLE001
@@ -270,6 +275,10 @@ def _ref_usable(settings: Settings, path: Path, sidecar: Path,
     if meta.get("version") != V1_REFERENCE_VERSION \
             or meta.get("signature") != signature:
         return None
+    if require_isolated:
+        iso = ((meta.get("codevideo") or {}).get("isolation") or {})
+        if not isinstance(iso, dict) or not bool(iso.get("enforced", iso.get("isolated", False))):
+            return None
     if not path.is_file() or path.stat().st_size <= 0:
         return None
     try:
@@ -296,10 +305,69 @@ def _ref_usable(settings: Settings, path: Path, sidecar: Path,
     return meta
 
 
+def _collect_vcm_hashes(
+    project: Project,
+    sequences: dict[str, Project] | None = None,
+) -> list[str]:
+    """Return sorted VCM module hashes across the project and mounted sequences."""
+    projects = [project, *(sequences.values() if sequences else ())]
+    return sorted({
+        clip.vcm.module_hash
+        for proj in projects
+        for track in proj.tracks
+        if not track.muted
+        for clip in track.clips
+        if clip.enabled and clip.vcm is not None
+    })
+
+
+def _isolation_enforced(isolation_info: dict[str, Any] | None) -> bool:
+    if not isolation_info:
+        return False
+    return bool(isolation_info.get("enforced", isolation_info.get("isolated", False)))
+
+
+def _isolation_tag(isolation_info: dict[str, Any] | None) -> str:
+    if not isolation_info:
+        return ""
+    isolated = int(_isolation_enforced(isolation_info))
+    helper = str(isolation_info.get("helper", "none")).strip().lower()
+    return f"|iso:{isolated}:{helper}"
+
+
+def _isolation_limitation(
+    isolation_info: dict[str, Any],
+    backend: str,
+) -> CapabilityLimitation:
+    isolated = _isolation_enforced(isolation_info)
+    policy = str(isolation_info.get("policy", "unknown"))
+    mode = str(isolation_info.get("mode", "isolated" if isolated else "unisolated"))
+    helper = str(isolation_info.get("helper", "none"))
+    if isolated:
+        return CapabilityLimitation(
+            code="BROWSER_ISOLATION",
+            message=(
+                f"browser render isolated with {helper} "
+                f"(policy={policy}, mode={mode})"
+            ),
+            backend=backend,
+        )
+    return CapabilityLimitation(
+        code="BROWSER_UNISOLATED",
+        message=(
+            f"browser render ran without OS sandbox "
+            f"(policy={policy}, mode={mode})"
+        ),
+        backend=backend,
+    )
+
+
 def _ensure_reference_preview(
     settings: Settings, project: Project, assets: dict[str, Any], meta: dict,
     *, trust_store: Any, sequences: dict[str, Project] | None,
     cancel: Callable[[], bool] | None,
+    sandbox: SandboxProfile | None = None,
+    isolation_info: dict[str, Any] | None = None,
 ) -> tuple[Path, int, dict, list[str]]:
     """Render (or reuse) the full v1 reference preview for this content.
 
@@ -318,20 +386,22 @@ def _ensure_reference_preview(
     delivery_tag = (f"{V1_REFERENCE_VERSION}|crf=30|preset=veryfast|"
                     f"{project.canvas.width}x{project.canvas.height}|"
                     f"{fps_num}/{fps_den}|{V2_RENDERER_VERSION}")
-    vcm_hashes = sorted({
-        clip.vcm.module_hash
-        for track in project.tracks for clip in track.clips
-        if not track.muted and clip.enabled and clip.vcm is not None
-    })
+    vcm_hashes = _collect_vcm_hashes(project, sequences)
+    resolved_sandbox = sandbox
+    resolved_isolation = isolation_info
     if vcm_hashes:
         # A reference rendered while a module was trusted must not be reused
-        # after trust is revoked. Include the current trust bit in the key.
+        # after trust is revoked. Include the current trust bit and sandbox
+        # isolation posture in the key.
         from vidcraft.codevideo.trust import TrustStore
 
         store = trust_store if trust_store is not None else TrustStore()
         tags = ",".join(f"{h}:{int(bool(store.is_trusted(h)))}"
                         for h in vcm_hashes)
         delivery_tag += f"|vcmtrust:{tags}"
+        if resolved_isolation is None:
+            resolved_sandbox, resolved_isolation = resolve_browser_sandbox(settings)
+        delivery_tag += _isolation_tag(resolved_isolation)
     signature = reference_preview_signature(
         project, assets, meta, delivery_tag=delivery_tag, sequences=sequences)
     root = settings.project_dir(project.project_id) / "renders" / "preview_frames"
@@ -339,12 +409,15 @@ def _ensure_reference_preview(
     final = root / f"ref_{signature[:CACHE_HASH_LEN]}.mp4"
     sidecar = final.with_name(final.name + ".json")
     warnings: list[str] = []
-    reused = _ref_usable(settings, final, sidecar, signature)
+    require_isolated = _isolation_enforced(resolved_isolation)
+    reused = _ref_usable(settings, final, sidecar, signature,
+                         require_isolated=require_isolated)
     if reused is not None:
         return final, int(reused.get("frame_count", 0)), reused, warnings
 
     prepared, prepared_assets, prepared_meta, cv_report = prepare_codevideo_project(
-        settings, project, assets, meta, trust_store=trust_store)
+        settings, project, assets, meta, trust_store=trust_store,
+        sandbox=resolved_sandbox, cancel=cancel)
     staging = _atomic_target(final)
     record: dict = {}
     try:
@@ -425,17 +498,18 @@ def _hdr_preview_limitation(project: Project) -> CapabilityLimitation | None:
     return None
 
 
-def _assert_vcm_trust(project: Project, trust_store: Any) -> None:
+def _assert_vcm_trust(
+    project: Project,
+    trust_store: Any,
+    *,
+    sequences: dict[str, Project] | None = None,
+) -> None:
     """Refuse a VCM frame before any cache hit when trust was revoked.
 
-    Preview must not keep serving pixels from a module that is no longer
-    trusted just because the image is cached.
+    Checks both the top-level project and any mounted sequences so preview
+    never serves pixels from a module that is no longer trusted.
     """
-    hashes = sorted({
-        clip.vcm.module_hash
-        for track in project.tracks for clip in track.clips
-        if not track.muted and clip.enabled and clip.vcm is not None
-    })
+    hashes = _collect_vcm_hashes(project, sequences)
     if not hashes:
         return
     from vidcraft.codevideo.trust import TrustStore
@@ -510,6 +584,7 @@ def _direct_vcm_overlays(project: Project, frame: int) -> list[Clip]:
                 return []
             if clip.start_frame <= frame < clip.start_frame + clip.duration_frames:
                 if (clip.transform or clip.effects or clip.motion or clip.masks
+                        or getattr(clip, "matte", None) is not None
                         or clip.speed_curve or clip.speed != 1.0):
                     return []
                 visible.append(clip)
@@ -581,7 +656,7 @@ def render_project_frame(
                   location={"frame": frame_index})
     cache = cache or PreviewFrameCache(settings)
     current = project
-    _assert_vcm_trust(current, trust_store)
+    _assert_vcm_trust(current, trust_store, sequences=sequences)
     limitations: list[CapabilityLimitation] = []
     hdr = _hdr_preview_limitation(current)
     if hdr is not None:
@@ -596,6 +671,8 @@ def render_project_frame(
         overlays = _direct_vcm_overlays(current, frame_index) if not sequences else []
         backend = "v2-slice"
         base = current
+        overlay_sandbox: SandboxProfile | None = None
+        overlay_isolation: dict[str, Any] | None = None
         if overlays:
             base = current.model_copy(update={
                 "tracks": [track for track in current.tracks if track.type != "overlay"],
@@ -603,6 +680,8 @@ def render_project_frame(
             if base.duration_frames() != current.duration_frames():
                 raise _V2Refusal("overlay extends the base timeline")
             backend = "v2-vcm-overlay"
+            overlay_sandbox, overlay_isolation = resolve_browser_sandbox(settings)
+            limitations.append(_isolation_limitation(overlay_isolation, backend))
         spec, total, schedule, refusal = _compiled_v2(settings, base, assets, meta, sequences)
         if refusal is not None:
             raise refusal
@@ -619,7 +698,11 @@ def render_project_frame(
                       f"[0,{total})",
                       location={"frame": frame_index, "frames": total})
         model_hashes = _bound_model_hashes(settings, overlays, assets, meta) if overlays else []
-        picture_path = f"v2-vcm-overlay/2|frame-context/{FRAME_CONTEXT_VERSION}" if overlays else "v2"
+        iso_tag = _isolation_tag(overlay_isolation) if overlays else ""
+        picture_path = (
+            f"v2-vcm-overlay/2|frame-context/{FRAME_CONTEXT_VERSION}{iso_tag}"
+            if overlays else "v2"
+        )
         content_signature = (
             f"{current.project_id}|{base_signature}|"
             f"{picture_path}|{quality}|"
@@ -658,17 +741,24 @@ def render_project_frame(
                 for overlay in overlays:
                     if cancel is not None and cancel():
                         raise PreviewCancelled("overlay preview was cancelled")
-                    layer = capture_overlay_frame(settings, current, overlay, frame_index,
-                                                  trust_store=trust_store, assets=assets, meta=meta)
+                    layer = capture_overlay_frame(
+                        settings, current, overlay, frame_index,
+                        trust_store=trust_store, assets=assets, meta=meta,
+                        sandbox=overlay_sandbox, cancel=cancel,
+                    )
                     image = Image.alpha_composite(image, layer)
                 if cancel is not None and cancel():
                     raise PreviewCancelled("overlay preview was cancelled")
-        except PreviewCancelled:
+        except (PreviewCancelled, Cancelled):
             raise
         except DomainError as exc:
             payload = exc.payload
+            code = str(payload.get("code", "UNSUPPORTED"))
+            if code in ("VCM_UNTRUSTED", "VCM_MODULE_MISSING",
+                        "SANDBOX_UNAVAILABLE", "CANCELLED"):
+                raise
             raise _V2Refusal(str(payload.get("message", "v2 compose failed")),
-                             code=str(payload.get("code", "UNSUPPORTED"))) from exc
+                             code=code) from exc
         except Exception as exc:  # noqa: BLE001 — fall back, never guess
             raise _V2Refusal(f"v2 single-frame compose failed: {exc}") from exc
         png, width, height = _png_bytes(image, int(spec.width),
@@ -714,9 +804,19 @@ def render_project_frame(
         settings, current, assets, meta, sequences, trust_store)
     warnings.extend(pre_warnings)
     limitations.extend(pre_limitations)
+    vcm_hashes = _collect_vcm_hashes(current, sequences)
+    v1_sandbox: SandboxProfile | None = None
+    v1_isolation: dict[str, Any] | None = None
+    if vcm_hashes:
+        v1_sandbox, v1_isolation = resolve_browser_sandbox(settings)
+        limitations = [
+            item for item in limitations
+            if item.code not in ("BROWSER_ISOLATION", "BROWSER_UNISOLATED")
+        ]
+        limitations.append(_isolation_limitation(v1_isolation, "v1-preview"))
     content_signature = (
         f"{current.project_id}|{base_signature}|v1|{quality}|"
-        f"{V1_REFERENCE_VERSION}")
+        f"{V1_REFERENCE_VERSION}{_isolation_tag(v1_isolation)}")
     key = _cache_key(content_signature, quality)
     hit = cache.get(key, expected_signature=content_signature,
                     expected_quality=quality, project_id=current.project_id)
@@ -743,7 +843,8 @@ def render_project_frame(
 
     reference, frame_count, ref_meta, ref_warnings = _ensure_reference_preview(
         settings, current, assets, meta, trust_store=trust_store,
-        sequences=sequences, cancel=cancel)
+        sequences=sequences, cancel=cancel,
+        sandbox=v1_sandbox, isolation_info=v1_isolation)
     warnings.extend(ref_warnings)
     if frame_index >= frame_count:
         raise err("SCHEMA",

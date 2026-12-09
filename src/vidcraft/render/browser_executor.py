@@ -68,10 +68,15 @@ Known determinism limits
 """
 from __future__ import annotations
 
+import contextlib
+import importlib
 import io
 import os
 import sys
 import tempfile
+import threading
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from shutil import which
 from typing import Any, Literal
@@ -83,11 +88,28 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from vidcraft.codevideo import runtime
 from vidcraft.domain.errors import DomainError, err
-from vidcraft.platforms.chromium_linux import NAMESPACE_COMPOSITION, make_launcher
+from vidcraft.platforms.chromium_linux import (
+    NAMESPACE_COMPOSITION,
+    cgroup_scope_available,
+    make_launcher,
+)
+from vidcraft.settings import IsolationPolicy, _browser_isolation
 
-__all__ = ["BrowserExecutor", "FrameRequest", "FrameResult", "Rational",
-           "FRAME_CONTEXT_VERSION", "SandboxProfile", "sandbox_env", "sandbox_prefix",
-           "sandbox_status"]
+__all__ = [
+    "BrowserExecutor",
+    "FRAME_CONTEXT_VERSION",
+    "FrameRequest",
+    "FrameResult",
+    "IsolationPolicy",
+    "Rational",
+    "SandboxProfile",
+    "enforce_browser_sandbox",
+    "isolation_capabilities",
+    "resolve_browser_sandbox",
+    "sandbox_env",
+    "sandbox_prefix",
+    "sandbox_status",
+]
 
 FRAME_CONTEXT_VERSION = 1
 _MAX_REASON = 400
@@ -118,6 +140,89 @@ _CHROMIUM_ENV = frozenset({
 _CHROMIUM_WINDOWS_ENV = frozenset({
     "SYSTEMROOT", "WINDIR", "SYSTEMDRIVE", "USERPROFILE", "LOCALAPPDATA", "APPDATA", "PROGRAMDATA",
 })
+
+
+_DRIVER_SCRUB_NAMES = frozenset({
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "ALL_PROXY",
+    "NO_PROXY",
+    "NODE_AUTH_TOKEN",
+    "NPM_TOKEN",
+    "API_KEY",
+    "SECRET",
+    "TOKEN",
+    "PASSWORD",
+})
+_DRIVER_SCRUB_PREFIXES = (
+    "AWS_",
+    "GCP_",
+    "GOOGLE_",
+    "GH_",
+    "GITHUB_",
+    "NPM_",
+    "VIDCRAFT_",
+)
+_DRIVER_ENV_LOCK = threading.Lock()
+
+
+def _scrubbed_driver_env(base: dict[str, str] | None = None) -> dict[str, str]:
+    """Scrub secrets and proxies from the Playwright Node driver environment.
+
+    Preserves ``PLAYWRIGHT_BROWSERS_PATH``, ``PLAYWRIGHT_NODEJS_PATH``,
+    ``PW_*``, ``PATH``, ``HOME``, ``XDG_*``, ``DBUS_SESSION_BUS_ADDRESS``,
+    locale, temp dirs, and Windows system roots.
+    """
+    source = dict(os.environ) if base is None else dict(base)
+    cleaned: dict[str, str] = {}
+    for key, value in source.items():
+        upper = key.upper()
+        if upper in _DRIVER_SCRUB_NAMES:
+            continue
+        if upper.endswith(("_KEY", "_TOKEN", "_SECRET", "_PASSWORD")):
+            continue
+        if any(upper.startswith(prefix) for prefix in _DRIVER_SCRUB_PREFIXES):
+            continue
+        cleaned[key] = value
+    return cleaned
+
+
+@contextmanager
+def _scrubbed_playwright_driver_env() -> Iterator[None]:
+    """Temporarily wrap Playwright's internal driver env builder during start()."""
+    try:
+        from playwright._impl import _driver as pw_driver
+    except Exception:  # noqa: BLE001
+        yield
+        return
+
+    transport_mods: list[tuple[Any, Any]] = []
+    for mod_name in ("playwright._impl.transport", "playwright._impl._transport"):
+        with contextlib.suppress(Exception):
+            mod = importlib.import_module(mod_name)
+            fn = getattr(mod, "get_driver_env", None)
+            if callable(fn):
+                transport_mods.append((mod, fn))
+
+    with _DRIVER_ENV_LOCK:
+        orig_driver_fn = getattr(pw_driver, "get_driver_env", None)
+        if not callable(orig_driver_fn):
+            yield
+            return
+
+        def _wrapped_driver_env() -> dict[str, str]:
+            raw = dict(orig_driver_fn())
+            return _scrubbed_driver_env(raw)
+
+        pw_driver.get_driver_env = _wrapped_driver_env  # type: ignore[assignment]
+        for mod, _fn in transport_mods:
+            mod.get_driver_env = _wrapped_driver_env
+        try:
+            yield
+        finally:
+            pw_driver.get_driver_env = orig_driver_fn
+            for mod, orig_fn in transport_mods:
+                mod.get_driver_env = orig_fn
 
 
 def _chromium_env() -> dict[str, str | float | bool]:
@@ -378,6 +483,9 @@ class SandboxProfile(BaseModel):
     max_processes: int = Field(default=64, gt=0, le=4096)
     max_file_mb: int = Field(default=512, gt=0, le=8192)
     no_net: bool = True
+    policy: IsolationPolicy = "ISOLATION_REQUIRED"
+    wall_seconds: int = Field(default=300, gt=0, le=3600)
+    cpu_quota_pct: int = Field(default=200, gt=0, le=1600)
 
 
 _SANDBOX_NOBODY = 65534
@@ -569,6 +677,291 @@ def sandbox_env(base: dict[str, str] | None = None) -> dict[str, str]:
     return scrubbed_env(base)
 
 
+def isolation_capabilities(platform: str | None = None) -> dict[str, Any]:
+    """Report separated browser and OS isolation capabilities for a platform."""
+    target = (sys.platform if platform is None else platform).lower()
+    host_platform = sys.platform.lower()
+    same_host = target == host_platform
+    status = sandbox_status(platform=target)
+    render_probe = runtime.probe_render() if platform is None else runtime.probe_render(platform=target)
+
+    if target.startswith("linux"):
+        non_root = getattr(os, "geteuid", lambda: 1)() != 0 if same_host else True
+        has_bwrap = bool(status.get("available"))
+        has_prlimit = status.get("limits") == "prlimit"
+        has_cgroup = cgroup_scope_available() if same_host else False
+        os_enforced = bool(non_root and has_bwrap and has_prlimit)
+        limitation: str | None = None
+        if not non_root:
+            limitation = "Linux Chromium namespace requires a non-root user"
+        elif not has_bwrap:
+            limitation = str(status.get("reason") or "bubblewrap not found on PATH")
+        elif not has_prlimit:
+            limitation = "prlimit not found on PATH"
+        process_containment: dict[str, Any] = {
+            "enforced": os_enforced,
+            "mechanism": "bwrap_pid_user_ipc_namespaces" if os_enforced else "none",
+            "non_root": non_root,
+            "appcontainer": False,
+            "job_object": False,
+            "kill_on_close": os_enforced,
+        }
+        network_isolation: dict[str, Any] = {
+            "enforced": os_enforced,
+            "os_layer": "network_namespace_loopback_only" if os_enforced else "none",
+            "browser_layer": "playwright_route_abort_and_websocket_close",
+        }
+        filesystem_isolation: dict[str, Any] = {
+            "enforced": os_enforced,
+            "os_layer": "bwrap_readonly_mounts_private_tmpfs" if os_enforced else "none",
+            "browser_layer": "file_scheme_confined_to_composition_dir",
+        }
+        resource_budgeting: dict[str, Any] = {
+            "enforced": os_enforced,
+            "prlimit": has_prlimit,
+            "cgroup_v2_user_scope": has_cgroup,
+            "limits": (
+                ["memory", "cpu", "processes", "file_size", "wall_clock"]
+                if (has_prlimit and has_cgroup)
+                else (["cpu", "processes", "file_size", "wall_clock"] if has_prlimit else [])
+            ),
+        }
+        if limitation:
+            process_containment["limitation"] = limitation
+            network_isolation["limitation"] = limitation
+            filesystem_isolation["limitation"] = limitation
+    elif target.startswith("win"):
+        win_limitation = (
+            "No Windows OS browser sandbox (AppContainer) is shipped; "
+            "WindowsJobObject handles child process-tree termination and memory limits only"
+        )
+        process_containment = {
+            "enforced": False,
+            "mechanism": "windows_job_object_child_containment",
+            "appcontainer": False,
+            "job_object": True,
+            "kill_on_close": True,
+            "limitation": win_limitation,
+        }
+        network_isolation = {
+            "enforced": False,
+            "os_layer": "none",
+            "browser_layer": "playwright_route_abort_and_websocket_close",
+            "limitation": "Browser request-layer blocking only; no Windows OS network isolation",
+        }
+        filesystem_isolation = {
+            "enforced": False,
+            "os_layer": "none",
+            "browser_layer": "file_scheme_confined_to_composition_dir",
+            "limitation": "No Windows OS filesystem namespace",
+        }
+        resource_budgeting = {
+            "enforced": False,
+            "prlimit": False,
+            "cgroup_v2_user_scope": False,
+            "job_object": True,
+            "limitation": "Job Object memory/process caps exist for child helpers, not Playwright OS isolation",
+        }
+    else:
+        other_limitation = f"No OS Chromium namespace wrapper implemented for {target!r}"
+        process_containment = {
+            "enforced": False,
+            "mechanism": "none",
+            "appcontainer": False,
+            "job_object": False,
+            "limitation": other_limitation,
+        }
+        network_isolation = {
+            "enforced": False,
+            "os_layer": "none",
+            "browser_layer": "playwright_route_abort_and_websocket_close",
+            "limitation": other_limitation,
+        }
+        filesystem_isolation = {
+            "enforced": False,
+            "os_layer": "none",
+            "browser_layer": "file_scheme_confined_to_composition_dir",
+            "limitation": other_limitation,
+        }
+        resource_budgeting = {
+            "enforced": False,
+            "prlimit": False,
+            "cgroup_v2_user_scope": False,
+            "limitation": other_limitation,
+        }
+
+    return {
+        "platform": target,
+        "browser_functionality": {
+            "configured": bool(render_probe.get("configured")) if same_host else False,
+            "playwright": bool(render_probe.get("playwright")) if same_host else False,
+            "reason": str(render_probe.get("reason", "")),
+        },
+        "process_containment": process_containment,
+        "network_isolation": network_isolation,
+        "filesystem_isolation": filesystem_isolation,
+        "resource_budgeting": resource_budgeting,
+        "driver_isolation": "host_process_scrubbed_env",
+        "driver_isolation_detail": (
+            "Playwright Node driver runs as a host process with scrubbed credentials "
+            "and proxies outside Chromium's bwrap namespace"
+        ),
+    }
+
+
+def resolve_browser_sandbox(
+    settings: Any = None,
+    *,
+    policy: IsolationPolicy | None = None,
+    require_os_isolation: bool = False,
+    wall_seconds: int | None = None,
+) -> tuple[SandboxProfile | None, dict[str, Any]]:
+    """Resolve the browser OS isolation profile and report from policy/settings.
+
+    ``ISOLATION_REQUIRED`` fails closed with ``SANDBOX_UNAVAILABLE`` if Linux
+    non-root ``bwrap`` + ``prlimit`` are unavailable.
+    """
+    if require_os_isolation:
+        effective_policy: IsolationPolicy = "ISOLATION_REQUIRED"
+    elif policy is not None:
+        effective_policy = policy
+    elif settings is not None and getattr(settings, "browser_isolation", None) is not None:
+        effective_policy = settings.browser_isolation
+    else:
+        effective_policy = _browser_isolation()
+
+    if effective_policy not in ("ISOLATION_REQUIRED", "ISOLATION_BEST_EFFORT", "TRUSTED_LOCAL_ONLY"):
+        raise err(
+            "POLICY",
+            f"invalid browser isolation policy {effective_policy!r}",
+            location={"policy": str(effective_policy)},
+            details={"policy": str(effective_policy)},
+        )
+
+    caps = isolation_capabilities()
+    if effective_policy == "TRUSTED_LOCAL_ONLY":
+        return None, {
+            "policy": "TRUSTED_LOCAL_ONLY",
+            "enforced": False,
+            "helper": "none",
+            "mode": "trusted_local_only",
+            "limits": "none",
+            "cgroup": False,
+            "reason": "OS isolation disabled by TRUSTED_LOCAL_ONLY policy",
+            "capabilities": caps,
+        }
+
+    effective_wall = 300 if wall_seconds is None else wall_seconds
+    is_linux = sys.platform.startswith("linux")
+    is_root = getattr(os, "geteuid", lambda: 1)() == 0
+    status = sandbox_status()
+    has_bwrap = bool(status.get("available"))
+    has_prlimit = status.get("limits") == "prlimit"
+    available = bool(is_linux and not is_root and has_bwrap and has_prlimit)
+
+    if not available:
+        if not is_linux:
+            reason = f"OS Chromium namespace isolation is not available on platform {sys.platform!r}"
+        elif is_root:
+            reason = "The Chromium namespace requires a non-root Linux process"
+        elif not has_bwrap:
+            reason = str(status.get("reason") or "bubblewrap not found on PATH")
+        else:
+            reason = "The Chromium namespace requires prlimit"
+
+        if effective_policy == "ISOLATION_REQUIRED":
+            raise _sandbox_unavailable(
+                SandboxProfile(policy="ISOLATION_REQUIRED", wall_seconds=effective_wall),
+                str(status.get("helper", "bwrap")),
+                reason,
+            )
+        return None, {
+            "policy": "ISOLATION_BEST_EFFORT",
+            "enforced": False,
+            "helper": "none",
+            "mode": "unisolated_fallback",
+            "limits": "none",
+            "cgroup": False,
+            "limitation": reason,
+            "reason": reason,
+            "capabilities": caps,
+        }
+
+    cgroup = cgroup_scope_available()
+    limits = "cgroup+prlimit" if cgroup else "prlimit"
+    profile = SandboxProfile(
+        max_processes=4096,
+        wall_seconds=effective_wall,
+        policy=effective_policy,
+    )
+    reason = "Linux bwrap + prlimit" + (" + systemd cgroup v2 user scope" if cgroup else "")
+    return profile, {
+        "policy": effective_policy,
+        "enforced": True,
+        "helper": "bwrap",
+        "mode": "linux-bwrap",
+        "limits": limits,
+        "cgroup": cgroup,
+        "reason": reason,
+        "capabilities": caps,
+    }
+
+
+def enforce_browser_sandbox(
+    sandbox: SandboxProfile | None = None,
+    settings: Any = None,
+) -> tuple[SandboxProfile | None, dict[str, Any]]:
+    """Resolve or validate an explicit ``SandboxProfile`` against active policy.
+
+    Always resolves via :func:`resolve_browser_sandbox` when ``sandbox`` is
+    ``None`` (including when ``settings`` is ``None``). When ``sandbox`` is
+    explicitly supplied, refuses ``helper="none"`` or unavailable hosts whenever
+    ``ISOLATION_REQUIRED`` is active in ``settings``, env, or ``sandbox.policy``.
+    """
+    if sandbox is None:
+        return resolve_browser_sandbox(settings)
+
+    settings_required = (
+        settings is not None and getattr(settings, "browser_isolation", None) == "ISOLATION_REQUIRED"
+    )
+    env_required = os.environ.get("VIDCRAFT_BROWSER_ISOLATION", "").strip() == "ISOLATION_REQUIRED"
+    profile_required = sandbox.policy == "ISOLATION_REQUIRED"
+
+    if settings_required or env_required or profile_required:
+        if sandbox.helper.strip().lower() == "none" or not sandbox.no_net:
+            raise _sandbox_unavailable(
+                sandbox,
+                sandbox.helper,
+                "unisolated sandbox profile refused under ISOLATION_REQUIRED",
+            )
+        _, report = resolve_browser_sandbox(
+            settings,
+            policy="ISOLATION_REQUIRED",
+            wall_seconds=sandbox.wall_seconds,
+        )
+        return sandbox, report
+
+    if sandbox.helper.strip().lower() == "none":
+        mode = "trusted_local_only" if sandbox.policy == "TRUSTED_LOCAL_ONLY" else "unisolated_fallback"
+        return sandbox, {
+            "policy": sandbox.policy,
+            "enforced": False,
+            "helper": "none",
+            "mode": mode,
+            "limits": "none",
+            "cgroup": False,
+            "reason": "OS isolation disabled by explicit SandboxProfile(helper='none')",
+            "capabilities": isolation_capabilities(),
+        }
+
+    _, report = resolve_browser_sandbox(
+        settings,
+        policy="ISOLATION_BEST_EFFORT",
+        wall_seconds=sandbox.wall_seconds,
+    )
+    return sandbox, {**report, "policy": sandbox.policy}
+
+
 def _clip(value: object, limit: int = _MAX_REASON) -> str:
     """Collapse whitespace and truncate a reason before it enters an envelope."""
     text = " ".join(str(value).split())
@@ -642,6 +1035,7 @@ class BrowserExecutor:
         timeout_ms: int = 15000,
         allow_network: bool = False,
         sandbox: SandboxProfile | None = None,
+        cancel: Callable[[], bool] | None = None,
     ) -> None:
         try:
             root = Path(composition_dir).resolve()
@@ -722,6 +1116,7 @@ class BrowserExecutor:
                 "sandbox must be a SandboxProfile or None",
             )
         self.sandbox = sandbox
+        self._cancel = cancel
         self._launcher_dir: tempfile.TemporaryDirectory[str] | None = None
         self._isolated = sandbox is not None and sandbox.helper.strip().lower() != "none"
         self._entry_uri = (f"file://{quote(str(NAMESPACE_COMPOSITION / self.entry))}"
@@ -749,6 +1144,11 @@ class BrowserExecutor:
 
     # -- lifecycle ----------------------------------------------------------
 
+    def _check_cancelled(self) -> None:
+        if self._cancel is not None and self._cancel():
+            self._shutdown()
+            raise err("CANCELLED", "browser render cancelled")
+
     def start(self) -> BrowserExecutor:
         """Launch managed Chromium, load the entry and install shims.
 
@@ -759,14 +1159,23 @@ class BrowserExecutor:
         """
         if self._started:
             return self
+        self._check_cancelled()
 
         if self._isolated:
             assert self.sandbox is not None
             if (not sys.platform.startswith("linux")
+                    or getattr(os, "geteuid", lambda: 0)() == 0
                     or self.sandbox.helper.strip().lower() not in ("auto", "bwrap")
                     or self.allow_network or not self.sandbox.no_net or self.sandbox.user is not None):
                 raise _sandbox_unavailable(
-                    self.sandbox, "bwrap", "the Chromium namespace requires the Linux offline profile")
+                    self.sandbox, "bwrap", "the Chromium namespace requires the Linux offline non-root profile")
+            sb_status = sandbox_status(self.sandbox)
+            if not sb_status.get("available") or sb_status.get("limits") != "prlimit":
+                raise _sandbox_unavailable(
+                    self.sandbox,
+                    str(sb_status.get("helper", "bwrap")),
+                    str(sb_status.get("reason") or "bubblewrap and prlimit are required"),
+                )
 
         report = self.probe()
         if not report["configured"]:
@@ -792,8 +1201,12 @@ class BrowserExecutor:
                 self._launcher_dir = tempfile.TemporaryDirectory(prefix="vidcraft-chromium-")
                 managed = str(make_launcher(
                     Path(self._launcher_dir.name), Path(managed), self.composition_dir,
-                    cpu_sec=self.sandbox.cpu_sec, max_processes=self.sandbox.max_processes,
-                    max_file_mb=self.sandbox.max_file_mb, wall_seconds=60,
+                    cpu_sec=self.sandbox.cpu_sec,
+                    max_processes=self.sandbox.max_processes,
+                    max_file_mb=self.sandbox.max_file_mb,
+                    wall_seconds=self.sandbox.wall_seconds,
+                    memory_mb=self.sandbox.memory_mb,
+                    cpu_quota_pct=self.sandbox.cpu_quota_pct,
                 ))
             except (OSError, DomainError) as exc:
                 self._shutdown()
@@ -803,8 +1216,10 @@ class BrowserExecutor:
                     self.sandbox, "bwrap", "could not prepare the isolated Chromium launcher",
                 ) from None
 
+        self._check_cancelled()
         try:
-            self._driver = sync_playwright().start()
+            with _scrubbed_playwright_driver_env():
+                self._driver = sync_playwright().start()
         except Exception as exc:  # noqa: BLE001 - driver errors are external
             self._shutdown()
             raise _browser_error(
@@ -813,6 +1228,7 @@ class BrowserExecutor:
                 location={"stage": "driver_start"},
             ) from exc
 
+        self._check_cancelled()
         try:
             self._browser = self._driver.chromium.launch(
                 headless=True,
@@ -837,11 +1253,13 @@ class BrowserExecutor:
                 suggestions=[{"action": "run_vidcraft_doctor"}],
             ) from exc
 
+        self._check_cancelled()
         try:
             self._open_context()
         except BaseException:
             self._shutdown()
             raise
+        self._check_cancelled()
         self._started = True
         return self
 
@@ -1076,6 +1494,7 @@ class BrowserExecutor:
         contract for ``video_slot``/``image_slot`` bindings: FFmpeg owns
         decoding, the page owns layout, and no raw video bytes cross into JS.
         """
+        self._check_cancelled()
         if isinstance(frame, bool) or not isinstance(frame, int):
             raise _browser_error(
                 "BROWSER_RENDER_FAILED",
@@ -1143,8 +1562,10 @@ class BrowserExecutor:
             page.evaluate("(frame) => window.VidCraft.seek(frame)", request.frame)
             stage = "frame_settle"
             self._settle()
+            self._check_cancelled()
             stage = "screenshot"
             png = self._screenshot(page)
+            self._check_cancelled()
         except DomainError:
             self._shutdown()
             raise

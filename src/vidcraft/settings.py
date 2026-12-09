@@ -5,6 +5,36 @@ import os
 import shutil
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Literal
+
+from vidcraft.domain.errors import err
+
+IsolationPolicy = Literal["ISOLATION_REQUIRED", "ISOLATION_BEST_EFFORT", "TRUSTED_LOCAL_ONLY"]
+_ISOLATION_POLICIES: tuple[IsolationPolicy, ...] = (
+    "ISOLATION_REQUIRED",
+    "ISOLATION_BEST_EFFORT",
+    "TRUSTED_LOCAL_ONLY",
+)
+
+
+def _browser_isolation() -> IsolationPolicy:
+    """Resolve browser isolation policy from ``VIDCRAFT_BROWSER_ISOLATION``."""
+    raw = os.environ.get("VIDCRAFT_BROWSER_ISOLATION", "").strip()
+    if not raw:
+        return "ISOLATION_BEST_EFFORT"
+    if raw == "ISOLATION_REQUIRED":
+        return "ISOLATION_REQUIRED"
+    if raw == "ISOLATION_BEST_EFFORT":
+        return "ISOLATION_BEST_EFFORT"
+    if raw == "TRUSTED_LOCAL_ONLY":
+        return "TRUSTED_LOCAL_ONLY"
+    raise err(
+        "POLICY",
+        f"invalid VIDCRAFT_BROWSER_ISOLATION {raw!r}; expected one of {', '.join(_ISOLATION_POLICIES)}",
+        location={"env": "VIDCRAFT_BROWSER_ISOLATION"},
+        details={"value": raw, "allowed": list(_ISOLATION_POLICIES)},
+        suggestions=[{"action": "set_valid_isolation_policy"}],
+    )
 
 
 def _data_dir() -> Path:
@@ -116,6 +146,7 @@ class Settings:
     max_file_mb: int = int(os.environ.get("VIDCRAFT_MAX_FILE_MB", "500"))
     max_duration_sec: float = float(os.environ.get("VIDCRAFT_MAX_DURATION_SEC", "7200"))
     max_pixels: int = int(os.environ.get("VIDCRAFT_MAX_PIXELS", "33177600"))
+    browser_isolation: IsolationPolicy = field(default_factory=_browser_isolation)
     # approved roots for local ingest (master §17.1, AGENTS §4).
     # Default = data dir + system temp; cwd only via VIDCRAFT_ALLOW_CWD_TMP=1
     # (or when cwd is inside the data dir).

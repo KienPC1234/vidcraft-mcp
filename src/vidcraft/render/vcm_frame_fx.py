@@ -49,7 +49,13 @@ from pydantic import BaseModel, Field
 from vidcraft.codevideo import runtime as _runtime
 from vidcraft.domain.errors import DomainError, err
 from vidcraft.render import code_effects as _code_fx
-from vidcraft.render.browser_executor import BrowserExecutor, FrameResult, Rational
+from vidcraft.render.browser_executor import (
+    BrowserExecutor,
+    FrameResult,
+    Rational,
+    SandboxProfile,
+    enforce_browser_sandbox,
+)
 
 __all__ = [
     "CACHE_KEY_VERSION",
@@ -369,11 +375,15 @@ def _png_data_uri(png: bytes) -> str:
 def _cache_key(kind: str, width: int, height: int, fps_num: int, fps_den: int,
                seed: int, progress: float, staged_entry: str,
                frame_shas: list[str],
-               props: dict[str, Any] | None = None) -> str:
+               props: dict[str, Any] | None = None,
+               isolation_report: dict[str, Any] | None = None) -> str:
     digest = hashlib.sha256()
     digest.update(CACHE_KEY_VERSION.encode("utf-8"))
     digest.update(f"|{kind}|{width}x{height}|{fps_num}/{fps_den}|".encode())
     digest.update(f"{seed}|{float(progress):.6f}|".encode("utf-8"))
+    iso_enforced = int(bool((isolation_report or {}).get("enforced", False)))
+    iso_mode = str((isolation_report or {}).get("mode", "unisolated"))
+    digest.update(f"iso={iso_enforced}:{iso_mode}|".encode("utf-8"))
     digest.update(hashlib.sha256(staged_entry.encode("utf-8")).digest())
     props_json = json.dumps(props or {}, sort_keys=True, ensure_ascii=False,
                             separators=(",", ":"), default=str)
@@ -438,10 +448,20 @@ def cpu_transition_fallback(a: FrameInput, b: FrameInput, progress: float,
 # ---------------------------------------------------------------- browser
 
 
+def _resolve_fx_sandbox(
+    sandbox: SandboxProfile | None,
+    settings: Any,
+) -> tuple[SandboxProfile | None, dict[str, Any]]:
+    return enforce_browser_sandbox(sandbox, settings)
+
+
 @contextmanager
 def frame_fx_sequence(width: int, height: int, fps: Rational, author_js: str,
                       slots: tuple[str, ...], props: dict[str, Any],
-                      *, seed: int = 0, timeout_ms: int = 30000
+                      *, seed: int = 0, timeout_ms: int = 30000,
+                      sandbox: SandboxProfile | None = None,
+                      settings: Any = None,
+                      cancel: Callable[[], bool] | None = None
                       ) -> Iterator[Callable[[tuple[bytes, ...], float], FrameResult]]:
     """Reuse Chromium while isolating author state in a fresh context per frame."""
     _check_dims(width, height)
@@ -449,12 +469,14 @@ def frame_fx_sequence(width: int, height: int, fps: Rational, author_js: str,
     _check_author(author_js)
     _check_props(props)
     _check_timeout(timeout_ms)
+    effective_sandbox, _ = _resolve_fx_sandbox(sandbox, settings)
     document = _entry_html(width, height, slots, author_js)
     with tempfile.TemporaryDirectory(prefix="vidcraft-framefx-") as tmp:
         stage = Path(tmp)
         (stage / "entry.html").write_text(document, encoding="utf-8")
         with BrowserExecutor(stage, "entry.html", width=width, height=height,
-                             fps=fps, seed=seed, timeout_ms=timeout_ms) as executor:
+                             fps=fps, seed=seed, timeout_ms=timeout_ms,
+                             sandbox=effective_sandbox, cancel=cancel) as executor:
             rendered = False
 
             def render(frames: tuple[bytes, ...], progress: float) -> FrameResult:
@@ -486,21 +508,32 @@ def frame_fx_sequence(width: int, height: int, fps: Rational, author_js: str,
 def _run_browser(frames: dict[str, FrameInput], width: int, height: int,
                  fps_num: int, fps_den: int, seed: int, timeout_ms: int,
                  author_js: str, progress: float,
-                 extra_props: dict[str, Any] | None = None) -> tuple[bytes, bytes, str]:
+                 extra_props: dict[str, Any] | None = None,
+                 sandbox: SandboxProfile | None = None,
+                 settings: Any = None,
+                 cancel: Callable[[], bool] | None = None) -> tuple[bytes, bytes, str]:
     """One-shot entry point shared by the frame effect and transition tools."""
+    effective_sandbox, _ = _resolve_fx_sandbox(sandbox, settings)
     report = _runtime.probe_render()
     if not report.get("configured"):
         raise _needs_extra(str(report.get("reason", "not configured")))
     slots = tuple(frames)
     with frame_fx_sequence(width, height, Rational(num=fps_num, den=fps_den),
                            author_js, slots, extra_props or {},
-                           seed=seed, timeout_ms=timeout_ms) as render:
+                           seed=seed, timeout_ms=timeout_ms,
+                           sandbox=effective_sandbox, settings=settings,
+                           cancel=cancel) as render:
         result = render(tuple(frame.rgba for frame in frames.values()), progress)
     assert result.png is not None
     return result.rgba, result.png, _entry_html(width, height, slots, author_js)
 
 
-def render_frame_effect(spec: FrameEffectSpec) -> FrameFxResult:
+def render_frame_effect(
+    spec: FrameEffectSpec,
+    sandbox: SandboxProfile | None = None,
+    settings: Any = None,
+    cancel: Callable[[], bool] | None = None,
+) -> FrameFxResult:
     """Render one effect frame through managed Chromium (or explicit CPU)."""
     frame = spec.frame
     _check_frame(frame, "frame")
@@ -509,13 +542,15 @@ def render_frame_effect(spec: FrameEffectSpec) -> FrameFxResult:
     _check_timeout(spec.timeout_ms)
     _check_cpu_fallback(spec.cpu_fallback, "fx")
     _check_props(spec.props)
+    effective_sandbox, isolation_report = _resolve_fx_sandbox(sandbox, settings)
 
     staged_preview = _entry_html(frame.width, frame.height, ("a",), spec.author_js)
     key = _cache_key("effect", frame.width, frame.height,
                      frame.fps_num, frame.fps_den, spec.seed,
                      float(spec.progress), staged_preview,
                      [hashlib.sha256(frame.rgba).hexdigest()],
-                     props=spec.props)
+                     props=spec.props,
+                     isolation_report=isolation_report)
     cached = _CACHE.get(key)
     if cached is not None:
         return cached.model_copy(update={"cache_hit": True})
@@ -524,7 +559,8 @@ def render_frame_effect(spec: FrameEffectSpec) -> FrameFxResult:
         rgba, png, staged_entry = _run_browser(
             {"a": frame}, frame.width, frame.height,
             frame.fps_num, frame.fps_den, spec.seed, spec.timeout_ms,
-            spec.author_js, float(spec.progress), extra_props=spec.props)
+            spec.author_js, float(spec.progress), extra_props=spec.props,
+            sandbox=effective_sandbox, settings=settings, cancel=cancel)
     except DomainError as exc:
         if spec.cpu_fallback is None:
             raise
@@ -545,7 +581,12 @@ def render_frame_effect(spec: FrameEffectSpec) -> FrameFxResult:
     return result
 
 
-def render_frame_transition(spec: FrameTransitionSpec) -> FrameFxResult:
+def render_frame_transition(
+    spec: FrameTransitionSpec,
+    sandbox: SandboxProfile | None = None,
+    settings: Any = None,
+    cancel: Callable[[], bool] | None = None,
+) -> FrameFxResult:
     """Render one A/B transition frame through managed Chromium (or CPU)."""
     _check_frame(spec.a, "a")
     _check_frame(spec.b, "b")
@@ -568,6 +609,7 @@ def render_frame_transition(spec: FrameTransitionSpec) -> FrameFxResult:
             {"a": [spec.a.fps_num, spec.a.fps_den],
              "b": [spec.b.fps_num, spec.b.fps_den]},
             "retime both inputs to one rational timebase first")
+    effective_sandbox, isolation_report = _resolve_fx_sandbox(sandbox, settings)
 
     width, height = spec.a.width, spec.a.height
     staged_preview = _entry_html(width, height, ("a", "b"), spec.author_js)
@@ -576,7 +618,8 @@ def render_frame_transition(spec: FrameTransitionSpec) -> FrameFxResult:
                      float(spec.progress), staged_preview,
                      [hashlib.sha256(spec.a.rgba).hexdigest(),
                       hashlib.sha256(spec.b.rgba).hexdigest()],
-                     props=spec.props)
+                     props=spec.props,
+                     isolation_report=isolation_report)
     cached = _CACHE.get(key)
     if cached is not None:
         return cached.model_copy(update={"cache_hit": True})
@@ -585,7 +628,8 @@ def render_frame_transition(spec: FrameTransitionSpec) -> FrameFxResult:
         rgba, png, staged_entry = _run_browser(
             {"a": spec.a, "b": spec.b}, width, height,
             spec.a.fps_num, spec.a.fps_den, spec.seed, spec.timeout_ms,
-            spec.author_js, float(spec.progress), extra_props=spec.props)
+            spec.author_js, float(spec.progress), extra_props=spec.props,
+            sandbox=effective_sandbox, settings=settings, cancel=cancel)
     except DomainError as exc:
         if spec.cpu_fallback is None:
             raise

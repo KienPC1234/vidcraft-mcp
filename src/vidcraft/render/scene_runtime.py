@@ -39,7 +39,13 @@ from pydantic import BaseModel, Field
 from vidcraft.codevideo.composition import Composition
 from vidcraft.codevideo.scene_staging import stage_composition as stage_composition
 from vidcraft.domain.errors import DomainError, err
-from vidcraft.render.browser_executor import BrowserExecutor, FrameResult, Rational
+from vidcraft.render.browser_executor import (
+    BrowserExecutor,
+    FrameResult,
+    Rational,
+    SandboxProfile,
+    enforce_browser_sandbox,
+)
 from vidcraft.storage.atomic import write_bytes
 
 __all__ = [
@@ -70,6 +76,8 @@ class SceneRenderContext(BaseModel):
     #: Optional content-addressed frame cache (miss = render, hit = load).
     cache_dir: Path | None = None
     timeout_ms: int = Field(default=30000, gt=0, le=300000)
+    sandbox: SandboxProfile | None = None
+    settings: Any = None
 
 
 class SceneFrameResult(BaseModel):
@@ -89,9 +97,17 @@ def _schema(message: str, location: dict, hint: str) -> DomainError:
                suggestions=[{"hint": hint}])
 
 
-def composition_cache_key(composition: Composition,
-                          ctx: SceneRenderContext) -> str:
-    """Content signature: composition + media bytes + params + renderer."""
+def composition_cache_key(
+    composition: Composition,
+    ctx: SceneRenderContext,
+    *,
+    sandbox: SandboxProfile | None = None,
+    settings: Any = None,
+) -> str:
+    """Content signature: composition + media bytes + params + isolation + renderer."""
+    effective_settings = settings if settings is not None else ctx.settings
+    requested_sandbox = sandbox if sandbox is not None else ctx.sandbox
+    _, isolation_report = enforce_browser_sandbox(requested_sandbox, effective_settings)
     media_digests = {ref: hashlib.sha256(raw).hexdigest()
                      for ref, raw in sorted(ctx.media_frames.items())}
     canonical = json.dumps({
@@ -102,6 +118,10 @@ def composition_cache_key(composition: Composition,
         "media": media_digests,
         "fps": [ctx.fps_num, ctx.fps_den],
         "seed": ctx.seed,
+        "isolation": {
+            "enforced": bool(isolation_report.get("enforced", False)),
+            "mode": str(isolation_report.get("mode", "unisolated")),
+        },
     }, sort_keys=True, ensure_ascii=False)
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
@@ -146,7 +166,9 @@ class CompositionSession:
     """
 
     def __init__(self, composition: Composition, ctx: SceneRenderContext,
-                 *, work_dir: str | Path | None = None) -> None:
+                 *, work_dir: str | Path | None = None,
+                 sandbox: SandboxProfile | None = None,
+                 settings: Any = None) -> None:
         total = composition.total_frames()
         if total <= 0:
             raise _schema("composition has no frames to render",
@@ -154,6 +176,13 @@ class CompositionSession:
                           "give every scene a positive duration")
         self._composition = composition
         self._ctx = ctx
+        effective_settings = settings if settings is not None else ctx.settings
+        requested_sandbox = sandbox if sandbox is not None else ctx.sandbox
+        self._sandbox, isolation_report = enforce_browser_sandbox(
+            requested_sandbox, effective_settings
+        )
+        self._isolation_enforced = bool(isolation_report.get("enforced", False))
+        self._isolation_mode = str(isolation_report.get("mode", "unisolated"))
         self._cache_dir = _caller_dir(ctx.cache_dir, "cache_dir") if ctx.cache_dir else None
         self._temporary = None
         if work_dir is None:
@@ -166,7 +195,12 @@ class CompositionSession:
         self._closed = False
         try:
             self._table = stage_composition(self._work, composition, dict(ctx.library))
-            self._key = composition_cache_key(composition, ctx)
+            self._key = composition_cache_key(
+                composition,
+                ctx,
+                sandbox=requested_sandbox,
+                settings=effective_settings,
+            )
             self._media_uris = self._prepare_media()
         except BaseException:
             self.close()
@@ -213,7 +247,8 @@ class CompositionSession:
                 self._work, "entry.html",
                 width=self._composition.width, height=self._composition.height,
                 fps=Rational(num=self._ctx.fps_num, den=self._ctx.fps_den),
-                seed=self._ctx.seed, timeout_ms=self._ctx.timeout_ms)
+                seed=self._ctx.seed, timeout_ms=self._ctx.timeout_ms,
+                sandbox=self._sandbox)
             executor.start()
             self._executor = executor
         return self._executor
@@ -238,7 +273,22 @@ class CompositionSession:
     def _cached(self, frame: int) -> FrameResult | None:
         if self._cache_dir is None:
             return None
-        candidate = self._cache_dir / self._key / f"frame_{frame:06d}.png"
+        entry_dir = self._cache_dir / self._key
+        if self._isolation_enforced:
+            sidecar = entry_dir / "isolation.json"
+            try:
+                if sidecar.is_symlink() or not sidecar.is_file():
+                    return None
+                meta = json.loads(sidecar.read_text(encoding="utf-8"))
+                if (
+                    not isinstance(meta, dict)
+                    or meta.get("enforced") is not True
+                    or meta.get("mode") != self._isolation_mode
+                ):
+                    return None
+            except (OSError, ValueError, UnicodeError):
+                return None
+        candidate = entry_dir / f"frame_{frame:06d}.png"
         try:
             if candidate.is_symlink() or candidate.parent.is_symlink():
                 return None
@@ -257,10 +307,18 @@ class CompositionSession:
     def _store(self, frame: int, png: bytes) -> None:
         if self._cache_dir is None:
             return
-        target = self._cache_dir / self._key / f"frame_{frame:06d}.png"
+        entry_dir = self._cache_dir / self._key
+        target = entry_dir / f"frame_{frame:06d}.png"
+        sidecar = entry_dir / "isolation.json"
         try:
             if not target.parent.is_symlink():
                 write_bytes(target, png, durable=False)
+                if not sidecar.is_symlink():
+                    meta = json.dumps(
+                        {"enforced": self._isolation_enforced, "mode": self._isolation_mode},
+                        sort_keys=True,
+                    ).encode("utf-8")
+                    write_bytes(sidecar, meta, durable=False)
         except OSError:
             pass  # cache is best-effort; the frame itself is returned
 
@@ -290,10 +348,13 @@ class CompositionSession:
 
 def render_composition_frame(composition: Composition, frame_index: int,
                              render_context: SceneRenderContext,
-                             *, work_dir: str | Path | None = None
+                             *, work_dir: str | Path | None = None,
+                             sandbox: SandboxProfile | None = None,
+                             settings: Any = None
                              ) -> SceneFrameResult:
     """One-shot deterministic evaluation of a single composition frame."""
     session = CompositionSession(composition, render_context,
-                                 work_dir=work_dir)
+                                 work_dir=work_dir, sandbox=sandbox,
+                                 settings=settings)
     with session:
         return session.render_frame(frame_index)

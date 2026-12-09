@@ -37,7 +37,12 @@ from pydantic import BaseModel, Field, field_validator
 from vidcraft.codevideo.worker import compiler as _compiler
 from vidcraft.codevideo.worker import toolchain as _toolchain
 from vidcraft.domain.errors import DomainError, err
-from vidcraft.render.browser_executor import BrowserExecutor, Rational
+from vidcraft.render.browser_executor import (
+    BrowserExecutor,
+    Rational,
+    SandboxProfile,
+    enforce_browser_sandbox,
+)
 
 __all__ = [
     "BrowserThumbnailResult",
@@ -266,7 +271,11 @@ def _stage_entry(stage: Path, spec: BrowserThumbnailSpec) -> str:
     return entry
 
 
-def render_browser_thumbnail(spec: BrowserThumbnailSpec) -> BrowserThumbnailResult:
+def render_browser_thumbnail(
+    spec: BrowserThumbnailSpec,
+    sandbox: SandboxProfile | None = None,
+    settings: Any = None,
+) -> BrowserThumbnailResult:
     """Compile (if needed), render one frame in managed Chromium, convert.
 
     Raises ``NEEDS_EXTRA`` when the browser/toolchain is absent,
@@ -275,6 +284,7 @@ def render_browser_thumbnail(spec: BrowserThumbnailSpec) -> BrowserThumbnailResu
     Nothing is written outside a temporary staging directory, which is
     always removed — even on failure.
     """
+    sandbox, _ = enforce_browser_sandbox(sandbox, settings)
     _check_probe()
     if spec.footage_png is not None:
         _validate_footage(spec.footage_png)
@@ -299,6 +309,7 @@ def render_browser_thumbnail(spec: BrowserThumbnailSpec) -> BrowserThumbnailResu
             fps=Rational(num=30, den=1),
             seed=spec.seed,
             timeout_ms=spec.timeout_ms,
+            sandbox=sandbox,
         )
         try:
             executor.start()

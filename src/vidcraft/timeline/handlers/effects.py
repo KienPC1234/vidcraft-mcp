@@ -1,11 +1,13 @@
 """Effects/transitions/masks ops."""
 from __future__ import annotations
 
+from typing import Literal, cast
+
 from vidcraft.domain import errors as E
-from vidcraft.domain.models import Transition
+from vidcraft.domain.models import MatteRef, Transition
 
 from .context import OpCtx, cid, must_find_unlocked, op_get
-from .validators import validate_effect_params, validate_mask_track
+from .validators import validate_clip_matte, validate_effect_params, validate_mask_track
 
 
 def handle_set_effect(ctx: OpCtx, op, kind: str) -> None:
@@ -83,4 +85,40 @@ def handle_mask_track_clear(ctx: OpCtx, op) -> None:
         c.masks = [m for m in (c.masks or []) if m.get("id") != mid]
     else:
         c.masks = []
+    ctx.touched.append(c.id)
+
+
+def handle_set_clip_matte(ctx: OpCtx, op) -> None:
+    """Attach an alpha or luma track matte to an overlay clip."""
+    nxt = ctx.nxt
+    track, c = must_find_unlocked(nxt, cid(op), "set_clip_matte")
+    if track.type != "overlay":
+        raise E.err("SCHEMA", "set_clip_matte is only valid on overlay track clips",
+                    location={"clip_id": c.id, "track_id": track.id})
+    if not c.asset_id and c.vcm is None:
+        raise E.err("SCHEMA", "set_clip_matte needs a video, image, or VCM overlay clip",
+                    location={"clip_id": c.id, "track_id": track.id})
+    aid, mode, src_in, feather_px = validate_clip_matte(
+        op_get(op, "asset_id", ""),
+        op_get(op, "mode", "luma"),
+        op_get(op, "src_in", 0),
+        op_get(op, "feather_px", 0.0),
+        c.id,
+    )
+    typed_mode = cast(Literal["alpha", "alpha_inv", "luma", "luma_inv"], mode)
+    c.matte = MatteRef(
+        asset_id=aid,
+        mode=typed_mode,
+        src_in=src_in,
+        feather_px=feather_px,
+        enabled=True,
+    )
+    ctx.touched.append(c.id)
+
+
+def handle_clear_clip_matte(ctx: OpCtx, op) -> None:
+    """Remove the track matte from an overlay clip."""
+    nxt = ctx.nxt
+    _t, c = must_find_unlocked(nxt, cid(op), "clear_clip_matte")
+    c.matte = None
     ctx.touched.append(c.id)

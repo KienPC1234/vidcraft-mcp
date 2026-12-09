@@ -121,9 +121,14 @@ def render_storyboard_impl(settings, trust_store, project_id: str, n: int = 6,
                                    settings.project_dir(project_id) / "renders" / f"preview_r{p.revision}.mp4",
                                    crf=30, preset="veryfast", kind="preview",
                                    sequence_context=seq)
-            queued["note"] = ("no verifiable preview for this revision yet; storyboard queued "
-                              "behind it — poll job_get, then call render_storyboard again")
-            return queued
+            if queued.get("ok") and queued.get("data", {}).get("status") == "completed":
+                cached_preview = queued["data"].get("artifacts", {}).get("preview")
+                if cached_preview:
+                    preview = Path(cached_preview)
+            if preview is None:
+                queued["note"] = ("no verifiable preview for this revision yet; storyboard queued "
+                                  "behind it — poll job_get, then call render_storyboard again")
+                return queued
         sheet = settings.project_dir(project_id) / "renders" / f"storyboard_r{p.revision}.jpg"
         ffmpeg_backend.storyboard(settings, preview, sheet, n=min(max(n, 1), 12))
         return ok({"sheet": str(sheet), "video": str(preview)}, p.revision,

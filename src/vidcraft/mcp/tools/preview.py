@@ -115,11 +115,16 @@ def preview_impl(settings, trust_store, inp) -> dict:
             merged_meta = dict(meta)
             merged_meta.update(seq["meta"])
             assets, meta = merged_assets, merged_meta
+        from vidcraft.codevideo.trust import TrustStore
+
+        store = trust_store if trust_store is not None else TrustStore()
         dependencies = [p, *(seq["projects"].values() if seq else [])]
         module_hashes = sorted({
-            trust_store.require_trusted(clip.vcm.module_hash)
+            store.require_trusted(clip.vcm.module_hash,
+                                  package_id=clip.vcm.module_id)
             for dependency in dependencies for track in dependency.tracks
-            if not track.muted for clip in track.clips if clip.enabled and clip.vcm is not None
+            if not track.muted for clip in track.clips
+            if clip.enabled and clip.vcm is not None
         })
         ctx = PreviewContext(
             request_id=inp.request_id,
@@ -129,10 +134,10 @@ def preview_impl(settings, trust_store, inp) -> dict:
             timeout_ms=int(inp.timeout_ms))
         result = service.frame(
             p, assets, meta, int(inp.frame), quality=inp.quality,
-            context=ctx, trust_store=trust_store,
+            context=ctx, trust_store=store,
             sequences=seq["projects"] if seq else None)
         for module_hash in module_hashes:
-            trust_store.require_trusted(module_hash)
+            store.require_trusted(module_hash)
         artifact = _write_frame_artifact(settings, inp.project_id, result, module_hashes)
         data = result.model_dump(mode="json")
         data["path"] = str(artifact)

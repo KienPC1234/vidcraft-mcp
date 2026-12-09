@@ -124,6 +124,9 @@ def preflight(project: Project, assets: dict, asset_meta: dict | None = None,
             # never decode as picture or sound (fail fast, suggest the fix).
             if c.asset_id and t.type in ("video", "overlay", "audio"):
                 _check_asset_kind(t, c, meta.get(c.asset_id, {}), blocks, warns)
+            matte = getattr(c, "matte", None)
+            if matte is not None and getattr(matte, "enabled", True):
+                _check_clip_matte(t, c, matte, assets, meta, settings, blocks, fps=fps)
             # source-range check (speed-aware): trim/speed/replace need real handles
             if c.asset_id and t.type in ("video", "audio"):
                 _check_source_range(c, t.id, meta.get(c.asset_id, {}), fps, blocks, warns)
@@ -175,6 +178,8 @@ def preflight(project: Project, assets: dict, asset_meta: dict | None = None,
     if len(audio_clips) > 1:
         warns.append(f"AUDIO_MIX_MULTI: {len(audio_clips)} audio clips mix on one bus "
                      "(per-clip gain/EQ/fades + ducking + loudnorm apply; no per-bus EQ)")
+    used_trans_frames: dict[str, int] = {}
+    seen_pairs: set[tuple[str, str]] = set()
     for tr in project.transitions:
         if tr.duration_frames < 0:
             blocks.append(f"BAD_TRANSITION: {tr.left_clip_id}->{tr.right_clip_id}")
@@ -198,6 +203,18 @@ def preflight(project: Project, assets: dict, asset_meta: dict | None = None,
                         "sides are not adjacent (gap between); rendered as cut"
                     )
                 else:
+                    pair = (tr.left_clip_id, tr.right_clip_id)
+                    if pair in seen_pairs:
+                        blocks.append(f"UNSUPPORTED: duplicate transition on {tr.left_clip_id}->{tr.right_clip_id}")
+                    seen_pairs.add(pair)
+                    if _transition_backend(tr.id) is not None:
+                        used_trans_frames[left.id] = used_trans_frames.get(left.id, 0) + need
+                        used_trans_frames[right.id] = used_trans_frames.get(right.id, 0) + need
+                        if used_trans_frames[left.id] > left.duration_frames or used_trans_frames[right.id] > right.duration_frames:
+                            blocks.append(
+                                f"UNSUPPORTED: overlapping sequential transitions exceed shared clip duration "
+                                f"({tr.left_clip_id}->{tr.right_clip_id})"
+                            )
                     warns.append(
                         f"TRANSITION_XFADE: {tr.left_clip_id}->{tr.right_clip_id} "
                         "video crossfades; audio bed mixes without crossfade (P1)"
@@ -309,17 +326,23 @@ def _check_vcm(project: Project, seq: dict | None, blocks: list[str],
             return (f"VCM_UNTRUSTED: {head} — module hash "
                     f"{ref.module_hash} is not approved in the trust store; "
                     "hybrid overlay rendering only executes trusted packages")
-        if uses_model_slots(ref, asset_meta) and isinstance(settings, Settings):
-            from vidcraft.render.codevideo_render import preflight_model_bindings
+        if isinstance(settings, Settings):
+            from vidcraft.render.codevideo_render import (
+                has_local_vcm_module,
+                preflight_vcm_bindings,
+            )
 
-            try:
-                preflight_model_bindings(settings, project, clip, store, asset_paths, asset_meta)
-            except DomainError as exc:
-                return f"{exc.payload['code']}: {head} — {exc}"
+            if (uses_model_slots(ref, asset_meta)
+                    or ref.bindings
+                    or has_local_vcm_module(settings, project, ref.module_id, ref.module_hash)):
+                try:
+                    preflight_vcm_bindings(settings, project, clip, store, asset_paths, asset_meta)
+                except DomainError as exc:
+                    return f"{exc.payload['code']}: {head} — {exc}"
         elif ref.bindings:
             ports = ", ".join(sorted(ref.bindings))
             return (f"UNSUPPORTED: {head} uses media bindings ({ports}); "
-                    "this binding combination is outside the verified export path")
+                    "settings context is required to verify bindings")
         ignored = _vcm_ignored_features(clip)
         if ignored:
             return (f"UNSUPPORTED: {head} sets {', '.join(ignored)}; H1 renders "
@@ -522,6 +545,114 @@ def _is_hdr_source(info: dict) -> bool:
     tr = str((info or {}).get("color_transfer", "unknown")).lower()
     pr = str((info or {}).get("color_primaries", "unknown")).lower()
     return tr in ("smpte2084", "arib-std-b67", "smpte2084+") or pr == "bt2020"
+
+
+def _matte_has_alpha(path: Path | None, info: dict, settings: object | None) -> bool | None:
+    """Return True if alpha-capable, False if opaque, None if unverified."""
+    if info.get("alpha") is True:
+        return True
+    if info.get("alpha") is False:
+        return False
+    pix_fmt = str(info.get("pix_fmt", "") or "").lower()
+    if pix_fmt:
+        return any(tag in pix_fmt for tag in ("rgba", "argb", "bgra", "abgr", "yuva", "gbrap", "ya8", "ya16"))
+    if path is None:
+        return None
+    ext = path.suffix.lower()
+    if ext in (".jpg", ".jpeg", ".bmp"):
+        return False
+    if not path.is_file():
+        return None
+    if ext in (".png", ".webp", ".gif", ".tiff", ".tif"):
+        try:
+            from PIL import Image
+
+            with Image.open(path) as im:
+                return im.mode in ("RGBA", "LA", "PA") or (im.mode == "P" and "transparency" in im.info)
+        except Exception:  # noqa: BLE001
+            return None
+    import subprocess
+
+    ffprobe = getattr(settings, "ffprobe_bin", None) or getattr(settings, "ffprobe", None) or "ffprobe"
+    try:
+        out = subprocess.run(
+            [str(ffprobe), "-v", "error", "-select_streams", "v:0",
+             "-show_entries", "stream=pix_fmt", "-of", "csv=p=0", str(path)],
+            capture_output=True, text=True, timeout=15, shell=False,
+        )
+    except Exception:  # noqa: BLE001
+        return None
+    if out.returncode != 0:
+        return None
+    probed_fmt = (out.stdout or "").strip().lower()
+    if not probed_fmt:
+        return None
+    return any(tag in probed_fmt for tag in ("rgba", "argb", "bgra", "abgr", "yuva", "gbrap", "ya8", "ya16"))
+
+
+def _check_clip_matte(track, clip, matte, assets: dict, meta: dict,
+                      settings: object | None, blocks: list[str],
+                      *, fps: float = 30.0) -> None:
+    """Validate overlay track matte references, modes, handles, and alpha."""
+    if track.type != "overlay":
+        blocks.append(f"UNSUPPORTED: {clip.id} track matte is only supported on overlay clips")
+        return
+    m_aid = str(getattr(matte, "asset_id", "") or "")
+    if not m_aid or m_aid not in assets:
+        blocks.append(f"MISSING_ASSET: {clip.id} matte -> {m_aid}")
+        return
+    m_mode = str(getattr(matte, "mode", "") or "")
+    if m_mode not in ("alpha", "alpha_inv", "luma", "luma_inv"):
+        blocks.append(f"BAD_MATTE_MODE: {clip.id} matte mode {m_mode!r} must be alpha|alpha_inv|luma|luma_inv")
+    try:
+        feather = float(getattr(matte, "feather_px", 0.0) or 0.0)
+    except (TypeError, ValueError):
+        feather = -1.0
+    if not 0.0 <= feather <= 128.0:
+        blocks.append(f"BAD_MATTE_FEATHER: {clip.id} matte feather_px must be in [0, 128]")
+    try:
+        m_src_in = int(getattr(matte, "src_in", 0) or 0)
+    except (TypeError, ValueError):
+        m_src_in = -1
+    if m_src_in < 0:
+        blocks.append(f"BAD_MATTE_SRC_IN: {clip.id} matte src_in must be >= 0")
+    m_info = meta.get(m_aid, {}) or {}
+    m_kind = str(m_info.get("kind", "") or "")
+    if m_kind and m_kind not in ("image", "video"):
+        blocks.append(f"ASSET_KIND_MISMATCH: {clip.id} matte references {m_kind} {m_aid} (need image|video)")
+        return
+    if m_kind != "image" and m_src_in >= 0:
+        avail_frames: int | None = None
+        for key in ("frames", "nb_frames"):
+            raw_count = m_info.get(key)
+            if isinstance(raw_count, int) and raw_count > 0:
+                avail_frames = raw_count
+                break
+            if isinstance(raw_count, str) and raw_count.isdigit() and int(raw_count) > 0:
+                avail_frames = int(raw_count)
+                break
+        if avail_frames is None:
+            raw_dur = m_info.get("duration")
+            if raw_dur is None:
+                raw_dur = m_info.get("duration_sec")
+            if isinstance(raw_dur, (int, float)) and float(raw_dur) > 0.0:
+                fn = int(m_info.get("fps_num") or 0)
+                fd = int(m_info.get("fps_den") or 1)
+                rate = (fn / fd) if (fn > 0 and fd > 0) else fps
+                avail_frames = int(round(float(raw_dur) * float(rate)))
+        if avail_frames is not None and avail_frames > 0 and m_src_in >= avail_frames:
+            blocks.append(
+                f"SOURCE_HANDLE_SHORT: {clip.id} matte {m_aid} src_in {m_src_in} "
+                f">= available {avail_frames} frames"
+            )
+    if m_mode in ("alpha", "alpha_inv"):
+        raw_path = assets.get(m_aid)
+        has_alpha = _matte_has_alpha(Path(raw_path) if raw_path else None, m_info, settings)
+        if has_alpha is False:
+            blocks.append(
+                f"UNSUPPORTED: {clip.id} {m_mode} matte requires an alpha-capable asset, "
+                f"got opaque {m_aid}"
+            )
 
 
 def _check_asset_kind(track, clip, info: dict, blocks: list[str], warns: list[str]) -> None:

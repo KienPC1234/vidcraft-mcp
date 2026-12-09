@@ -610,8 +610,14 @@ def _apply_tracked_masks(v: Any, masks: list | None, W: int, H: int, fps: float)
             patch = patch.filter("eq", brightness=max(-1.0, min(1.0, -value / 3.0)))
         else:  # blur
             patch = patch.filter("boxblur", luma_radius=min(max(value, 0), 50), luma_power=1)
-        edge = f"min(X,min(Y,min({ow - 1}-X,{oh - 1}-Y)))"
-        alpha = f"255*clip({edge}/{feather:.2f},0,1)"
+        if m.get("shape") == "ellipse":
+            cx, cy = ow / 2.0, oh / 2.0
+            rx, ry = max(ow / 2.0, 0.5), max(oh / 2.0, 0.5)
+            norm_r = f"sqrt(pow((X-{cx:.2f})/{rx:.2f},2)+pow((Y-{cy:.2f})/{ry:.2f},2))"
+            alpha = f"255*clip((1-{norm_r})*{min(rx, ry):.2f}/{feather:.2f},0,1)"
+        else:
+            edge = f"min(X,min(Y,min({ow - 1}-X,{oh - 1}-Y)))"
+            alpha = f"255*clip({edge}/{feather:.2f},0,1)"
         if invert:
             alpha = f"255-({alpha})"
         patch = patch.filter("format", "rgba").filter(
@@ -1735,26 +1741,20 @@ def render_project(s: Settings, project: Project, assets: dict[str, Path], out: 
                          encoding="utf-8")
     v = ffmpeg.input(str(list_file), f="concat", safe=0).video
 
-    # T1 text burn via libass (Unicode, any script). No-op when no text clips.
-    # Bare filename with cwd=tmp: absolute Windows paths break the ass
-    # filter's filename:original_size split (drive-letter colon), even escaped.
-    # Project fonts (ingested .ttf/.otf with declared families) ride along via
-    # fontsdir, same cwd-relative trick.
-    ass_path = tmp / "subs.ass"
-    fonts_dir = _stage_project_fonts(s, assets, meta, tmp)
-    if write_ass(captions, ass_path, fonts=s.caption_fonts) is not None:
-        if fonts_dir:
-            v = v.filter("ass", "subs.ass", fontsdir=fonts_dir)
-        else:
-            v = v.filter("ass", "subs.ass")
-
     # Overlays: image PiP or video PiP, composited in track order, each with
     # its own timing window. Static transform (x/y/scale/flip) applies first;
     # motion.{x,y,scale} keyframes animate on top; motion.opacity fades.
     # blend switches the compositor to screen/multiply/add/darken/lighten.
+    # Track mattes (alpha/alpha_inv/luma/luma_inv) modulate the overlay alpha.
     # Overlay video renders picture only; its audio is ignored with a QA warn
     # (put the same asset on an audio track to mix its sound — same rule as
     # V1 AUDIO_OF_VIDEO_IGNORED).
+    ov_inputs = count()
+
+    def _ov_video_input(path: Path, **window: Any) -> Any:
+        split = ffmpeg.input(str(path), **window).video.filter_multi_output("split")
+        return split.stream(next(ov_inputs))
+
     for ov in compiler.overlay_nodes(plan):
         osrc = assets.get(ov.params["asset_id"])
         if osrc is None or not Path(osrc).exists():
@@ -1762,6 +1762,13 @@ def render_project(s: Settings, project: Project, assets: dict[str, Path], out: 
         info = meta.get(ov.params["asset_id"], {}) or {}
         alpha = bool(info.get("alpha"))
         full_frame_vcm = bool(info.get("vcm"))
+        matte_cfg = ov.params.get("matte")
+        has_matte = isinstance(matte_cfg, dict) and bool(matte_cfg.get("enabled", True))
+        if has_matte and _is_image(osrc):
+            # Still image overlays (especially RGBA PNGs) must keep their
+            # alpha channel explicit so the track matte multiplies rather than
+            # stripping existing transparency via yuv420p.
+            alpha = True
         overlay_pix = "rgba" if alpha else "yuv420p"
         # Post-shrink window: content after a folded xfade sits earlier in
         # the output than on the authored timeline (see _xshift above).
@@ -1799,10 +1806,14 @@ def render_project(s: Settings, project: Project, assets: dict[str, Path], out: 
         _vfr_remap_guard(info, where=f"overlay {ov.id}", src_in=ov_src_in,
                          speed=ov_rate, curve=ov_curve,
                          effects=ov.params.get("effects", []) or [])
+        dur = ov.duration_frames / fps
         if _is_image(osrc):
-            pip = ffmpeg.input(str(osrc)).video
+            if has_matte:
+                pip = (_ov_video_input(Path(osrc), loop=1, t=f"{max(0.04, dur):.3f}")
+                       .filter("fps", fps=plan_fps).filter("format", overlay_pix))
+            else:
+                pip = _ov_video_input(Path(osrc))
         else:
-            dur = ov.duration_frames / fps
             curve = ov.params.get("speed_curve", []) or []
             interp = ov.params.get("speed_interp", "linear") or "linear"
             if curve:
@@ -1816,7 +1827,7 @@ def render_project(s: Settings, project: Project, assets: dict[str, Path], out: 
                     pop: dict[str, Any] = {"t": f"{pc['read_sec']:.3f}"}
                     if ss > 0:
                         pop["ss"] = f"{ss:.3f}"
-                    part = ffmpeg.input(str(osrc), **pop).video
+                    part = _ov_video_input(Path(osrc), **pop)
                     if pc["rate"] != 1.0:
                         part = part.filter("setpts", f"PTS/{pc['rate']}")
                     parts.append(part.filter("fps", fps=plan_fps)
@@ -1830,7 +1841,7 @@ def render_project(s: Settings, project: Project, assets: dict[str, Path], out: 
                 if ov_src_in > 0:
                     oopts["ss"] = f"{float(ov_seek_base):.3f}"
                 oopts["t"] = f"{read_len:.3f}"
-                pip = ffmpeg.input(str(osrc), **oopts).video
+                pip = _ov_video_input(Path(osrc), **oopts)
                 if rate != 1.0:
                     pip = pip.filter("setpts", f"PTS/{rate}")
                 pip = pip.filter("fps", fps=plan_fps).filter("format", overlay_pix)
@@ -1874,6 +1885,61 @@ def render_project(s: Settings, project: Project, assets: dict[str, Path], out: 
         if str(tf.get("flip", "none")) in ("v", "hv"):
             pip = pip.filter("vflip")
         pip = _apply_video_grade(pip, om, fps)
+        if has_matte:
+            assert isinstance(matte_cfg, dict)
+            m_aid = str(matte_cfg.get("asset_id") or "")
+            msrc = assets.get(m_aid)
+            if msrc is None or not Path(msrc).exists():
+                raise RuntimeError(f"Missing matte asset {m_aid}")
+            m_info = meta.get(m_aid, {}) or {}
+            m_mode = str(matte_cfg.get("mode", "luma") or "luma")
+            if m_mode not in ("alpha", "alpha_inv", "luma", "luma_inv"):
+                raise RuntimeError(f"Unsupported matte mode {m_mode!r}")
+            m_src_in = int(matte_cfg.get("src_in", 0) or 0)
+            m_feather = float(matte_cfg.get("feather_px", 0.0) or 0.0)
+            if _is_image(Path(msrc)):
+                m_stream = (_ov_video_input(Path(msrc), loop=1, t=f"{max(0.04, dur):.3f}")
+                            .filter("fps", fps=plan_fps))
+            else:
+                mrn, mrd = _stamped_src_rate(
+                    {"src_rate_num": m_info.get("fps_num"), "src_rate_den": m_info.get("fps_den")},
+                    plan.fps_num, plan.fps_den,
+                )
+                m_seek_base = _seek_sec(m_src_in, mrn, mrd)
+                mopts: dict[str, Any] = {"t": f"{max(0.04, dur):.3f}"}
+                if m_src_in > 0:
+                    mopts["ss"] = f"{float(m_seek_base):.3f}"
+                m_stream = (_ov_video_input(Path(msrc), **mopts)
+                            .filter("setpts", "PTS-STARTPTS")
+                            .filter("fps", fps=plan_fps))
+            if full_frame_vcm:
+                if start_frame > 0:
+                    m_stream = m_stream.filter("setpts", f"PTS+{start_frame}")
+            elif start > 0:
+                m_stream = m_stream.filter("setpts", f"PTS+{start:.6f}/TB")
+            if m_mode == "luma":
+                m_stream = m_stream.filter("format", "gray")
+            elif m_mode == "luma_inv":
+                m_stream = m_stream.filter("format", "gray").filter("negate")
+            elif m_mode == "alpha":
+                m_stream = m_stream.filter("format", "rgba").filter("alphaextract")
+            else:  # alpha_inv
+                m_stream = m_stream.filter("format", "rgba").filter("alphaextract").filter("negate")
+            scaled_matte = ffmpeg.filter_multi_output([m_stream, pip], "scale2ref", w="rw", h="rh")
+            m_mask = scaled_matte.stream(0).filter("format", "gray")
+            pip = scaled_matte.stream(1)
+            if m_feather > 0.0:
+                m_mask = m_mask.filter("gblur", sigma=f"{m_feather:.4f}").filter("format", "gray")
+            if alpha:
+                pip_split = pip.filter("format", "rgba").filter_multi_output("split")
+                pip_rgb = pip_split.stream(0)
+                pip_alpha = pip_split.stream(1).filter("alphaextract").filter("format", "gray")
+                combined_alpha = ffmpeg.filter([pip_alpha, m_mask], "blend", all_mode="multiply").filter("format", "gray")
+                pip = ffmpeg.filter([pip_rgb, combined_alpha], "alphamerge").filter("format", "rgba")
+            else:
+                pip = ffmpeg.filter([pip.filter("format", "rgba"), m_mask], "alphamerge").filter("format", "rgba")
+                alpha = True
+                overlay_pix = "rgba"
         pip = _apply_overlay_opacity(pip, om, start, end, fps)
         if full_frame_vcm:
             # Default origin is top-left for code-video, including when only
@@ -1894,9 +1960,36 @@ def render_project(s: Settings, project: Project, assets: dict[str, Path], out: 
         else:
             full = pip.filter("scale", W, H, force_original_aspect_ratio="increase")
             full = full.filter("crop", W, H, "(in_w-out_w)/2", "(in_h-out_h)/2")
-            full = full.filter("format", overlay_pix)
-            v = ffmpeg.filter([v, full], "blend", all_mode=blend,
-                              all_opacity=1, enable=en)
+            if alpha or has_matte:
+                full_split = full.filter("format", "rgba").filter_multi_output("split")
+                full_alpha = full_split.stream(0).filter("alphaextract").filter("format", "gray")
+                full_blend = full_split.stream(1).filter("format", "yuv420p")
+                v_split = v.filter_multi_output("split")
+                v_base = v_split.stream(0)
+                v_top = v_split.stream(1).filter("format", "yuv420p")
+                blended = ffmpeg.filter([v_top, full_blend], "blend", all_mode=blend, all_opacity=1)
+                blended_rgba = ffmpeg.filter(
+                    [blended.filter("format", "rgba"), full_alpha], "alphamerge"
+                ).filter("format", "rgba")
+                v = ffmpeg.overlay(v_base, blended_rgba, x=0, y=0, enable=en, format="auto")
+            else:
+                full = full.filter("format", overlay_pix)
+                v = ffmpeg.filter([v, full], "blend", all_mode=blend,
+                                  all_opacity=1, enable=en)
+
+    # T1 text burn via libass (Unicode, any script), layered ABOVE overlays so
+    # full-frame VCM/GLB scenes never cover native captions. No-op when no text clips.
+    # Bare filename with cwd=tmp: absolute Windows paths break the ass
+    # filter's filename:original_size split (drive-letter colon), even escaped.
+    # Project fonts (ingested .ttf/.otf with declared families) ride along via
+    # fontsdir, same cwd-relative trick.
+    ass_path = tmp / "subs.ass"
+    fonts_dir = _stage_project_fonts(s, assets, meta, tmp)
+    if write_ass(captions, ass_path, fonts=s.caption_fonts) is not None:
+        if fonts_dir:
+            v = v.filter("ass", "subs.ass", fontsdir=fonts_dir)
+        else:
+            v = v.filter("ass", "subs.ass")
 
     # Adjustment layers: full-frame grades over a timeline range. Effects
     # only (look.* etc.); per-clip transforms on a grade are ignored with a
@@ -2691,6 +2784,10 @@ def _apply_transitions(s: Settings, cache: Path, plan_fps: str,
                                      for f, d, k in zip(files, durs, kinds)]
     applied = 0.0
     spans: list[tuple[str, str, float]] = []
+    clip_pos = {k[5:]: idx for idx, k in enumerate(kinds) if k.startswith("clip:")}
+    orig_dur = {k[5:]: d for d, k in zip(durs, kinds) if k.startswith("clip:")}
+    used_head: dict[str, float] = {}
+    used_tail: dict[str, float] = {}
 
     def find_clip(cid: str) -> int:
         # A folded item keeps the ORIGINAL rightmost clip id, so a transition
@@ -2704,18 +2801,42 @@ def _apply_transitions(s: Settings, cache: Path, plan_fps: str,
                 return i
         return -1
 
-    for tr in transitions:
+    ordered = sorted(
+        enumerate(transitions),
+        key=lambda pair: (clip_pos.get(getattr(pair[1], "left_clip_id", ""), len(kinds)), pair[0]),
+    )
+    for _, tr in ordered:
         if getattr(tr, "id", "") not in NATIVE_XFADE:
             continue
         d = int(getattr(tr, "duration_frames", 0)) / fps
         if d <= 0:
             continue
+        if tr.left_clip_id in used_tail or tr.right_clip_id in used_head:
+            raise err(
+                "UNSUPPORTED",
+                f"duplicate or conflicting transition on {tr.left_clip_id}->{tr.right_clip_id}",
+                location={"left_clip_id": tr.left_clip_id, "right_clip_id": tr.right_clip_id},
+            )
         li = find_clip(tr.left_clip_id)
         ri = find_clip(tr.right_clip_id)
         if li < 0 or ri != li + 1:
             continue  # gap between sides, or already merged
         A, B = items[li], items[ri]
         da, db = A["dur"], B["dur"]
+        if (tr.left_clip_id in used_head
+                and used_head[tr.left_clip_id] + d > orig_dur.get(tr.left_clip_id, da) + 1e-6):
+            raise err(
+                "UNSUPPORTED",
+                f"overlapping sequential transitions exceed shared clip {tr.left_clip_id!r} duration",
+                location={"left_clip_id": tr.left_clip_id, "right_clip_id": tr.right_clip_id},
+            )
+        if (tr.right_clip_id in used_tail
+                and used_tail[tr.right_clip_id] + d > orig_dur.get(tr.right_clip_id, db) + 1e-6):
+            raise err(
+                "UNSUPPORTED",
+                f"overlapping sequential transitions exceed shared clip {tr.right_clip_id!r} duration",
+                location={"left_clip_id": tr.left_clip_id, "right_clip_id": tr.right_clip_id},
+            )
         if da <= d or db <= d:
             continue  # insufficient handles -> hard cut, qa warns
         key = _seg_hash(
@@ -2756,6 +2877,8 @@ def _apply_transitions(s: Settings, cache: Path, plan_fps: str,
             "right_id": tr.right_clip_id,
         }]
         applied += d
+        used_tail[tr.left_clip_id] = used_tail.get(tr.left_clip_id, 0.0) + d
+        used_head[tr.right_clip_id] = used_head.get(tr.right_clip_id, 0.0) + d
         spans.append((tr.left_clip_id, tr.right_clip_id, d))
     return [it["file"] for it in items], [it["dur"] for it in items], applied, spans
 

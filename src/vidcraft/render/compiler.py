@@ -100,14 +100,20 @@ def compile_project(p: Project, sequences: dict[str, Project] | None = None,
             continue
         if t.type == "overlay":
             for c in sorted([c for c in t.clips if c.enabled], key=lambda c: c.start_frame):
+                ov_params: dict = {
+                    "asset_id": c.asset_id,
+                    "src_in": c.src_in, "speed": c.speed,
+                    "speed_curve": [dict(k) for k in (c.speed_curve or [])],
+                    "speed_interp": getattr(c, "speed_interp", "linear") or "linear",
+                    "motion": dict(c.motion or {}),
+                    "transform": dict(c.transform or {}),
+                }
+                matte_ref = getattr(c, "matte", None)
+                if matte_ref is not None and getattr(matte_ref, "enabled", True):
+                    ov_params["matte"] = matte_ref.model_dump(mode="json")
                 overlays.append(IRNode(
                     id=c.id, kind="overlay",
-                    params={"asset_id": c.asset_id,
-                            "src_in": c.src_in, "speed": c.speed,
-                            "speed_curve": [dict(k) for k in (c.speed_curve or [])],
-                            "speed_interp": getattr(c, "speed_interp", "linear") or "linear",
-                            "motion": dict(c.motion or {}),
-                            "transform": dict(c.transform or {})},
+                    params=ov_params,
                     start_frame=c.start_frame, duration_frames=c.duration_frames,
                 ))
                 if c.asset_id:
@@ -348,6 +354,12 @@ def _inline_tracks(nested: Project, kind: str, mount: Clip,
                     kind_out = "adjustment"
                     params_out = {"effects": [e.model_dump() for e in c.effects],
                                   "transform": dict(c.transform or {})}
+                else:
+                    matte_ref = getattr(c, "matte", None)
+                    if matte_ref is not None and getattr(matte_ref, "enabled", True):
+                        matte_dump = matte_ref.model_dump(mode="json")
+                        matte_dump["src_in"] = int(matte_dump.get("src_in", 0) or 0) + (a - c.start_frame)
+                        params_out["matte"] = matte_dump
                 out.append(IRNode(
                     id=f"{mount.id}~{c.id}", kind=kind_out,
                     params=params_out,

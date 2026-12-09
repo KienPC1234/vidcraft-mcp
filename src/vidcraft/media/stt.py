@@ -428,9 +428,28 @@ def run_faster_whisper(s: Settings, wav: str, opts: Any) -> dict:
                 continue
             wt = str(getattr(w, "word", "") or "").strip()
             if wt and min(we, en) > max(ws, st) and ws >= st - 200 and we <= en + 200:
-                words.append({"start_ms": max(ws, st), "end_ms": min(we, en),
-                              "text": wt})
-        words.sort(key=lambda x: x["start_ms"])
+                item: dict[str, Any] = {
+                    "start_ms": max(ws, st),
+                    "end_ms": min(we, en),
+                    "text": wt,
+                }
+                prob = getattr(w, "probability", None)
+                if isinstance(prob, (int, float)) and not isinstance(prob, bool) and math.isfinite(prob):
+                    item["confidence"] = round(max(0.0, min(1.0, float(prob))), 4)
+                words.append(item)
+        words.sort(key=lambda x: (x["start_ms"], x["end_ms"]))
+        clean_words: list[dict[str, Any]] = []
+        prev_end = st
+        for item in words:
+            w_st = max(item["start_ms"], prev_end)
+            w_en = item["end_ms"]
+            if w_en <= w_st:
+                continue
+            item["start_ms"] = w_st
+            item["end_ms"] = w_en
+            clean_words.append(item)
+            prev_end = w_en
+        words = clean_words
         cue: dict[str, Any] = {"start_ms": st, "end_ms": en, "text": text, "words": words}
         signals: dict[str, float] = {}
         for key in ("avg_logprob", "no_speech_prob", "compression_ratio"):

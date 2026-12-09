@@ -54,6 +54,16 @@ class VcmRef(BaseModel):
     local_offset_frames: int = Field(default=0, ge=0)  # trim offset inside the scene
 
 
+class MatteRef(BaseModel):
+    """Reference to an alpha or luma track-matte asset driving an overlay clip."""
+
+    asset_id: str = Field(min_length=1)
+    mode: Literal["alpha", "alpha_inv", "luma", "luma_inv"] = "luma"
+    src_in: int = Field(default=0, ge=0)
+    feather_px: float = Field(default=0.0, ge=0.0, le=128.0)
+    enabled: bool = True
+
+
 class Clip(BaseModel):
     id: str
     asset_id: str
@@ -90,6 +100,7 @@ class Clip(BaseModel):
     audio_clean: dict = Field(default_factory=dict)
     motion: dict = Field(default_factory=dict)  # {prop: [{frame,value,interp}]}
     masks: list = Field(default_factory=list)  # tracked masks [{id,shape,keyframes,...}]
+    matte: MatteRef | None = None
     transform: dict = Field(default_factory=dict)  # fit/fill, x/y, scale, rotation, flip
     effects: list[EffectInstance] = Field(default_factory=list)
     text: str = ""  # only for text track

@@ -9,8 +9,13 @@ from typing import Literal
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from vidcraft.ai.options import Hotword, SttSourceRange
-from vidcraft.app.narration import NarrationSlot
 from vidcraft.ai.tts import Identifier, TtsRequest, VoiceProfile, VoiceProfileScript
+from vidcraft.app.director_revision import CreativeReviewIn  # noqa: F401 — re-exported for MCP schema consumers
+from vidcraft.app.narration import (  # noqa: F401 — re-exported for MCP schema consumers
+    AlignedWordIn,
+    NarrationCueSpec,
+    NarrationSlot,
+)
 from vidcraft.domain.language import LanguageTag
 
 from vidcraft.providers.contracts import MediaType, ProductionRole
@@ -152,15 +157,25 @@ class AssetProviderIn(BaseModel):
 
 
 class DirectorIn(BaseModel):
-    """Director asset workflow: requirements -> provider candidates -> acquire.
+    """Director workflow: assets, revision plans, narration plans, post-edit QA, and creative reviews.
 
     ``plan_assets`` never downloads: it derives missing footage requirements
     from a brief and returns normalized provider candidates + license status.
     ``acquire_assets`` takes explicit selections and returns a brief whose
-    footage entries carry real manifest asset ids.  It never applies a timeline
-    edit; the agent continues with ``edit_plan`` + ``timeline_patch``.
+    footage entries carry real manifest asset ids. ``revision_plan`` evaluates
+    projected post-edit strict preflight without mutating disk. ``post_edit_qa``
+    runs revision-scoped strict QA, region diffs, targeted preview sampling,
+    and post-export checks. ``attach_creative_review`` persists subjective
+    review notes separately from deterministic technical QA.
     """
-    action: Literal["plan_assets", "acquire_assets", "revision_plan", "narration_plan"] = "plan_assets"
+    action: Literal[
+        "plan_assets",
+        "acquire_assets",
+        "revision_plan",
+        "narration_plan",
+        "post_edit_qa",
+        "attach_creative_review",
+    ] = "plan_assets"
     project_id: str = ""
     brief: dict = Field(default_factory=dict)
     provider: str = ""
@@ -177,7 +192,18 @@ class DirectorIn(BaseModel):
     base_revision: int | None = Field(default=None, ge=1, description="Required for revision_plan and narration_plan")
     request_id: str = Field(default="", max_length=128, description="Stable idempotency key for the proposed patch")
     ops: list[dict] = Field(default_factory=list, max_length=200, description="Agent-proposed typed timeline operations")
-    narration: NarrationSlot | None = Field(default=None, description="Verified PCM audio and fixed scene-slot anchors")
+    narration: NarrationSlot | None = Field(
+        default=None,
+        description="Verified PCM audio, optional word timings, and animation cues for fixed scene-slot anchors",
+    )
+    revision: int | None = Field(default=None, ge=1)
+    previous_revision: int | None = Field(default=None, ge=1)
+    sample_frames: list[int] = Field(default_factory=list, max_length=8)
+    artifact: str = Field(default="", max_length=1024)
+    strict: bool = True
+    commercial: bool | None = None
+    allow_fallbacks: list[str] = Field(default_factory=list, max_length=64)
+    creative_review: dict | None = None
 
 
 class PreviewIn(BaseModel):

@@ -29,7 +29,7 @@ from typing import Any
 from vidcraft.domain.models import Clip, Project
 
 #: Bump when the composition semantics for a frame change.
-FRAME_SIGNATURE_VERSION = "preview-frame/2"
+FRAME_SIGNATURE_VERSION = "preview-frame/3"
 
 _AUDIO_ONLY_CLIP_KEYS = frozenset({
     "gain_db", "fade_in_frames", "fade_out_frames", "audio_layout", "eq",
@@ -57,6 +57,21 @@ def _asset_stamp(meta: dict, asset_id: str) -> dict:
     }
 
 
+def _extract_asset_refs(value: Any, out: set[str]) -> None:
+    """Collect any ``asset:<id>`` references inside effect/transform/mask dicts."""
+    if isinstance(value, str):
+        if value.startswith("asset:"):
+            aid = value.removeprefix("asset:").strip()
+            if aid:
+                out.add(aid)
+    elif isinstance(value, dict):
+        for item in value.values():
+            _extract_asset_refs(item, out)
+    elif isinstance(value, (list, tuple)):
+        for item in value:
+            _extract_asset_refs(item, out)
+
+
 def _visual_clip_payload(clip: Clip, meta: dict) -> dict:
     body = clip.model_dump(mode="json")
     for key in _AUDIO_ONLY_CLIP_KEYS:
@@ -67,11 +82,24 @@ def _visual_clip_payload(clip: Clip, meta: dict) -> dict:
             port: _asset_stamp(meta, aid)
             for port, aid in sorted((clip.vcm.bindings or {}).items())
         }
+    matte = getattr(clip, "matte", None)
+    if matte is not None and getattr(matte, "asset_id", None):
+        body["_matte_asset"] = _asset_stamp(meta, matte.asset_id)
+    extra_ids: set[str] = set()
+    _extract_asset_refs(clip.effects, extra_ids)
+    _extract_asset_refs(clip.masks, extra_ids)
+    _extract_asset_refs(clip.transform, extra_ids)
+    if extra_ids:
+        body["_extra_assets"] = {
+            aid: _asset_stamp(meta, aid)
+            for aid in sorted(extra_ids)
+        }
     return body
 
 
-def _is_active(clip: Clip, frame: int) -> bool:
-    return (bool(clip.enabled) and clip.start_frame <= frame
+def _is_active(clip: Clip, frame: int, *, max_fold: int = 0) -> bool:
+    return (bool(clip.enabled)
+            and clip.start_frame - max_fold <= frame
             < clip.start_frame + clip.duration_frames)
 
 
@@ -112,19 +140,20 @@ def _visible_payload(project: Project, frame: int, meta: dict) -> dict:
     visible: list[dict] = []
     has_video = False
     # A transition can show the incoming clip at an output frame before its
-    # authored start (overlap fold). Treat every transition endpoint as
-    # visible for signature purposes: a transform/effect/asset edit there must
-    # never reuse an old blend frame. This is intentionally conservative;
-    # correctness beats a few extra misses.
+    # authored start (overlap fold), and shifts downstream clips earlier by up
+    # to the sum of transition durations. Treat transition endpoints and any
+    # clip within the fold window as visible for signature purposes so an edit
+    # never reuses a stale frame.
     transition_ids = {t.left_clip_id for t in project.transitions}
     transition_ids.update(t.right_clip_id for t in project.transitions)
+    max_fold = sum(max(0, int(t.duration_frames)) for t in project.transitions)
     for track in project.tracks:
         if track.type not in _VISUAL_TRACK_TYPES:
             continue
         # V1 preserves list order for same-start overlay clips on a track.
         # Reversing this tie changes the composited frame and must miss cache.
         for clip in sorted(track.clips, key=lambda c: (c.start_frame, "" if track.type == "overlay" else c.id)):
-            active = _is_active(clip, frame)
+            active = _is_active(clip, frame, max_fold=max_fold)
             if not active and clip.id not in transition_ids:
                 continue
             if track.type == "video":
@@ -182,6 +211,12 @@ def _referenced_assets(project: Project) -> set[str]:
             if clip.vcm is not None:
                 ids.update(aid for aid in (clip.vcm.bindings or {}).values()
                            if aid)
+            matte = getattr(clip, "matte", None)
+            if matte is not None and getattr(matte, "asset_id", None):
+                ids.add(matte.asset_id)
+            _extract_asset_refs(clip.effects, ids)
+            _extract_asset_refs(clip.masks, ids)
+            _extract_asset_refs(clip.transform, ids)
     return ids
 
 
@@ -196,9 +231,11 @@ def project_content_signature(project: Project, meta: dict,
     performance key only; frame cache correctness still rides
     :func:`frame_dependency_signature`.
     """
-    ids = _referenced_assets(project)
+    ids = set(_referenced_assets(project))
+    for seq in (sequences or {}).values():
+        ids.update(_referenced_assets(seq))
     payload = {
-        "version": "preview-project/1",
+        "version": "preview-project/2",
         "project": project.model_dump(mode="json"),
         "assets": {aid: _asset_stamp(meta, aid) for aid in sorted(ids)},
         "paths": {

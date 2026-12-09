@@ -1,6 +1,8 @@
 """Structure/project-level ops: locks, tracks, mounts, VCM, multicam handled in edit."""
 from __future__ import annotations
 
+import json
+
 from vidcraft.domain import errors as E
 from vidcraft.domain.models import Clip, Track, VcmRef
 
@@ -18,6 +20,26 @@ from .context import (
     vcm_bindings,
 )
 from vidcraft.timeline.invariants import check_no_overlap, group_of
+
+MAX_VCM_PROPS_BYTES = 512 * 1024
+
+
+def _check_vcm_props_size(props: dict, location: dict[str, str]) -> None:
+    try:
+        size = len(json.dumps(props, ensure_ascii=False, allow_nan=False).encode("utf-8"))
+    except (TypeError, ValueError) as exc:
+        raise E.err(
+            "SCHEMA",
+            f"VCM props must be JSON-serializable: {exc}",
+            location=location,
+        ) from None
+    if size > MAX_VCM_PROPS_BYTES:
+        raise E.err(
+            "SCHEMA",
+            "VCM props payload exceeds 512 KiB limit",
+            location=location,
+            details={"size_bytes": size, "limit_bytes": MAX_VCM_PROPS_BYTES},
+        )
 
 
 def handle_set_lock(ctx: OpCtx, op) -> None:
@@ -168,6 +190,7 @@ def handle_add_vcm_clip(ctx: OpCtx, op) -> None:
         raise E.err("SCHEMA", "add_vcm_clip props must be an object",
                     location={"track_id": track.id},
                     suggestions=[{"props": {"title": "text"}}])
+    _check_vcm_props_size(props, {"track_id": track.id})
     raw_bindings = op_get(op, "bindings", {})
     bindings = vcm_bindings(raw_bindings, track.id)
     requested_at = op_get(op, "at_frame")
@@ -212,6 +235,7 @@ def handle_set_vcm_props(ctx: OpCtx, op) -> None:
         raise E.err("SCHEMA", "set_vcm_props props must be an object",
                     location={"clip_id": c.id},
                     suggestions=[{"props": {"title": "text"}}])
+    _check_vcm_props_size(props, {"clip_id": c.id})
     mode = op_get(op, "mode", "merge")
     if mode not in ("merge", "replace"):
         raise E.err("SCHEMA", "set_vcm_props mode must be merge|replace",
@@ -226,6 +250,7 @@ def handle_set_vcm_props(ctx: OpCtx, op) -> None:
                 merged.pop(k, None)
             else:
                 merged[k] = v
+        _check_vcm_props_size(merged, {"clip_id": c.id})
         vcm.props = merged
     ctx.touched.append(c.id)
 

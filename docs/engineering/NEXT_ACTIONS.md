@@ -39,11 +39,12 @@ Mixed-language speech decoding records a transcript-level language tag.
 Per-cue language attribution for code-switched speech needs its own
 ground-truth evaluation before the engine can emit it.
 
-## Wave 11 follow-up
+## Wave 12 follow-up
 
 | Order | Work | Acceptance evidence |
 |---|---|---|
-| 1 | Extend Linux isolation to VCM used in delivery and bound Playwright driver/process tree | Fail-closed smoke and cleanup including hung composition, native Windows verification |
-| 2 | Advance hybrid VCM matte/3D and preview parity | Real footage with a licensed GLB, alpha/luma, captions and transition in an editable MP4 workflow |
-| 3 | Integrate queued TTS and narration dependencies | Cancel and revise a VI/EN segment, re-time captions and cues with reliable alignment, retain unaffected scenes |
-| 4 | Run the remaining demos and benchmark comparison | Reproducible output, quality review, resource evidence and project handoff |
+| 1 | Verify Wave 12 candidate SHA on native Windows CI and evaluate AppContainer | Full Windows integration shard run, native `WindowsJobObject` runtime checks, and AppContainer prototype |
+| 2 | Conduct human listening evaluation across VI/EN regional accents and natural recordings | Blind human MOS / pronunciation error scores separate from synthetic Whisper WER/CER |
+| 3 | Expand V2 direct preview parity for track mattes and timed ASS captions | Pixel-level parity checks against V1 delivery before promoting matte/caption nodes into `v2-slice` |
+| 4 | Improve Playwright Node driver isolation and non-systemd Linux cgroup fallback | Driver sandboxing or explicit containment beyond env scrubbing; alternative cgroup v2 budget path |
+| 5 | Polish Wave 12 demo layouts & run autonomous LLM-driven agent benchmark | Fix `caption.punchy_vi` / GLB overlaps and `LowerThird` karaoke contrast in `bench/` demos; test true LLM planning with fault recovery |

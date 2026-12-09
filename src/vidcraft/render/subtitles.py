@@ -15,7 +15,7 @@ import re
 import unicodedata
 from fractions import Fraction
 from pathlib import Path
-from typing import Union
+from typing import Any, Union
 
 from vidcraft.domain.errors import err
 from vidcraft.domain.models import Project
@@ -26,10 +26,51 @@ FpsLike = Union[int, float, Fraction]
 _SPACE_CTRL = {"\t": " ", "\x0b": " ", "\x0c": " "}
 
 
+def _remap_clip_words(
+    words: list,
+    orig_dur_frames: int,
+    new_dur_frames: int,
+    fps: Fraction,
+) -> list[dict[str, Any]]:
+    """Remap and clamp clip-relative karaoke word timings onto [0, new_dur_ms]."""
+    if not words or new_dur_frames <= 0:
+        return []
+    new_dur_ms = _frame_ms(new_dur_frames, fps)
+    if new_dur_ms <= 0:
+        return []
+    orig_dur_ms = _frame_ms(orig_dur_frames, fps) if orig_dur_frames > 0 else new_dur_ms
+    scale = (new_dur_ms / orig_dur_ms) if (orig_dur_ms > 0 and new_dur_ms < orig_dur_ms) else 1.0
+
+    remapped: list[dict[str, Any]] = []
+    prev_end = 0
+    for w in words:
+        if not isinstance(w, dict):
+            continue
+        try:
+            ws = float(w["start_ms"])
+            we = float(w["end_ms"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        if we <= ws:
+            continue
+        adj_s = int(round(max(0.0, ws) * scale))
+        adj_e = int(round(min(float(orig_dur_ms), we) * scale)) if scale < 1.0 else int(round(we))
+        adj_s = max(prev_end, min(adj_s, new_dur_ms))
+        adj_e = max(adj_s, min(adj_e, new_dur_ms))
+        if adj_e <= adj_s and adj_s < new_dur_ms:
+            adj_e = adj_s + 1
+        if adj_e <= adj_s:
+            continue
+        remapped.append({**w, "start_ms": adj_s, "end_ms": adj_e})
+        prev_end = adj_e
+    return remapped
+
+
 def remap_captions(project: Project, folds: list[tuple[int, int]]) -> Project:
     """Map text onto applied overlaps. Each pair is (incoming start, overlap)."""
     if not folds:
         return project
+    rate = Fraction(project.timebase.fps_num, max(project.timebase.fps_den, 1))
     tracks = []
     for track in project.tracks:
         if track.type != "text":
@@ -49,8 +90,13 @@ def remap_captions(project: Project, folds: list[tuple[int, int]]) -> Project:
                     start = min(start, edge - overlap)
                     end = max(edge, end - overlap)
                 shift += overlap
-            clips.append(clip.model_copy(update={
-                "start_frame": start, "duration_frames": end - start}))
+            new_dur = max(0, end - start)
+            update: dict[str, Any] = {"start_frame": start, "duration_frames": new_dur}
+            if clip.words:
+                update["words"] = _remap_clip_words(
+                    clip.words, clip.duration_frames, new_dur, rate
+                )
+            clips.append(clip.model_copy(update=update))
         tracks.append(track.model_copy(update={"clips": clips}))
     return project.model_copy(update={"tracks": tracks})
 

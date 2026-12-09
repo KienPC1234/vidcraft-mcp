@@ -6,10 +6,13 @@ and forwards SETTINGS/TRUST_STORE so tests can monkeypatch them.
 """
 from __future__ import annotations
 
+import asyncio
+import json
+from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Annotated, Literal  # noqa: F401  (re-exported for compat)
 
-from fastmcp import FastMCP
+from fastmcp import Context, FastMCP
 from pydantic import BaseModel, Field, TypeAdapter, ValidationError  # noqa: F401
 
 from vidcraft.codevideo.trust import TrustStore
@@ -66,8 +69,43 @@ from vidcraft.mcp.tools.common import (  # noqa: F401 — re-exported for compat
 )
 from vidcraft.render import ffmpeg_backend
 from vidcraft.settings import SETTINGS
+from vidcraft.storage import jobs as _jobs
 
-mcp = FastMCP("vidcraft", middleware=[_t_speech.SpeechArgumentPrivacy()])
+_SERVER_LOOP: asyncio.AbstractEventLoop | None = None
+
+
+async def _notify_resource_safe(uri: str) -> None:
+    try:
+        await mcp.notify_resource_updated(uri)
+    except Exception:  # noqa: BLE001 — best-effort MCP notification
+        pass
+
+
+def _on_job_update(project_id: str, job_id: str, _snapshot: dict) -> None:
+    loop = _SERVER_LOOP
+    if loop is None or loop.is_closed() or not loop.is_running():
+        return
+    uri = f"vidcraft://jobs/{project_id}/{job_id}"
+    try:
+        asyncio.run_coroutine_threadsafe(_notify_resource_safe(uri), loop)
+    except Exception:  # noqa: BLE001 — outside active server loop
+        pass
+
+
+@asynccontextmanager
+async def _server_lifespan(_server: FastMCP):
+    global _SERVER_LOOP
+    _SERVER_LOOP = asyncio.get_running_loop()
+    _jobs.add_listener(_on_job_update)
+    try:
+        yield {}
+    finally:
+        _jobs.remove_listener(_on_job_update)
+        _SERVER_LOOP = None
+
+
+mcp = FastMCP("vidcraft", middleware=[_t_speech.SpeechArgumentPrivacy()],
+              lifespan=_server_lifespan)
 
 # Hash-only .vcm trust. Approval is CLI/GUI-only; this module only requests
 # trust and reads the store for the timeline gate (tests monkeypatch it).
@@ -221,10 +259,14 @@ def timeline_history(inp: HistoryIn) -> dict:
 
 
 @mcp.tool()
-def job_get(project_id: str, job_id: str) -> dict:
-    """Poll a background job: status, segment progress, estimate, artifacts.
-    Poll no faster than poll_interval_ms in the response."""
-    return _t_timeline.job_get_impl(SETTINGS, project_id, job_id)
+def job_get(project_id: str, job_id: str,
+            wait_ms: Annotated[int, Field(ge=0, le=30000)] = 0,
+            ctx: Context | None = None) -> dict:
+    """Poll or wait for a background job: status, segment progress, estimate, artifacts.
+    Pass wait_ms (0..30000) to wait event-driven for progress or completion;
+    with wait_ms=0, poll no faster than poll_interval_ms in the response."""
+    return _t_timeline.job_get_impl(SETTINGS, project_id, job_id,
+                                    wait_ms=wait_ms, ctx=ctx)
 
 
 @mcp.tool()
@@ -444,6 +486,12 @@ def frame_screenshot(project_id: str, kind: str, filename: str) -> bytes:
     for package_hash in hashes:
         TRUST_STORE.require_trusted(package_hash)
     return data
+
+
+@mcp.resource("vidcraft://jobs/{project_id}/{job_id}", mime_type="application/json")
+def job_status_resource(project_id: str, job_id: str) -> str:
+    """Read current job state as JSON (supports MCP resource subscriptions)."""
+    return json.dumps(_jobs.get_job(SETTINGS, project_id, job_id), ensure_ascii=False)
 
 
 @mcp.tool()

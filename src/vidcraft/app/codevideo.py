@@ -51,7 +51,11 @@ from vidcraft.codevideo.package import (
 from vidcraft.codevideo.runtime import probe_build
 from vidcraft.codevideo.trust import TrustStore
 from vidcraft.domain.errors import DomainError, err
-from vidcraft.render.browser_executor import BrowserExecutor, Rational, SandboxProfile
+from vidcraft.render.browser_executor import (
+    BrowserExecutor,
+    Rational,
+    resolve_browser_sandbox,
+)
 from vidcraft.render.cache_store import CacheStore
 from vidcraft.settings import Settings, is_path_allowed
 
@@ -307,6 +311,11 @@ def _render_package_preview(
             source = _resolve_asset(s, project_id, info) if info else None
             models[slot.name], _digest = load_model_slot(s, source, info, slot.asset_id)
 
+    sandbox_profile, isolation_report = resolve_browser_sandbox(
+        s,
+        require_os_isolation=require_os_isolation,
+    )
+
     with tempfile.TemporaryDirectory(prefix="vidcraft-vcm-preview-") as temp_dir:
         staging = Path(temp_dir)
         verified = staging / "verified.vcm"
@@ -321,7 +330,7 @@ def _render_package_preview(
                 height=out_height,
                 fps=fps,
                 seed=0,
-                sandbox=SandboxProfile(max_processes=4096) if require_os_isolation else None,
+                sandbox=sandbox_profile,
             )
             try:
                 executor.start()
@@ -340,7 +349,8 @@ def _render_package_preview(
         if not store.is_trusted(sha256):
             raise _untrusted_package(sha256, package_name)
         digest = hashlib.sha256(png).hexdigest()
-        capture = "linux-bwrap" if require_os_isolation else "approved"
+        strict_tag = require_os_isolation or s.browser_isolation == "ISOLATION_REQUIRED"
+        capture = "linux-bwrap" if strict_tag else "approved"
         filename = f"{sha256}_{frame}_{digest}_{capture}.png"
         output = _preview_output(s, filename, project_id)
         output.parent.mkdir(parents=True, exist_ok=True)
@@ -349,7 +359,7 @@ def _render_package_preview(
             staged_png.write_bytes(png)
             os.replace(staged_png, output)
 
-    return {
+    out = {
         "frame": frame,
         "width": result.width,
         "height": result.height,
@@ -360,6 +370,9 @@ def _render_package_preview(
         "entrypoint": entrypoint.id,
         "cached": False,
     }
+    if strict_tag:
+        out["isolation_report"] = isolation_report
+    return out
 
 
 def preview_codevideo(

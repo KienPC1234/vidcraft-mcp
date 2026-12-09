@@ -2,12 +2,15 @@
 from __future__ import annotations
 
 import hashlib
+import inspect
 import re
+import subprocess
 import tempfile
 import unicodedata
 import wave
+from collections.abc import Callable, Mapping
 from pathlib import Path
-from typing import Annotated, Literal
+from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, field_validator, model_validator
 
@@ -239,23 +242,69 @@ def prepare_speech(request: TtsRequest) -> tuple[tuple[TtsSpan, ...], tuple[Appl
     return tuple(prepared), tuple(used.values())
 
 
-def synthesize_with_profile(profile: VoiceProfile, script: VoiceProfileScript, destination: Path) -> TtsResult:
+def synthesize_with_profile(
+    profile: VoiceProfile,
+    script: VoiceProfileScript,
+    destination: Path,
+    *,
+    on_proc: Callable[[subprocess.Popen | None], None] | None = None,
+    cancel: Callable[[], bool] | None = None,
+) -> TtsResult:
     """Synthesize the original script with the specific profile and pinned model."""
     request = TtsRequest(voice_id=profile.voice_id, spans=script.spans,
                          rate=profile.rate, lexicon=profile.lexicon)
-    return _synthesize(request, destination, profile.backend, profile)
+    return _synthesize(request, destination, profile.backend, profile,
+                       on_proc=on_proc, cancel=cancel)
 
 
-def synthesize_speech(request: TtsRequest, destination: Path, *, backend: str = "auto") -> TtsResult:
+def synthesize_speech(
+    request: TtsRequest,
+    destination: Path,
+    *,
+    backend: str = "auto",
+    on_proc: Callable[[subprocess.Popen | None], None] | None = None,
+    cancel: Callable[[], bool] | None = None,
+) -> TtsResult:
     """Render into a private staging directory and atomically publish verified PCM."""
-    return _synthesize(request, destination, backend, None)
+    return _synthesize(request, destination, backend, None, on_proc=on_proc, cancel=cancel)
 
 
-def _synthesize(request: TtsRequest, destination: Path, backend: str,
-                profile: VoiceProfile | None) -> TtsResult:
+def _call_backend_synthesize(
+    handler: Any,
+    request: TtsRequest,
+    spans: tuple[TtsSpan, ...],
+    wav_path: Path,
+    *,
+    on_proc: Callable[[subprocess.Popen | None], None] | None,
+    cancel: Callable[[], bool] | None,
+) -> str:
+    kwargs: dict[str, Any] = {}
+    try:
+        params: Mapping[str, inspect.Parameter] = inspect.signature(handler.synthesize).parameters
+    except (ValueError, TypeError):
+        params = {}
+    accepts_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+    if on_proc is not None and (accepts_var_kw or "on_proc" in params):
+        kwargs["on_proc"] = on_proc
+    if cancel is not None and (accepts_var_kw or "cancel" in params):
+        kwargs["cancel"] = cancel
+    return handler.synthesize(request, spans, wav_path, **kwargs)
+
+
+def _synthesize(
+    request: TtsRequest,
+    destination: Path,
+    backend: str,
+    profile: VoiceProfile | None,
+    *,
+    on_proc: Callable[[subprocess.Popen | None], None] | None = None,
+    cancel: Callable[[], bool] | None = None,
+) -> TtsResult:
     from vidcraft.ai.base import TtsBackend
     from vidcraft.ai.registry import resolve
 
+    if cancel is not None and cancel():
+        raise err("INTERRUPTED", "Speech synthesis was cancelled")
     selected = resolve("tts", backend)
     handler: TtsBackend = selected.handler
     if not isinstance(handler, TtsBackend):
@@ -280,7 +329,11 @@ def _synthesize(request: TtsRequest, destination: Path, backend: str,
     spans, overrides = prepare_speech(request)
     with tempfile.TemporaryDirectory(prefix="vidcraft-tts-") as tmp:
         wav_path = Path(tmp) / "speech.wav"
-        version = handler.synthesize(request, spans, wav_path)
+        version = _call_backend_synthesize(
+            handler, request, spans, wav_path, on_proc=on_proc, cancel=cancel,
+        )
+        if cancel is not None and cancel():
+            raise err("INTERRUPTED", "Speech synthesis was cancelled")
         if profile is not None and version != profile.model_version:
             raise err("CONFLICT", "The installed speech model version does not match the profile")
         try:

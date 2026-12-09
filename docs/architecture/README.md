@@ -24,9 +24,19 @@ assets, project state, rebuildable cache, and exports apart from the source repo
 
 MCP preview video and export jobs use the production v1 renderer. Interactive
 `preview` can compose supported frames directly through v2, or generate a
-reference through v1. The opt-in v2 slice adapter has its own tested subset.
+reference through v1 (routing alpha/luma mattes and complex VCM compositions
+to v1). The opt-in v2 slice adapter has its own tested subset.
 VCM validation and build are separate from approval. Executing a package
-requires approval of its exact built hash and the managed browser.
+requires approval of its exact built hash and the managed browser under the
+unified isolation policy (`resolve_browser_sandbox` / `enforce_browser_sandbox`).
+Background jobs (`storage/jobs.py`) support bounded condition-variable waiting
+(`wait_job`), MCP progress notifications, and process-tree cancellation.
+Optional speech synthesis (`ai/tts_vieneu.py`) reuses a persistent isolated
+worker lifecycle, and optional forced alignment (`media/align.py`) maps
+canonical scripts to local Faster Whisper word timings for narration-driven
+captions and VCM cues. Director workflows (`app/director_revision.py`)
+evaluate projected post-edit preflight, `post_edit_qa`, and separated
+subjective creative reviews.
 
 A new provider registers its media capabilities and IDs in the provider registry.
 The shared acquisition service owns HTTPS policy, download validation, ingest,

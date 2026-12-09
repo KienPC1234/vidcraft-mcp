@@ -425,11 +425,77 @@ def timeline_history_impl(settings, inp) -> dict:
         return fail(e)
 
 
-def job_get_impl(settings, project_id: str, job_id: str) -> dict:
-    from vidcraft.storage.jobs import get_job
+def _job_next_actions(job: dict) -> list[str]:
+    status = str(job.get("status") or "")
+    job_type = str(job.get("type") or "")
+    if status == "completed":
+        if job_type == "render.preview":
+            return ["render_storyboard", "qa_inspect"]
+        if job_type.startswith("render."):
+            return ["qa_inspect"]
+        if job_type == "speech.synthesize":
+            return ["asset_ingest"]
+        return []
+    if status in ("failed", "interrupted", "cancelled"):
+        if job.get("recoverable"):
+            return [f"retry:{job_type}" if job_type else "retry", "job_get"]
+        return []
+    return ["job_get"]
+
+
+async def _report_progress_async(ctx, done: float, total: float, stage: str) -> None:
+    try:
+        await ctx.report_progress(progress=done, total=total, message=stage)
+    except Exception:  # noqa: BLE001 — client may lack progress token or disconnect
+        pass
+
+
+def _make_progress_callback(ctx):
+    if ctx is None:
+        return None
+    import asyncio
+    import inspect
+
+    import anyio
+
+    def _on_progress(snapshot: dict) -> None:
+        prog = snapshot.get("progress") or {}
+        done = float(prog.get("done", 0))
+        total = float(prog.get("total", 1))
+        stage = str(prog.get("stage", ""))
+        try:
+            anyio.from_thread.run(_report_progress_async, ctx, done, total, stage)
+        except RuntimeError:
+            try:
+                res = ctx.report_progress(progress=done, total=total, message=stage)
+                if inspect.iscoroutine(res):
+                    try:
+                        loop = asyncio.get_running_loop()
+                        loop.create_task(res)
+                    except RuntimeError:
+                        asyncio.run(res)
+            except Exception:  # noqa: BLE001
+                pass
+        except Exception:  # noqa: BLE001
+            pass
+
+    return _on_progress
+
+
+def job_get_impl(settings, project_id: str, job_id: str,
+                 wait_ms: int = 0, ctx=None) -> dict:
+    from vidcraft.storage.jobs import get_job, wait_job
 
     try:
-        return ok({"job": get_job(settings, project_id, job_id)})
+        if int(wait_ms) <= 0:
+            job = get_job(settings, project_id, job_id)
+        else:
+            job = wait_job(
+                settings, project_id, job_id,
+                wait_ms=int(wait_ms),
+                on_progress=_make_progress_callback(ctx),
+            )
+        return ok({"job": job}, next_actions=_job_next_actions(job))
     except Exception as e:  # noqa: BLE001
         return fail(e)
 

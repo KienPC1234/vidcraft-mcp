@@ -226,6 +226,8 @@ def _unsupported_features(clip: Clip, *,
         features.append("transform")
     if clip.speed_curve:
         features.append("speed_curve")
+    if getattr(clip, "matte", None) is not None:
+        features.append("track_matte")
     return [f for f in features if f not in skip]
 
 
@@ -280,7 +282,8 @@ def _static_overlay_placement(clip: Clip, asset_kind: str) -> dict[str, Any] | N
     if asset_kind != "image":
         return None
     if (clip.vcm is not None or clip.masks or clip.effects
-            or clip.speed_curve or clip.speed != 1.0):
+            or clip.speed_curve or clip.speed != 1.0
+            or getattr(clip, "matte", None) is not None):
         return None
     if clip.motion:
         return None

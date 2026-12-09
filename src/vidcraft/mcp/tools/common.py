@@ -4,6 +4,7 @@ from __future__ import annotations
 import hashlib
 from fractions import Fraction
 from pathlib import Path
+from typing import Any
 
 from vidcraft.domain.errors import DomainError
 from vidcraft.domain.models import Project
@@ -348,22 +349,25 @@ def queue_render(settings, trust_store, project_id: str, p, assets: dict, meta: 
         note = ("output already existed for this content signature; no re-encode"
                 if not seq else
                 "output already existed for these nested revisions; no re-encode")
-        def _cached(ctx):
-            artifacts = {"preview" if kind == "preview" else "export":
-                         str(out), "revision": p.revision, "cached": True}
-            if provenance is not None:
-                artifacts.update(provenance.publish(out))
-            if subtitles:
-                artifacts["subtitles"] = _write_export_subtitles(p, out, stored["caption_windows"])
-            return artifacts
-
-        rec = submit(settings, project_id, f"render.{kind}", p.revision,
-                     f"{job_key}|cached", 0.1, _cached)
+        artifacts: dict[str, Any] = {
+            "preview" if kind == "preview" else "export": str(out),
+            "revision": p.revision,
+            "cached": True,
+        }
+        if provenance is not None:
+            artifacts.update(provenance.publish(out))
+        if subtitles:
+            artifacts["subtitles"] = _write_export_subtitles(p, out, stored["caption_windows"])
+        rec = _jm.record_completed(
+            settings, project_id, f"render.{kind}", p.revision,
+            f"{job_key}|cached", artifacts,
+        )
         rec = dict(rec)
         rec["delivery"] = delivery_meta
         rec["note"] = note
-        rec["next_actions"] = ["render_storyboard", "render_export"]
-        return ok(rec, p.revision, warnings=plan["warnings"])
+        actions = ["render_storyboard", "render_export"] if kind == "preview" else ["qa_inspect"]
+        rec["next_actions"] = actions
+        return ok(rec, p.revision, warnings=plan["warnings"], next_actions=actions)
 
     total_sec = max(0.1, p.duration_frames() / (p.timebase.fps_num / max(p.timebase.fps_den, 1)))
     n_seg = sum(1 for t in p.tracks for c in t.clips
@@ -377,7 +381,8 @@ def queue_render(settings, trust_store, project_id: str, p, assets: dict, meta: 
         mgr = _jm._MANAGER
         ctx.progress("codevideo", 0, 1)
         prepared, prepared_assets, prepared_meta, cv_report = prepare_codevideo_project(
-            settings, p, assets, meta, trust_store=trust_store)
+            settings, p, assets, meta, trust_store=trust_store,
+            cancel=lambda: ctx.cancelled)
         ctx.progress("codevideo", 1, 1)
         # The backend alone knows the exact applied xfade fold (handle and
         # adjacency rules live in `_apply_transitions`); the record carries

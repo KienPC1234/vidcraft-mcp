@@ -45,8 +45,8 @@ from pathlib import Path
 
 from vidcraft.platforms import user_cache_home
 
-#: OS sandbox helpers per platform.  ``win32`` is deliberately empty until a
-#: helper with AppContainer + Job Object exists.
+#: OS sandbox helpers per platform.  ``win32`` stays empty: Job Objects handle
+#: child containment/limits, while AppContainer browser isolation is not shipped.
 SANDBOX_CANDIDATES: dict[str, tuple[str, ...]] = {
     "linux": ("bwrap", "nsjail"),
     "darwin": ("sandbox-exec",),
@@ -94,7 +94,7 @@ def _sandbox_hint(system: str) -> str:
     if key.startswith("darwin"):
         return "sandbox-exec not found on PATH"
     if key.startswith("win"):
-        return "no Windows sandbox helper is shipped yet (AppContainer + Job Object pending)"
+        return "no Windows OS browser sandbox is shipped (AppContainer not implemented)"
     return "no sandbox mapping for this platform"
 
 

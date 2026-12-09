@@ -12,6 +12,9 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 
 if TYPE_CHECKING:
+    import subprocess
+    from collections.abc import Callable
+
     from vidcraft.ai.tts import TtsCapabilities, TtsRequest, TtsSpan
 
 
@@ -91,5 +94,12 @@ class TtsBackend(Protocol):
 
     def available(self) -> bool: ...
 
-    def synthesize(self, request: TtsRequest, spans: tuple[TtsSpan, ...],
-                   destination: Path) -> str: ...
+    def synthesize(
+        self,
+        request: TtsRequest,
+        spans: tuple[TtsSpan, ...],
+        destination: Path,
+        *,
+        on_proc: Callable[[subprocess.Popen | None], None] | None = None,
+        cancel: Callable[[], bool] | None = None,
+    ) -> str: ...

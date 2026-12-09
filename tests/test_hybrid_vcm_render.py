@@ -414,17 +414,62 @@ def test_required_manifest_slot_without_binding_blocks(
     assert "product_video" in exc.value.payload["message"]
 
 
-def test_premultiplied_alpha_is_rejected(tmp_path, monkeypatch):
-    s = Settings(data_dir=tmp_path / "workspace")
+def test_premultiplied_alpha_is_normalized_and_non_srgb_rejected(tmp_path, monkeypatch):
+    s = Settings(data_dir=tmp_path / "workspace", allowed_roots=(tmp_path.resolve(),))
     manifest = _manifest()
     manifest["canvas"]["alpha_mode"] = "premultiplied"
     sha, store = _install_variant(s, "prj_hybrid", tmp_path, manifest, "premul")
     _prepared_gate(monkeypatch)
+    project = _project(f"sha256:{sha}")
+    project.track("V2").clips[0].duration_frames = 1
+
+    # Premultiplied sRGB is accepted and normalized to straight RGBA via from_premultiplied.
+    import io
+    from PIL import Image
+
+    class _FakeExec:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def start(self):
+            pass
+
+        def close(self):
+            pass
+
+        def render(self, frame, props=None, media=None):
+            buf = io.BytesIO()
+            # 50% translucent red stored premultiplied: (128, 0, 0, 128)
+            Image.new("RGBA", CANVAS, (128, 0, 0, 128)).save(buf, format="PNG")
+            return type("R", (), {"png": buf.getvalue()})()
+
+    captured: list[bytes] = []
+
+    def _fake_encode(settings, frame_dir, pattern, num, den, out, timeout=600):
+        captured.append((frame_dir / "frame_000000.png").read_bytes())
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_bytes(b"qtrle-stub")
+        return out
+
+    monkeypatch.setattr(codevideo_render, "BrowserExecutor", _FakeExec)
+    monkeypatch.setattr(ffmpeg_backend, "encode_alpha_png_sequence", _fake_encode)
+    prepared, out_assets, out_meta, _ = codevideo_render.prepare_codevideo_project(
+        s, project, {}, {}, trust_store=store)
+    assert out_meta[prepared.track("V2").clips[0].asset_id]["alpha"] is True
+    assert len(captured) == 1
+    with Image.open(io.BytesIO(captured[0])) as norm_img:
+        r, g, b, a = norm_img.convert("RGBA").getpixel((0, 0))
+        assert (r, g, b, a) == (255, 0, 0, 128)
+
+    # Non-sRGB canvas still raises UNSUPPORTED.
+    bad_space = _manifest()
+    bad_space["canvas"]["color_space"] = "rec709"
+    bad_sha, bad_store = _install_variant(s, "prj_hybrid", tmp_path, bad_space, "rec709")
     with pytest.raises(DomainError) as exc:
         codevideo_render.prepare_codevideo_project(
-            s, _project(f"sha256:{sha}"), {}, {}, trust_store=store)
+            s, _project(f"sha256:{bad_sha}"), {}, {}, trust_store=bad_store)
     assert exc.value.payload["code"] == "UNSUPPORTED"
-    assert "premultiplied" in exc.value.payload["message"]
+    assert "rec709" in exc.value.payload["message"]
 
 
 def test_clip_longer_than_module_is_a_frame_range_error(tmp_path, monkeypatch):
@@ -474,9 +519,11 @@ class _Trust:
 
 
 def test_preflight_trust_browser_gate(tmp_path, monkeypatch):
-    s = Settings(data_dir=tmp_path / "workspace")
+    s = Settings(data_dir=tmp_path / "workspace", allowed_roots=(tmp_path.resolve(),))
     project = _project("sha256:" + "a" * 64)
-    assets = {"base": str(tmp_path / "base.mp4")}
+    base_file = tmp_path / "base.mp4"
+    base_file.write_bytes(b"mp4-stub")
+    assets = {"base": str(base_file)}
     meta = {"base": {"kind": "video"}}
 
     monkeypatch.setattr(QA, "probe_render", lambda: {
@@ -484,11 +531,27 @@ def test_preflight_trust_browser_gate(tmp_path, monkeypatch):
     ok = QA.preflight(project, assets, meta, s, trust_store=_Trust(True))
     assert ok["ok"] is True
 
+    # Binding on an unresolvable/missing module reports VCM_MODULE_MISSING.
     bound = _project("sha256:" + "a" * 64, bindings={"product_video": "base"})
-    unsupported = QA.preflight(bound, assets, meta, s, trust_store=_Trust(True))
-    assert unsupported["ok"] is False
-    assert any(b.startswith("UNSUPPORTED") and "product_video" in b
-               for b in unsupported["blocks"])
+    missing_mod = QA.preflight(bound, assets, meta, s, trust_store=_Trust(True))
+    assert missing_mod["ok"] is False
+    assert any(b.startswith("VCM_MODULE_MISSING") for b in missing_mod["blocks"])
+
+    # Valid H2 video_slot binding passes preflight; unknown port returns PORT_MISMATCH.
+    manifest = _manifest()
+    manifest["media_bindings"] = [{"name": "product_video", "type": "video_slot", "required": True}]
+    slot_sha, slot_store = _install_variant(s, "prj_hybrid", tmp_path, manifest, "h2_slot")
+    ok_h2 = QA.preflight(
+        _project(f"sha256:{slot_sha}", bindings={"product_video": "base"}),
+        assets, meta, s, trust_store=slot_store,
+    )
+    assert ok_h2["ok"] is True, ok_h2
+    bad_port = QA.preflight(
+        _project(f"sha256:{slot_sha}", bindings={"wrong_port": "base"}),
+        assets, meta, s, trust_store=slot_store,
+    )
+    assert bad_port["ok"] is False
+    assert any(b.startswith("PORT_MISMATCH") and "wrong_port" in b for b in bad_port["blocks"])
 
     untrusted = QA.preflight(project, assets, meta, s, trust_store=_Trust(False))
     assert untrusted["ok"] is False

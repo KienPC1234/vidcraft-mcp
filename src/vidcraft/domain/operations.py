@@ -520,11 +520,27 @@ class SetCaptionFont(BaseModel):
     family: str = ""  # empty = clear to stack default
 
 
+class SetClipMatte(BaseModel):
+    """Attach an alpha or luma track matte to an overlay clip."""
+    op: Literal["set_clip_matte"] = "set_clip_matte"
+    clip_id: str
+    asset_id: str
+    mode: Literal["alpha", "alpha_inv", "luma", "luma_inv"] = "luma"
+    src_in: int = 0
+    feather_px: float = 0.0
+
+
+class ClearClipMatte(BaseModel):
+    """Remove the track matte from an overlay clip."""
+    op: Literal["clear_clip_matte"] = "clear_clip_matte"
+    clip_id: str
+
+
 Op = Annotated[
     InsertClip | RemoveClip | SplitAt | TrimClip | MoveClip | SetGain | SetEffect | RemoveEffect | SetTransition | AddText
     | ReplaceClip | DuplicateClip | AddMarker | SetSpeed | SetFade | SetTransform | SetLock | ImageAdjust | ImportSrt
     | RippleDelete | RemoveSilence | Slip | Slide | Roll | SetEq | SetDucking | SetLoudness | MotionAdd | MotionClear | AddTrack | SetChannels | CaptionWords | JCut | MountSequence | MulticamGroup | MulticamCut | MaskTrackAdd | MaskTrackClear | SetCaptionFont | SetAudioSpace | SetAudioClean | SetSpeedCurve | SetLayout
-    | AddVcmClip | SetVcmProps | SetVcmBinding | SetVcmModule | RemoveTrack | MoveTrack | SetTrackMute,
+    | AddVcmClip | SetVcmProps | SetVcmBinding | SetVcmModule | RemoveTrack | MoveTrack | SetTrackMute | SetClipMatte | ClearClipMatte,
     Field(discriminator="op"),
 ]
 

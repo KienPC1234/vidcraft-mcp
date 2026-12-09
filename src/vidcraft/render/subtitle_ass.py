@@ -57,18 +57,68 @@ def _motion_tags(motion: dict, dur_frames: int, fps: float,
     return ("{" + tags + "}") if tags else ""
 
 
-def _karaoke_text(words: list, fallback: str) -> str:
-    """Word-by-word sweep (\\kf) from manual timings. Durations are centiseconds
-    from the event start; validated upstream, clamped here defensively."""
-    parts = []
+_CLOSING_PUNCT = frozenset(",.!?:;)]}»”’…%")
+_OPENING_PUNCT = frozenset("([{«“‘")
+
+
+def _needs_leading_space(prev_raw: str, curr_raw: str) -> bool:
+    """Return True when two adjacent karaoke tokens need a single space separator."""
+    if not prev_raw or not curr_raw:
+        return False
+    if prev_raw[-1].isspace() or curr_raw[0].isspace():
+        return False
+    if curr_raw[0] in _CLOSING_PUNCT or prev_raw[-1] in _OPENING_PUNCT:
+        return False
+    return True
+
+
+def _karaoke_text(words: list, fallback: str, *, highlight: str = "sweep") -> str:
+    """Word-by-word sweep (\\kf) or instant (\\k) from word timings.
+
+    Tracks cumulative centiseconds from event start (0 ms) and emits silent
+    \\k<gap_cs> spacers before delayed words or inter-word pauses so lead-in
+    silence and gaps do not cause cumulative early highlight drift. Preserves
+    inter-word spacing when word tokens were stripped upstream.
+    """
+    tag = "\\k" if highlight == "instant" else "\\kf"
+    valid: list[tuple[float, float, str]] = []
     for w in words:
+        if not isinstance(w, dict):
+            continue
         try:
-            cs = max(1, int(round((float(w["end_ms"]) - float(w["start_ms"])) / 10.0)))
-            txt = str(w.get("text", "")).replace("{", "\\{").replace("}", "\\}")
+            ws = max(0.0, float(w["start_ms"]))
+            we = float(w["end_ms"])
         except (KeyError, TypeError, ValueError):
             continue
-        if txt:
-            parts.append(f"{{\\kf{cs}}}{txt}")
+        raw = str(w.get("text", ""))
+        if not raw.strip() or we <= ws:
+            continue
+        valid.append((ws, we, raw))
+    if not valid:
+        return fallback
+    valid.sort(key=lambda item: (item[0], item[1]))
+
+    parts: list[str] = []
+    cursor_cs = 0
+    prev_raw = ""
+    for ws, we, raw in valid:
+        need_space = bool(parts) and _needs_leading_space(prev_raw, raw)
+        esc = raw.replace("{", "\\{").replace("}", "\\}").replace("\n", "\\N")
+        start_cs = int(round(ws / 10.0))
+        end_cs = int(round(we / 10.0))
+        gap_cs = max(0, start_cs - cursor_cs)
+        if gap_cs > 0:
+            if need_space:
+                parts.append(f"{{\\k{gap_cs}}} ")
+                need_space = False
+            else:
+                parts.append(f"{{\\k{gap_cs}}}")
+            cursor_cs += gap_cs
+        dur_cs = max(1, end_cs - cursor_cs)
+        prefix_space = " " if need_space else ""
+        parts.append(f"{prefix_space}{{{tag}{dur_cs}}}{esc}")
+        cursor_cs += dur_cs
+        prev_raw = raw
     return "".join(parts) if parts else fallback
 
 
@@ -77,7 +127,7 @@ def _style_line(name: str, font: str, size: int, bold: int, outline_w: int,
                 mv: int) -> str:
     """One ASS V4+ style row. Punchy vs LowerThird differ in size/weight/
     outline/alignment/margins; per-family variants inherit their base row."""
-    return (f"Style: {name},{font},{size},&H00FFFFFF,&H000000FF,&H80000000,{back},"
+    return (f"Style: {name},{font},{size},&H00FFFFFF,&H00C4B8B0,&H80000000,{back},"
             f"{bold},0,0,0,100,100,{spacing},0,1,{outline_w},1,{align},"
             f"{ml},{mr},{mv},1")
 
@@ -113,7 +163,8 @@ def write_ass(project: Project, out: Path, fonts: list[str] | tuple[str, ...] | 
             style = _style_name(base, getattr(c, "font_family", "") or "")
             base_size = _base_rows(base)[0]
             prefix = _motion_tags(c.motion or {}, c.duration_frames, fps, base_size)
-            body = _karaoke_text(c.words or [], txt) if getattr(c, "words", None) else txt
+            highlight = "instant" if (c.motion or {}).get("karaoke_style") == "instant" else "sweep"
+            body = _karaoke_text(c.words or [], txt, highlight=highlight) if getattr(c, "words", None) else txt
             events.append(
                 f"Dialogue: 0,{_ass_time(start)},{_ass_time(end)},{style},,{0},{0},{0},,{prefix}{body}"
             )

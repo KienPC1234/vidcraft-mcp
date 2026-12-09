@@ -361,3 +361,47 @@ def validate_words(raw: list, clip_id: str) -> list[dict]:
             raise E.err("SCHEMA", "karaoke words must not overlap",
                         location={"clip_id": clip_id})
     return clean
+
+
+def validate_clip_matte(
+    asset_id: Any,
+    mode: Any,
+    src_in: Any,
+    feather_px: Any,
+    clip_id: str,
+) -> tuple[str, str, int, float]:
+    """Validate set_clip_matte parameters (pure, no I/O)."""
+    import math
+
+    aid = str(asset_id or "").strip()
+    if not aid:
+        raise E.err("SCHEMA", "set_clip_matte needs a non-empty asset_id",
+                    location={"clip_id": clip_id, "field": "asset_id"})
+    m_mode = str(mode or "luma")
+    if m_mode not in ("alpha", "alpha_inv", "luma", "luma_inv"):
+        raise E.err("SCHEMA",
+                    f"matte mode '{m_mode}' must be alpha|alpha_inv|luma|luma_inv",
+                    location={"clip_id": clip_id, "field": "mode"})
+    if isinstance(src_in, bool):
+        raise E.err("SCHEMA", "matte src_in must be an integer >= 0",
+                    location={"clip_id": clip_id, "field": "src_in"})
+    try:
+        m_src_in = int(src_in)
+    except (TypeError, ValueError):
+        raise E.err("SCHEMA", "matte src_in must be an integer >= 0",
+                    location={"clip_id": clip_id, "field": "src_in"}) from None
+    if m_src_in < 0:
+        raise E.err("SCHEMA", f"matte src_in {m_src_in} must be >= 0",
+                    location={"clip_id": clip_id, "field": "src_in"})
+    if isinstance(feather_px, bool):
+        raise E.err("SCHEMA", "matte feather_px must be a number in [0, 128]",
+                    location={"clip_id": clip_id, "field": "feather_px"})
+    try:
+        m_feather = float(feather_px)
+    except (TypeError, ValueError):
+        raise E.err("SCHEMA", "matte feather_px must be a number in [0, 128]",
+                    location={"clip_id": clip_id, "field": "feather_px"}) from None
+    if not math.isfinite(m_feather) or not 0.0 <= m_feather <= 128.0:
+        raise E.err("SCHEMA", f"matte feather_px {m_feather} out of range [0, 128]",
+                    location={"clip_id": clip_id, "field": "feather_px"})
+    return aid, m_mode, m_src_in, m_feather

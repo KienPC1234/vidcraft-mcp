@@ -2,10 +2,11 @@
 from __future__ import annotations
 
 import os
+import subprocess
 import sys
 from pathlib import Path
 from types import ModuleType
-from typing import TypedDict
+from typing import Any, TypedDict
 
 from vidcraft.platforms import linux, macos, posix, windows
 
@@ -56,4 +57,14 @@ def replace_file(source: Path, target: Path) -> None:
 def process_rss_mb(pid: int) -> float | None:
     if sys.platform.startswith("linux"):
         return linux.process_rss_mb(pid)
+    if sys.platform == "win32":
+        return windows.process_rss_mb(pid)
     return None
+
+
+def kill_process_tree(proc: subprocess.Popen[Any]) -> None:
+    """Terminate a child process and its descendants across platforms."""
+    if sys.platform == "win32":
+        windows.kill_process_tree(proc)
+    else:
+        posix.kill_process_tree(proc)

@@ -60,9 +60,15 @@ def _render(
         staged = Path(temp) / "speech.wav"
         try:
             if profile is None:
-                result = synthesize_speech(request, staged, backend=backend)
+                result = synthesize_speech(
+                    request, staged, backend=backend,
+                    on_proc=ctx.on_proc, cancel=lambda: ctx.cancelled,
+                )
             else:
-                result = synthesize_with_profile(profile, VoiceProfileScript(spans=request.spans), staged)
+                result = synthesize_with_profile(
+                    profile, VoiceProfileScript(spans=request.spans), staged,
+                    on_proc=ctx.on_proc, cancel=lambda: ctx.cancelled,
+                )
         except DomainError as exc:
             ctx.check()
             code = exc.payload["code"]

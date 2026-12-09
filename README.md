@@ -65,10 +65,13 @@ what the server can run on that machine.
 3. Use `preview(action="frame", debug=true)` for a screenshot and active clip
    diagnostics. Open the PNG through its `image_uri`. Use `render_preview`
    to review motion and audio.
-4. Run `qa_inspect` before `render_export`. For queued jobs, poll `job_get`
-   at the returned interval. Export an MP4 with an optional SRT sidecar.
-   For an editable handoff, use `project_maintain(action="package")` to
-   create a project ZIP. [MCP workflow](docs/MCP_WORKFLOW.md)
+4. Run `qa_inspect` or `director(action="post_edit_qa")` before
+   `render_export`. Use `job_get(..., wait_ms=15000)` (or `wait_ms=0` for
+   instant poll) to wait efficiently for queued jobs with MCP progress
+   updates; verified cache hits complete synchronously. Export an MP4 with
+   an optional SRT sidecar. For an editable handoff, use
+   `project_maintain(action="package")` to create a project ZIP.
+   [MCP workflow](docs/MCP_WORKFLOW.md)
 
 Use `asset_provider` to find stock media and production assets such as
 sound effects, music, video effects and fonts. The Google Fonts adapter
@@ -86,8 +89,11 @@ uv sync --frozen --extra codevideo-render
 uv run playwright install chromium
 ```
 
-Code Video renders approved VCM packages. Product Orbit binds a GLB to a
-scene with editable camera and light keyframes. For covers, use the Pillow
+Code Video renders approved VCM packages under configurable isolation
+(`VIDCRAFT_BROWSER_ISOLATION=ISOLATION_REQUIRED|ISOLATION_BEST_EFFORT|TRUSTED_LOCAL_ONLY`).
+Product Orbit binds a GLB to a scene with editable camera and light
+keyframes, and overlay clips support alpha/luma track mattes
+(`set_clip_matte`) alongside H2 media slots. For covers, use the Pillow
 renderer or capture HTML/TSX through Chromium. TypeScript and JSX builds
 need Node and esbuild. Tailwind source needs its CLI.
 [Product Orbit workflow](docs/engineering/VIDEO_3D.md#product-orbit-workflow) ·
@@ -104,10 +110,12 @@ with `vidcraft models fetch`. [Source media review](docs/MCP_WORKFLOW.md#review-
 [Model setup](docs/GPU_SETUP.md)
 
 Use `speech_synthesize` with an installed local voice or a pinned voice
-profile. Poll `job_get` for the verified WAV and use `asset_ingest` to
-add the selected narration to the timeline's source library. Cancellation
-discards the result before job completion. An in-flight local engine call
-may continue until it returns or reaches its timeout.
+profile (with warm isolated VieNeu worker lifecycle when configured). Use
+`job_get` for the verified WAV and `asset_ingest` to add the selected
+narration to the timeline's source library. Optional local alignment
+(`vidcraft.media.align`) and `director(action="narration_plan")` project
+verified word timings into karaoke captions and VCM cues. Cancellation
+terminates active worker processes and discards uncommitted results.
 
 ## Documentation
 

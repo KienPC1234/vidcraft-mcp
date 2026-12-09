@@ -35,9 +35,11 @@ from .edit import (
     handle_slip,
 )
 from .effects import (
+    handle_clear_clip_matte,
     handle_mask_track_add,
     handle_mask_track_clear,
     handle_remove_effect,
+    handle_set_clip_matte,
     handle_set_effect,
     handle_set_transition,
 )
@@ -181,6 +183,10 @@ def apply_ops(project: Project, ops: list) -> tuple[Project, dict]:
                 handle_mask_track_add(ctx, op)
             elif kind == "mask_track_clear":
                 handle_mask_track_clear(ctx, op)
+            elif kind == "set_clip_matte":
+                handle_set_clip_matte(ctx, op)
+            elif kind == "clear_clip_matte":
+                handle_clear_clip_matte(ctx, op)
             elif kind == "set_caption_font":
                 handle_set_caption_font(ctx, op)
             elif kind == "jcut":
