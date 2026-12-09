@@ -9,6 +9,7 @@ import shutil
 import subprocess
 import time
 import wave
+from dataclasses import replace
 from fractions import Fraction
 from pathlib import Path
 
@@ -17,7 +18,7 @@ import pytest
 from PIL import Image
 from pydantic import ValidationError
 
-from vidcraft.app.assets import ingest_local
+from vidcraft.app.assets import ingest_local, register_font_family
 from vidcraft.app.narration import NarrationSlot
 from vidcraft.app.projects import create_project
 from vidcraft.codevideo.trust import TrustStore
@@ -255,8 +256,12 @@ def _frequency(samples: np.ndarray) -> float:
 
 @pytest.mark.skipif(not all(shutil.which(binary) for binary in ("ffmpeg", "ffprobe")),
                     reason="requires FFmpeg and FFprobe")
-def test_real_preview_and_delivery_after_localized_narration_revision(setup, tmp_path):
+def test_real_preview_and_delivery_after_localized_narration_revision(setup, tmp_path, staged_caption_font):
     settings, pid, trust = setup
+    font, family = staged_caption_font
+    settings = replace(settings, caption_fonts=(family,))
+    font_asset, _ = _ingest(settings, pid, font)
+    register_font_family(settings, pid, [font_asset], family)
     revision = load_project(settings, pid).revision
     initial = _ingest(settings, pid, _pcm(tmp_path, "initial-voice", 11_500, 440))
     revised = _ingest(settings, pid, _pcm(tmp_path, "revision-voice", 20_100, 680))

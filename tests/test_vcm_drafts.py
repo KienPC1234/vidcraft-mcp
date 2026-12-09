@@ -167,6 +167,7 @@ def test_real_tsx_revisions_preview_and_revert(authoring, monkeypatch):
     from PIL import Image
 
     from vidcraft.codevideo import runtime
+    from vidcraft.codevideo.worker import compiler
     from vidcraft.mcp import server
 
     if not runtime.probe_render()["configured"] or not runtime.probe_build()["configured"]:
@@ -193,6 +194,14 @@ def test_real_tsx_revisions_preview_and_revert(authoring, monkeypatch):
     write("red")
     session = drafts.create(project, source).session_id
     project_dir = drafts.settings.project_dir(project)
+    run_child = compiler._run_child
+
+    def run_in_scratch(argv, *, cwd, source_file):
+        assert cwd.name.startswith("vcm-src-")
+        assert not cwd.is_relative_to(project_dir)
+        run_child(argv, cwd=cwd, source_file=source_file)
+
+    monkeypatch.setattr(compiler, "_run_child", run_in_scratch)
 
     def approved_frame(revision, want):
         built = drafts.build(project, session, revision)

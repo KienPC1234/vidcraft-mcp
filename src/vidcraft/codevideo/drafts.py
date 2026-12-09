@@ -370,8 +370,17 @@ class Drafts:
             with tempfile.TemporaryDirectory(prefix=".build-", dir=output.parent) as tmp:
                 candidate = Path(tmp) / "module.vcm"
                 try:
-                    result = _build_source(self.settings, source, out_path=candidate, project=project_id,
-                                           force=False, retain_source=True, draft=True)
+                    # The draft store has two digest-sized path components. On
+                    # Windows, CreateProcessW cannot use that deep directory as
+                    # the compiler's working directory.
+                    with tempfile.TemporaryDirectory(prefix="vcm-src-") as scratch:
+                        build_source = Path(scratch).resolve()
+                        files = _iter_source_files(source, DEFAULT_EXCLUDED_DIRS)
+                        freeze_source(files, source, build_source)
+                        if source_tree_hash(build_source) != (revision.tree_sha256, revision.files):
+                            raise err("CONFLICT", "Draft source changed before compilation")
+                        result = _build_source(self.settings, build_source, out_path=candidate,
+                                               project=project_id, force=False, retain_source=True, draft=True)
                     self._validate_source(folder, revision)
                     if candidate.stat().st_size > MAX_ARTIFACT_BYTES:
                         raise err("POLICY", "Draft artifact exceeds its byte limit")

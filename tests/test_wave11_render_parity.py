@@ -11,7 +11,7 @@ import cv2
 import numpy as np
 import pytest
 
-from vidcraft.app.assets import ingest_local
+from vidcraft.app.assets import ingest_local, register_font_family
 from vidcraft.app.projects import create_project
 from vidcraft.codevideo.package import build_package, inspect_package
 from vidcraft.codevideo.runtime import probe_render
@@ -98,14 +98,18 @@ def _decode(path: Path) -> list[np.ndarray]:
 @pytest.mark.skipif(not probe_render()["configured"], reason="Managed Chromium is unavailable")
 @pytest.mark.parametrize("fps", [Fraction(30, 1), Fraction(30000, 1001)], ids=["30", "ntsc"])
 def test_reference_parity_vcm_over_native_crossfade_with_captions_and_audio(
-    tmp_path, record_property, fps,
+    tmp_path, record_property, fps, staged_caption_font,
 ):
-    settings = Settings(data_dir=tmp_path / "ws", allowed_roots=(tmp_path.resolve(),))
+    font, family = staged_caption_font
+    settings = Settings(data_dir=tmp_path / "ws", allowed_roots=(tmp_path.resolve(),),
+                        caption_fonts=(family,))
     project = create_project(settings, "hybrid-transition", "youtube_landscape")
     project.canvas.width, project.canvas.height = WIDTH, HEIGHT
     project.timebase.fps_num, project.timebase.fps_den = fps.numerator, fps.denominator
     save_revision(settings, project)
     pid = project.project_id
+    font_asset = ingest_local(settings, pid, font)["asset_id"]
+    register_font_family(settings, pid, [font_asset], family)
     red = ingest_local(settings, pid, _footage(settings, tmp_path / "red.mp4", "red", 440, fps))["asset_id"]
     blue = ingest_local(settings, pid, _footage(settings, tmp_path / "blue.mp4", "blue", 880, fps))["asset_id"]
     digest, trust = _overlay(settings, pid, tmp_path, fps)
