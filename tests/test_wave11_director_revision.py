@@ -28,7 +28,14 @@ def test_director_revision_plan_uses_real_dry_run_and_can_be_applied(tmp_path):
     assert data["base_revision"] == project.revision
     assert data["would_be_revision"] == project.revision + 1
     assert data["creative_review"] == "pending"
-    assert {finding["revision"] for finding in data["technical_findings"]} <= {project.revision}
+    assert {finding["revision"] for finding in data["base_findings"]} <= {project.revision}
+    assert {finding["revision"] for finding in data["introduced_findings"]} <= {
+        data["would_be_revision"],
+    }
+    assert {finding["revision"] for finding in data["technical_findings"]} <= {
+        project.revision,
+        data["would_be_revision"],
+    }
     assert "opening_caption" in data["impact"]["touched"]
     assert load_project(settings, project.project_id).revision == project.revision
 
