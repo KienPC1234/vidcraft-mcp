@@ -1,4 +1,4 @@
-name: CI
+name: Wave 11 Windows diagnostics
 
 on:
   push:
@@ -11,31 +11,12 @@ concurrency:
   cancel-in-progress: ${{ github.event_name != 'workflow_dispatch' }}
 
 jobs:
-  core:
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, windows-latest]
-    runs-on: ${{ matrix.os }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
-        with:
-          enable-cache: true
-      - run: uv sync --frozen --extra dev --python 3.12
-      - run: uv run --no-sync pytest tests/core
-      - if: runner.os == 'Linux'
-        run: |
-          uv lock --check
-          uv run --no-sync ruff check src tests
-          uv run --no-sync mypy src
-
   integration:
     strategy:
       fail-fast: false
       matrix:
-        os: ${{ fromJSON(github.event_name == 'workflow_dispatch' && '["ubuntu-latest","windows-latest"]' || '["ubuntu-latest"]') }}
-        shard: [0, 1, 2, 3]
+        os: [windows-latest]
+        shard: [3]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -74,10 +55,11 @@ jobs:
       - name: Verify managed Chromium is discoverable
         run: uv run --no-sync python -c "from vidcraft.codevideo.runtime import probe_render; assert probe_render()['configured']"
       - name: Run regression suite
-        timeout-minutes: 30
+        timeout-minutes: 10
         run: uv run --no-sync python .github/scripts/test_shard.py ${{ matrix.shard }} 4
         env:
           UV_OFFLINE: "1"
+          PYTEST_ADDOPTS: "-vv -o faulthandler_timeout=60"
       - name: Smoke installed wheel
         if: matrix.shard == 0
         shell: bash
