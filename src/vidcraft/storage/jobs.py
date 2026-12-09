@@ -42,6 +42,19 @@ class JobContext:
         self._cancel = cancel
         self._report = on_progress
         self.on_proc = on_proc
+        self._abort_callbacks: list[Callable[[], None]] = []
+
+    def on_abort(self, cleanup: Callable[[], None]) -> None:
+        """Register worker-owned artifact cleanup if this job fails or is cancelled."""
+        self._abort_callbacks.append(cleanup)
+
+    def _abort(self) -> None:
+        for cleanup in reversed(self._abort_callbacks):
+            try:
+                cleanup()
+            except Exception:  # noqa: BLE001 — cleanup must preserve the original job error
+                continue
+        self._abort_callbacks.clear()
 
     def check(self) -> None:
         if self._cancel.is_set():
@@ -145,23 +158,30 @@ class _Manager:
                 with self._lock:
                     r = self._jobs.get(jid)
                     if r is None:
-                        return
-                    if self._cancel[jid].is_set():
-                        r["status"] = "cancelled"
-                    else:
-                        r["status"] = "completed"
-                        r["artifacts"] = artifacts
-                        r["progress"] = {"stage": "done", "done": 1, "total": 1}
+                        raise Cancelled("job no longer exists")
+                    ctx.check()
+                    previous = dict(r)
+                    r["status"] = "completed"
+                    r["artifacts"] = artifacts
+                    r["progress"] = {"stage": "done", "done": 1, "total": 1}
                     r["finished_at"] = time.time()
+                    try:
+                        self._save(s, project_id)
+                    except OSError:
+                        # Do not expose a completed record that failed publication.
+                        self._jobs[jid] = previous
+                        raise
                     self._by_key.pop(r.get("dedupe_key", ""), None)
-                    self._save(s, project_id)
             except Cancelled as e:
+                ctx._abort()
                 self._finish_cancelled(s, project_id, jid, str(e))
             except Exception as e:  # noqa: BLE001 — job failure must not kill the worker
+                ctx._abort()
                 with self._lock:
                     r = self._jobs.get(jid)
                     if r is not None:
                         r["status"] = "failed"
+                        r["artifacts"] = {}
                         if isinstance(e, DomainError):
                             r["error"] = e.payload
                         elif job_type.startswith("analysis."):

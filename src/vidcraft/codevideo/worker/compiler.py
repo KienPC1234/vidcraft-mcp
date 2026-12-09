@@ -278,7 +278,8 @@ def refuse_lifecycle_scripts(source_dir: Path | str) -> None:
 # ------------------------------------------------------------------ argv
 
 
-def esbuild_argv(esbuild_bin: str, src: Path, out: Path) -> list[str]:
+def esbuild_argv(esbuild_bin: str, src: Path, out: Path, *,
+                 ignore_tsconfig: bool = False) -> list[str]:
     """Fixed argv compiling one entry file-to-file (no shell, no bundle)."""
     suffix = src.suffix.lower()
     loader = _ESBUILD_LOADERS.get(suffix)
@@ -295,6 +296,7 @@ def esbuild_argv(esbuild_bin: str, src: Path, out: Path) -> list[str]:
         "--target=es2020",
         f"--outfile={out}",
         *_ESBUILD_BASE_FLAGS,
+        *(["--tsconfig-raw={}"] if ignore_tsconfig else []),
     ]
 
 
@@ -470,6 +472,7 @@ def compile_tree(
     esbuild_bin: str,
     tailwind_bin: str | None,
     run: Callable[[list[str]], None] | None = None,
+    ignore_tsconfig: bool = False,
 ) -> dict[str, Any]:
     """Compile worker inputs from ``source_dir`` into ``staged``.
 
@@ -515,7 +518,7 @@ def compile_tree(
         target = out / targets[rel]
         _assert_inside(root, src, rel)
         _assert_inside(out, target, targets[rel])
-        runner(esbuild_argv(esbuild_bin, src, target), rel)
+        runner(esbuild_argv(esbuild_bin, src, target, ignore_tsconfig=ignore_tsconfig), rel)
         compiled[targets[rel]] = _sha256_file(target)
     for rel in plan["styles"]:
         if tailwind_bin is None:

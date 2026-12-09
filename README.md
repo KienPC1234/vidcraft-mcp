@@ -103,6 +103,12 @@ Install the relevant dependency extra and fetch model weights explicitly
 with `vidcraft models fetch`. [Source media review](docs/MCP_WORKFLOW.md#review-source-media) ·
 [Model setup](docs/GPU_SETUP.md)
 
+Use `speech_synthesize` with an installed local voice or a pinned voice
+profile. Poll `job_get` for the verified WAV and use `asset_ingest` to
+add the selected narration to the timeline's source library. Cancellation
+discards the result before job completion. An in-flight local engine call
+may continue until it returns or reaches its timeout.
+
 ## Documentation
 
 The [documentation index](docs/README.md) links to architecture, feature

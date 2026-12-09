@@ -71,10 +71,11 @@ from __future__ import annotations
 import io
 import os
 import sys
+import tempfile
 from pathlib import Path
 from shutil import which
 from typing import Any, Literal
-from urllib.parse import urlparse
+from urllib.parse import quote, urlparse
 from urllib.request import url2pathname
 
 from PIL import Image
@@ -82,6 +83,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from vidcraft.codevideo import runtime
 from vidcraft.domain.errors import DomainError, err
+from vidcraft.platforms.chromium_linux import NAMESPACE_COMPOSITION, make_launcher
 
 __all__ = ["BrowserExecutor", "FrameRequest", "FrameResult", "Rational",
            "FRAME_CONTEXT_VERSION", "SandboxProfile", "sandbox_env", "sandbox_prefix",
@@ -441,8 +443,6 @@ def _sandbox_unavailable(
             {"action": "install_os_sandbox",
              "reason": "provide bubblewrap on Linux before running untrusted "
                        "compositions with OS isolation"},
-            {"action": "run_without_os_sandbox",
-             "reason": "The request guard still applies; only user-approved package hashes may render"},
         ],
     )
 
@@ -722,9 +722,10 @@ class BrowserExecutor:
                 "sandbox must be a SandboxProfile or None",
             )
         self.sandbox = sandbox
-        self.sandbox_prefix: list[str] | None = None
-
-        self._entry_uri = target.as_uri()
+        self._launcher_dir: tempfile.TemporaryDirectory[str] | None = None
+        self._isolated = sandbox is not None and sandbox.helper.strip().lower() != "none"
+        self._entry_uri = (f"file://{quote(str(NAMESPACE_COMPOSITION / self.entry))}"
+                           if self._isolated else target.as_uri())
         self._driver: Any | None = None
         self._browser: Any | None = None
         self._context: Any | None = None
@@ -759,11 +760,13 @@ class BrowserExecutor:
         if self._started:
             return self
 
-        if self.sandbox is not None and self.sandbox.helper.strip().lower() != "none":
-            # Helpers are used by the isolated build worker. A browser request
-            # for that isolation must fail until it has an actual wrapper.
-            raise _sandbox_unavailable(
-                self.sandbox, self.sandbox.helper, "the browser has no OS helper wrapper")
+        if self._isolated:
+            assert self.sandbox is not None
+            if (not sys.platform.startswith("linux")
+                    or self.sandbox.helper.strip().lower() not in ("auto", "bwrap")
+                    or self.allow_network or not self.sandbox.no_net or self.sandbox.user is not None):
+                raise _sandbox_unavailable(
+                    self.sandbox, "bwrap", "the Chromium namespace requires the Linux offline profile")
 
         report = self.probe()
         if not report["configured"]:
@@ -783,10 +786,27 @@ class BrowserExecutor:
                 "the Playwright Python package is not importable"
             ) from exc
 
+        if self._isolated:
+            assert self.sandbox is not None
+            try:
+                self._launcher_dir = tempfile.TemporaryDirectory(prefix="vidcraft-chromium-")
+                managed = str(make_launcher(
+                    Path(self._launcher_dir.name), Path(managed), self.composition_dir,
+                    cpu_sec=self.sandbox.cpu_sec, max_processes=self.sandbox.max_processes,
+                    max_file_mb=self.sandbox.max_file_mb, wall_seconds=60,
+                ))
+            except (OSError, DomainError) as exc:
+                self._shutdown()
+                if isinstance(exc, DomainError):
+                    raise
+                raise _sandbox_unavailable(
+                    self.sandbox, "bwrap", "could not prepare the isolated Chromium launcher",
+                ) from None
+
         try:
             self._driver = sync_playwright().start()
         except Exception as exc:  # noqa: BLE001 - driver errors are external
-            self._driver = None
+            self._shutdown()
             raise _browser_error(
                 "BROWSER_START_FAILED",
                 "could not start the Playwright driver",
@@ -805,6 +825,11 @@ class BrowserExecutor:
             )
         except Exception as exc:  # noqa: BLE001
             self._shutdown()
+            if self._isolated:
+                assert self.sandbox is not None
+                raise _sandbox_unavailable(
+                    self.sandbox, "bwrap", "could not launch Chromium inside the namespace",
+                ) from None
             raise _browser_error(
                 "BROWSER_START_FAILED",
                 "could not launch the managed Chromium",
@@ -914,6 +939,12 @@ class BrowserExecutor:
             except Exception:  # noqa: BLE001
                 pass
             self._driver = None
+        if self._launcher_dir is not None:
+            try:
+                self._launcher_dir.cleanup()
+            except OSError:
+                pass
+            self._launcher_dir = None
 
     def __enter__(self) -> BrowserExecutor:
         return self.start()
@@ -936,8 +967,12 @@ class BrowserExecutor:
             parsed = urlparse(url)
             if parsed.netloc not in ("", "localhost"):
                 return False  # UNC / remote file share
-            candidate = Path(url2pathname(parsed.path)).resolve()
-            return candidate.is_relative_to(self.composition_dir)
+            requested = Path(url2pathname(parsed.path))
+            if self._isolated:
+                if not requested.is_relative_to(NAMESPACE_COMPOSITION):
+                    return False
+                requested = self.composition_dir / requested.relative_to(NAMESPACE_COMPOSITION)
+            return requested.resolve().is_relative_to(self.composition_dir)
 
         def _route(route: Any) -> None:
             try:

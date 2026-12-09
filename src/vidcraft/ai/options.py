@@ -51,6 +51,7 @@ class SttOptions(BaseModel):
     hotwords: list[Hotword] = Field(default_factory=list, max_length=24)
     beam_size: int = Field(default=5, ge=1, le=10)
     vad: bool = True
+    vad_separate_windows: bool = False  # chunked analysis preserves distinct speech windows
     vad_threshold: float = Field(default=0.5, ge=0.0, le=1.0)
     min_silence_ms: int = Field(default=2000, ge=0, le=10000)
     speech_pad_ms: int = Field(default=400, ge=0, le=5000)

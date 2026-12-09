@@ -57,6 +57,7 @@ from vidcraft.preview.signature import (
     reference_preview_signature,
 )
 from vidcraft.render.browser_executor import FRAME_CONTEXT_VERSION
+from vidcraft.render.ffmpeg_backend import VCM_OVERLAY_CLOCK_VERSION
 from vidcraft.render.executor_v2_video import (
     RENDERER_VERSION as V2_RENDERER_VERSION,
     VideoSliceSpec,
@@ -70,7 +71,9 @@ from vidcraft.settings import Settings
 from vidcraft.storage.store import timeline_path
 
 #: Bump when the v1 reference preview semantics change.
-V1_REFERENCE_VERSION = f"preview-reference-render/5|frame-context/{FRAME_CONTEXT_VERSION}"
+V1_REFERENCE_VERSION = (
+    f"preview-reference-render/5|frame-context/{FRAME_CONTEXT_VERSION}|{VCM_OVERLAY_CLOCK_VERSION}"
+)
 CACHE_HASH_LEN = 40
 # Each layer has its own Chromium capture. Bound the interactive path to the
 # pair covered by preview/delivery parity tests.

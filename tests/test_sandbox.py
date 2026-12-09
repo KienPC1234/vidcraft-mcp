@@ -18,13 +18,14 @@ from vidcraft.render.browser_executor import (
 )
 
 
-def test_browser_refuses_an_os_wrapper_it_cannot_apply(tmp_path, monkeypatch):
+def test_browser_refuses_an_os_wrapper_on_unsupported_hosts(tmp_path, monkeypatch):
     (tmp_path / "entry.html").write_text("<!doctype html>", encoding="utf-8")
 
     def unexpected():
         pytest.fail("browser startup must stop before the capability probe")
 
     monkeypatch.setattr(BrowserExecutor, "probe", staticmethod(unexpected))
+    monkeypatch.setattr(sys, "platform", "win32")
     executor = BrowserExecutor(tmp_path, "entry.html", width=32, height=32,
                                fps=Rational(num=30, den=1), sandbox=SandboxProfile(helper="bwrap"))
     with pytest.raises(DomainError) as caught:

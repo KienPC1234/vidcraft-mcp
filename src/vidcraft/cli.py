@@ -4,12 +4,19 @@ from __future__ import annotations
 import shutil
 import subprocess
 import sys
+from collections.abc import Callable
+from functools import wraps
 from pathlib import Path
-from typing import Literal, cast
+from typing import TYPE_CHECKING, Concatenate, Literal, ParamSpec, cast
 
 import click
 
 from vidcraft.settings import SETTINGS
+
+if TYPE_CHECKING:
+    from vidcraft.codevideo.drafts import DraftSession, Drafts
+
+_draft_parameters = ParamSpec("_draft_parameters")
 
 
 @click.group()
@@ -326,36 +333,58 @@ def speech_grp() -> None:
     """Synthesize speech with an installed local backend."""
 
 
+def _read_speech_input(path: Path) -> bytes:
+    try:
+        with path.open("rb") as handle:
+            data = handle.read(256 * 1024 + 1)
+    except OSError as exc:
+        raise click.ClickException("Speech input could not be read") from exc
+    if len(data) > 256 * 1024:
+        raise click.ClickException("Speech input exceeds 256 KiB")
+    return data
+
+
 @speech_grp.command("synthesize")
 @click.argument("request_file", type=click.Path(exists=True, dir_okay=False, path_type=Path))
 @click.argument("output", type=click.Path(dir_okay=False, path_type=Path))
 @click.option("--backend", default="auto", help="Use vidcraft models backends to list engines.")
-def speech_synthesize_cmd(request_file: Path, output: Path, backend: str) -> None:
+@click.option("--profile", "profile_file", type=click.Path(exists=True, dir_okay=False, path_type=Path),
+              help="Use a pinned voice profile JSON. The request then contains only language spans.")
+def speech_synthesize_cmd(request_file: Path, output: Path, backend: str,
+                          profile_file: Path | None) -> None:
     """Render an explicit language-span JSON request into a PCM WAV."""
     from pydantic import ValidationError
 
-    from vidcraft.ai import TtsRequest, synthesize_speech
+    from vidcraft.ai.tts import (
+        TtsRequest,
+        VoiceProfile,
+        VoiceProfileScript,
+        synthesize_speech,
+        synthesize_with_profile,
+    )
     from vidcraft.domain.errors import DomainError
 
     if output.suffix.lower() != ".wav":
         raise click.ClickException("Speech output must have a .wav extension")
-    if request_file.resolve() == output.resolve():
-        raise click.ClickException("Speech output must differ from its request file")
+    inputs = (request_file,) if profile_file is None else (request_file, profile_file)
+    if any(path.resolve() == output.resolve() for path in inputs):
+        raise click.ClickException("Speech output must differ from its inputs")
+    data = _read_speech_input(request_file)
     try:
-        with request_file.open("rb") as handle:
-            data = handle.read(256 * 1024 + 1)
-    except OSError as exc:
-        raise click.ClickException("Speech request could not be read") from exc
-    if len(data) > 256 * 1024:
-        raise click.ClickException("Speech request exceeds 256 KiB")
-    try:
-        request = TtsRequest.model_validate_json(data)
-        result = synthesize_speech(request, output, backend=backend)
+        if profile_file is None:
+            request = TtsRequest.model_validate_json(data)
+            result = synthesize_speech(request, output, backend=backend)
+        else:
+            profile = VoiceProfile.model_validate_json(_read_speech_input(profile_file))
+            if backend not in ("auto", profile.backend):
+                raise click.ClickException("Speech backend does not match the voice profile")
+            script = VoiceProfileScript.model_validate_json(data)
+            result = synthesize_with_profile(profile, script, output)
     except ValidationError as exc:
         raise click.ClickException(f"Invalid speech request ({exc.error_count()} validation errors)") from exc
     except DomainError as exc:
         raise click.ClickException(f"{exc.payload['code']}: {exc.payload['message']}") from exc
-    click.echo(result.model_dump_json(exclude={"spans": {"__all__": {"text"}}}))
+    click.echo(result.model_dump_json(exclude_none=True, exclude={"spans": {"__all__": {"text"}}}))
 
 
 @main.command("font-attach")
@@ -463,6 +492,133 @@ def codevideo_restore_source_cmd(package: Path, destination: Path) -> None:
     except DomainError as exc:
         raise click.ClickException(exc.payload["message"]) from exc
     click.echo(str(result))
+
+
+@codevideo_grp.group("draft")
+def codevideo_draft_grp() -> None:
+    """Create and revise project-local VCM source drafts."""
+
+
+def _draft_command(
+    fn: Callable[Concatenate[Drafts, _draft_parameters], DraftSession | dict],
+) -> Callable[_draft_parameters, None]:
+    """Render a JSON response for the local agent authoring commands."""
+    @wraps(fn)
+    def invoke(*args: _draft_parameters.args, **kwargs: _draft_parameters.kwargs) -> None:
+        import json
+
+        from vidcraft.codevideo.drafts import DraftSession, Drafts
+        from vidcraft.domain.errors import DomainError, err
+
+        try:
+            result = fn(Drafts(SETTINGS), *args, **kwargs)
+        except DomainError as exc:
+            click.echo(json.dumps(exc.envelope(), ensure_ascii=False))
+            raise click.exceptions.Exit(1) from None
+        except OSError as exc:
+            error = (err("CONFLICT", "Draft operation could not acquire its lock")
+                     if isinstance(exc, TimeoutError) else err("POLICY", "Draft filesystem operation failed"))
+            click.echo(json.dumps(error.envelope(), ensure_ascii=False))
+            raise click.exceptions.Exit(1) from None
+        if isinstance(result, DraftSession):
+            payload = result.view()
+            failed = click.get_current_context().command.name == "build" and (
+                payload["validation_status"] == "invalid" or payload["build_status"] == "failed"
+            )
+        else:
+            payload = result
+            failed = False
+        click.echo(json.dumps({"ok": not failed, "data": payload}, ensure_ascii=False))
+        if failed:
+            raise click.exceptions.Exit(1)
+    return invoke
+
+
+@codevideo_draft_grp.command("create")
+@click.argument("project_id")
+@click.argument("source", type=click.Path(path_type=Path, exists=True))
+@click.option("--from-package", is_flag=True, help="Start with an approved package that retains its source")
+@click.option("--base-revision", type=click.IntRange(min=1), help="Require this timeline revision")
+@_draft_command
+def codevideo_draft_create(drafts: Drafts, project_id: str, source: Path, from_package: bool,
+                           base_revision: int | None) -> DraftSession:
+    """Create a draft and snapshot the source directory or approved package."""
+    return drafts.create(project_id, source, from_package=from_package, base_revision=base_revision)
+
+
+@codevideo_draft_grp.command("status")
+@click.argument("project_id")
+@click.argument("session_id")
+@_draft_command
+def codevideo_draft_status(drafts: Drafts, project_id: str, session_id: str) -> DraftSession:
+    """Show draft revisions, content hashes and build diagnostics."""
+    return drafts.status(project_id, session_id)
+
+
+@codevideo_draft_grp.command("update")
+@click.argument("project_id")
+@click.argument("session_id")
+@click.argument("source", type=click.Path(path_type=Path, exists=True, file_okay=False))
+@click.option("--base-draft-revision", required=True, type=click.IntRange(min=1))
+@_draft_command
+def codevideo_draft_update(drafts: Drafts, project_id: str, session_id: str, source: Path, base_draft_revision: int) -> DraftSession:
+    """Take a new versioned snapshot of the edited source directory."""
+    return drafts.update(project_id, session_id, base_draft_revision, source)
+
+
+@codevideo_draft_grp.command("revert")
+@click.argument("project_id")
+@click.argument("session_id")
+@click.argument("revision", type=click.IntRange(min=1))
+@click.option("--base-draft-revision", required=True, type=click.IntRange(min=1))
+@_draft_command
+def codevideo_draft_revert(drafts: Drafts, project_id: str, session_id: str, revision: int, base_draft_revision: int) -> DraftSession:
+    """Restore previous source as a new draft revision."""
+    return drafts.revert(project_id, session_id, base_draft_revision, revision)
+
+
+@codevideo_draft_grp.command("build")
+@click.argument("project_id")
+@click.argument("session_id")
+@click.option("--base-draft-revision", required=True, type=click.IntRange(min=1))
+@_draft_command
+def codevideo_draft_build(drafts: Drafts, project_id: str, session_id: str, base_draft_revision: int) -> DraftSession:
+    """Compile the current source and record its diagnostics and exact hash."""
+    return drafts.build(project_id, session_id, base_draft_revision)
+
+
+@codevideo_draft_grp.command("request-approval")
+@click.argument("project_id")
+@click.argument("session_id")
+@click.option("--base-draft-revision", required=True, type=click.IntRange(min=1))
+@_draft_command
+def codevideo_draft_request_approval(drafts: Drafts, project_id: str, session_id: str, base_draft_revision: int) -> dict:
+    """Request human approval for this exact compiled hash."""
+    return drafts.request_approval(project_id, session_id, base_draft_revision)
+
+
+@codevideo_draft_grp.command("publish")
+@click.argument("project_id")
+@click.argument("session_id")
+@click.option("--base-draft-revision", required=True, type=click.IntRange(min=1))
+@_draft_command
+def codevideo_draft_publish(drafts: Drafts, project_id: str, session_id: str, base_draft_revision: int) -> dict:
+    """Publish the approved package into the project module library."""
+    return drafts.publish(project_id, session_id, base_draft_revision)
+
+
+@codevideo_draft_grp.command("discard")
+@click.argument("project_id")
+@click.argument("session_id")
+@click.option("--base-draft-revision", required=True, type=click.IntRange(min=1))
+@click.option("--yes", is_flag=True, required=True, help="Confirm removal of the selected draft and its source history")
+@_draft_command
+def codevideo_draft_discard(drafts: Drafts, project_id: str, session_id: str, base_draft_revision: int,
+                            yes: bool) -> dict:
+    """Discard one draft. Published modules remain in the project library."""
+    if not yes:
+        raise click.UsageError("Specify --yes to discard the selected draft.")
+    return drafts.discard(project_id, session_id, base_draft_revision)
 
 
 @main.command("diagnostics")

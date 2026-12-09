@@ -37,6 +37,7 @@ from vidcraft.mcp.contracts import (
     ProviderTestIn,
     QAInspectIn,
     RenderCompileIn,
+    SpeechSynthesizeIn,
     ThumbnailIn,
     TranscriptTranscribeIn,
 )
@@ -49,6 +50,7 @@ from vidcraft.mcp.tools import preview as _t_preview
 from vidcraft.mcp.tools import project as _t_project
 from vidcraft.mcp.tools import render as _t_render
 from vidcraft.mcp.tools import settings_tools as _t_settings
+from vidcraft.mcp.tools import speech as _t_speech
 from vidcraft.mcp.tools import thumbnail as _t_thumbnail
 from vidcraft.mcp.tools import timeline as _t_timeline
 from vidcraft.mcp.tools.common import (  # noqa: F401 — re-exported for compat
@@ -65,7 +67,7 @@ from vidcraft.mcp.tools.common import (  # noqa: F401 — re-exported for compat
 from vidcraft.render import ffmpeg_backend
 from vidcraft.settings import SETTINGS
 
-mcp = FastMCP("vidcraft")
+mcp = FastMCP("vidcraft", middleware=[_t_speech.SpeechArgumentPrivacy()])
 
 # Hash-only .vcm trust. Approval is CLI/GUI-only; this module only requests
 # trust and reads the store for the timeline gate (tests monkeypatch it).
@@ -387,6 +389,9 @@ def render_export(project_id: str,
 @mcp.resource("vidcraft://frames/{project_id}/{kind}/{filename}", mime_type="image/png")
 def frame_screenshot(project_id: str, kind: str, filename: str) -> bytes:
     """Read a PNG identified by a timeline, Code Video, or footage response."""
+    import hashlib
+    import json
+    import re
     from urllib.parse import unquote
 
     from vidcraft.domain.errors import err
@@ -400,13 +405,44 @@ def frame_screenshot(project_id: str, kind: str, filename: str) -> bytes:
     project = SETTINGS.project_dir(project_id).resolve()
     root = project / "renders" / folders[kind]
     target = root / name
-    if (project.parent != SETTINGS.data_dir.resolve() or root.resolve() != root
+    if (project != SETTINGS.data_dir.resolve() / project_id or root.resolve() != root
             or target.is_symlink() or not target.is_file()):
         raise err("NOT_FOUND", "Screenshot not found")
+    digest = None
+    hashes: list[str] = []
+    if kind == "codevideo":
+        match = re.fullmatch(r"([0-9a-f]{64})_\d+_([0-9a-f]{64})_(?:approved|linux-bwrap)\.png", name)
+        if match is None or not TRUST_STORE.is_trusted(match[1]):
+            raise err("POLICY", "Code Video preview needs current approval and a fresh frame reference")
+        hashes = [match[1]]
+        digest = match[2]
+    elif kind == "timeline":
+        metadata = target.with_suffix(".json")
+        try:
+            if metadata.is_symlink() or not metadata.is_file():
+                raise ValueError
+            with metadata.open("rb") as handle:
+                raw = handle.read(MAX_INLINE_BYTES + 1)
+            if len(raw) > MAX_INLINE_BYTES:
+                raise ValueError
+            record = json.loads(raw)
+            digest = record["sha256"]
+            hashes = record["vcm_hashes"]
+            if (not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest)
+                    or not isinstance(hashes, list) or any(
+                        not isinstance(item, str) or not re.fullmatch(r"sha256:[0-9a-f]{64}", item)
+                        for item in hashes)):
+                raise ValueError
+        except (OSError, ValueError, KeyError, TypeError):
+            raise err("POLICY", "Request a fresh timeline frame reference") from None
     with target.open("rb") as handle:
         data = handle.read(MAX_INLINE_BYTES + 1)
     if not data.startswith(b"\x89PNG\r\n\x1a\n") or len(data) > MAX_INLINE_BYTES:
         raise err("MEDIA", "Screenshot is invalid or too large to read through MCP")
+    if digest is not None and hashlib.sha256(data).hexdigest() != digest:
+        raise err("MEDIA", "Screenshot contents changed. Request a fresh frame reference")
+    for package_hash in hashes:
+        TRUST_STORE.require_trusted(package_hash)
     return data
 
 
@@ -532,6 +568,16 @@ def transcript_transcribe(inp: TranscriptTranscribeIn) -> dict:
 
 
 @mcp.tool()
+def speech_synthesize(inp: SpeechSynthesizeIn) -> dict:
+    """Queue local narration using a typed request or a pinned voice profile.
+    Inspect voices with ai_status, then poll job_get for the verified WAV.
+    The result is a project-local artifact. Add it to the source library
+    with asset_ingest when ready.
+    """
+    return _t_speech.speech_synthesize_impl(SETTINGS, inp)
+
+
+@mcp.tool()
 def ai_status() -> dict:
     """Open AI backends + named model presets. Lists what is installed and
     usable on this machine (never downloads); `ai_model` registers a local
@@ -575,8 +621,12 @@ def director(inp: DirectorIn) -> dict:
     runs the normal approve/acquire/ingest/provenance path, and returns a copy
     of the brief whose footage entries carry real manifest asset ids. It never
     writes the timeline; continue with ``edit_plan`` + ``timeline_patch``.
+
+    ``revision_plan`` runs strict preflight on a pinned revision and validates
+    the agent's proposed operations by dry run. It returns the corresponding
+    timeline patch and the preflight findings for review.
     """
-    return _t_director.director_impl(SETTINGS, inp)
+    return _t_director.director_impl(SETTINGS, inp, trust_store=TRUST_STORE)
 
 
 @mcp.tool()

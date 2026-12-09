@@ -264,6 +264,7 @@ def extract_numbered_frame(s: Settings, video: Path, frame: int, out: Path) -> N
 #: Bump when per-segment render semantics change. Part of every segment key
 #: so an upgrade never serves pixels produced by different code.
 SEG_RENDER_VERSION = "vidcraft-seg/2"
+VCM_OVERLAY_CLOCK_VERSION = "vcm-overlay-clock/2"
 
 
 def _content_sha256(path: Path) -> str:
@@ -1718,10 +1719,11 @@ def render_project(s: Settings, project: Project, assets: dict[str, Path], out: 
 
     overlap_frames = {(tr.left_clip_id, tr.right_clip_id): tr.duration_frames
                       for tr in project.transitions}
-    captions = remap_captions(project, [
+    applied_folds = [
         (_node_end[left], overlap_frames[left, right])
         for left, right, _ in xfade_spans if left in _node_end
-    ])
+    ]
+    captions = remap_captions(project, applied_folds)
     if record is not None:
         record["caption_windows"] = caption_windows(captions)
 
@@ -1763,9 +1765,25 @@ def render_project(s: Settings, project: Project, assets: dict[str, Path], out: 
         overlay_pix = "rgba" if alpha else "yuv420p"
         # Post-shrink window: content after a folded xfade sits earlier in
         # the output than on the authored timeline (see _xshift above).
-        start = ov.start_frame / fps - _xshift(ov.start_frame)
-        end = ((ov.start_frame + ov.duration_frames) / fps
-               - _xshift(ov.start_frame + ov.duration_frames))
+        clip_start = ov.start_frame
+        clip_end = clip_start + ov.duration_frames
+        if full_frame_vcm:
+            start_frame = clip_start - sum(
+                span for boundary, span in applied_folds if boundary <= clip_start)
+            # A fold at the excluded end belongs to the next authored frame.
+            # A clip crossing that boundary keeps the existing shortened window.
+            end_frame = clip_end - sum(
+                span for boundary, span in applied_folds if boundary < clip_end)
+            if end_frame <= start_frame:
+                raise err(
+                    "UNSUPPORTED", "A native transition collapses the VCM overlay window",
+                    location={"clip_id": ov.id, "start_frame": clip_start, "end_frame": clip_end},
+                    suggestions=[{"hint": "Place the overlay on one side of the transition or extend it"}],
+                )
+            start, end = start_frame / fps, end_frame / fps
+        else:
+            start = clip_start / fps - _xshift(clip_start)
+            end = clip_end / fps - _xshift(clip_end)
         om = ov.params.get("motion", {}) or {}
         tf = ov.params.get("transform", {}) or {}
         blend = str(tf.get("blend", "normal") or "normal")
@@ -1825,11 +1843,11 @@ def render_project(s: Settings, project: Project, assets: dict[str, Path], out: 
         # mapping. Image inputs share the branch: a single still shifted to
         # `start` keeps repeating through the window (verified by
         # test_image_overlay_starting_past_zero_is_visible).
-        exact_vcm_clock = full_frame_vcm and not xfade_spans
-        if exact_vcm_clock and ov.start_frame > 0:
-            # The fps filter above establishes one timestamp tick per project
-            # frame. An integer offset keeps the initial frame on its mark.
-            pip = pip.filter("setpts", f"PTS+{ov.start_frame}")
+        if full_frame_vcm:
+            # Prepared VCM input has one timestamp tick per project frame.
+            # Shifting by integer ticks keeps local frame zero aligned after a fold.
+            if start_frame > 0:
+                pip = pip.filter("setpts", f"PTS+{start_frame}")
         elif start > 0:
             pip = pip.filter("setpts", f"PTS+{start:.6f}/TB")
         # A code-video overlay is rendered at the full project canvas. Unless
@@ -1864,9 +1882,8 @@ def render_project(s: Settings, project: Project, assets: dict[str, Path], out: 
             ox, oy = _overlay_xy(om, start, end, fps, vcm_tf)
         else:
             ox, oy = _overlay_xy(om, start, end, fps, tf)
-        if exact_vcm_clock:
-            last_frame = ov.start_frame + ov.duration_frames - 1
-            en = f"between(n,{ov.start_frame},{last_frame})"
+        if full_frame_vcm:
+            en = f"between(n,{start_frame},{end_frame - 1})"
         else:
             en = f"between(t,{start:.3f},{end:.3f})"
         if blend == "normal":

@@ -41,8 +41,9 @@ def test_pronunciation_preserves_original_and_targets_approved_language():
 
 
 def test_registry_lists_comparison_capability():
-    item, = Registry().describe("tts")
-    assert item["name"] == "espeak-ng"
+    items = {item["name"]: item for item in Registry().describe("tts")}
+    item = items["espeak-ng"]
+    assert items["vieneu-turbo"]["capabilities"]["quality"] == "experimental"
     assert item["capabilities"]["quality"] == "comparison"
     assert "vi" in item["capabilities"]["locales"]
     assert item["capabilities"]["voice_cloning"] is False

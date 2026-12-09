@@ -6,7 +6,7 @@ Use [current status](../STATUS.md) for verified behavior and
 | Priority | Work | Acceptance evidence |
 |---|---|---|
 | 1 | Validate native Windows preview, export, jobs, project storage, fonts and browser workflows | Recorded CI runs or equivalent native test runs on the current revision |
-| 2 | Verify Chromium native sandbox where supported and implement the browser helper wrapper | Real isolation evidence and typed refusal on missing prerequisites |
+| 2 | Extend the Linux standalone Chromium wrapper to delivery and validate Windows isolation | Real wrapper, driver and process-tree budget evidence with typed refusal on missing prerequisites |
 | 3 | Expand V2 parity one delivery case at a time | V1/V2 artifact comparison for frame count, timing, pixels and audio before promoting a feature |
 | 4 | Extend VCM transition coverage for shared neighbors and dynamic styling | Playback evidence for chained transitions, static and dynamic placement, and explicit audio-track timing |
 | 5 | Verify configured Pexels and Pixabay paths | Live search, verified acquisition, and stored rights evidence without logging credentials |
@@ -31,10 +31,19 @@ See the [3D Code Video guide](VIDEO_3D.md) for Product Orbit and the remaining
 | Order | Work | Acceptance evidence |
 |---|---|---|
 | 1 | Benchmark STT on consented English and Vietnamese footage with varied accents, noise and mixed speech | Report WER/CER, timing error, latency, and peak RAM for Tiny, Small and a higher quality tier before choosing defaults |
-| 2 | Add source-range transcription and resumable indexing for long recordings | Verify source offsets across chunks, results after interruption, and bounded resource use on a one-hour recording |
+| 2 | Verify resumable STT on natural recordings and evaluate forced alignment | One-hour CPU memory and resume evidence, seam review, word alignment error |
 | 3 | Sample CLIP around shot changes and benchmark multilingual transcript retrieval | Measure top-k moment recall and seek error on brief subjects and timestamped transcripts with queries in different languages |
 | 4 | Evaluate OCR and speaker diarization as separate local backends | Record per-language OCR accuracy and timestamped speaker-turn errors with provenance and review cues |
 
 Mixed-language speech decoding records a transcript-level language tag.
 Per-cue language attribution for code-switched speech needs its own
 ground-truth evaluation before the engine can emit it.
+
+## Wave 11 follow-up
+
+| Order | Work | Acceptance evidence |
+|---|---|---|
+| 1 | Extend Linux isolation to VCM used in delivery and bound Playwright driver/process tree | Fail-closed smoke and cleanup including hung composition, native Windows verification |
+| 2 | Advance hybrid VCM matte/3D and preview parity | Real footage with a licensed GLB, alpha/luma, captions and transition in an editable MP4 workflow |
+| 3 | Integrate queued TTS and narration dependencies | Cancel and revise a VI/EN segment, re-time captions and cues with reliable alignment, retain unaffected scenes |
+| 4 | Run the remaining demos and benchmark comparison | Reproducible output, quality review, resource evidence and project handoff |

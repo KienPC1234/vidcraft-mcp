@@ -47,7 +47,7 @@ class TtsCapabilities(BaseModel):
     ssml: bool = False
     ipa: bool = False
     word_timestamps: bool = False
-    quality: Literal["comparison", "production"]
+    quality: Literal["comparison", "experimental", "production"]
 
 
 class TtsSpan(BaseModel):
@@ -114,6 +114,57 @@ class TtsRequest(BaseModel):
         return self
 
 
+class VoiceProfile(BaseModel):
+    """Reproducible user preset for an existing, registry-listed voice."""
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    schema_version: Literal[1] = 1
+    id: Identifier
+    revision: int = Field(default=1, ge=1, strict=True)
+    backend: Identifier
+    model: str = Field(min_length=1, max_length=200)
+    model_version: str = Field(min_length=1, max_length=200)
+    voice_id: Identifier
+    locales: tuple[str, ...] = Field(min_length=1, max_length=16)
+    rate: float = Field(default=1.0, ge=0.5, le=2.0)
+    sample_rate: int = Field(ge=8000, le=192000, strict=True)
+    lexicon: tuple[PronunciationOverride, ...] = Field(default=(), max_length=64)
+
+    @field_validator("locales")
+    @classmethod
+    def _locales(cls, value: tuple[str, ...]) -> tuple[str, ...]:
+        tags = tuple(normalize_tag(tag) for tag in value)
+        if len(set(tags)) != len(tags):
+            raise ValueError("duplicate profile locale")
+        return tags
+
+    @model_validator(mode="after")
+    def _explicit_preset(self) -> VoiceProfile:
+        if self.backend.casefold() == "auto":
+            raise ValueError("a voice profile must pin an explicit backend")
+        if any(entry.lang not in self.locales or entry.voice_id not in (None, self.voice_id)
+               for entry in self.lexicon):
+            raise ValueError("a lexicon entry does not apply to this profile")
+        return self
+
+
+class VoiceProfileUse(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    id: Identifier
+    revision: int
+    sha256: str
+    source: Literal["registry_preset"] = "registry_preset"
+    model_license: str
+    model_source_url: str
+
+
+class VoiceProfileScript(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    spans: tuple[TtsSpan, ...] = Field(min_length=1, max_length=64)
+
+
 class AppliedPronunciation(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
@@ -138,6 +189,7 @@ class TtsResult(BaseModel):
     spans: tuple[TtsSpan, ...]
     pronunciation_overrides: tuple[AppliedPronunciation, ...]
     quality_warnings: tuple[str, ...] = ()
+    profile: VoiceProfileUse | None = None
 
 
 def _term_key(value: str) -> str:
@@ -187,8 +239,20 @@ def prepare_speech(request: TtsRequest) -> tuple[tuple[TtsSpan, ...], tuple[Appl
     return tuple(prepared), tuple(used.values())
 
 
+def synthesize_with_profile(profile: VoiceProfile, script: VoiceProfileScript, destination: Path) -> TtsResult:
+    """Synthesize the original script with the specific profile and pinned model."""
+    request = TtsRequest(voice_id=profile.voice_id, spans=script.spans,
+                         rate=profile.rate, lexicon=profile.lexicon)
+    return _synthesize(request, destination, profile.backend, profile)
+
+
 def synthesize_speech(request: TtsRequest, destination: Path, *, backend: str = "auto") -> TtsResult:
     """Render into a private staging directory and atomically publish verified PCM."""
+    return _synthesize(request, destination, backend, None)
+
+
+def _synthesize(request: TtsRequest, destination: Path, backend: str,
+                profile: VoiceProfile | None) -> TtsResult:
     from vidcraft.ai.base import TtsBackend
     from vidcraft.ai.registry import resolve
 
@@ -197,6 +261,14 @@ def synthesize_speech(request: TtsRequest, destination: Path, *, backend: str = 
     if not isinstance(handler, TtsBackend):
         raise err("UNSUPPORTED", "The selected backend does not implement typed speech synthesis")
     capabilities = handler.capabilities
+    if profile is not None:
+        if profile.model != capabilities.model:
+            raise err("CONFLICT", "The installed speech backend does not match the profile model")
+        if (not set(profile.locales).issubset(capabilities.locales)
+                or profile.sample_rate not in capabilities.sample_rates):
+            raise err("UNSUPPORTED", "The profile declares an unsupported locale or sample rate")
+        if any(span.lang not in profile.locales for span in request.spans):
+            raise err("UNSUPPORTED", "A script language span is outside the voice profile")
     if request.voice_id not in {voice.id for voice in capabilities.voices}:
         raise err("UNSUPPORTED", "Voice is unavailable for the selected speech backend",
                   suggestions=[{"voice_id": voice.id} for voice in capabilities.voices])
@@ -209,6 +281,8 @@ def synthesize_speech(request: TtsRequest, destination: Path, *, backend: str = 
     with tempfile.TemporaryDirectory(prefix="vidcraft-tts-") as tmp:
         wav_path = Path(tmp) / "speech.wav"
         version = handler.synthesize(request, spans, wav_path)
+        if profile is not None and version != profile.model_version:
+            raise err("CONFLICT", "The installed speech model version does not match the profile")
         try:
             if not 0 < wav_path.stat().st_size <= _MAX_WAV:
                 raise ValueError("audio size exceeds the limit")
@@ -224,15 +298,25 @@ def synthesize_speech(request: TtsRequest, destination: Path, *, backend: str = 
                     if len(reader.readframes(frames)) != frames * channels * reader.getsampwidth():
                         raise ValueError("truncated audio")
                     remaining -= frames
+            if profile is not None and rate != profile.sample_rate:
+                raise err("CONFLICT", "The synthesized sample rate does not match the profile")
             with wav_path.open("rb") as source:
                 digest = hashlib.file_digest(source, "sha256").hexdigest()
             copy_file(wav_path, destination)
         except (OSError, EOFError, ValueError, wave.Error) as exc:
             raise err("MEDIA", "Speech output could not be verified and published") from exc
     warnings: tuple[str, ...] = ("comparison_voice",) if capabilities.quality == "comparison" else ()
-    if len({span.lang for span in request.spans}) > 1 and capabilities.quality == "comparison":
+    if capabilities.quality == "experimental":
+        warnings += ("experimental_voice",)
+    if len({span.lang for span in request.spans}) > 1 and capabilities.quality != "production":
         warnings += ("voice_continuity_unverified",)
+    used_profile = None if profile is None else VoiceProfileUse(
+        id=profile.id, revision=profile.revision,
+        sha256=hashlib.sha256(profile.model_dump_json().encode("utf-8")).hexdigest(),
+        model_license=capabilities.license, model_source_url=capabilities.source_url,
+    )
     return TtsResult(path=destination, sha256=digest, samples=samples, sample_rate=rate,
                      channels=channels, backend=selected.name, model=capabilities.model,
                      model_version=version, voice_id=request.voice_id, rate=request.rate,
-                     spans=request.spans, pronunciation_overrides=overrides, quality_warnings=warnings)
+                     spans=request.spans, pronunciation_overrides=overrides, quality_warnings=warnings,
+                     profile=used_profile)

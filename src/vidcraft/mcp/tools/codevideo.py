@@ -46,7 +46,7 @@ def codevideo_impl(settings, trust_store, inp) -> dict:
                                      project_id=inp.project_id,
                                      trust_store=trust_store,
                                      entrypoint=inp.entrypoint, bindings=inp.bindings,
-                                     props=inp.props)
+                                     props=inp.props, require_os_isolation=inp.require_os_isolation)
             if inp.project_id:
                 from pathlib import Path
                 from urllib.parse import quote

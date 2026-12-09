@@ -172,7 +172,7 @@ def _validate_cues(raw: list) -> list[dict]:
                 cue[name] = score
         flags = c.get("review_flags")
         if isinstance(flags, list):
-            allowed = ("repeated_text", "low_decode_score", "high_no_speech_probability")
+            allowed = ("repeated_text", "low_decode_score", "high_no_speech_probability", "chunk_boundary")
             cue["review_flags"] = [flag for flag in allowed if flag in flags]
         words = _validate_words(c.get("words"), st, en, i)
         if words:
@@ -238,7 +238,7 @@ def apply_machine_transcript(s: Settings, project_id: str, asset_id: str, report
 
         raise err("SCHEMA", "A source-range result cannot replace a whole transcript")
     fields = ("model", "engine", "backend", "task", "source_sha256",
-              "language_mode", "detected_language", "language_probability")
+              "language_mode", "detected_language", "language_probability", "chunks")
     provenance = {key: report[key] for key in fields if report.get(key) is not None}
     # Backends may return overlapping segments after timestamp rounding. Keep
     # the previous cue intact, trim the following one, and report the adjustment.
@@ -262,7 +262,8 @@ def apply_machine_transcript(s: Settings, project_id: str, asset_id: str, report
     note = report["note"] if report["cues"] else "No speech detected"
     if skipped and not cues:
         note = "The model returned no usable timed cues"
-    return {**provenance, "asset_id": asset_id, "cues": len(cues), "chars": attached.get("chars", 0),
+    resume = {"chunks_reused": report["chunks_reused"]} if "chunks_reused" in report else {}
+    return {**provenance, **resume, "asset_id": asset_id, "cues": len(cues), "chars": attached.get("chars", 0),
             "words": sum(len(_validate_words(c.get("words"), c["start_ms"], c["end_ms"], i))
                          for i, c in enumerate(cues)),
             "language": report["language"], "adjusted_cues": adjusted, "skipped_cues": skipped,

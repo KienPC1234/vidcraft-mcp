@@ -1,10 +1,9 @@
 # Current capabilities and release status
 
-The local Linux regression on 2026-12-08 passed 1,494 tests with 5 skipped on
-Python 3.11. Python 3.12 passed all 193 core tests. GitHub Actions passed Linux
-integration and Linux and Windows core checks for commit `8d9f15b` on the
-second attempt.
-[CI run](https://github.com/KienPC1234/vidcraft-mcp/actions/runs/47858319787)
+The local Wave 11 completion candidate passed 1,585 tests with 7 skipped
+across four Linux shards on 2026-12-09. The baseline at `c099729` passed four
+Linux integration shards and Linux and Windows core on the second CI attempt.
+The new candidate awaits Windows integration. [CI baseline](https://github.com/KienPC1234/vidcraft-mcp/actions/runs/48026205712)
 
 Native Windows browser and delivery checks run in the manual integration
 workflow. [Regression commands](../CONTRIBUTING.md#checklist-before-pr)
@@ -16,21 +15,26 @@ workflow. [Regression commands](../CONTRIBUTING.md#checklist-before-pr)
 | Production delivery | V1 FFmpeg renders preview and final video, plus audio-only output and SRT. Commercial rights checks run before queueing. QA can pin timeline and manifest inputs with a review token | Host codec, font and acceleration support comes from capability checks |
 | Interactive preview | MCP PNG screenshots and frame diagnostics for editable 2D and compatible 3D overlays. V2 renders eligible frames directly, including up to two simple VCM overlay layers | Complex scenes use the V1 reference preview. Use a preview video for audio and motion |
 | RenderIR v2 slice | Opt-in cuts, crossfades, constant speed, exact VFR frame selection, static image overlays, gain, supported duck/loudness, static timed captions and attached fonts | Production delivery still uses v1. Dynamic grades, masks, motion, HDR, browser VCM nodes and karaoke remain outside the slice subset |
-| Code Video | Managed Chromium renders approved artifacts. VCM alpha overlays, host-bound media slots and frame-input effects/transitions work with the required bindings. Project builds can retain editable source in handoffs | Plain Chromium requires the local runtime. Clip speed/effect stacks on VCM, dynamic neighbor styles and shared transition sides remain gated |
+| Code Video | Managed Chromium renders approved artifacts. VCM alpha overlays, host-bound media slots and frame-input effects/transitions work with the required bindings. Project builds can retain editable source in handoffs, and a local draft workflow can version source before exact-hash approval | Plain Chromium requires the local runtime. Clip speed/effect stacks on VCM, dynamic neighbor styles and shared transition sides remain gated |
 | 3D Code Video | Product Orbit supplies preview and dry-run inputs for a bound GLB with frame-indexed camera, yaw, lighting, translation and scale. The keyless Khronos provider offers five pinned CC0 models | Requires WebGL2 and supported embedded GLB textures. Model meshes use their static pose. Object transforms require a v3 Product Orbit package |
 | VCM neighbor transition | One overlay marker can consume one matching native overlap. Static side placement and explicit audio-track timing work | Primary video supplies picture. Route audible source material through an explicit audio track |
 | Thumbnails | Pillow stills and managed-browser HTML/TSX capture, editable variants and footage frame binding | Browser capture needs managed Chromium; TSX and Tailwind also need their build toolchain |
 | Asset acquisition | Live examples for Wikimedia Commons, Internet Archive, Openverse and Production Library. Google Fonts provides a locally searchable pinned OFL catalog. Provider provenance and export credits are recorded | Pexels/Pixabay live verification needs local keys. Review-required and unsupported sources remain subject to license policy |
 | Optional media analysis | Local multilingual speech and cross-language transcript search, timestamped CLIP matches, YOLO boxes, classical signals and CPU speech cleanup. Review source frames through MCP PNG resources and speech through paged transcripts or bounded source-window jobs | Configure weights explicitly. Visual semantic coverage depends on sample density. Mixed-language speech keeps a transcript-level tag and requires review |
-| Local speech comparison | `vidcraft speech synthesize` produces a verified WAV with explicit Vietnamese and English spans and approved pronunciation overrides | Requires a separately installed eSpeak NG binary. Evaluated on Linux as a comparison voice |
+| Local speech | `speech_synthesize` queues verified WAV synthesis. eSpeak NG is a comparison voice. Optional offline VieNeu Turbo CPU produces Vietnamese, English and mixed narration with preset profiles and approved readings | Separate local runtimes and an operator-managed model cache are required. Listening quality and word timing are open |
+| Director revisions | Agent proposals and verified PCM narration slots use strict baseline QA, a dry-run patch and the existing revision history | Narration fits within a fixed scene slot. Captions use measured segment timing |
+| Resumable STT | Local Faster Whisper CPU can checkpoint bounded windows and attach the complete transcript for paginated review | Long-form natural-speech accuracy and forced alignment remain unverified |
 
 ## Isolation and platform coverage
 
 Approved package hashes, managed Chromium and browser request guards apply
 to Code Video rendering. Bubblewrap can isolate the Linux build worker.
-A browser request for an OS helper wrapper returns `SANDBOX_UNAVAILABLE`.
-`VIDCRAFT_CHROMIUM_SANDBOX=1` requests Chromium's native sandbox. The local
-Linux host refused launch in that mode, and the runtime stopped.
+Standalone Code Video preview can require the Linux bubblewrap profile on
+an approved VCM. The Linux test confirmed separate process, mount and
+network namespaces for Chromium. The native sandbox, Playwright driver
+isolation, and full process-tree budgets remain unverified. A requested
+wrapper on Windows returns `SANDBOX_UNAVAILABLE`.
+See the [Wave 11 security review](engineering/WAVE11_SECURITY_REVIEW.md).
 
 CI includes core tests on Linux and Windows. The automatic integration
 suite is sharded on Linux with managed Chromium. Manual CI dispatch runs

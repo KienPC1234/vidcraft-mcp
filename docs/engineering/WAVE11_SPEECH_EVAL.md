@@ -74,3 +74,79 @@ giây suy luận, 690 MiB peak RSS và khoảng 9,55 giây import/nạp model.
 và dữ liệu G2P/giọng preset để chạy lại. [Model card MMS](https://huggingface.co/facebook/mms-tts-vie/tree/b58928d033932a49aa8e3d6cf11625b25fe928d2)
 
 WAV, báo cáo và lệnh tái lập lưu ở `/tmp/vidcraft-wave11-neural-evidence`.
+
+## W11-23/24 · VieNeu neural CPU
+
+Backend opt-in `vieneu-turbo` dùng CPU ONNX, SDK `vieneu==3.8.3`,
+`sea-g2p==0.10.0`, ONNX Runtime 1.31.0 trong lượt đo Linux. CLI giữ eSpeak cho
+lựa chọn tự động. SDK và weights cài tách riêng do operator quản lý,
+cấu hình bằng `VIDCRAFT_VIENEU_PYTHON` và `VIDCRAFT_VIENEU_HUB_CACHE`.
+Model và codec dùng snapshot pin và kiểm SHA file. Không cần mạng trong
+lượt chạy. [Model card Apache-2.0](https://huggingface.co/pnnbao-ump/VieNeu-TTS-v3-Turbo)
+
+| PCM 16-bit mono 48 kHz | Độ dài | Wall CLI |
+|---|---:|---:|
+| Việt | 3,36 s | 11,067 s |
+| Anh | 3,44 s | 10,447 s |
+| Việt–Anh | 3,60 s | 9,920 s |
+| Việt–Anh lặp lại, SHA giống nhau | 3,60 s | 9,921 s |
+| Sửa cụm | 4,00 s | 9,531 s |
+| Lexicon đã duyệt | 4,00 s | 9,386 s |
+
+Peak RSS từng lượt khoảng 1,16–1,20 GiB và gồm import/model load. Dùng cùng
+preset từ SDK cho các mẫu. Dấu hiệu G2P có phân biệt các cụm tiếng Anh.
+Chưa nghe đánh giá mù, đo GPU/Windows, hoặc có word alignment đáng tin.
+Registry ghi chất lượng experimental và từ chối custom reference.
+Kết quả, lệnh tái lập, WAV và mẫu profile ở `/tmp/vidcraft-wave11-vieneu-evidence`.
+
+`vidcraft speech synthesize SCRIPT.json OUT.wav --profile PROFILE.json`
+nhận profile preset cục bộ có `schema_version=1`, ID, revision, backend,
+model, model_version, voice_id, locales và sample_rate. Tùy chọn rate và
+lexicon. Metadata chứa SHA cấu hình chuẩn hóa để nhận biết hai nội dung
+dùng cùng ID/revision. Gói đầu ra chỉ xuất bản khi voice/model khớp.
+Hai thư mục đầu ra đã dùng chung profile; đổi lexicon đổi WAV và giữ text.
+Chưa lưu profile trong MCP project hay nhận quyền đối với mẫu giọng.
+
+## W11-26 · STT chunked với resume
+
+`transcript_transcribe` có cờ opt-in `chunked: true` cho nguồn đầy đủ,
+Faster Whisper CPU int8 và model local xác thực. Các lõi dài 56 giây có
+context 2 giây mỗi phía. Bản lưu chunk gần seam có thể yêu cầu review.
+Checkpoint gắn SHA nguồn, artifact model và options thực tế. Transcript
+chỉ gắn khi hoàn thành tất cả chunk và vẫn dùng `footage_search` để đọc trang.
+
+Linux chạy 117 giây audio tổng hợp với Tiny qua FFmpeg thật. Hủy sau
+chunk đầu, resume dùng 1/3 chunk, tiến trình MCP mới dùng 3/3 chunk trong
+0,734 s. Lần pytest opt-in thực tế đạt 7,21 s và 420.848 KiB RSS. Sau khi
+giữ riêng các cửa sổ VAD, bốn cue theo clock nguồn là 2,630–5,090;
+54,770–57,130; 72,640–75,120; 112,610–115,090 giây. WER 20% (4/20),
+CER 8,33% (12/144) trên mẫu EN tổng hợp. Cue start sớm hơn offset chèn
+230–390 ms. Chưa kiểm word timing hoặc forced alignment, tiếng người
+có nhãn, accent hỗn hợp và nguồn một giờ.
+
+Hủy là cooperative giữa các lần decode. Ca review độc lập chạy riêng
+CPU Tiny, chứng minh khôi phục và không tự tạo timing từ. Bằng chứng gồm
+MCP trace, WAV, request, project và runner tái lập ở
+`/tmp/vidcraft-wave11-stt-chunk-evidence-release`.
+
+Kiểm PCM bằng sample tuyệt đối trên các mẫu neural VI, EN, mixed và lexicon:
+RMS từ −20,76 đến −19,63 dBFS, peak từ −3,81 đến −2,49 dBFS, 0 sample chạm
+ngưỡng full-scale. Đây là số đo định dạng/mức âm thanh, phát âm và độ tự
+nhiên vẫn cần review nghe.
+
+## Job synthesis và revision narration
+
+`speech_synthesize` nhận request trực tiếp hoặc script cùng voice profile.
+`job_get` trả WAV đã xác minh và metadata. Ingest bản WAV được chọn qua
+`asset_ingest`. Không ghi nội dung lời thoại hoặc reading vào journal job.
+Hủy được xử lý ở ranh giới worker. Inference đang chạy có thể tiếp tục tới
+khi trả về hoặc timeout. Lỗi commit journal dọn artifact và trạng thái
+không trả completed. Hard crash có thể để lại WAV hoàn chỉnh chưa được
+journal công bố.
+
+`director(action="narration_plan")` đối chiếu PCM copy-ingested theo SHA,
+tính duration từ sample count và timebase, rồi trả đề xuất typed patch
+trong slot cảnh. Thay lời cập nhật cùng ID audio/caption và giữ các clip
+bên cạnh. Ở fixture 30000/1001 fps, hai MP4 có 160 frame, H.264 và AAC 48 kHz.
+Onset đo lệch khoảng 4,47–4,49 ms và tín hiệu của clip bên cạnh có tương
+quan trên 0,9999. Timing caption là timing đoạn từ PCM, word timing null.

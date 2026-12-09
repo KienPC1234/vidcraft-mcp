@@ -1973,8 +1973,11 @@ def _mux_audio_bed(s: Settings, silent: Path, spec: VideoSliceSpec,
             if loud.mode == "two_pass":
                 measured = _measure_bed(s, premix)
             chain.append(_loudnorm_filter(loud, measured))
-        chain += ["apad", f"atrim=duration={out_dur:.3f}",
-                  "asetpts=PTS-STARTPTS"]
+        # Bound the WAV by samples even if FFmpeg synthesizes non-advancing
+        # timestamps after a policy filter. Loudnorm can change the rate.
+        samples = round(out_dur * 48000)
+        chain += ["aresample=48000", f"apad=whole_len={samples}",
+                  f"atrim=end_sample={samples}", "asetpts=PTS-STARTPTS"]
         mixed = tmp / "mixed.wav"
         _run([s.ffmpeg_bin, "-y", "-v", "error", "-i", str(premix),
               "-af", ",".join(chain),
