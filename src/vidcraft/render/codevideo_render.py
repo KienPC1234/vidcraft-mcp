@@ -759,6 +759,16 @@ def _cache_root(s: Settings) -> Path:
     return s.shared_cache_dir / "render" / "vcm"
 
 
+def _sha256_path(path: Path) -> str:
+    import hashlib
+
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
 def _cached_movie(cache_dir: Path, key: str, filename: str,
                   *, require_isolated: bool = False) -> Path | None:
     """Validate the recorded identity, size, and isolation posture of a derived VCM movie."""
@@ -774,6 +784,14 @@ def _cached_movie(cache_dir: Path, key: str, filename: str,
         return None
     if (not isinstance(meta, dict) or meta.get("key") != key or size <= 0
             or meta.get("movie_bytes") != size):
+        return None
+    expected_sha = str(meta.get("movie_sha256", ""))
+    if not expected_sha:
+        return None
+    try:
+        if _sha256_path(movie) != expected_sha:
+            return None
+    except OSError:
         return None
     if require_isolated:
         iso = meta.get("isolation")
@@ -806,6 +824,7 @@ def _write_meta(path: Path, key: str, *, module_id: str, module_hash: str,
         "key": key,
         "renderer_version": RENDERER_VERSION,
         "movie_bytes": (path.parent / _OVERLAY_FILE).stat().st_size,
+        "movie_sha256": _sha256_path(path.parent / _OVERLAY_FILE),
         "module_id": module_id,
         "module_hash": module_hash,
         "entry": entry,
@@ -832,7 +851,8 @@ def _package_matches(package: Path, module_id: str, module_hash: str) -> dict | 
     try:
         st = package.stat()
         cache_key = (
-            str(package.resolve()), st.st_size, st.st_mtime_ns,
+            str(package.resolve()), st.st_size, st.st_mtime_ns, st.st_ctime_ns,
+            int(getattr(st, "st_dev", 0)), int(getattr(st, "st_ino", 0)),
             module_id, module_hash,
         )
         with _PACKAGE_MATCH_LOCK:
@@ -1278,6 +1298,7 @@ def _write_fx_meta(path: Path, key: str, *, module_id: str, module_hash: str,
         "key": key,
         "renderer_version": FX_RENDERER_VERSION,
         "movie_bytes": (path.parent / _FX_FILE).stat().st_size,
+        "movie_sha256": _sha256_path(path.parent / _FX_FILE),
         "module_id": module_id,
         "module_hash": module_hash,
         "entry": entry,

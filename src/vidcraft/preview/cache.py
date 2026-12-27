@@ -36,6 +36,7 @@ from vidcraft.storage.store import write_json
 DEFAULT_MAX_BYTES = 512 * 1024 * 1024
 DEFAULT_MAX_ENTRIES = 4000
 DEFAULT_MEMORY_ENTRIES = 64
+DEFAULT_MEMORY_BYTES = 64 * 1024 * 1024
 CACHE_VERSION = "preview-frame-cache/1"
 
 
@@ -51,7 +52,8 @@ class PreviewFrameCache:
     def __init__(self, settings: Settings, *, root: Path | None = None,
                  max_bytes: int | None = None,
                  max_entries: int | None = None,
-                 memory_entries: int | None = None):
+                 memory_entries: int | None = None,
+                 memory_bytes: int | None = None):
         self._root = (Path(root) if root is not None
                       else settings.shared_cache_dir / "preview_frames")
         self._root.mkdir(parents=True, exist_ok=True)
@@ -62,6 +64,9 @@ class PreviewFrameCache:
             "VIDCRAFT_PREVIEW_CACHE_ENTRIES", DEFAULT_MAX_ENTRIES, 16, 100_000)
         self._memory_entries = (memory_entries if memory_entries is not None
                                 else DEFAULT_MEMORY_ENTRIES)
+        self._memory_bytes = (memory_bytes if memory_bytes is not None
+                              else DEFAULT_MEMORY_BYTES)
+        self._mem_bytes = 0
         self._lock = threading.RLock()
         # key -> (validated entry, PNG bytes): a memory hit needs no disk read,
         # sidecar parse, SHA-256 or PNG decode.
@@ -117,11 +122,11 @@ class PreviewFrameCache:
                     disk_entry, png, expected_signature, expected_quality,
                     expected_width, expected_height, project_id):
                 self._invalid += 1
-                self._quarantine(key)
+                self._quarantine_if_stale(key, disk_entry)
                 return None
             self._remember(key, png, disk_entry)
             self._hits += 1
-            return disk_entry
+            return disk_entry.model_copy(deep=True)
 
     def read_png(self, key: str) -> bytes | None:
         """Raw payload for a previously verified entry (transport path)."""
@@ -130,10 +135,21 @@ class PreviewFrameCache:
             if cached is not None:
                 self._mem.move_to_end(key)
                 return cached[1]
+        # The memory entry may have been evicted by another thread between
+        # get() and read_png(); validate the disk pair before returning bytes
+        # so a corrupted replacement can never reach the transport.
+        disk_entry = self._read_meta(key)
+        if disk_entry is None:
+            return None
         try:
-            return self.png_path(key).read_bytes()
+            png = self.png_path(key).read_bytes()
         except OSError:
             return None
+        if not self._entry_matches(disk_entry, png, None, None, None, None, None):
+            return None
+        with self._lock:
+            self._remember(key, png, disk_entry)
+        return png
 
     def _read_meta(self, key: str) -> FrameCacheEntry | None:
         path = self.meta_path(key)
@@ -143,7 +159,10 @@ class PreviewFrameCache:
             raw = json.loads(path.read_text(encoding="utf-8"))
             if raw.get("cache_version") != CACHE_VERSION:
                 return None
-            return FrameCacheEntry(**raw["entry"])
+            entry = FrameCacheEntry(**raw["entry"])
+            if str(entry.key) != key:
+                return None
+            return entry
         except Exception:  # noqa: BLE001 — corrupt sidecar is a miss
             return None
 
@@ -203,13 +222,14 @@ class PreviewFrameCache:
             png_sha256=hashlib.sha256(png_bytes).hexdigest(),
             bytes=len(png_bytes), created_at=time.time())
         with self._lock:
-            self._atomic_write_bytes(self.png_path(key), png_bytes)
-            write_json(self.meta_path(key), {
-                "cache_version": CACHE_VERSION,
-                "entry": entry.model_dump(mode="json"),
-            })
-            self._remember(key, png_bytes, entry)
-            self._evict()
+            with self._publish_lock():
+                self._atomic_write_bytes(self.png_path(key), png_bytes)
+                write_json(self.meta_path(key), {
+                    "cache_version": CACHE_VERSION,
+                    "entry": entry.model_dump(mode="json"),
+                })
+                self._remember(key, png_bytes, entry)
+                self._evict()
         return entry
 
     @staticmethod
@@ -233,17 +253,45 @@ class PreviewFrameCache:
                 pass
 
     def _remember(self, key: str, png: bytes, entry: FrameCacheEntry) -> None:
+        previous = self._mem.pop(key, None)
+        if previous is not None:
+            self._mem_bytes = max(0, self._mem_bytes - len(previous[1]))
         self._mem[key] = (entry, png)
+        self._mem_bytes += len(png)
         self._mem.move_to_end(key)
-        while len(self._mem) > self._memory_entries:
-            self._mem.popitem(last=False)
+        while (len(self._mem) > self._memory_entries
+               or (self._mem_bytes > self._memory_bytes and len(self._mem) > 1)):
+            _, (_, dropped) = self._mem.popitem(last=False)
+            self._mem_bytes = max(0, self._mem_bytes - len(dropped))
 
-    def _quarantine(self, key: str) -> None:
-        for path in (self.png_path(key), self.meta_path(key)):
+    def _publish_lock(self):
+        from vidcraft.storage.locks import file_lock
+
+        return file_lock(self._root / "cache.lock", timeout_s=30.0)
+
+    def _quarantine_if_stale(self, key: str, observed: FrameCacheEntry) -> None:
+        """Delete a corrupt pair unless a concurrent publisher replaced it.
+
+        Publishers write the PNG and sidecar under ``_publish_lock``. A
+        reader that sees a digest mismatch takes the same lock and re-checks:
+        if the sidecar changed or the new pair is valid, this was a
+        read-vs-replace race and nothing is deleted.
+        """
+        with self._publish_lock():
+            current = self._read_meta(key)
+            if current != observed:
+                return
             try:
-                path.unlink(missing_ok=True)
+                png = self.png_path(key).read_bytes()
             except OSError:
-                pass
+                png = b""
+            if png and self._entry_matches(current, png, None, None, None, None, None):
+                return
+            for path in (self.png_path(key), self.meta_path(key)):
+                try:
+                    path.unlink(missing_ok=True)
+                except OSError:
+                    pass
 
     # -- maintenance -----------------------------------------------------
     def _iter_meta(self) -> list[tuple[Path, dict]]:
@@ -253,24 +301,34 @@ class PreviewFrameCache:
                 import json
 
                 raw = json.loads(path.read_text(encoding="utf-8"))
-                if raw.get("cache_version") == CACHE_VERSION and isinstance(
+                if raw.get("cache_version") != CACHE_VERSION or not isinstance(
                         raw.get("entry"), dict):
-                    out.append((path, raw))
-            except Exception:  # noqa: BLE001
+                    continue
+                entry = FrameCacheEntry(**raw["entry"])
+                # The sidecar must belong to the file it is named after;
+                # otherwise a corrupt/mismatched key could protect the wrong
+                # PNG or make quota accounting unreliable.
+                if str(entry.key) != path.stem:
+                    continue
+                out.append((path, raw))
+            except Exception:  # noqa: BLE001 — malformed sidecar is ignored
                 continue
         return out
 
     def _evict(self) -> None:
+        """Evict under the caller's publish lock (see ``put``/invalidate)."""
         metas = self._iter_meta()
-        known = {str(raw["entry"].get("key", path.stem)) for path, raw in metas}
+        known = {path.stem for path, _raw in metas}
         # A crash between the PNG and sidecar writes leaves an unreferenced
-        # PNG; it can never be served (no metadata) and must not grow forever.
+        # PNG; it can never be served and must not grow forever. Publishers
+        # hold the publish lock, so no in-flight PNG is visible here.
         for png in self._root.glob("*.png"):
-            if png.stem not in known:
-                try:
-                    png.unlink(missing_ok=True)
-                except OSError:
-                    pass
+            if png.stem in known:
+                continue
+            try:
+                png.unlink(missing_ok=True)
+            except OSError:
+                pass
         total = sum(int(raw["entry"].get("bytes", 0)) for _, raw in metas)
         # Oldest first by creation time, then path for determinism.
         metas.sort(key=lambda item: (float(item[1]["entry"].get("created_at", 0)),
@@ -278,9 +336,11 @@ class PreviewFrameCache:
         while metas and (total > self._max_bytes
                          or len(metas) > self._max_entries):
             path, raw = metas.pop(0)
-            key = str(raw["entry"].get("key", path.stem))
+            key = path.stem
             size = int(raw["entry"].get("bytes", 0))
-            self._mem.pop(key, None)
+            dropped = self._mem.pop(key, None)
+            if dropped is not None:
+                self._mem_bytes = max(0, self._mem_bytes - len(dropped[1]))
             for target in (self.png_path(key), self.meta_path(key)):
                 try:
                     target.unlink(missing_ok=True)
@@ -294,19 +354,22 @@ class PreviewFrameCache:
         the normal path; this supports cache hygiene/uninstall)."""
         removed = 0
         with self._lock:
-            for path, raw in self._iter_meta():
-                entry = raw["entry"]
-                if entry.get("project_id") != project_id:
-                    continue
-                key = str(entry.get("key", path.stem))
-                self._mem.pop(key, None)
-                for target in (self.png_path(key), self.meta_path(key)):
-                    try:
-                        target.unlink(missing_ok=True)
-                        removed += 1
-                    except OSError:
-                        pass
-            self._evict()
+            with self._publish_lock():
+                for path, raw in self._iter_meta():
+                    entry = raw["entry"]
+                    if entry.get("project_id") != project_id:
+                        continue
+                    key = path.stem
+                    dropped = self._mem.pop(key, None)
+                    if dropped is not None:
+                        self._mem_bytes = max(0, self._mem_bytes - len(dropped[1]))
+                    for target in (self.png_path(key), self.meta_path(key)):
+                        try:
+                            target.unlink(missing_ok=True)
+                            removed += 1
+                        except OSError:
+                            pass
+                self._evict()
         return removed
 
     def stats(self, project_id: str | None = None) -> FrameCacheStats:

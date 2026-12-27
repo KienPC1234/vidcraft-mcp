@@ -31,15 +31,50 @@ CANVAS_PRESETS: dict[str, dict[str, int]] = {
     "landscape_full": {"width": 1920, "height": 1080},
 }
 
-#: Safe margins in pixels per preset (mirrors ``resources/formats.yaml``).
+def formats_safe_margins() -> dict[str, dict[str, int]]:
+    """Safe margins from the single canonical ``resources/formats.yaml``.
+
+    Returns an empty mapping only when the packaged resource is unavailable;
+    callers then fall back to the documented defaults below.
+    """
+    try:
+        from vidcraft.resources import load_yaml_resource
+
+        formats = load_yaml_resource("formats.yaml")
+        out: dict[str, dict[str, int]] = {}
+        if isinstance(formats, dict):
+            for key, row in formats.items():
+                if isinstance(row, dict) and isinstance(row.get("safe"), dict):
+                    safe = row["safe"]
+                    out[str(key)] = {
+                        side: int(safe.get(side, 0))
+                        for side in ("top", "bottom", "left", "right")
+                    }
+        return out
+    except Exception:  # noqa: BLE001 — token loading never blocks on resources
+        return {}
+
+
+_FORMATS_SAFE = formats_safe_margins()
+
+
+def _safe_for(profile: str, fallback: dict[str, int]) -> dict[str, int]:
+    return dict(_FORMATS_SAFE.get(profile) or fallback)
+
+
+#: Safe margins in pixels per preset. Project profiles come from the single
+#: ``resources/formats.yaml`` source; thumbnail presets are token-only and
+#: documented here because they are not project profiles.
 SAFE_MARGINS: dict[str, dict[str, int]] = {
     "youtube_thumbnail": {"top": 40, "bottom": 60, "left": 60, "right": 60},
     "youtube_thumbnail_hidpi": {"top": 80, "bottom": 120,
                                 "left": 120, "right": 120},
-    "square_social": {"width": 1080, "height": 1080,
-                      "top": 80, "bottom": 80, "left": 80, "right": 80},
-    "short_vertical": {"top": 150, "bottom": 350, "left": 60, "right": 60},
-    "landscape_full": {"top": 60, "bottom": 80, "left": 60, "right": 60},
+    "square_social": _safe_for("square_social", {
+        "top": 80, "bottom": 120, "left": 60, "right": 60}),
+    "short_vertical": _safe_for("short_vertical", {
+        "top": 150, "bottom": 350, "left": 60, "right": 60}),
+    "landscape_full": _safe_for("youtube_landscape", {
+        "top": 60, "bottom": 80, "left": 60, "right": 60}),
 }
 
 _HEX_COLOR = re.compile(r"^#(?:[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$")
@@ -135,17 +170,25 @@ _VIETNAMESE_FONT_FAMILIES = frozenset({
     "liberation sans", "arial", "tahoma", "segoe ui", "roboto",
 })
 
+def _aspect_preset(aspect: str, profile: str, width: int, height: int,
+                   fallback: dict[str, int]) -> dict[str, int]:
+    safe = _safe_for(profile, fallback)
+    return {
+        "width": width, "height": height,
+        "safe_top": safe["top"], "safe_bottom": safe["bottom"],
+        "safe_left": safe["left"], "safe_right": safe["right"],
+    }
+
+
 #: Aspect-ratio canvas defaults used by the P04 template previewer/compiler.
+#: Margins derive from the same formats.yaml profiles as creative QA.
 ASPECT_CANVAS_PRESETS: dict[str, dict[str, int]] = {
-    "9:16": {"width": 1080, "height": 1920,
-             "safe_top": 150, "safe_bottom": 350,
-             "safe_left": 60, "safe_right": 60},
-    "16:9": {"width": 1920, "height": 1080,
-             "safe_top": 60, "safe_bottom": 80,
-             "safe_left": 60, "safe_right": 60},
-    "1:1": {"width": 1080, "height": 1080,
-            "safe_top": 80, "safe_bottom": 120,
-            "safe_left": 60, "safe_right": 60},
+    "9:16": _aspect_preset("9:16", "short_vertical", 1080, 1920,
+                           {"top": 150, "bottom": 350, "left": 60, "right": 60}),
+    "16:9": _aspect_preset("16:9", "youtube_landscape", 1920, 1080,
+                           {"top": 60, "bottom": 80, "left": 60, "right": 60}),
+    "1:1": _aspect_preset("1:1", "square_social", 1080, 1080,
+                          {"top": 80, "bottom": 120, "left": 60, "right": 60}),
 }
 
 

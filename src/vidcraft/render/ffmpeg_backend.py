@@ -1056,6 +1056,7 @@ RATE_CONTROLS = ("crf", "cbr", "vbr")
 
 _SW_PRESETS = ("ultrafast", "superfast", "veryfast", "faster", "fast", "medium",
                "slow", "slower", "veryslow", "placebo")
+_NVENC_CQ_OFFSET = 5  # calibrated against x264 CRF on 1080p H.264
 _NVENC_PRESET = {"ultrafast": "p1", "superfast": "p2", "veryfast": "p3",
                  "faster": "p3", "fast": "p4", "medium": "p5", "slow": "p6",
                  "slower": "p7", "veryslow": "p7", "placebo": "p7"}
@@ -1329,7 +1330,12 @@ def resolve_delivery(request: DeliveryRequest | dict | None = None, *,
         opts["profile:v"] = _PRORES_PROFILES[preset or "hq"]
     elif rc == "crf":
         if encoder.endswith("_nvenc"):
-            opts.update({"rc": "vbr", "cq": crf_eff, "preset": preset_eff})
+            # NVENC CQ is not the same scale as x264 CRF: measured on the
+            # RTX 4070 SUPER fixture, cq18 produced ~64% more bytes than
+            # x264 CRF18 while cq23 (~crf+5) matched size/BT.709 quality.
+            assert crf_eff is not None
+            cq_eff = min(crf_max, crf_eff + (_NVENC_CQ_OFFSET if codec == "h264" else 0))
+            opts.update({"rc": "vbr", "cq": cq_eff, "preset": preset_eff})
         elif encoder.endswith("_qsv"):
             opts.update({"global_quality": crf_eff, "preset": preset})
         elif encoder == "libsvtav1":
@@ -1449,7 +1455,8 @@ def render_project(s: Settings, project: Project, assets: dict[str, Path], out: 
                    sequences: dict[str, Project] | None = None,
                    delivery: dict | None = None,
                    record: dict | None = None,
-                   incremental: bool | None = None) -> Path:
+                   incremental: bool | None = None,
+                   include_audio: bool = True) -> Path:
     """M1 renderer. Renders EXACTLY what compiler.compile_project emits.
 
     ``record`` (optional, caller-owned dict) receives render facts the
@@ -1800,6 +1807,27 @@ def render_project(s: Settings, project: Project, assets: dict[str, Path], out: 
                                        f"transfer={hdr['transfer']}:"
                                        f"colormatrix={hdr['space']}")
     out_opts["pix_fmt"] = out_pix_fmt
+    sdr_hd = hdr is None and (int(out_h) >= 720 or int(out_w) >= 1280)
+    if hdr is None:
+        out_opts["color_range"] = "tv"
+    if sdr_hd:
+        # HD SDR delivery uses the standard BT.709 tags so players and
+        # downstream validators do not guess the matrix from resolution.
+        out_opts.setdefault("colorspace", "bt709")
+        out_opts.setdefault("color_primaries", "bt709")
+        out_opts.setdefault("color_trc", "bt709")
+        # Stock ffmpeg drops -color_primaries/-color_trc VUI on some builds;
+        # encoder params carry them into the bitstream too. Tags must be set
+        # BEFORE the incremental path so chunk encodes include them.
+        for flag in ("x264opts", "x265-params"):
+            if flag == "x264opts" and out_opts.get("vcodec") == "libx264":
+                existing = str(out_opts.get(flag, "") or "")
+                extra = "transfer=bt709:colorprim=bt709:colormatrix=bt709"
+                out_opts[flag] = f"{existing}:{extra}" if existing else extra
+            elif flag == "x265-params" and out_opts.get("vcodec") == "libx265":
+                existing = str(out_opts.get(flag, "") or "")
+                extra = "transfer=bt709:colorprim=bt709:colormatrix=bt709"
+                out_opts[flag] = f"{existing}:{extra}" if existing else extra
 
     from vidcraft.render import incremental as _incremental
 
@@ -1830,6 +1858,7 @@ def render_project(s: Settings, project: Project, assets: dict[str, Path], out: 
         out_opts=out_opts,
         audio_opts=audio_opts,
         delivery=delivery,
+        include_audio=include_audio,
         output_frames=output_frames,
         out_dur=out_dur,
         incremental=incremental,
@@ -1896,21 +1925,26 @@ def render_project(s: Settings, project: Project, assets: dict[str, Path], out: 
 
     _check()
     _report("assembly", len(segments) + 1, len(segments) + 2)
-    mixed = _mix_audio_bed(s, plan, assets, fps, out_dur,
-                           duck=getattr(project, "audio_duck", None) or None,
-                           loudness=getattr(project, "audio_loudness", None) or None,
-                           tmp=tmp, cache=cache,
-                           on_proc=on_proc, is_cancelled=cancel,
-                           asset_meta=meta, xfade_spans=xfade_spans)
+    mixed = None
+    if include_audio:
+        mixed = _mix_audio_bed(s, plan, assets, fps, out_dur,
+                               duck=getattr(project, "audio_duck", None) or None,
+                               loudness=getattr(project, "audio_loudness", None) or None,
+                               tmp=tmp, cache=cache,
+                               on_proc=on_proc, is_cancelled=cancel,
+                               asset_meta=meta, xfade_spans=xfade_spans)
     graph_kwargs: dict[str, Any] = {"cwd": tmp, "on_proc": on_proc, "is_cancelled": cancel}
     if hdr is None:
         # JPEG/PNG stills can carry a full-range (yuvj420p) signal through the
         # graph; convert to limited-range SDR so the delivered file matches the
         # requested yuv420p profile instead of failing the delivery check after
-        # a successful encode.
-        v = v.filter("scale", out_w, out_h, flags="lanczos", out_range="tv")
+        # a successful encode. HD outputs explicitly convert to BT.709 so the
+        # tag matches the pixel matrix even for BT.601/RGB sources.
+        scale_kwargs: dict[str, Any] = {"flags": "lanczos", "out_range": "tv"}
+        if sdr_hd:
+            scale_kwargs["out_color_matrix"] = "bt709"
+        v = v.filter("scale", out_w, out_h, **scale_kwargs)
         v = v.filter("format", out_pix_fmt)
-        out_opts["color_range"] = "tv"
     with _atomic_path(out) as _out_tmp:
         if mixed is not None:
             _run_graph(ffmpeg.output(v, mixed, str(_out_tmp), t=f"{out_dur:.3f}",

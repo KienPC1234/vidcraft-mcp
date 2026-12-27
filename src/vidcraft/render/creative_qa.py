@@ -25,7 +25,6 @@ from fractions import Fraction
 from functools import lru_cache
 from typing import Any, Literal
 
-import yaml
 from PIL import ImageFont
 from pydantic import BaseModel, Field
 
@@ -118,20 +117,13 @@ def _frame_range_sec(project: Project, start: int, end: int) -> list[float]:
 
 @lru_cache(maxsize=1)
 def _formats_safe() -> dict[str, dict[str, int]]:
-    """Read safe margins from the packaged formats resource (fallback empty)."""
+    """Read safe margins from the single formats.yaml source (fallback empty)."""
     try:
-        from vidcraft.resources import packaged_yaml
+        from vidcraft.render.design_tokens import formats_safe_margins
 
-        path = packaged_yaml("formats.yaml")
-        if path is not None:
-            data = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
-            out: dict[str, dict[str, int]] = {}
-            for key, row in data.items():
-                if isinstance(row, dict) and isinstance(row.get("safe"), dict):
-                    out[str(key)] = {k: int(v) for k, v in row["safe"].items()
-                                     if k in ("top", "bottom", "left", "right")}
-            if out:
-                return out
+        out = formats_safe_margins()
+        if out:
+            return out
     except Exception:  # noqa: BLE001 — QA never blocks on resource read
         pass
     return {}

@@ -163,7 +163,7 @@ def test_hw_auto_uses_nvenc_when_available():
     o = p["output_options"]
     assert p["encoder"] == "h264_nvenc"
     assert p["hardware"] is True and p["hw_kind"] == "nvenc"
-    assert o["rc"] == "vbr" and o["cq"] == 18
+    assert o["rc"] == "vbr" and o["cq"] == 23  # cq is calibrated (crf + 5)
     assert o["preset"] == "p5"  # medium mapped to an NVENC preset
     assert p["warnings"] == []
 

@@ -699,6 +699,7 @@ def test_p05_playwright_browser_ui_optional(tmp_path: Path) -> None:
                 page.goto(server.launch_url, wait_until="domcontentloaded")
                 page.wait_for_selector("#timeline", state="visible", timeout=15000)
                 page.wait_for_selector("#frame-image", state="visible", timeout=15000)
+                page.wait_for_selector("#timeline .track-row", state="visible", timeout=15000)
                 assert page.locator("#timeline .track-row").count() >= 1
                 # Playback controls + frame stepping.
                 page.click("#next-frame-btn")

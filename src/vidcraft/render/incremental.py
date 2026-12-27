@@ -187,15 +187,96 @@ def partition_render_chunks(
     return [ChunkSpan(start_frame=a, end_frame=b) for a, b in intervals if b > a]
 
 
-def _purge_artifact(path: Path, meta_path: Path) -> None:
+def _lock_path(artifact: Path) -> Path:
+    return artifact.with_name(artifact.name + ".use.lock")
+
+
+def _try_flock(path: Path, *, shared: bool) -> Any | None:
+    """Non-blocking POSIX advisory lock; ``None`` on other platforms."""
+    if os.name != "posix":
+        return None
+    import fcntl
+
     try:
-        path.unlink(missing_ok=True)
+        handle = open(path, "a+b")
     except OSError:
+        return None
+    try:
+        mode = fcntl.LOCK_SH if shared else fcntl.LOCK_EX
+        fcntl.flock(handle, mode | fcntl.LOCK_NB)
+        return handle
+    except OSError:
+        handle.close()
+        return None
+
+
+def _release_flock(handle: Any | None) -> None:
+    if handle is None:
+        return
+    try:
+        import fcntl
+
+        fcntl.flock(handle, fcntl.LOCK_UN)
+    except (OSError, ImportError):
         pass
     try:
-        meta_path.unlink(missing_ok=True)
+        handle.close()
     except OSError:
         pass
+
+
+class _ChunkLeases:
+    """Shared leases held by a running incremental job.
+
+    Quota eviction and corrupt-artifact purges only delete artifacts whose
+    ``.use.lock`` can be taken exclusively, so one concurrent render can never
+    remove a chunk another job has verified and is about to concatenate.
+    """
+
+    def __init__(self) -> None:
+        self._handles: list[Any] = []
+
+    def acquire(self, artifact: Path) -> None:
+        if any(getattr(h, "name", "") == str(_lock_path(artifact)) for h in self._handles):
+            return
+        self._handles.append(_try_flock(_lock_path(artifact), shared=True))
+
+    def release(self) -> None:
+        for handle in self._handles:
+            _release_flock(handle)
+        self._handles.clear()
+
+
+def _purge_artifact(path: Path, meta_path: Path, *, force: bool = False) -> bool:
+    """Delete a cached artifact only while holding its exclusive lease.
+
+    On POSIX the exclusive lock is held across the unlink, so a concurrent
+    job cannot acquire a shared lease between the check and the deletion.
+    Platforms without shared advisory locks keep the previous unguarded
+    behaviour. Returns True when the files were removed.
+    """
+    handle: Any | None = None
+    if os.name == "posix":
+        handle = _try_flock(_lock_path(path), shared=False)
+        if handle is None:
+            return False
+    try:
+        removed = False
+        try:
+            if path.exists():
+                path.unlink(missing_ok=True)
+                removed = True
+        except OSError:
+            pass
+        try:
+            if meta_path.exists():
+                meta_path.unlink(missing_ok=True)
+                removed = True
+        except OSError:
+            pass
+        return removed
+    finally:
+        _release_flock(handle)
 
 
 def verify_cached_artifact(
@@ -341,7 +422,9 @@ def enforce_chunk_cache_quota(
     for _, combined_sz, art, meta_p in entries:
         if total_bytes <= max_bytes:
             break
-        _purge_artifact(art, meta_p)
+        if not _purge_artifact(art, meta_p, force=True):
+            # Another render holds the lease (or the file disappeared).
+            continue
         total_bytes = max(0, total_bytes - combined_sz)
     return total_bytes
 
@@ -504,6 +587,7 @@ def try_render_incremental(
     out_opts: dict[str, Any],
     audio_opts: dict[str, Any],
     delivery: dict | None,
+    include_audio: bool = True,
     output_frames: int,
     out_dur: float,
     incremental: bool | None,
@@ -794,234 +878,247 @@ def try_render_incremental(
         protected_paths.add(chunk_mp4)
         chunk_jobs.append((chunk, base_slices, chunk_caps, cap_payload, chunk_uses_argb))
 
-    # Render dirty chunks
-    reused_chunks = 0
-    rendered_chunks = 0
-    dirty_ranges: list[list[int]] = []
-    reused_ranges: list[list[int]] = []
+    # Hold shared leases for every chunk this job verifies/reuses/muxes so
+    # concurrent quota eviction cannot delete a file between verify and mux.
+    leases = _ChunkLeases()
+    for _chunk, *_rest in chunk_jobs:
+        if _chunk.cache_path is not None:
+            leases.acquire(_chunk.cache_path)
+    try:
+        # Render dirty chunks
+        reused_chunks = 0
+        rendered_chunks = 0
+        dirty_ranges: list[list[int]] = []
+        reused_ranges: list[list[int]] = []
 
-    for idx, (chunk, base_slices, chunk_caps, cap_payload, chunk_uses_argb) in enumerate(chunk_jobs):
-        if cancel is not None and cancel():
-            raise Cancelled("cancel requested during incremental chunk loop")
-        assert chunk.cache_path is not None
-        meta_path = chunk.cache_path.with_name(chunk.cache_path.name + ".meta.json")
-        if verify_cached_artifact(
-            s,
-            chunk.cache_path,
-            meta_path,
-            expected_key=chunk.key,
-            expected_version=INCREMENTAL_CHUNK_VERSION,
-            fps=fps,
-            expect_frames=chunk.duration_frames,
-            expect_width=out_w,
-            expect_height=out_h,
-        ):
-            chunk.reused = True
-            reused_chunks += 1
-            reused_ranges.append([chunk.start_frame, chunk.end_frame])
-            continue
-
-        if progress is not None:
-            try:
-                progress("incremental_chunk", idx, len(chunk_jobs))
-            except Exception:  # noqa: BLE001
-                pass
-
-        f0, f1 = chunk.start_frame, chunk.end_frame
-        chunk_dur = chunk.duration_frames / fps
-        chunk_tmp = tmp / f"chunk_{idx}_{chunk.key[:12]}"
-        chunk_tmp.mkdir(parents=True, exist_ok=True)
-
-        # Build chunk base video stream
-        piece_streams = []
-        for seg_path, la, lb, seg_len in base_slices:
-            inp = ffmpeg.input(str(seg_path)).video
-            if la == 0 and lb == seg_len:
-                piece_streams.append(inp)
-            else:
-                piece_streams.append(
-                    inp.filter("trim", start_frame=la, end_frame=lb).filter("setpts", "PTS-STARTPTS")
-                )
-        if len(piece_streams) == 1:
-            v = piece_streams[0]
-        else:
-            v = ffmpeg.concat(*piece_streams)
-
-        v = ffmpeg_backend._apply_overlays_to_stream(
-            s,
-            v,
-            project=project,
-            plan=plan,
-            assets=assets,
-            meta=meta,
-            fps=fps,
-            plan_fps=plan_fps,
-            W=W,
-            H=H,
-            xfade_spans=xfade_spans,
-            node_end=node_end,
-            chunk_start_frame=f0,
-            chunk_end_frame=f1,
-            chunk_dur=chunk_dur,
-        )
-        if chunk_uses_argb:
-            v = v.filter("format", "argb")
-
-        if cap_payload:
-            ass_path = chunk_tmp / "subs.ass"
-            fonts_dir = ffmpeg_backend._stage_project_fonts(s, assets, meta, chunk_tmp)
-            if write_ass(chunk_caps, ass_path, fonts=s.caption_fonts) is not None:
-                if fonts_dir:
-                    v = v.filter("ass", "subs.ass", fontsdir=fonts_dir)
-                else:
-                    v = v.filter("ass", "subs.ass")
-
-        v = ffmpeg_backend._apply_adjustments_to_stream(
-            v,
-            plan=plan,
-            fps=fps,
-            xfade_spans=xfade_spans,
-            node_end=node_end,
-            chunk_start_frame=f0,
-            chunk_dur=chunk_dur,
-        )
-
-        v = v.filter("tpad", stop=-1, stop_mode="clone", stop_duration=f"{chunk_dur:.3f}")
-        v = v.filter("trim", end_frame=chunk.duration_frames)
-        if (out_w, out_h) != (W, H):
-            v = v.filter("scale", out_w, out_h, flags="lanczos")
-        v = v.filter("scale", out_w, out_h, flags="lanczos", out_range="tv")
-        v = v.filter("format", out_pix_fmt)
-
-        with ffmpeg_backend._atomic_path(chunk.cache_path) as staged_chunk:
-            ffmpeg_backend._run_graph(
-                ffmpeg.output(v, str(staged_chunk), t=f"{chunk_dur:.3f}", **chunk_video_opts),
+        for idx, (chunk, base_slices, chunk_caps, cap_payload, chunk_uses_argb) in enumerate(chunk_jobs):
+            if cancel is not None and cancel():
+                raise Cancelled("cancel requested during incremental chunk loop")
+            assert chunk.cache_path is not None
+            meta_path = chunk.cache_path.with_name(chunk.cache_path.name + ".meta.json")
+            if verify_cached_artifact(
                 s,
-                cwd=chunk_tmp,
-                on_proc=on_proc,
-                is_cancelled=cancel,
+                chunk.cache_path,
+                meta_path,
+                expected_key=chunk.key,
+                expected_version=INCREMENTAL_CHUNK_VERSION,
+                fps=fps,
+                expect_frames=chunk.duration_frames,
+                expect_width=out_w,
+                expect_height=out_h,
+            ):
+                chunk.reused = True
+                reused_chunks += 1
+                reused_ranges.append([chunk.start_frame, chunk.end_frame])
+                continue
+
+            if progress is not None:
+                try:
+                    progress("incremental_chunk", idx, len(chunk_jobs))
+                except Exception:  # noqa: BLE001
+                    pass
+
+            f0, f1 = chunk.start_frame, chunk.end_frame
+            chunk_dur = chunk.duration_frames / fps
+            chunk_tmp = tmp / f"chunk_{idx}_{chunk.key[:12]}"
+            chunk_tmp.mkdir(parents=True, exist_ok=True)
+
+            # Build chunk base video stream
+            piece_streams = []
+            for seg_path, la, lb, seg_len in base_slices:
+                inp = ffmpeg.input(str(seg_path)).video
+                if la == 0 and lb == seg_len:
+                    piece_streams.append(inp)
+                else:
+                    piece_streams.append(
+                        inp.filter("trim", start_frame=la, end_frame=lb).filter("setpts", "PTS-STARTPTS")
+                    )
+            if len(piece_streams) == 1:
+                v = piece_streams[0]
+            else:
+                v = ffmpeg.concat(*piece_streams)
+
+            v = ffmpeg_backend._apply_overlays_to_stream(
+                s,
+                v,
+                project=project,
+                plan=plan,
+                assets=assets,
+                meta=meta,
+                fps=fps,
+                plan_fps=plan_fps,
+                W=W,
+                H=H,
+                xfade_spans=xfade_spans,
+                node_end=node_end,
+                chunk_start_frame=f0,
+                chunk_end_frame=f1,
+                chunk_dur=chunk_dur,
             )
-        write_artifact_meta(
-            chunk.cache_path,
-            meta_path,
-            key=chunk.key,
-            version=INCREMENTAL_CHUNK_VERSION,
-            frame_count=chunk.duration_frames,
-            width=out_w,
-            height=out_h,
-            fps_num=out_fps_num,
-            fps_den=out_fps_den,
-            duration_sec=chunk_dur,
-        )
-        rendered_chunks += 1
-        dirty_ranges.append([chunk.start_frame, chunk.end_frame])
+            if chunk_uses_argb:
+                v = v.filter("format", "argb")
 
-    if cancel is not None and cancel():
-        raise Cancelled("cancel requested before audio/mux")
+            if cap_payload:
+                ass_path = chunk_tmp / "subs.ass"
+                fonts_dir = ffmpeg_backend._stage_project_fonts(s, assets, meta, chunk_tmp)
+                if write_ass(chunk_caps, ass_path, fonts=s.caption_fonts) is not None:
+                    if fonts_dir:
+                        v = v.filter("ass", "subs.ass", fontsdir=fonts_dir)
+                    else:
+                        v = v.filter("ass", "subs.ass")
 
-    # Audio bed caching
-    duck_cfg = getattr(project, "audio_duck", None) or None
-    loud_cfg = getattr(project, "audio_loudness", None) or None
-    audio_nodes_payload: list[dict[str, Any]] = []
-    for a in plan.audio_nodes:
-        asrc = assets.get(a.params.get("asset_id", ""))
-        asha = sha256_file_cached(Path(asrc), file_hashes) if (asrc and Path(asrc).exists()) else ""
-        audio_nodes_payload.append({
-            "id": a.id,
-            "start_frame": a.start_frame,
-            "duration_frames": a.duration_frames,
-            "params": a.params,
-            "asset_sha256": asha,
-        })
+            v = ffmpeg_backend._apply_adjustments_to_stream(
+                v,
+                plan=plan,
+                fps=fps,
+                xfade_spans=xfade_spans,
+                node_end=node_end,
+                chunk_start_frame=f0,
+                chunk_dur=chunk_dur,
+            )
 
-    audio_cache_path: Path | None = None
-    audio_reused = False
-    if audio_nodes_payload:
-        akey = audio_bed_key(
-            audio_nodes=audio_nodes_payload,
-            xfade_spans=xfade_spans,
-            node_ends=node_end,
-            duck=duck_cfg,
-            loudness=loud_cfg,
-            out_dur_sec=f"{out_dur:.6f}",
-            fps_num=plan.fps_num,
-            fps_den=plan.fps_den,
-            audio_options=audio_opts,
-            ffmpeg_major=ffmpeg_backend._ffmpeg_major(s),
-        )
-        candidate_audio = chunks_dir / f"audio_{akey[:40]}.m4a"
-        audio_meta = candidate_audio.with_name(candidate_audio.name + ".meta.json")
-        if verify_cached_artifact(
-            s,
-            candidate_audio,
-            audio_meta,
-            expected_key=akey,
-            expected_version=AUDIO_BED_VERSION,
-            fps=fps,
-            expect_duration=out_dur,
-        ):
-            audio_cache_path = candidate_audio
-            audio_reused = True
-            protected_paths.add(candidate_audio)
-        else:
-            mixed = ffmpeg_backend._mix_audio_bed(
-                s, plan, assets, fps, out_dur,
+            v = v.filter("tpad", stop=-1, stop_mode="clone", stop_duration=f"{chunk_dur:.3f}")
+            v = v.filter("trim", end_frame=chunk.duration_frames)
+            if (out_w, out_h) != (W, H):
+                v = v.filter("scale", out_w, out_h, flags="lanczos")
+            scale_kwargs: dict[str, Any] = {"flags": "lanczos", "out_range": "tv"}
+            if int(out_h) >= 720 or int(out_w) >= 1280:
+                scale_kwargs["out_color_matrix"] = "bt709"
+            v = v.filter("scale", out_w, out_h, **scale_kwargs)
+            v = v.filter("format", out_pix_fmt)
+
+            with ffmpeg_backend._atomic_path(chunk.cache_path) as staged_chunk:
+                ffmpeg_backend._run_graph(
+                    ffmpeg.output(v, str(staged_chunk), t=f"{chunk_dur:.3f}", **chunk_video_opts),
+                    s,
+                    cwd=chunk_tmp,
+                    on_proc=on_proc,
+                    is_cancelled=cancel,
+                )
+            write_artifact_meta(
+                chunk.cache_path,
+                meta_path,
+                key=chunk.key,
+                version=INCREMENTAL_CHUNK_VERSION,
+                frame_count=chunk.duration_frames,
+                width=out_w,
+                height=out_h,
+                fps_num=out_fps_num,
+                fps_den=out_fps_den,
+                duration_sec=chunk_dur,
+            )
+            rendered_chunks += 1
+            dirty_ranges.append([chunk.start_frame, chunk.end_frame])
+
+        if cancel is not None and cancel():
+            raise Cancelled("cancel requested before audio/mux")
+
+        # Audio bed caching
+        duck_cfg = getattr(project, "audio_duck", None) or None
+        loud_cfg = getattr(project, "audio_loudness", None) or None
+        audio_nodes_payload: list[dict[str, Any]] = []
+        for a in plan.audio_nodes:
+            asrc = assets.get(a.params.get("asset_id", ""))
+            asha = sha256_file_cached(Path(asrc), file_hashes) if (asrc and Path(asrc).exists()) else ""
+            audio_nodes_payload.append({
+                "id": a.id,
+                "start_frame": a.start_frame,
+                "duration_frames": a.duration_frames,
+                "params": a.params,
+                "asset_sha256": asha,
+            })
+
+        audio_cache_path: Path | None = None
+        audio_reused = False
+        if audio_nodes_payload and include_audio:
+            akey = audio_bed_key(
+                audio_nodes=audio_nodes_payload,
+                xfade_spans=xfade_spans,
+                node_ends=node_end,
                 duck=duck_cfg,
                 loudness=loud_cfg,
-                tmp=tmp,
-                cache=cache,
-                on_proc=on_proc,
-                is_cancelled=cancel,
-                asset_meta=meta,
-                xfade_spans=xfade_spans,
+                out_dur_sec=f"{out_dur:.6f}",
+                fps_num=plan.fps_num,
+                fps_den=plan.fps_den,
+                audio_options=audio_opts,
+                ffmpeg_major=ffmpeg_backend._ffmpeg_major(s),
             )
-            if mixed is not None:
-                with ffmpeg_backend._atomic_path(candidate_audio) as staged_audio:
-                    ffmpeg_backend._run_graph(
-                        ffmpeg.output(mixed, str(staged_audio), t=f"{out_dur:.3f}", **audio_opts),
-                        s,
-                        cwd=tmp,
-                        on_proc=on_proc,
-                        is_cancelled=cancel,
-                    )
-                write_artifact_meta(
-                    candidate_audio,
-                    audio_meta,
-                    key=akey,
-                    version=AUDIO_BED_VERSION,
-                    duration_sec=out_dur,
-                )
+            candidate_audio = chunks_dir / f"audio_{akey[:40]}.m4a"
+            leases.acquire(candidate_audio)
+            audio_meta = candidate_audio.with_name(candidate_audio.name + ".meta.json")
+            if verify_cached_artifact(
+                s,
+                candidate_audio,
+                audio_meta,
+                expected_key=akey,
+                expected_version=AUDIO_BED_VERSION,
+                fps=fps,
+                expect_duration=out_dur,
+            ):
                 audio_cache_path = candidate_audio
+                audio_reused = True
                 protected_paths.add(candidate_audio)
+            else:
+                mixed = ffmpeg_backend._mix_audio_bed(
+                    s, plan, assets, fps, out_dur,
+                    duck=duck_cfg,
+                    loudness=loud_cfg,
+                    tmp=tmp,
+                    cache=cache,
+                    on_proc=on_proc,
+                    is_cancelled=cancel,
+                    asset_meta=meta,
+                    xfade_spans=xfade_spans,
+                )
+                if mixed is not None:
+                    with ffmpeg_backend._atomic_path(candidate_audio) as staged_audio:
+                        ffmpeg_backend._run_graph(
+                            ffmpeg.output(mixed, str(staged_audio), t=f"{out_dur:.3f}", **audio_opts),
+                            s,
+                            cwd=tmp,
+                            on_proc=on_proc,
+                            is_cancelled=cancel,
+                        )
+                    write_artifact_meta(
+                        candidate_audio,
+                        audio_meta,
+                        key=akey,
+                        version=AUDIO_BED_VERSION,
+                        duration_sec=out_dur,
+                    )
+                    audio_cache_path = candidate_audio
+                    protected_paths.add(candidate_audio)
 
-    chunk_paths = [c.cache_path for c in chunks if c.cache_path is not None]
-    _run_concat_mux(
-        s,
-        chunk_paths=chunk_paths,
-        audio_path=audio_cache_path,
-        out=out,
-        out_dur=out_dur,
-        tmp=tmp,
-        on_proc=on_proc,
-        cancel=cancel,
-    )
+        chunk_paths = [c.cache_path for c in chunks if c.cache_path is not None]
+        _run_concat_mux(
+            s,
+            chunk_paths=chunk_paths,
+            audio_path=audio_cache_path,
+            out=out,
+            out_dur=out_dur,
+            tmp=tmp,
+            on_proc=on_proc,
+            cancel=cancel,
+        )
 
-    cache_bytes = enforce_chunk_cache_quota(
-        chunks_dir,
-        max_bytes=chunk_cache_max_bytes(),
-        protected_paths=protected_paths,
-    )
-    if record is not None:
-        record["incremental"] = {
-            "enabled": True,
-            "used": True,
-            "fallback_reason": "",
-            "total_chunks": len(chunks),
-            "reused_chunks": reused_chunks,
-            "rendered_chunks": rendered_chunks,
-            "audio_reused": audio_reused,
-            "dirty_ranges": dirty_ranges,
-            "reused_ranges": reused_ranges,
-            "chunk_cache_bytes": cache_bytes,
-        }
+        cache_bytes = enforce_chunk_cache_quota(
+            chunks_dir,
+            max_bytes=chunk_cache_max_bytes(),
+            protected_paths=protected_paths,
+        )
+        if record is not None:
+            record["incremental"] = {
+                "enabled": True,
+                "used": True,
+                "fallback_reason": "",
+                "total_chunks": len(chunks),
+                "reused_chunks": reused_chunks,
+                "rendered_chunks": rendered_chunks,
+                "audio_reused": audio_reused,
+                "dirty_ranges": dirty_ranges,
+                "reused_ranges": reused_ranges,
+                "chunk_cache_bytes": cache_bytes,
+            }
+    finally:
+        leases.release()
     return True

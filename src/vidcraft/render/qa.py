@@ -803,6 +803,10 @@ def _probe_delivery(s, path, timeout: int = 30) -> dict:
         "height": int(video.get("height") or 0),
         "fps": str(video.get("avg_frame_rate") or video.get("r_frame_rate") or "0/1"),
         "pix_fmt": str(video.get("pix_fmt") or ""),
+        "color_range": str(video.get("color_range") or "").lower(),
+        "color_space": str(video.get("color_space") or "").lower(),
+        "color_primaries": str(video.get("color_primaries") or "").lower(),
+        "color_transfer": str(video.get("color_transfer") or "").lower(),
         "bit_depth": _bit_depth(video.get("pix_fmt", ""), video.get("bits_per_raw_sample", "")),
         "acodec": str(audio.get("codec_name", "") or "").lower(),
         "channels": int(audio.get("channels") or 0),
@@ -865,6 +869,12 @@ def _delivery_checks(actual: dict, expected: dict) -> tuple[list[dict], list[str
         exp_bits = int(expected["bit_depth"])
         add("bit_depth", exp_bits, actual["bit_depth"],
             actual["bit_depth"] == exp_bits, unverified=actual["bit_depth"] is None)
+    for tag in ("color_range", "color_space", "color_primaries", "color_transfer"):
+        if expected.get(tag):
+            exp_tag = str(expected[tag]).strip().lower()
+            act_tag = str(actual.get(tag, "")).strip().lower()
+            add(tag, exp_tag, act_tag, act_tag == exp_tag,
+                unverified=not act_tag)
     acodec = expected.get("audio_codec", expected.get("acodec"))
     if acodec:
         exp = str(acodec).strip().lower()

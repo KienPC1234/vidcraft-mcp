@@ -58,8 +58,18 @@ def probe(s: Settings, path: Path, timeout: int = 30) -> dict:
     try:
         resolved = Path(path).expanduser().resolve()
         stat = resolved.stat()
+        binary_stamp: tuple[Any, ...] = (str(s.ffprobe),)
+        try:
+            probe_bin = Path(str(s.ffprobe)).resolve()
+            bstat = probe_bin.stat()
+            binary_stamp = (
+                str(probe_bin), bstat.st_size, bstat.st_mtime_ns,
+                int(getattr(bstat, "st_dev", 0)), int(getattr(bstat, "st_ino", 0)),
+            )
+        except OSError:
+            pass
         cache_key = (
-            str(s.ffprobe), str(resolved), stat.st_size,
+            binary_stamp, str(resolved), stat.st_size,
             stat.st_mtime_ns, stat.st_ctime_ns,
             int(getattr(stat, "st_dev", 0)), int(getattr(stat, "st_ino", 0)),
             int(timeout),

@@ -295,6 +295,16 @@ def _ref_usable(settings: Settings, path: Path, sidecar: Path,
         return None
     if "mtime_ns" in meta and int(meta["mtime_ns"]) != stat.st_mtime_ns:
         return None
+    expected_sha = str(meta.get("sha256", ""))
+    if not expected_sha:
+        return None
+    try:
+        from vidcraft.storage.store import sha256_file
+
+        if sha256_file(path) != expected_sha:
+            return None
+    except OSError:
+        return None
     try:
         info = _video_probe(settings, path)
     except Exception:  # noqa: BLE001
@@ -430,13 +440,16 @@ def _ensure_reference_preview(
         ffmpeg_backend.render_project(
             settings, prepared, prepared_assets, staging, crf=30,
             preset="veryfast", asset_meta=prepared_meta,
-            cancel=cancel, sequences=sequences or None, record=record)
+            cancel=cancel, sequences=sequences or None, record=record,
+            include_audio=False)
         probe = _video_probe(settings, staging)
         frame_count = _video_frame_count(settings, staging, probe)
         if frame_count <= 0:
             raise RuntimeError("v1 reference preview produced zero frames")
         os.replace(staging, final)
         final_stat = final.stat()
+        from vidcraft.storage.store import sha256_file
+
         payload = {
             "version": V1_REFERENCE_VERSION,
             "signature": signature,
@@ -449,6 +462,7 @@ def _ensure_reference_preview(
             "frame_count": frame_count,
             "bytes": int(final_stat.st_size),
             "mtime_ns": int(final_stat.st_mtime_ns),
+            "sha256": sha256_file(final),
             "xfade_applied_sec": float(record.get("xfade_applied_sec", 0.0) or 0.0),
             "codevideo": cv_report,
             "created_at": time.time(),
@@ -792,7 +806,7 @@ def render_project_frame(
         limitations.append(hdr)
     warnings: list[str] = []
     base_signature = frame_dependency_signature(
-        current, meta, frame_index, sequences=sequences)
+        current, meta, frame_index, sequences=sequences, assets=assets)
 
     # ---- v2 single-frame path ------------------------------------------
     v2_refusal: _V2Refusal | None = None

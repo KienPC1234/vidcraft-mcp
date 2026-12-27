@@ -23,7 +23,7 @@ def _project_post_edit_preflight(
 
     from vidcraft.app.assets import _resolve_asset, get_assets_manifest
     from vidcraft.domain.operations import Op
-    from vidcraft.mcp.tools.timeline import _stamp_src_rates
+    from vidcraft.app.transactions import _stamp_src_rates
     from vidcraft.render.preflight_strict import StrictPreflightPolicy, evaluate
     from vidcraft.timeline.transaction import apply_ops
 
