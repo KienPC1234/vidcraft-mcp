@@ -402,7 +402,7 @@ def director_impl(settings, inp, *, trust_store=None) -> dict:
             mode = str(brief.get("mode") or "delete")
             asset_id = str(brief.get("asset_id") or "")
             if mode == "delete":
-                return _te.delete_by_transcript(
+                edit_result = _te.delete_by_transcript(
                     settings, inp.project_id,
                     asset_id=asset_id,
                     cue_indices=brief.get("cue_indices"),
@@ -417,10 +417,11 @@ def director_impl(settings, inp, *, trust_store=None) -> dict:
                     sync_tracks=brief.get("sync_tracks"),
                     retime_captions=bool(brief.get("retime_captions", True)),
                 )
+                return {"ok": bool(edit_result.get("ok")), **edit_result}
             if mode == "trim":
                 if brief.get("start_ms") is None or brief.get("end_ms") is None:
                     raise err("SCHEMA", "transcript_edit trim needs start_ms and end_ms")
-                return _te.trim_sentence(
+                edit_result = _te.trim_sentence(
                     settings, inp.project_id,
                     float(brief["start_ms"]), float(brief["end_ms"]),
                     asset_id=asset_id,
@@ -428,6 +429,7 @@ def director_impl(settings, inp, *, trust_store=None) -> dict:
                     base_revision=brief.get("base_revision", inp.base_revision),
                     request_id=str(brief.get("request_id") or inp.request_id),
                 )
+                return {"ok": bool(edit_result.get("ok")), **edit_result}
             if mode == "detect":
                 if not asset_id:
                     raise err("SCHEMA", "transcript_edit detect needs asset_id")
@@ -438,7 +440,7 @@ def director_impl(settings, inp, *, trust_store=None) -> dict:
                     min_confidence=float(brief.get("min_confidence", 0.75)),
                 ), view.get("view_revision", 0))
             if mode == "translate_captions":
-                return _te.translate_captions(
+                edit_result = _te.translate_captions(
                     settings, inp.project_id,
                     list(brief.get("translated_cues") or brief.get("cues") or []),
                     source_track_id=str(brief.get("source_track_id") or "T1"),
@@ -450,20 +452,22 @@ def director_impl(settings, inp, *, trust_store=None) -> dict:
                     base_revision=brief.get("base_revision", inp.base_revision),
                     request_id=str(brief.get("request_id") or inp.request_id),
                 )
+                return {"ok": bool(edit_result.get("ok")), **edit_result}
             if mode == "attach_translation":
                 if not asset_id:
                     raise err("SCHEMA", "transcript_edit attach_translation needs asset_id")
-                return _te.attach_translated_transcript(
+                edit_result = _te.attach_translated_transcript(
                     settings, inp.project_id, asset_id,
                     list(brief.get("translated_cues") or brief.get("cues") or []),
                     str(brief.get("lang") or "en"),
                     label=str(brief.get("label") or ""),
                 )
+                return {"ok": bool(edit_result.get("ok")), **edit_result}
             if mode == "enhance_silence":
                 clip_id = str(brief.get("clip_id") or "")
                 if not clip_id:
                     raise err("SCHEMA", "transcript_edit enhance_silence needs clip_id")
-                return _te.enhanced_silence_cleanup(
+                edit_result = _te.enhanced_silence_cleanup(
                     settings, inp.project_id, clip_id,
                     threshold_db=float(brief.get("threshold_db", -35.0)),
                     min_silence_sec=float(brief.get("min_silence_sec", 0.4)),
@@ -476,6 +480,7 @@ def director_impl(settings, inp, *, trust_store=None) -> dict:
                     base_revision=brief.get("base_revision", inp.base_revision),
                     request_id=str(brief.get("request_id") or inp.request_id),
                 )
+                return {"ok": bool(edit_result.get("ok")), **edit_result}
             raise err("SCHEMA", f"Unknown transcript_edit mode {mode!r}",
                       suggestions=[{"mode": m} for m in (
                           "delete", "trim", "detect", "translate_captions",
@@ -486,10 +491,13 @@ def director_impl(settings, inp, *, trust_store=None) -> dict:
             if not inp.project_id:
                 raise err("SCHEMA", "podcast_shorts needs project_id",
                           location={"project_id": ""})
-            return run_podcast_shorts(
+            shorts_result = run_podcast_shorts(
                 settings, inp.project_id, dict(inp.brief or {}),
                 trust_store=trust_store,
             )
+            # run_podcast_shorts already returns a canonical envelope; keep a
+            # literal envelope at this boundary so every *_impl has one shape.
+            return {"ok": bool(shorts_result.get("ok")), **shorts_result}
         if action == "creative_auto":
             from vidcraft.app.creative_auto import creative_auto_action
 

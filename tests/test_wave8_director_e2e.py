@@ -195,7 +195,9 @@ def test_director_brief_to_export(tmp_path):
     assert any(n.kind == "text_ass" for n in compiled.nodes)  # caption burn planned
     ass_file = write_ass(p, tmp_path / "director.ass")
     assert ass_file is not None
-    body = ass_file.read_text(encoding="utf-8")
+    # The ASS writer wraps long captions with \N; compare unwrapped text so
+    # safe-zone wrapping remains covered by its own rendering tests.
+    body = ass_file.read_text(encoding="utf-8").replace("\\N", " ")
     assert "Ngày 1 ở Đà Lạt" in body and "서울" not in body  # marker, not caption
     assert "previous instructions" in body  # DATA, burned verbatim
 
@@ -309,7 +311,7 @@ def test_director_srt_file_to_export(tmp_path):
     meta = get_assets_manifest(s, p.project_id)
     ass_file = write_ass(p, tmp_path / "director_srt.ass")
     assert ass_file is not None
-    body = ass_file.read_text(encoding="utf-8")
+    body = ass_file.read_text(encoding="utf-8").replace("\\N", " ")
     assert "Hello from the SRT file" in body
     assert "Chào từ file phụ đề" in body
 

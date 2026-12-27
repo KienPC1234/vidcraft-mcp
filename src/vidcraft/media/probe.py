@@ -3,10 +3,25 @@ from __future__ import annotations
 
 import json
 import subprocess
+import threading
+from collections import OrderedDict
 from pathlib import Path
 from typing import Any
 
 from vidcraft.settings import Settings
+
+# Process-local ffprobe result cache keyed by binary + canonical path + file
+# identity (size/mtime/ctime) + timeout. Any file change misses; errors are
+# never cached. Bounded so long soak runs cannot grow it without limit.
+_PROBE_CACHE_SIZE = 512
+_probe_cache: "OrderedDict[tuple[Any, ...], dict[str, Any]]" = OrderedDict()
+_probe_cache_lock = threading.Lock()
+
+
+def clear_probe_cache() -> None:
+    """Drop cached ffprobe results (tests and explicit cache hygiene)."""
+    with _probe_cache_lock:
+        _probe_cache.clear()
 
 
 class MediaProbeError(RuntimeError):
@@ -39,6 +54,21 @@ def _rate_pair(text: object) -> tuple[int, int]:
 
 
 def probe(s: Settings, path: Path, timeout: int = 30) -> dict:
+    cache_key: tuple[Any, ...] | None = None
+    try:
+        resolved = Path(path).expanduser().resolve()
+        stat = resolved.stat()
+        cache_key = (
+            str(s.ffprobe), str(resolved), stat.st_size,
+            stat.st_mtime_ns, stat.st_ctime_ns, int(timeout),
+        )
+        with _probe_cache_lock:
+            cached = _probe_cache.get(cache_key)
+            if cached is not None:
+                _probe_cache.move_to_end(cache_key)
+                return dict(cached)
+    except OSError:
+        cache_key = None
     cmd = [
         s.ffprobe,
         "-v", "error",
@@ -93,7 +123,7 @@ def probe(s: Settings, path: Path, timeout: int = 30) -> dict:
         fps_num > 0 and r_num > 0
         and (fps_num * r_den != r_num * fps_den)
     )
-    return {
+    result = {
         "duration": float(fmt.get("duration") or video.get("duration") or 0),
         "width": int(video.get("width") or 0),
         "height": int(video.get("height") or 0),
@@ -116,6 +146,13 @@ def probe(s: Settings, path: Path, timeout: int = 30) -> dict:
         "color_space": str(video.get("color_space", "unknown") or "unknown").lower(),
         "streams": len(streams),
     }
+    if cache_key is not None:
+        with _probe_cache_lock:
+            _probe_cache[cache_key] = dict(result)
+            _probe_cache.move_to_end(cache_key)
+            while len(_probe_cache) > _PROBE_CACHE_SIZE:
+                _probe_cache.popitem(last=False)
+    return result
 
 
 def probe_frames(s: Settings, path: Path, *, timeout: int = 60,

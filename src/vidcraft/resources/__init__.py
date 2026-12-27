@@ -140,26 +140,16 @@ def _packaged(name: str) -> Path | None:
             cached = _extract_to_cache(ref, name)
             if cached is not None:
                 return cached
-    # Fallback: source-tree layout (editable installs / repo checkout).
-    here = Path(__file__).resolve()
-    for parent in (here.parent, *here.parents):
-        cand = parent / "presets" / name if parent.name != "resources" else None
-        if cand is not None and cand.exists():
-            return cand
-    repo_root = here.parents[3] if len(here.parents) >= 4 else here.parent
-    cand = repo_root / "presets" / name
-    if cand.exists():
-        return cand
-    cwd = Path.cwd() / "presets" / name
-    return cwd if cwd.exists() else None
+    # Canonical resources live only under ``vidcraft/resources`` (also packaged
+    # in the wheel). The old presets/ mirror was removed to eliminate drift.
+    return None
 
 
 def load_yaml_resource(name: str, *, many: bool = False):
-    """Canonical YAML resource loader (``src/vidcraft/resources/`` is source of truth).
+    """Canonical YAML resource loader (``src/vidcraft/resources/`` is the only copy).
 
-    ``presets/*.yaml`` remains only as a byte-identical compatibility mirror
-    checked by tests; production code loads through this function so an
-    installed wheel and an editable checkout read the same packaged bytes.
+    Installed wheels and editable checkouts read the same packaged bytes, so
+    there is no second mirror to drift out of sync.
     """
     import yaml
 

@@ -26,6 +26,7 @@ from typing import Any
 
 from vidcraft.config.manager import user_config_dir
 from vidcraft.domain.errors import err
+from vidcraft.storage.locks import file_lock
 
 TRUST_VERSION = 1
 TRUST_LEVELS = ("bundled", "local", "third_party")
@@ -211,13 +212,14 @@ class TrustStore:
             )
         canonical = normalize_hash(sha256)
         clean_source = (source or "third_party").strip() or "third_party"
-        records, pending, _warnings = self._load()
-        pending[canonical] = {
-            "package_id": clean_package_id,
-            "requested_at": _utc_now(),
-            "source": clean_source,
-        }
-        self._save(records, pending)
+        with file_lock(self.path.with_name(self.path.name + ".lock")):
+            records, pending, _warnings = self._load()
+            pending[canonical] = {
+                "package_id": clean_package_id,
+                "requested_at": _utc_now(),
+                "source": clean_source,
+            }
+            self._save(records, pending)
         return {"status": "pending", "sha256": canonical, "package_id": clean_package_id}
 
     def approve(
@@ -237,31 +239,33 @@ class TrustStore:
                 f"level must be one of {', '.join(TRUST_LEVELS)}",
                 location={"field": "level"},
             )
-        records, pending, _warnings = self._load()
-        clean_package_id = (package_id or "").strip()
-        if not clean_package_id:
-            clean_package_id = str(pending.get(canonical, {}).get("package_id", "") or "")
-        record = {
-            "sha256": canonical,
-            "package_id": clean_package_id,
-            "level": clean_level,
-            "signer": (signer or "").strip(),
-            "approved_at": _utc_now(),
-        }
-        records[canonical] = record
-        pending.pop(canonical, None)
-        self._save(records, pending)
+        with file_lock(self.path.with_name(self.path.name + ".lock")):
+            records, pending, _warnings = self._load()
+            clean_package_id = (package_id or "").strip()
+            if not clean_package_id:
+                clean_package_id = str(pending.get(canonical, {}).get("package_id", "") or "")
+            record = {
+                "sha256": canonical,
+                "package_id": clean_package_id,
+                "level": clean_level,
+                "signer": (signer or "").strip(),
+                "approved_at": _utc_now(),
+            }
+            records[canonical] = record
+            pending.pop(canonical, None)
+            self._save(records, pending)
         return dict(record)
 
     def revoke(self, sha256: str) -> bool:
         """Remove a record and any pending request. True when something existed."""
         canonical = normalize_hash(sha256)
-        records, pending, _warnings = self._load()
-        removed = canonical in records or canonical in pending
-        if removed:
-            records.pop(canonical, None)
-            pending.pop(canonical, None)
-            self._save(records, pending)
+        with file_lock(self.path.with_name(self.path.name + ".lock")):
+            records, pending, _warnings = self._load()
+            removed = canonical in records or canonical in pending
+            if removed:
+                records.pop(canonical, None)
+                pending.pop(canonical, None)
+                self._save(records, pending)
         return removed
 
     # ---------- render gate ----------

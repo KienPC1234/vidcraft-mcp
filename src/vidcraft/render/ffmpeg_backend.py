@@ -255,11 +255,35 @@ def extract_slot_frames(s: Settings, asset: Path, duration: int,
 
 
 def extract_numbered_frame(s: Settings, video: Path, frame: int, out: Path) -> None:
-    """Decode exactly one frame from a rendered video by its frame index."""
+    """Decode exactly one frame from a rendered video by its frame index.
+
+    Uses input seeking to a half-frame before the target timestamp when the
+    video has a valid constant frame rate, so long-form reference previews do
+    not decode every preceding frame. Ambiguous/VFR probes keep the exact
+    decode-from-zero selector as a correctness fallback.
+    """
+    seek: list[str] = []
     try:
-        _run([s.ffmpeg_bin, "-y", "-hide_banner", "-loglevel", "error",
-              "-i", str(video), "-vf", f"select=eq(n\\,{frame})",
-              "-fps_mode", "passthrough", "-frames:v", "1", str(out)], timeout=180)
+        from vidcraft.media.probe import probe as _probe
+
+        info = _probe(s, Path(video))
+        num, den = int(info.get("fps_num") or 0), int(info.get("fps_den") or 1)
+        if (num > 0 and den > 0 and not info.get("vfr_suspect")
+                and int(frame) >= 0):
+            timestamp = max(0.0, (int(frame) - 0.5) * den / num)
+            if timestamp > 0:
+                seek = ["-ss", f"{timestamp:.9f}"]
+    except Exception:  # noqa: BLE001 - fallback must still extract correctly
+        seek = []
+    try:
+        if seek:
+            _run([s.ffmpeg_bin, "-y", "-hide_banner", "-loglevel", "error",
+                  *seek, "-i", str(video), "-fps_mode", "passthrough",
+                  "-frames:v", "1", str(out)], timeout=180)
+        else:
+            _run([s.ffmpeg_bin, "-y", "-hide_banner", "-loglevel", "error",
+                  "-i", str(video), "-vf", f"select=eq(n\\,{frame})",
+                  "-fps_mode", "passthrough", "-frames:v", "1", str(out)], timeout=180)
     except (OSError, RuntimeError) as exc:
         raise err("PREFLIGHT", f"v1 reference frame extraction failed: {str(exc)[-400:]}",
                   location={"frame": frame, "video": video.name}) from exc

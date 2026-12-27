@@ -145,6 +145,8 @@ def test_mcp_codevideo_action_set_has_no_approve_path() -> None:
     assert set(typing.get_args(action_ann)) == {
         "validate", "describe", "library", "build", "scaffold",
         "trust_request", "trust_status", "preview", "model_scene",
+        "remotion_status", "remotion_build", "remotion_preview",
+        "remotion_player", "remotion_render",
     }
     tool_src = (SRC / "mcp" / "tools" / "codevideo.py").read_text(encoding="utf-8")
     handled = set(__import__("re").findall(r'inp\.action\s*==\s*"([^"]+)"', tool_src))

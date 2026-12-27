@@ -31,18 +31,6 @@ def _transition_backend(transition_id: str) -> str | None:
     return NATIVE_XFADE.get(transition_id)
 
 
-_NATIVE_XFADE_MAP = {
-    "transition.crossfade": "fade",
-    "transition.dip_to_black": "fadeblack",
-    "transition.wipe_left": "wipeleft",
-    "transition.wipe_right": "wiperight",
-    "transition.wipe_up": "wipeup",
-    "transition.wipe_down": "wipedown",
-    "transition.slide_left": "slideleft",
-    "transition.slide_right": "slideright",
-}
-
-
 def preflight(project: Project, assets: dict, asset_meta: dict | None = None,
               settings: object | None = None,
               seq: dict | None = None,

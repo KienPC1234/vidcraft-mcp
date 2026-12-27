@@ -218,15 +218,15 @@ def test_p00_1_mcp_tool_descriptions_non_empty_and_consistent() -> None:
         assert action in dir_desc, f"director action {action!r} missing from tool description"
 
 
-def test_p00_1_presets_and_packaged_resources_consistent() -> None:
+def test_p00_1_packaged_resources_are_the_single_canonical_copy() -> None:
     for name in ("effects.yaml", "formats.yaml"):
         packaged = _res.packaged_yaml(name)
-        preset = REPO_ROOT / "presets" / name
         resource = REPO_ROOT / "src" / "vidcraft" / "resources" / name
         assert packaged is not None and packaged.is_file()
-        assert preset.is_file() and resource.is_file()
-        assert preset.read_bytes() == resource.read_bytes(), f"{name} drifted between presets/ and resources/"
+        assert resource.is_file()
         assert packaged.resolve() == resource.resolve()
-        docs_p = list(yaml.safe_load_all(preset.read_text(encoding="utf-8")))
-        docs_r = list(yaml.safe_load_all(resource.read_text(encoding="utf-8")))
-        assert json.dumps(docs_p, sort_keys=True) == json.dumps(docs_r, sort_keys=True)
+        # The legacy presets/ mirror was removed; there must be no second copy
+        # that can drift from the packaged resource.
+        assert not (REPO_ROOT / "presets" / name).exists()
+        docs_r = [doc for doc in yaml.safe_load_all(resource.read_text(encoding="utf-8")) if doc]
+        assert docs_r and json.dumps(docs_r, sort_keys=True)

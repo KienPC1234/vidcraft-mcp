@@ -60,7 +60,9 @@ class PreviewFrameCache:
         self._memory_entries = (memory_entries if memory_entries is not None
                                 else DEFAULT_MEMORY_ENTRIES)
         self._lock = threading.RLock()
-        self._mem: OrderedDict[str, bytes] = OrderedDict()
+        # key -> (validated entry, PNG bytes): a memory hit needs no disk read,
+        # sidecar parse, SHA-256 or PNG decode.
+        self._mem: OrderedDict[str, tuple[FrameCacheEntry, bytes]] = OrderedDict()
         self._hits = 0
         self._misses = 0
         self._invalid = 0
@@ -87,11 +89,11 @@ class PreviewFrameCache:
             expected_height: int | None = None,
             project_id: str | None = None) -> FrameCacheEntry | None:
         with self._lock:
-            png = self._mem.get(key)
-            if png is not None:
-                entry = self._read_meta(key)
-                if entry is not None and self._entry_matches(
-                        entry, png, expected_signature, expected_quality,
+            cached = self._mem.get(key)
+            if cached is not None:
+                entry, png = cached
+                if self._meta_matches(
+                        entry, expected_signature, expected_quality,
                         expected_width, expected_height, project_id):
                     self._mem.move_to_end(key)
                     self._hits += 1
@@ -99,8 +101,8 @@ class PreviewFrameCache:
                 self._mem.pop(key, None)
                 self._invalid += 1
 
-            entry = self._read_meta(key)
-            if entry is None:
+            disk_entry = self._read_meta(key)
+            if disk_entry is None:
                 self._misses += 1
                 return None
             try:
@@ -109,22 +111,22 @@ class PreviewFrameCache:
                 self._misses += 1
                 return None
             if not self._entry_matches(
-                    entry, png, expected_signature, expected_quality,
+                    disk_entry, png, expected_signature, expected_quality,
                     expected_width, expected_height, project_id):
                 self._invalid += 1
                 self._quarantine(key)
                 return None
-            self._remember(key, png)
+            self._remember(key, png, disk_entry)
             self._hits += 1
-            return entry
+            return disk_entry
 
     def read_png(self, key: str) -> bytes | None:
         """Raw payload for a previously verified entry (transport path)."""
         with self._lock:
-            png = self._mem.get(key)
-            if png is not None:
+            cached = self._mem.get(key)
+            if cached is not None:
                 self._mem.move_to_end(key)
-                return png
+                return cached[1]
         try:
             return self.png_path(key).read_bytes()
         except OSError:
@@ -143,14 +145,10 @@ class PreviewFrameCache:
             return None
 
     @staticmethod
-    def _entry_matches(entry: FrameCacheEntry, png: bytes,
-                       signature: str | None, quality: str | None,
-                       width: int | None, height: int | None,
-                       project_id: str | None) -> bool:
-        if not png or len(png) != entry.bytes:
-            return False
-        if hashlib.sha256(png).hexdigest() != entry.png_sha256:
-            return False
+    def _meta_matches(entry: FrameCacheEntry,
+                      signature: str | None, quality: str | None,
+                      width: int | None, height: int | None,
+                      project_id: str | None) -> bool:
         if signature is not None and entry.content_signature != signature:
             return False
         if quality is not None and entry.quality != quality:
@@ -160,6 +158,19 @@ class PreviewFrameCache:
         if width is not None and entry.width != width:
             return False
         if height is not None and entry.height != height:
+            return False
+        return True
+
+    @classmethod
+    def _entry_matches(cls, entry: FrameCacheEntry, png: bytes,
+                       signature: str | None, quality: str | None,
+                       width: int | None, height: int | None,
+                       project_id: str | None) -> bool:
+        if not png or len(png) != entry.bytes:
+            return False
+        if hashlib.sha256(png).hexdigest() != entry.png_sha256:
+            return False
+        if not cls._meta_matches(entry, signature, quality, width, height, project_id):
             return False
         try:
             with Image.open(io.BytesIO(png)) as im:
@@ -194,7 +205,7 @@ class PreviewFrameCache:
                 "cache_version": CACHE_VERSION,
                 "entry": entry.model_dump(mode="json"),
             })
-            self._remember(key, png_bytes)
+            self._remember(key, png_bytes, entry)
             self._evict()
         return entry
 
@@ -218,8 +229,8 @@ class PreviewFrameCache:
             except OSError:
                 pass
 
-    def _remember(self, key: str, png: bytes) -> None:
-        self._mem[key] = png
+    def _remember(self, key: str, png: bytes, entry: FrameCacheEntry) -> None:
+        self._mem[key] = (entry, png)
         self._mem.move_to_end(key)
         while len(self._mem) > self._memory_entries:
             self._mem.popitem(last=False)
