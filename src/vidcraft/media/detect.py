@@ -214,24 +214,74 @@ def associate(frames: list[dict], gap_sec: float = 1.0,
 
 
 def reframe_windows(track: dict, aspect: float = 9.0 / 16.0,
-                    margin: float = 0.15) -> list[dict]:
+                    margin: float = 0.15, *, smooth: bool = False,
+                    window: int = 3) -> list[dict]:
     """Crop windows that keep the track's subject framed (normalized units).
 
     One window per tracked box: width from height*aspect, centered on the
     subject, expanded by margin, clamped to frame. Pure data for motion_add.
+    Malformed/out-of-range boxes are sanitized or skipped instead of raising.
+    Optional ``smooth=True`` applies a centered moving average over adjacent
+    windows to suppress detector jitter while keeping every window in-frame.
     """
-    out = []
-    for b in track.get("boxes", []):
-        _x, y, w, h = b["box"]
-        cx = _x + w / 2.0
+    import math
+
+    if not (isinstance(aspect, (int, float)) and math.isfinite(aspect) and aspect > 0):
+        aspect = 9.0 / 16.0
+    if not (isinstance(margin, (int, float)) and math.isfinite(margin)):
+        margin = 0.15
+    margin = max(0.0, float(margin))
+    raw_windows: list[dict] = []
+    for b in sorted(track.get("boxes", []) or [], key=lambda item: item.get("t", 0.0)):
+        if not isinstance(b, dict):
+            continue
+        box = b.get("box")
+        if not isinstance(box, (list, tuple)) or len(box) != 4:
+            continue
+        try:
+            _x0, y, w, h = (float(v) for v in box)
+            t = float(b.get("t", 0.0))
+        except (TypeError, ValueError):
+            continue
+        if not all(math.isfinite(v) for v in (_x0, y, w, h, t)):
+            continue
+        w = max(1e-4, min(1.0, w))
+        h = max(1e-4, min(1.0, h))
+        _x0 = max(0.0, min(1.0 - w, _x0))
+        y = max(0.0, min(1.0 - h, y))
+        cx = _x0 + w / 2.0
         ch = min(1.0, h * (1.0 + margin))
         cw = min(1.0, ch * aspect)
+        if cw <= 0 or ch <= 0:
+            continue
         x = min(max(cx - cw / 2.0, 0.0), max(0.0, 1.0 - cw))
         yw = min(1.0, y + h / 2.0 + ch / 2.0)
-        y0 = max(0.0, yw - ch)
-        out.append({"t": b["t"], "x": round(x, 4), "y": round(y0, 4),
-                    "w": round(cw, 4), "h": round(ch, 4),
-                    "conf": b.get("conf", 0.0)})
+        y0 = max(0.0, min(max(0.0, 1.0 - ch), yw - ch))
+        raw_windows.append({"t": t, "x": x, "y": y0, "w": cw, "h": ch,
+                            "conf": float(b.get("conf", 0.0) or 0.0)})
+    if smooth and len(raw_windows) > 2:
+        win = max(1, min(int(window), len(raw_windows)))
+        if win % 2 == 0:
+            win += 1
+        pad = win // 2
+        smoothed: list[dict] = []
+        for i, item in enumerate(raw_windows):
+            lo, hi = max(0, i - pad), min(len(raw_windows), i + pad + 1)
+            chunk = raw_windows[lo:hi]
+            sx = sum(c["x"] for c in chunk) / len(chunk)
+            sy = sum(c["y"] for c in chunk) / len(chunk)
+            sw = sum(c["w"] for c in chunk) / len(chunk)
+            sh = sum(c["h"] for c in chunk) / len(chunk)
+            sx = min(max(sx, 0.0), max(0.0, 1.0 - sw))
+            sy = min(max(sy, 0.0), max(0.0, 1.0 - sh))
+            smoothed.append({**item, "x": sx, "y": sy, "w": sw, "h": sh})
+        raw_windows = smoothed
+    out = []
+    for win_item in raw_windows:
+        out.append({"t": win_item["t"], "x": round(win_item["x"], 4),
+                    "y": round(win_item["y"], 4),
+                    "w": round(win_item["w"], 4), "h": round(win_item["h"], 4),
+                    "conf": win_item.get("conf", 0.0)})
     return out
 
 

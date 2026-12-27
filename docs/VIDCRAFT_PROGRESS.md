@@ -2,10 +2,10 @@
 
 ## Program Overview
 
-- **Current development baseline**: `feat/creator-p04-p05` (descendant of `feat/creator-experience-p00` / `feat/wave13-production` `164bba5`)
-- **Active phase**: `P06` (next; `P04` templates/brand kit and `P05` Studio complete)
-- **Completed phases**: `P00`, `P00.1`, `P01`, `P02`, `P03`, `P04`, `P05`
-- **Remaining phases**: `P06`, `P07`, `P08`, `P09`, `P10`, `P11`, `P12`
+- **Current development baseline**: `master` after P04-P07 integration
+- **Active phase**: `P08` (next; `P04`-`P07` complete)
+- **Completed phases**: `P00`, `P00.1`, `P01`, `P02`, `P03`, `P04`, `P05`, `P06`, `P07`
+- **Remaining phases**: `P08`, `P09`, `P10`, `P11`, `P12`
 - **Current blockers**: None on Linux; native Windows Wave 13 CI, macOS, and natural human Vietnamese speech evaluation remain external environment dependencies for `P11`.
 
 ## Phase Status Summary
@@ -19,8 +19,8 @@
 | `P03` | Simple MCP and Agent Orchestration | `DONE` | `P00` |
 | `P04` | Template Engine, Captions, and Brand Kit | `DONE` | `P03` |
 | `P05` | VidCraft Studio Web UI | `DONE` | `P03` |
-| `P06` | Text-Based Editing and Intelligent Cleanup | `TODO` | `P03`, `P04` |
-| `P07` | Podcast to Shorts and Auto Reframe | `TODO` | `P05`, `P06` |
+| `P06` | Text-Based Editing and Intelligent Cleanup | `DONE` | `P03`, `P04` |
+| `P07` | Podcast to Shorts and Auto Reframe | `DONE` | `P05`, `P06` |
 | `P08` | Creative Automation | `TODO` | `P04`, `P05` |
 | `P09` | Creative QA and Render Performance | `TODO` | `P00`, `P05` |
 | `P10` | Advanced Versioning and Project Handoff | `TODO` | `P05`, `P09` |
@@ -357,3 +357,84 @@
   - Disable/remove the `studio` CLI command and `src/vidcraft/studio/` package; MCP server, timelines, and existing CLI editing are unchanged because Studio is opt-in and isolated.
 - **Next recommended tasks**:
   - Proceed to `P06` (Text-Based Editing and Intelligent Cleanup); P07/P08 can now consume P04 templates and P05 Studio/comments.
+
+---
+
+## Phase P06: Text-Based Editing and Intelligent Cleanup
+
+- **Phase ID**: `P06`
+- **Name**: Text-Based Editing and Intelligent Cleanup
+- **Status**: `DONE`
+- **Dependencies**: `P03`, `P04` (implemented additively on the P03 baseline)
+- **Implemented**:
+  - `src/vidcraft/app/transcript_edit.py`: pure rational `TranscriptTimelineMapper` (exact `Fraction` source-ms to timeline-frame mapping across trimmed, split, and speed-adjusted clips; `src_rate_num/den` aware; speed-curve inverse support), deterministic Vietnamese + English filler and repeated-sentence detectors with confidence gating, `compile_delete_by_transcript` / `compile_trim_sentence` / `delete_by_transcript` / `trim_sentence`, synchronized video/audio/caption cuts, caption word retiming, enhanced silence cleanup (`build_enhanced_silence_ranges`, `detect_breath_windows`, `enhanced_silence_cleanup`), and subtitle translation (`compile_caption_translation`, `translate_captions`, `attach_translated_transcript`).
+  - `src/vidcraft/app/transactions.py`: additive app-layer atomic transaction helper (`commit_ops`) preserving `dry_run`, `base_revision`, `request_id` idempotency, revision locks and source-rate stamping without importing the MCP layer.
+  - `src/vidcraft/media/transcripts.py`: immutable raw transcript snapshot (`meta/transcripts/raw/<asset>.json`), editable transcript revision view/state (`meta/transcripts/editable/<asset>.json` + history), deletion-aware cue filtering, and translated transcript attachment preserving source timing.
+  - `src/vidcraft/domain/operations.py` + `timeline/handlers/clips.py`: optional `SplitAt.right_clip_id` (backward-compatible) enabling compilers to emit exact `split_at` + `ripple_delete` op sequences.
+  - MCP/simple wiring: `director(action="transcript_edit")` (delete/trim/detect/translate_captions/attach_translation/enhance_silence), Simple Mode `video_edit` `transcript` op, Simple Mode `video_caption(action="translate")`, and CLI `transcript-view`, `transcript-edit`, `transcript-translate`.
+- **P06 Acceptance Checklist**:
+  - [x] Immutable raw transcript preserved separately from editable transcript state.
+  - [x] Rational source-to-timeline mapping supports trimmed, split, and speed-adjusted clips.
+  - [x] Deterministic Vietnamese + English filler and repeated-sentence detection with confidence gates.
+  - [x] Silence cleanup enhanced with configurable natural-pause padding and breath-energy protection over standard `remove_silence` semantics.
+  - [x] Synchronized video/audio/caption ripple cuts and caption retiming via atomic standard ops.
+  - [x] Subtitle translation attach/update preserving timing; raw transcript never overwritten.
+  - [x] Full `42`-tool and Simple `10`-tool contracts preserved (`18,347` B simple schemas `<= 20 KB`).
+- **Files created / changed**:
+  - `src/vidcraft/app/transcript_edit.py`
+  - `src/vidcraft/app/transactions.py`
+  - `src/vidcraft/media/transcripts.py`
+  - `src/vidcraft/domain/operations.py`
+  - `src/vidcraft/timeline/handlers/context.py`, `src/vidcraft/timeline/handlers/clips.py`
+  - `src/vidcraft/mcp/contracts.py`, `src/vidcraft/mcp/tools/director.py`, `src/vidcraft/mcp/simple_contracts.py`, `src/vidcraft/mcp/simple_tools.py`, `src/vidcraft/mcp/server.py`
+  - `src/vidcraft/cli.py`
+  - `tests/test_p06_transcript_editing.py`
+  - `docs/TEXT_EDITING.md`, `docs/VIDCRAFT_PLAN.md`, `docs/VIDCRAFT_PROGRESS.md`, `docs/CAPABILITIES.md`, `docs/engineering/CREATOR_FEATURE_INVENTORY.md`
+- **Verification evidence**:
+  - `PYTHONPATH=src uv run --no-sync pytest tests/test_p06_transcript_editing.py -q`: `8 passed`.
+  - Unit coverage: rational mapping on trimmed/split/speed clips, compiled `split_at`+`ripple_delete`+caption retiming, VI/EN filler + repeat confidence gating, low-confidence no-op preservation, immutable raw + dry-run/commit/idempotency/undo, translation timing preservation, enhanced silence padding/breath protection, Simple MCP wiring.
+  - `PYTHONPATH=src uv run --no-sync ruff check src tests`: passed.
+  - `PYTHONPATH=src uv run --no-sync mypy src`: passed (`209` source files).
+  - Required regression command (`P06` + `P07` + `test_p03_simple_mcp` + `test_p00_1_stabilization` + `test_wave12_alignment` + `test_silence_grade`): `50 passed`.
+- **Known limitations**:
+  - Filler detection is lexical + timing/metadata driven (no acoustic model), so context-dependent discourse fillers intentionally remain below the auto-delete threshold for review.
+  - Enhanced silence breath detection uses local PCM energy (soundfile/numpy/FFmpeg); missing optional decoders degrade to padding-only cleanup.
+- **Rollback procedure**:
+  - Remove additive modules (`app/transcript_edit.py`, `app/transactions.py`) and transcript-edit wiring; standard timeline revert remains the runtime rollback for committed edits.
+
+---
+
+## Phase P07: Podcast to Shorts and Auto Reframe
+
+- **Phase ID**: `P07`
+- **Name**: Podcast to Shorts and Auto Reframe
+- **Status**: `DONE`
+- **Dependencies**: `P05`, `P06` (implemented additively on the P03/P06 baseline)
+- **Implemented**:
+  - `src/vidcraft/app/podcast_shorts.py`: sentence segmentation + boundary snapping, deterministic topic segmentation, transparent structural/hook candidate scoring with human-readable `reason` and hook metadata (explicitly `viral_guarantee: false`), overlap/duplicate suppression, smooth auto-reframe keyframe generator (`motion_add` x/y with smooth interpolation), active-speaker selection, lost-subject hold/decay, scene-change reset, split-screen fallback metadata, classical camera fallback and center-weighted fallback, manual framing override, non-destructive child variant projects (link-ingested source, original never mutated), automatic VI/EN captions via standard text ops, and resumable batch preview/export via `storage/jobs.py` with atomic temp-to-final artifact publication and no partial `done`.
+  - `src/vidcraft/media/detect.py`: hardened `reframe_windows` (sanitizes malformed/out-of-range boxes, optional `smooth=True` temporal smoothing, existing default behavior preserved).
+  - MCP/CLI wiring: `director(action="podcast_shorts")` (plan/create/create_and_preview/create_and_export/batch_preview/batch_export/resume_batch/status/reframe via `brief`), Simple Mode `video_analyze(action="shorts")`, CLI `shorts`.
+- **P07 Acceptance Checklist**:
+  - [x] Sentence-boundary snapping prevents mid-sentence cuts; topic segmentation deterministic.
+  - [x] Candidate scoring exposes structural/hook signals + reason + hook metadata; overlap/duplicate suppression; no guaranteed-viral claims.
+  - [x] Smooth auto-reframe supports active speaker, classical/center fallback, lost-subject smoothing, scene-change handling, split-screen fallback, manual override.
+  - [x] Non-destructive child variant projects with automatic VI/EN captions; original project timeline/assets unchanged.
+  - [x] Resumable batch preview and batch export verified with failure/resume and ffprobe validation.
+- **Files created / changed**:
+  - `src/vidcraft/app/podcast_shorts.py`
+  - `src/vidcraft/media/detect.py`
+  - `src/vidcraft/mcp/contracts.py`, `src/vidcraft/mcp/tools/director.py`, `src/vidcraft/mcp/simple_tools.py`, `src/vidcraft/mcp/server.py`
+  - `src/vidcraft/cli.py`
+  - `tests/test_p07_podcast_shorts.py`
+  - `docs/PODCAST_SHORTS.md`, `docs/VIDCRAFT_PLAN.md`, `docs/VIDCRAFT_PROGRESS.md`, `docs/CAPABILITIES.md`, `docs/engineering/CREATOR_FEATURE_INVENTORY.md`
+- **Verification evidence**:
+  - `PYTHONPATH=src uv run --no-sync pytest tests/test_p07_podcast_shorts.py -q`: `7 passed`.
+  - Unit coverage: sentence boundary clamping, duplicate/overlap suppression + rationale/no viral claims, smoothing bounds/editability, active speaker, lost subject, scene change, split-screen, manual override, classical/center fallbacks, `detect.reframe_windows` hardening, resumable job failure/resume without partial done, synthetic multi-scene/multi-subject integration creating `>= 2` vertical variants with valid crop keyframes + VI/EN captions while original stays untouched, and batch export verified by ffprobe (1080x1920 video+audio).
+  - `PYTHONPATH=src uv run --no-sync ruff check src tests`: passed.
+  - `PYTHONPATH=src uv run --no-sync mypy src`: passed (`209` source files).
+  - Required regression command: `50 passed`.
+- **Known limitations**:
+  - YOLO detection remains optional and local-only; when weights/ultralytics are absent the pipeline uses provided tracks, classical camera tracking if requested, or center-weighted fallback (never downloads weights).
+  - Split-screen fallback emits transparent metadata/regions and keeps editable single-clip motion keyframes; full two-region compositor layouts remain manual/agent-applied.
+- **Rollback procedure**:
+  - Remove additive `app/podcast_shorts.py` and director/CLI/simple wiring; child projects are independent and can be deleted without touching the source project.

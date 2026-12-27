@@ -391,6 +391,105 @@ def director_impl(settings, inp, *, trust_store=None) -> dict:
                 data["revision"],
                 next_actions=["director(action='post_edit_qa')", "render_export"],
             )
+        if action == "transcript_edit":
+            from vidcraft.app import transcript_edit as _te
+            from vidcraft.media import transcripts as _tr
+
+            if not inp.project_id:
+                raise err("SCHEMA", "transcript_edit needs project_id",
+                          location={"project_id": ""})
+            brief = dict(inp.brief or {})
+            mode = str(brief.get("mode") or "delete")
+            asset_id = str(brief.get("asset_id") or "")
+            if mode == "delete":
+                return _te.delete_by_transcript(
+                    settings, inp.project_id,
+                    asset_id=asset_id,
+                    cue_indices=brief.get("cue_indices"),
+                    ranges_ms=brief.get("ranges_ms"),
+                    cleanup=str(brief.get("cleanup") or "none"),
+                    min_confidence=float(brief.get("min_confidence", 0.75)),
+                    include_review=bool(brief.get("include_review", False)),
+                    dry_run=bool(brief.get("dry_run", False)),
+                    base_revision=brief.get("base_revision", inp.base_revision),
+                    request_id=str(brief.get("request_id") or inp.request_id),
+                    track_id=str(brief.get("track_id") or "V1"),
+                    sync_tracks=brief.get("sync_tracks"),
+                    retime_captions=bool(brief.get("retime_captions", True)),
+                )
+            if mode == "trim":
+                if brief.get("start_ms") is None or brief.get("end_ms") is None:
+                    raise err("SCHEMA", "transcript_edit trim needs start_ms and end_ms")
+                return _te.trim_sentence(
+                    settings, inp.project_id,
+                    float(brief["start_ms"]), float(brief["end_ms"]),
+                    asset_id=asset_id,
+                    dry_run=bool(brief.get("dry_run", False)),
+                    base_revision=brief.get("base_revision", inp.base_revision),
+                    request_id=str(brief.get("request_id") or inp.request_id),
+                )
+            if mode == "detect":
+                if not asset_id:
+                    raise err("SCHEMA", "transcript_edit detect needs asset_id")
+                view = _tr.load_editable_transcript(settings, inp.project_id, asset_id)
+                return ok(_te.detect_cleanup_candidates(
+                    list(view.get("cues") or []),
+                    lang=str(brief.get("lang") or ""),
+                    min_confidence=float(brief.get("min_confidence", 0.75)),
+                ), view.get("view_revision", 0))
+            if mode == "translate_captions":
+                return _te.translate_captions(
+                    settings, inp.project_id,
+                    list(brief.get("translated_cues") or brief.get("cues") or []),
+                    source_track_id=str(brief.get("source_track_id") or "T1"),
+                    target_track_id=str(brief.get("target_track_id") or "T2"),
+                    lang=str(brief.get("lang") or "en"),
+                    style_id=str(brief.get("style_id") or ""),
+                    mode=str(brief.get("replace_mode") or "replace"),
+                    dry_run=bool(brief.get("dry_run", False)),
+                    base_revision=brief.get("base_revision", inp.base_revision),
+                    request_id=str(brief.get("request_id") or inp.request_id),
+                )
+            if mode == "attach_translation":
+                if not asset_id:
+                    raise err("SCHEMA", "transcript_edit attach_translation needs asset_id")
+                return _te.attach_translated_transcript(
+                    settings, inp.project_id, asset_id,
+                    list(brief.get("translated_cues") or brief.get("cues") or []),
+                    str(brief.get("lang") or "en"),
+                    label=str(brief.get("label") or ""),
+                )
+            if mode == "enhance_silence":
+                clip_id = str(brief.get("clip_id") or "")
+                if not clip_id:
+                    raise err("SCHEMA", "transcript_edit enhance_silence needs clip_id")
+                return _te.enhanced_silence_cleanup(
+                    settings, inp.project_id, clip_id,
+                    threshold_db=float(brief.get("threshold_db", -35.0)),
+                    min_silence_sec=float(brief.get("min_silence_sec", 0.4)),
+                    padding_ms=float(brief.get("padding_ms", 80.0)),
+                    min_silence_ms=float(brief.get("min_silence_ms", 250.0)),
+                    energy_threshold_db=float(brief.get("energy_threshold_db", -42.0)),
+                    protect_breaths=bool(brief.get("protect_breaths", True)),
+                    linked_clip_ids=brief.get("linked_clip_ids"),
+                    dry_run=bool(brief.get("dry_run", False)),
+                    base_revision=brief.get("base_revision", inp.base_revision),
+                    request_id=str(brief.get("request_id") or inp.request_id),
+                )
+            raise err("SCHEMA", f"Unknown transcript_edit mode {mode!r}",
+                      suggestions=[{"mode": m} for m in (
+                          "delete", "trim", "detect", "translate_captions",
+                          "attach_translation", "enhance_silence")])
+        if action == "podcast_shorts":
+            from vidcraft.app.podcast_shorts import run_podcast_shorts
+
+            if not inp.project_id:
+                raise err("SCHEMA", "podcast_shorts needs project_id",
+                          location={"project_id": ""})
+            return run_podcast_shorts(
+                settings, inp.project_id, dict(inp.brief or {}),
+                trust_store=trust_store,
+            )
         if action == "plan_assets":
             data = plan_assets(
                 settings, dict(inp.brief or {}), provider=inp.provider,

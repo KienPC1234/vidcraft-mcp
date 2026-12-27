@@ -686,6 +686,10 @@ def director(inp: DirectorIn) -> dict:
     aligned word timings into captions/cues; ``post_edit_qa`` and
     ``inspect_evidence`` collect technical QA, frame diffs, and audio stats;
     ``attach_creative_review`` persists subjective review notes separately.
+    ``transcript_edit`` runs text-based cuts, trims, filler/repeat cleanup,
+    translations, and enhanced silence cleanup; ``podcast_shorts`` plans
+    sentence-bounded short candidates, builds non-destructive vertical variants
+    with smooth auto-reframe and captions, and runs resumable batch preview/export.
     """
     return _t_director.director_impl(SETTINGS, inp, trust_store=TRUST_STORE)
 

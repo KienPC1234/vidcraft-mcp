@@ -345,12 +345,12 @@ P12 requires P11 completion plus demand evidence
 - **Expected file/module impact**: `src/vidcraft/app/transcript_edit.py`, `src/vidcraft/media/transcripts.py`, `src/vidcraft/domain/operations.py`, `src/vidcraft/mcp/tools/timeline.py`, `tests/test_p06_transcript_editing.py`.
 - **Dependencies**: `P03`, `P04`.
 - **Implementation checklist**:
-  - [ ] Preserve immutable raw transcript separately from editable transcript state.
-  - [ ] Implement rational source-to-timeline mapping supporting trimmed, split, and speed-adjusted clips.
-  - [ ] Implement deterministic Vietnamese & English filler-word and repeated-sentence detectors with confidence gating.
-  - [ ] Enhance silence removal with configurable natural-pause padding and breath-energy preservation.
-  - [ ] Implement synchronized video/audio/caption ripple cutting and preview.
-  - [ ] Implement subtitle translation attach/update workflow preserving timing.
+  - [x] Preserve immutable raw transcript separately from editable transcript state.
+  - [x] Implement rational source-to-timeline mapping supporting trimmed, split, and speed-adjusted clips.
+  - [x] Implement deterministic Vietnamese & English filler-word and repeated-sentence detectors with confidence gating.
+  - [x] Enhance silence removal with configurable natural-pause padding and breath-energy preservation.
+  - [x] Implement synchronized video/audio/caption ripple cutting and preview.
+  - [x] Implement subtitle translation attach/update workflow preserving timing.
 - **Unit tests**: Transcript-to-timeline mapping on trimmed/split/speed clips, confidence threshold gating, Vietnamese filler detection, undo/revert restoration.
 - **Integration tests**: Silence + filler cleanup on `speech_gaps.wav` fixture + video clip verifying synced audio/video/caption durations.
 - **End-to-end tests**: Attach transcript -> inspect edits -> dry-run & commit transcript cut -> preview -> undo via `timeline_history` -> verify full restoration.
@@ -379,11 +379,11 @@ P12 requires P11 completion plus demand evidence
 - **Expected file/module impact**: `src/vidcraft/app/podcast_shorts.py`, `src/vidcraft/media/detect.py`, `src/vidcraft/media/footage.py`, `src/vidcraft/mcp/tools/director.py`, `tests/test_p07_podcast_shorts.py`.
 - **Dependencies**: `P05`, `P06`.
 - **Implementation checklist**:
-  - [ ] Implement resumable long-form transcription + topic segmentation + sentence-boundary snapping.
-  - [ ] Implement candidate scoring, hook suggestion, and overlap/duplicate prevention with explicit rationale.
-  - [ ] Implement smooth auto-reframe (`detect` + classical tracking fallback, active speaker selection, lost-subject smoothing, split-screen fallback, manual override).
-  - [ ] Implement non-destructive short candidate projects/variants with automatic captions.
-  - [ ] Implement resumable batch preview and batch export.
+  - [x] Implement resumable long-form transcription + topic segmentation + sentence-boundary snapping.
+  - [x] Implement candidate scoring, hook suggestion, and overlap/duplicate prevention with explicit rationale.
+  - [x] Implement smooth auto-reframe (`detect` + classical tracking fallback, active speaker selection, lost-subject smoothing, split-screen fallback, manual override).
+  - [x] Implement non-destructive short candidate projects/variants with automatic captions.
+  - [x] Implement resumable batch preview and batch export.
 - **Unit tests**: Sentence boundary clamping, duplicate candidate suppression, multi-speaker/lost-subject/scene-change reframe fallback logic, resumable job state.
 - **Integration tests**: Multi-scene / multi-subject synthetic video processed into >= 2 vertical short variants with valid crop keyframes and captions.
 - **End-to-end tests**: Full Flagship Workflow A from long synthetic video -> candidate extraction -> variant review -> edit override -> batch export + `ffprobe` verification while original project stays untouched.

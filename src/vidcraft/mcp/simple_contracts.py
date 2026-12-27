@@ -161,6 +161,19 @@ class SimpleRemoveSilenceOp(_SimpleOpBase):
     ranges_frames: list[list[int]] | None = None
 
 
+class SimpleTranscriptOp(_SimpleOpBase):
+    """Delete/trim video+audio+captions by transcript source ms ranges or fillers."""
+
+    type: Literal["transcript"] = "transcript"
+    asset_id: str = ""
+    start_ms: int | None = None
+    end_ms: int | None = None
+    cue_indices: list[int] = Field(default_factory=list)
+    action: Literal["delete", "trim"] = "delete"
+    cleanup: Literal["none", "fillers", "repeats", "all"] = "none"
+    min_confidence: float = 0.75
+
+
 SimpleEditOp = Annotated[
     SimpleAppendOp
     | SimpleInsertOp
@@ -175,7 +188,8 @@ SimpleEditOp = Annotated[
     | SimpleAddTitleOp
     | SimpleMotionOp
     | SimpleSpeedOp
-    | SimpleRemoveSilenceOp,
+    | SimpleRemoveSilenceOp
+    | SimpleTranscriptOp,
     Field(discriminator="type"),
 ]
 
@@ -210,4 +224,5 @@ __all__ = [
     "SimpleTrackMuteOp",
     "SimpleTransitionOp",
     "SimpleTrimOp",
+    "SimpleTranscriptOp",
 ]

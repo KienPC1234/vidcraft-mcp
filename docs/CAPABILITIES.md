@@ -42,5 +42,6 @@ This matrix summarizes what works out of the box, what requires optional depende
 - Simple MCP Mode (`10` curated creator tools under `VIDCRAFT_MCP_MODE=simple`) is available alongside Full Mode (`42` engine tools).
 - No browser Studio Web UI player/comment studio yet (scheduled for Phase `P05`).
 - No versioned Template Registry / 10 Brand Kit templates yet (scheduled for Phase `P04`).
-- No automated transcript-to-timeline editing or Podcast-to-Shorts pipeline yet (scheduled for Phases `P06` and `P07`).
+- Text-based editing (rational transcript-to-timeline cuts, VI/EN filler & repeat detection, enhanced silence cleanup, translation) is available via `director(action="transcript_edit")`, `video_edit`/`video_caption` in Simple Mode, CLI, and `src/vidcraft/app/transcript_edit.py` (see [TEXT_EDITING.md](TEXT_EDITING.md)).
+- Podcast-to-Shorts (sentence-bounded candidates + rationale, smooth auto-reframe keyframes, non-destructive vertical variants with VI/EN captions, resumable batch preview/export) is available via `director(action="podcast_shorts")`, `video_analyze(action="shorts")`, CLI `vidcraft shorts`, and `src/vidcraft/app/podcast_shorts.py` (see [PODCAST_SHORTS.md](PODCAST_SHORTS.md)).
 - For detailed engineering release gates, see [Current status](STATUS.md) and [Creator Baseline Audit](engineering/CREATOR_BASELINE_AUDIT.md).

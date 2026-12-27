@@ -623,6 +623,149 @@ def transcribe_cmd(project_id: str, asset_id: str, model: str, lang: str,
     click.echo(json.dumps(result, indent=2, ensure_ascii=False))
 
 
+@main.command("transcript-view")
+@click.argument("project_id")
+@click.argument("asset_id")
+@click.option("--revision", default=None, type=int, help="Editable view revision")
+@click.option("--raw", is_flag=True, help="Show immutable raw transcript")
+@click.option("--limit", default=200, type=int)
+def transcript_view_cmd(project_id: str, asset_id: str, revision: int | None,
+                        raw: bool, limit: int) -> None:
+    """Inspect the editable transcript view or immutable raw transcript."""
+    import json
+
+    from vidcraft.media import transcripts as _tr
+
+    try:
+        data = (_tr.load_raw_transcript(SETTINGS, project_id, asset_id) if raw
+                else _tr.load_editable_transcript(SETTINGS, project_id, asset_id,
+                                                  revision=revision))
+    except Exception as exc:  # noqa: BLE001 - CLI boundary
+        from vidcraft.domain.errors import DomainError
+
+        if isinstance(exc, DomainError):
+            raise click.ClickException(f"{exc.payload['code']}: {exc.payload['message']}") from exc
+        raise
+    cues = list(data.get("cues") or [])[:max(1, int(limit))]
+    data = {**data, "cues": cues, "cues_shown": len(cues)}
+    click.echo(json.dumps(data, indent=2, ensure_ascii=False))
+
+
+@main.command("transcript-edit")
+@click.argument("project_id")
+@click.argument("asset_id")
+@click.option("--cleanup", default="none",
+              type=click.Choice(["none", "fillers", "repeats", "all"]))
+@click.option("--start-ms", default=None, type=float, help="Range start ms")
+@click.option("--end-ms", default=None, type=float, help="Range end ms")
+@click.option("--cue-index", "cue_indices", multiple=True, type=int)
+@click.option("--trim", is_flag=True, help="Keep only start-ms..end-ms")
+@click.option("--min-confidence", default=0.75, type=float)
+@click.option("--include-review", is_flag=True, help="Explicitly include low-confidence items")
+@click.option("--dry-run", is_flag=True)
+@click.option("--request-id", default="")
+def transcript_edit_cmd(project_id: str, asset_id: str, cleanup: str,
+                        start_ms: float | None, end_ms: float | None,
+                        cue_indices: tuple[int, ...], trim: bool,
+                        min_confidence: float, include_review: bool,
+                        dry_run: bool, request_id: str) -> None:
+    """Delete/trim/clean up video+audio+captions from transcript source ms."""
+    import json
+
+    from vidcraft.app import transcript_edit as _te
+
+    if trim:
+        if start_ms is None or end_ms is None:
+            raise click.ClickException("--trim requires --start-ms and --end-ms")
+        result = _te.trim_sentence(
+            SETTINGS, project_id, start_ms, end_ms, asset_id=asset_id,
+            dry_run=dry_run, request_id=request_id,
+        )
+    else:
+        ranges = None
+        if start_ms is not None or end_ms is not None:
+            if start_ms is None or end_ms is None:
+                raise click.ClickException("Pass both --start-ms and --end-ms")
+            ranges = [{"start_ms": start_ms, "end_ms": end_ms}]
+        result = _te.delete_by_transcript(
+            SETTINGS, project_id, asset_id=asset_id,
+            cue_indices=list(cue_indices) or None, ranges_ms=ranges,
+            cleanup=cleanup, min_confidence=min_confidence,
+            include_review=include_review, dry_run=dry_run,
+            request_id=request_id,
+        )
+    click.echo(json.dumps(result, indent=2, ensure_ascii=False))
+
+
+@main.command("transcript-translate")
+@click.argument("project_id")
+@click.argument("asset_id")
+@click.argument("lang")
+@click.option("--cues-file", required=True, type=click.Path(exists=True, dir_okay=False))
+def transcript_translate_cmd(project_id: str, asset_id: str, lang: str,
+                             cues_file: str) -> None:
+    """Attach a translated transcript view preserving source timing."""
+    import json
+    from pathlib import Path as _P
+
+    from vidcraft.app import transcript_edit as _te
+
+    path = _P(cues_file)
+    raw = path.read_text(encoding="utf-8-sig")
+    if path.suffix.lower() == ".json":
+        loaded = json.loads(raw)
+        cues = loaded.get("cues") if isinstance(loaded, dict) else loaded
+    else:
+        from vidcraft.render.captions import parse_srt, parse_vtt
+
+        parsed, _skip = parse_vtt(raw) if path.suffix.lower() == ".vtt" else parse_srt(raw)
+        cues = parsed
+    if not isinstance(cues, list):
+        raise click.ClickException("Cues file must contain a JSON list or cues object")
+    result = _te.attach_translated_transcript(SETTINGS, project_id, asset_id, cues, lang)
+    click.echo(json.dumps(result, indent=2, ensure_ascii=False))
+
+
+@main.command("shorts")
+@click.argument("project_id")
+@click.option("--asset-id", default="")
+@click.option("--mode", default="plan",
+              type=click.Choice(["plan", "create", "create_and_preview",
+                                 "create_and_export", "batch_preview",
+                                 "batch_export", "resume_batch", "status",
+                                 "reframe"]))
+@click.option("--max-candidates", default=5, type=int)
+@click.option("--target-duration-ms", default=30000.0, type=float)
+@click.option("--min-duration-ms", default=8000.0, type=float)
+@click.option("--max-duration-ms", default=60000.0, type=float)
+@click.option("--batch-id", default="")
+@click.option("--clip-id", default="")
+@click.option("--dry-run", is_flag=True)
+@click.option("--request-id", default="")
+def shorts_cmd(project_id: str, asset_id: str, mode: str, max_candidates: int,
+               target_duration_ms: float, min_duration_ms: float,
+               max_duration_ms: float, batch_id: str, clip_id: str,
+               dry_run: bool, request_id: str) -> None:
+    """Plan/build Podcast-to-Shorts vertical variants, reframe, and batch export."""
+    import json
+
+    from vidcraft.app.podcast_shorts import run_podcast_shorts
+    from vidcraft.domain.errors import DomainError
+
+    brief = {
+        "mode": mode, "asset_id": asset_id, "max_candidates": max_candidates,
+        "target_duration_ms": target_duration_ms,
+        "min_duration_ms": min_duration_ms,
+        "max_duration_ms": max_duration_ms,
+        "batch_id": batch_id, "clip_id": clip_id, "dry_run": dry_run,
+        "request_id": request_id,
+    }
+    try:
+        result = run_podcast_shorts(SETTINGS, project_id, brief)
+    except DomainError as exc:
+        raise click.ClickException(f"{exc.payload['code']}: {exc.payload['message']}") from exc
+    click.echo(json.dumps(result, indent=2, ensure_ascii=False, default=str))
+
 
 @main.group("speech")
 def speech_grp() -> None:

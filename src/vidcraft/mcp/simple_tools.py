@@ -39,6 +39,7 @@ from vidcraft.mcp.simple_contracts import (
     SimpleSpeedOp,
     SimpleSplitOp,
     SimpleTrackMuteOp,
+    SimpleTranscriptOp,
     SimpleTransitionOp,
     SimpleTrimOp,
 )
@@ -453,6 +454,70 @@ def compile_simple_edits(
                 raise err("SCHEMA", "remove_silence requires ranges_sec or ranges_frames")
             ops.append({"op": "remove_silence", "clip_id": cid, "ranges": compiled_ranges})
             summaries.append(f"remove_silence {cid} ({len(compiled_ranges)} spans)")
+            continue
+
+        if isinstance(edit, SimpleTranscriptOp):
+            from vidcraft.app.transcript_edit import (
+                compile_delete_by_transcript,
+                compile_trim_sentence,
+                detect_fillers,
+                detect_repeated_sentences,
+            )
+            from vidcraft.media import transcripts as _transcripts
+
+            target_asset = edit.asset_id
+            if not target_asset:
+                manifest = get_assets_manifest(settings, project.project_id)
+                candidates = [
+                    aid for aid in manifest
+                    if _transcripts.transcript_path(settings, project.project_id, aid).exists()
+                ]
+                if len(candidates) != 1:
+                    raise err(
+                        "SCHEMA",
+                        "transcript edit requires asset_id (or exactly one asset with a transcript)",
+                        location={"asset_id": edit.asset_id},
+                    )
+                target_asset = candidates[0]
+            if edit.action == "trim":
+                if edit.start_ms is None or edit.end_ms is None:
+                    raise err("SCHEMA", "transcript trim requires start_ms and end_ms")
+                plan = compile_trim_sentence(
+                    project, float(edit.start_ms), float(edit.end_ms),
+                    asset_id=target_asset, track_id="V1",
+                )
+                ops.extend(plan["ops"])
+                summaries.append(
+                    f"trim_sentence {target_asset} [{edit.start_ms},{edit.end_ms}]ms"
+                )
+                continue
+            view = _transcripts.load_editable_transcript(settings, project.project_id, target_asset)
+            cues = list(view.get("cues") or [])
+            ranges_ms: list[dict[str, Any]] = []
+            if edit.start_ms is not None or edit.end_ms is not None:
+                if edit.start_ms is None or edit.end_ms is None or edit.end_ms <= edit.start_ms:
+                    raise err("SCHEMA", "transcript range needs 0 <= start_ms < end_ms")
+                ranges_ms.append({"start_ms": float(edit.start_ms),
+                                  "end_ms": float(edit.end_ms)})
+            candidates_list: list[dict[str, Any]] = []
+            if edit.cleanup in ("fillers", "all"):
+                candidates_list.extend(detect_fillers(
+                    cues, min_confidence=float(edit.min_confidence)))
+            if edit.cleanup in ("repeats", "all"):
+                candidates_list.extend(detect_repeated_sentences(
+                    cues, min_confidence=float(edit.min_confidence)))
+            plan = compile_delete_by_transcript(
+                project, cues=cues, asset_id=target_asset,
+                cue_indices=list(edit.cue_indices or []),
+                ranges_ms=ranges_ms or None,
+                candidates=candidates_list or None,
+                min_confidence=float(edit.min_confidence) if candidates_list else None,
+                track_id="V1",
+            )
+            ops.extend(plan["ops"])
+            summaries.append(
+                f"transcript_{edit.cleanup} {target_asset} ({len(plan['cuts'])} cuts)"
+            )
 
     return ops, created_clip_ids, "; ".join(summaries[:6])
 
@@ -1124,7 +1189,7 @@ class SimpleToolsService:
         *,
         session_id: str = "",
         project_id: str = "",
-        action: Literal["scan", "transcribe", "search", "footage", "detect", "capabilities"] = "scan",
+        action: Literal["scan", "transcribe", "search", "footage", "detect", "capabilities", "shorts"] = "scan",
         asset_id: str = "",
         kinds: list[str] | None = None,
         query: str = "",
@@ -1271,6 +1336,36 @@ class SimpleToolsService:
                     data={"job": job},
                 )
 
+            if action == "shorts":
+                if not asset_id:
+                    raise err("SCHEMA", "shorts requires asset_id")
+                from vidcraft.app.podcast_shorts import run_podcast_shorts
+
+                mode = query if query in (
+                    "plan", "create", "create_and_preview", "create_and_export"
+                ) else "plan"
+                result = run_podcast_shorts(
+                    s, p.project_id,
+                    {"mode": mode, "asset_id": asset_id,
+                     "max_candidates": max(1, min(5, int(limit)))},
+                )
+                if not result.get("ok"):
+                    return _compact_error(result.get("error") or {}, session_id=sid, project_id=p.project_id)
+                data = result.get("data") or {}
+                summary = (
+                    f"{len(data.get('candidates', []))} short candidate(s)"
+                    if mode == "plan" else
+                    f"Created {data.get('count', 0)} short variant(s)"
+                )
+                return _compact_ok(
+                    session_id=sid,
+                    project_id=p.project_id,
+                    revision=p.revision,
+                    summary=summary,
+                    data=data,
+                    next_actions=["video_preview"] if mode != "plan" else ["video_analyze"],
+                )
+
             return _compact_error(err("SCHEMA", f"Unsupported action {action!r}").payload, session_id=sid, project_id=p.project_id)
         except Exception as exc:  # noqa: BLE001
             return _wrap_exception(exc, session_id=session_id, project_id=project_id)
@@ -1281,7 +1376,7 @@ class SimpleToolsService:
         *,
         session_id: str = "",
         project_id: str = "",
-        action: Literal["add", "import_srt", "from_transcript", "update", "export_srt", "list"] = "add",
+        action: Literal["add", "import_srt", "from_transcript", "update", "export_srt", "list", "translate"] = "add",
         mode: Literal["propose", "apply"] = "apply",
         track_id: str = "T1",
         clip_id: str = "",
@@ -1450,6 +1545,53 @@ class SimpleToolsService:
                     if font_family:
                         ops.append({"op": "set_caption_font", "clip_id": cid, "family": font_family})
                 summary = f"Build {len(expanded)} captions from transcript of {asset_id}"
+
+            elif action == "translate":
+                if not cues:
+                    raise err("SCHEMA", "translate requires translated cues")
+                from vidcraft.app.transcript_edit import compile_caption_translation
+
+                try:
+                    tr_cues: list[SimpleCaptionCue] = TypeAdapter(list[SimpleCaptionCue]).validate_python(cues)
+                except Exception as exc:  # noqa: BLE001
+                    raise err("SCHEMA", f"Invalid translated cue: {exc}") from None
+                translated: list[dict[str, Any]] = []
+                has_explicit_timing = any(
+                    c.start_sec is not None or c.start_frames is not None
+                    or c.end_sec is not None or c.end_frames is not None
+                    for c in tr_cues
+                )
+                for idx, cue in enumerate(tr_cues):
+                    tr_item: dict[str, Any] = {"text": cue.text, "cue_index": idx}
+                    if cue.lang:
+                        tr_item["lang"] = cue.lang
+                    if has_explicit_timing:
+                        st_fr = _pick_timing(cue.start_sec, cue.start_frames, fps,
+                                             field_name="cue.start", min_frames=0)
+                        end_fr = _pick_timing(cue.end_sec, cue.end_frames, fps,
+                                              field_name="cue.end", min_frames=1)
+                        if st_fr is None or end_fr is None or end_fr <= st_fr:
+                            raise err("SCHEMA",
+                                      "translated cues need valid start/end timestamps "
+                                      "(or omit all timings to preserve source timing)")
+                        tr_item["start_frame"] = st_fr
+                        tr_item["duration_frames"] = end_fr - st_fr
+                    translated.append(tr_item)
+                target_track = "T2" if track_id == "T1" else f"{track_id}_tr"
+                plan = compile_caption_translation(
+                    p, translated,
+                    source_track_id=track_id, target_track_id=target_track,
+                    lang=lang, style_id=style,
+                    mode="replace", preserve_timing=not has_explicit_timing,
+                )
+                for op in plan["ops"]:
+                    ops.append(op)
+                for map_item in plan["mapping"]:
+                    created_ids.append(str(map_item["clip_id"]))
+                    if font_family:
+                        ops.append({"op": "set_caption_font",
+                                    "clip_id": map_item["clip_id"], "family": font_family})
+                summary = f"Translate {len(plan['mapping'])} caption(s) -> {lang}"
 
             elif action == "update":
                 if not clip_id:
@@ -2093,7 +2235,7 @@ def register_simple_tools(
     def video_analyze(
         session_id: str = "",
         project_id: str = "",
-        action: Literal["scan", "transcribe", "search", "footage", "detect", "capabilities"] = "scan",
+        action: Literal["scan", "transcribe", "search", "footage", "detect", "capabilities", "shorts"] = "scan",
         asset_id: str = "",
         kinds: list[str] | None = None,
         query: str = "",
@@ -2115,7 +2257,7 @@ def register_simple_tools(
     def video_caption(
         session_id: str = "",
         project_id: str = "",
-        action: Literal["add", "import_srt", "from_transcript", "update", "export_srt", "list"] = "add",
+        action: Literal["add", "import_srt", "from_transcript", "update", "export_srt", "list", "translate"] = "add",
         mode: Literal["propose", "apply"] = "apply",
         track_id: str = "T1",
         clip_id: str = "",

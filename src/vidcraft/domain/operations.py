@@ -41,6 +41,7 @@ class SplitAt(BaseModel):
     op: Literal["split_at"] = "split_at"
     clip_id: str
     at_frame: int  # project timeline frame
+    right_clip_id: NewClipId | None = None  # optional explicit id for the right half
 
 
 class TrimClip(BaseModel):

@@ -125,7 +125,18 @@ def handle_split_at(ctx: OpCtx, op) -> None:
             location={"clip_id": c.id},
             details={"at_frame": at, "span": [c.start_frame, c.start_frame + c.duration_frames]},
         )
-    right = split_clip(_t, c, at, ctx.nxt.timebase)
+    right_id = op_get(op, "right_clip_id")
+    if right_id is not None:
+        try:
+            ctx.nxt.find_clip(str(right_id))
+        except KeyError:
+            pass
+        else:
+            raise E.err("CONFLICT", "Clip ID already exists",
+                        location={"clip_id": str(right_id)},
+                        suggestions=[{"action": "choose an unused right_clip_id"}])
+    right = split_clip(_t, c, at, ctx.nxt.timebase,
+                       right_id=str(right_id) if right_id is not None else None)
     ctx.touched += [c.id, right.id]
 
 

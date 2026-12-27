@@ -182,7 +182,10 @@ class DirectorIn(BaseModel):
     and post-export checks. ``inspect_evidence`` collects multimodal visual
     keyframes, before/after pixel diffs, bounded audio slices, and structured
     findings. ``attach_creative_review`` persists subjective review notes
-    separately from deterministic technical QA.
+    separately from deterministic technical QA. ``transcript_edit`` runs
+    text-based cut/trim/cleanup/translation/silence workflows; ``podcast_shorts``
+    plans and builds non-destructive vertical short variants with reframe and
+    resumable batch preview/export (options travel in ``brief``).
     """
     action: Literal[
         "plan_assets",
@@ -192,6 +195,8 @@ class DirectorIn(BaseModel):
         "post_edit_qa",
         "attach_creative_review",
         "inspect_evidence",
+        "transcript_edit",
+        "podcast_shorts",
     ] = "plan_assets"
     project_id: str = ""
     brief: dict = Field(default_factory=dict)

@@ -18,8 +18,8 @@ Notice the five-column verification legend used in the summary table: `Impl` (co
 | P03 Simple MCP & Agent UX | Partial | Existing (42-tool) | Existing | Partial | Verified (42-tool stdio) | `PARTIAL` |
 | P04 Templates, Captions & Brand Kit | Existing | Existing (`test_p04_templates.py`) | Existing (`STUDIO.md`/progress) | Existing | Verified (Linux) | `EXISTING` |
 | P05 Studio Web UI | Existing (`studio/`) | Existing (`test_p05_studio.py` + Playwright) | Existing (`STUDIO.md`) | Existing | Verified (Linux) | `EXISTING` |
-| P06 Text-Based Editing | Partial | Partial | Partial | Missing | Partial | `PARTIAL` |
-| P07 Podcast to Shorts & Reframe | Partial | Partial | Partial | Missing | Missing | `PARTIAL` |
+| P06 Text-Based Editing | Existing | Existing | Existing | Existing | Verified (Linux) | `DONE` |
+| P07 Podcast to Shorts & Reframe | Existing | Existing | Existing | Existing | Verified (Linux) | `DONE` |
 | P08 Creative Automation | Partial | Partial | Partial | Missing | Partial | `PARTIAL` |
 | P09 Creative QA & Render Perf | Partial | Existing (V1/V2/Inc) | Existing | Partial | Verified (Linux) | `PARTIAL` |
 | P10 Versioning & Handoff | Partial | Existing (store/ZIP) | Existing | Partial | Verified (Linux) | `PARTIAL` |
@@ -191,15 +191,15 @@ Notice the five-column verification legend used in the summary table: `Impl` (co
 | **Feature ID** | `P06-01` |
 | **Name** | Transcript-to-Timeline Editing, Filler/Repeat Detection & Synced Cleanup |
 | **Related phase** | `P06` |
-| **Current status** | `PARTIAL` |
-| **Existing modules** | `src/vidcraft/media/stt.py`, `src/vidcraft/media/align.py`, `src/vidcraft/media/transcripts.py`, `src/vidcraft/media/transcript_search.py`, `src/vidcraft/domain/operations.py` (`remove_silence`, `ripple_delete`), `src/vidcraft/render/scan.py` |
-| **Existing MCP tools** | `transcript_transcribe`, `footage_search`, `media_scan`, `timeline_patch`, `project_maintain` (`transcript_attach`) |
-| **Existing CLI commands** | `vidcraft transcribe`, `vidcraft transcript-attach`, `vidcraft search`, `vidcraft scan` |
-| **Existing tests** | `tests/test_silence_grade.py`, `tests/test_stt_source_range.py`, `tests/test_wave12_alignment.py`, `tests/test_wave13_speech_eval.py` |
-| **Documentation references** | `docs/MCP_WORKFLOW.md` (`Review source media`) |
-| **Limitations** | No `delete_by_transcript` or sentence-trimming mapper across trimmed/split/speed-changed clips; no Vietnamese/English filler or repeated-sentence detector; `remove_silence` lacks breath/natural-pause preservation; no synced caption retiming compiler |
-| **Missing requirements** | Immutable source transcript + editable view, rational transcript-to-timeline interval mapper, filler/repeat detectors with confidence gating, natural pause preservation, caption retiming, translation workflow |
-| **Recommended action** | Implement `src/vidcraft/app/transcript_edit.py` reusing `align.py` and `ripple_delete` in P06 |
+| **Current status** | `DONE` (P06) |
+| **Existing modules** | `src/vidcraft/app/transcript_edit.py`, `src/vidcraft/app/transactions.py`, `src/vidcraft/media/transcripts.py`, `src/vidcraft/media/stt.py`, `src/vidcraft/media/align.py`, `src/vidcraft/domain/operations.py` (`remove_silence`, `ripple_delete`, `split_at`), `src/vidcraft/render/scan.py` |
+| **Existing MCP tools** | `director` (`transcript_edit`), `timeline_patch`, `project_maintain` (`transcript_attach`), Simple `video_edit` (`transcript` op), `video_caption` (`translate`) |
+| **Existing CLI commands** | `vidcraft transcribe`, `vidcraft transcript-attach`, `vidcraft transcript-view`, `vidcraft transcript-edit`, `vidcraft transcript-translate`, `vidcraft search`, `vidcraft scan` |
+| **Existing tests** | `tests/test_p06_transcript_editing.py`, `tests/test_silence_grade.py`, `tests/test_stt_source_range.py`, `tests/test_wave12_alignment.py` |
+| **Documentation references** | `docs/TEXT_EDITING.md`, `docs/MCP_WORKFLOW.md` |
+| **Limitations** | Fillers are lexical/timing signals (no acoustic model); context-dependent discourse fillers intentionally remain below auto-delete threshold for review; breath energy needs local PCM decoding |
+| **Missing requirements** | None for P06 acceptance scope |
+| **Recommended action** | Shipped in P06 (`src/vidcraft/app/transcript_edit.py`) |
 | **Priority** | `P1` |
 
 ### P07: Podcast to Shorts and Auto Reframe
@@ -209,15 +209,15 @@ Notice the five-column verification legend used in the summary table: `Impl` (co
 | **Feature ID** | `P07-01` |
 | **Name** | Podcast-to-Shorts Candidate Extraction & Smooth Auto Reframe |
 | **Related phase** | `P07` |
-| **Current status** | `PARTIAL` |
-| **Existing modules** | `src/vidcraft/media/stt_chunks.py`, `src/vidcraft/media/detect.py` (`reframe_windows`), `src/vidcraft/media/motion_track.py`, `src/vidcraft/media/footage.py`, `src/vidcraft/app/maintain.py` (`retarget_project`) |
-| **Existing MCP tools** | `transcript_transcribe`, `footage_analyze`, `footage_select`, `footage_detect`, `footage_track`, `project_maintain` (`retarget`) |
-| **Existing CLI commands** | `vidcraft transcribe`, `vidcraft track`, `vidcraft retarget` |
-| **Existing tests** | `tests/test_stt_chunks.py`, `tests/test_ai_detect.py`, `tests/test_footage.py`, `tests/test_p1_ops.py` |
-| **Documentation references** | `docs/STATUS.md`, `docs/MCP_WORKFLOW.md` |
-| **Limitations** | Disconnected primitives; no topic segmentation, highlight/hook scoring, duplicate prevention, sentence-boundary snapping, multi-speaker switching, lost-subject smoothing, split-screen fallback, or resumable batch export |
-| **Missing requirements** | End-to-end non-destructive Podcast-to-Shorts orchestrator, rationale per candidate, smooth reframe + manual override, resumable batch preview/export |
-| **Recommended action** | Implement `src/vidcraft/app/podcast_shorts.py` orchestrator in P07 |
+| **Current status** | `DONE` (P07) |
+| **Existing modules** | `src/vidcraft/app/podcast_shorts.py`, `src/vidcraft/media/stt_chunks.py`, `src/vidcraft/media/detect.py` (`reframe_windows` hardened), `src/vidcraft/media/motion_track.py`, `src/vidcraft/media/footage.py`, `src/vidcraft/app/maintain.py` (`retarget_project`), `src/vidcraft/storage/jobs.py` |
+| **Existing MCP tools** | `director` (`podcast_shorts`), Simple `video_analyze` (`shorts`), `transcript_transcribe`, `footage_analyze`, `footage_detect`, `footage_track` |
+| **Existing CLI commands** | `vidcraft shorts`, `vidcraft transcribe`, `vidcraft track`, `vidcraft retarget` |
+| **Existing tests** | `tests/test_p07_podcast_shorts.py`, `tests/test_stt_chunks.py`, `tests/test_ai_detect.py`, `tests/test_footage.py` |
+| **Documentation references** | `docs/PODCAST_SHORTS.md`, `docs/STATUS.md`, `docs/MCP_WORKFLOW.md` |
+| **Limitations** | YOLO is optional/local-only (classical or center-weighted fallback without weights); split-screen fallback provides regions/metadata while full two-region compositor layouts remain manual |
+| **Missing requirements** | None for P07 acceptance scope |
+| **Recommended action** | Shipped in P07 (`src/vidcraft/app/podcast_shorts.py`) |
 | **Priority** | `P1` |
 
 ### P08: Creative Automation

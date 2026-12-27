@@ -118,7 +118,7 @@ def _coerce_proj_rate(proj_rate) -> Fraction | None:
 
 
 def split_clip(track: Track, c: Clip, at: int,
-               proj_rate=None) -> Clip:
+               proj_rate=None, *, right_id: str | None = None) -> Clip:
     """Split `c` at absolute frame `at`; return the new right-hand clip.
 
     Rate-aware: the right half's ``src_in`` advances by what the left half
@@ -131,7 +131,7 @@ def split_clip(track: Track, c: Clip, at: int,
     """
     offset = at - c.start_frame
     right = c.model_copy(deep=True)
-    right.id = new_id("clip")
+    right.id = right_id or new_id("clip")
     right.start_frame = at
     right.duration_frames = c.duration_frames - offset
     proj = _coerce_proj_rate(proj_rate)
