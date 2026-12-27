@@ -22,9 +22,9 @@ Notice the five-column verification legend used in the summary table: `Impl` (co
 | P07 Podcast to Shorts & Reframe | Existing | Existing | Existing | Existing | Verified (Linux) | `DONE` |
 | P08 Creative Automation | Partial | Partial | Partial | Missing | Partial | `PARTIAL` |
 | P09 Creative QA & Render Perf | Partial | Existing (V1/V2/Inc) | Existing | Partial | Verified (Linux) | `PARTIAL` |
-| P10 Versioning & Handoff | Partial | Existing (store/ZIP) | Existing | Partial | Verified (Linux) | `PARTIAL` |
-| P11 Cross-Platform & Release | Partial | Existing (Linux) | Partial | Partial | `PARTIAL` (Linux only) | `UNVERIFIED` (Win/macOS/Human) |
-| P12 Ecosystem Expansion | Missing | Missing | Missing | Missing | Missing | `MISSING` (Deferred) |
+| P10 Versioning & Handoff | Existing | Existing (`test_p10_versioning_handoff.py`) | Existing | Existing | Verified (Linux) | `EXISTING` |
+| P11 Cross-Platform & Release | Existing (P11 hardening) | Existing (Linux) | Existing (release/migration/rollback) | Partial | `PARTIAL` (Linux verified; Win/macOS/Human `NOT_VERIFIED`) | `PARTIAL` |
+| P12 Ecosystem Expansion | Missing (deferred) | RFC gate test only | RFC gate + template | Missing (deferred) | N/A | `DEFERRED` |
 
 ---
 
@@ -263,15 +263,15 @@ Notice the five-column verification legend used in the summary table: `Impl` (co
 | **Feature ID** | `P10-01` |
 | **Name** | Independent Variants, Timeline/Visual Diff, Selective Sync & Portable Handoff |
 | **Related phase** | `P10` |
-| **Current status** | `PARTIAL` |
-| **Existing modules** | `src/vidcraft/storage/store.py` (`branch_project`, `revert_project`), `src/vidcraft/app/maintain.py` (`package_project`, `relink_project`, `project_health`), `src/vidcraft/app/director_revision.py` (`compute_region_diff`) |
-| **Existing MCP tools** | `timeline_history`, `project_maintain` (`package`, `relink`, `health`, `retarget`), `director` (`post_edit_qa`) |
-| **Existing CLI commands** | `vidcraft package`, `vidcraft relink`, `vidcraft health`, `vidcraft retarget` |
-| **Existing tests** | `tests/test_history.py`, `tests/test_wave1_packaging.py`, `tests/test_relink_hash.py`, `tests/test_wave13_soak.py` |
-| **Documentation references** | `docs/MCP_WORKFLOW.md` |
-| **Limitations** | `branch_project` stores named pointers without full independent variant editing/A-B diff/selective caption transfer; no TikTok/Reels/Shorts safe-zone distinction in `formats.yaml`; no formal delivery/portable validation report |
-| **Missing requirements** | Variant manager, timeline + visual diff, selective caption sync without audio changes, platform profiles, delivery & missing-media reports |
-| **Recommended action** | Add `src/vidcraft/app/variants.py` and extend `maintain.py` / `formats.yaml` in P10 |
+| **Current status** | `EXISTING` (P10 `DONE` on Linux) |
+| **Existing modules** | `src/vidcraft/storage/store.py` (additive variant/snapshot metadata), `src/vidcraft/app/variants.py` (variants, snapshots, timeline/visual diff, selective sync, conflict refusal), `src/vidcraft/app/maintain.py` (structured missing-media/relink/delivery/portable reports, package validate/import), `src/vidcraft/resources/formats.yaml` (TikTok/Shorts/Reels profiles) |
+| **Existing MCP tools** | `timeline_history`, `project_maintain` (`package`, `relink`, `health`, `retarget`), `director` (`post_edit_qa`) — Full 42 / Simple 10 schemas unchanged |
+| **Existing CLI commands** | `vidcraft package`, `vidcraft relink`, `vidcraft health`, `vidcraft retarget`, `vidcraft delivery`, `vidcraft missing-media`, `vidcraft validate-package`, `vidcraft import-package`, `vidcraft variants ...` |
+| **Existing tests** | `tests/test_p10_versioning_handoff.py`, `tests/test_history.py`, `tests/test_wave1_packaging.py`, `tests/test_relink_hash.py`, `tests/test_wave13_soak.py` |
+| **Documentation references** | `docs/MCP_WORKFLOW.md`, `docs/RELEASE_NOTES.md`, `docs/MIGRATION_GUIDE.md`, `docs/ROLLBACK_GUIDE.md` |
+| **Limitations** | Platform safe-zone insets are approximate UI reservations and need live-platform preview; selective sync refuses divergent scopes rather than auto-merging |
+| **Missing requirements** | None within P10 scope (verified Linux; Windows/macOS runtime remains `NOT_VERIFIED` under P11) |
+| **Recommended action** | Keep additive metadata compatible; verify on native Windows/macOS when runners are available |
 | **Priority** | `P2` |
 
 ### P11: Cross-Platform Hardening and Release
@@ -281,15 +281,15 @@ Notice the five-column verification legend used in the summary table: `Impl` (co
 | **Feature ID** | `P11-01` |
 | **Name** | Multi-OS Validation, Stress/Failure Hardening & Human/Speech Eval |
 | **Related phase** | `P11` |
-| **Current status** | `UNVERIFIED` (Windows on Wave 13 SHA, macOS, Human MOS) / `PARTIAL` (Linux) |
-| **Existing modules** | `.github/workflows/ci.yml`, `src/vidcraft/platforms/*`, `bench/soak_wave13_longform.py`, `bench/eval_wave13_speech.py` |
+| **Current status** | `PARTIAL` (Linux hardening + fresh-wheel smoke + docs verified; Windows/macOS/Human `NOT_VERIFIED`) |
+| **Existing modules** | `.github/workflows/ci.yml`, `src/vidcraft/platforms/*`, `src/vidcraft/config/setup.py`, `src/vidcraft/config/diagnostics.py`, `src/vidcraft/storage/jobs.py`, `bench/soak_wave13_longform.py`, `bench/eval_wave13_speech.py` |
 | **Existing MCP tools** | `settings_capabilities` |
-| **Existing CLI commands** | `vidcraft doctor`, `vidcraft diagnostics` |
-| **Existing tests** | `tests/test_wave13_windows_security.py`, `tests/test_wave13_soak.py`, `tests/test_wave13_speech_eval.py` |
-| **Documentation references** | `docs/STATUS.md`, `docs/engineering/WAVE13_RELEASE_GATES.md`, `docs/engineering/WAVE13_SPEECH_EVAL.md` |
-| **Limitations** | Wave 13 commits not verified on native Windows CI; macOS `NOT_VERIFIED`; Windows AppContainer `NOT_IMPLEMENTED`; natural human Vietnamese speech corpus and human usability MOS unexecuted |
-| **Missing requirements** | Native Windows CI run, fresh install/upgrade/uninstall tests, low-resource checks, human usability + natural VI speech evaluation, Release/Migration/Rollback guides |
-| **Recommended action** | Apply milestone hardening gates after M1/M2/M3 and execute full release checklist in P11 |
+| **Existing CLI commands** | `vidcraft doctor`, `vidcraft diagnostics`, `vidcraft setup`, `vidcraft demo` |
+| **Existing tests** | `tests/test_p11_hardening.py`, `tests/test_p02_setup.py`, `tests/test_wave13_windows_security.py`, `tests/test_wave13_soak.py`, `tests/test_wave13_speech_eval.py` |
+| **Documentation references** | `docs/STATUS.md`, `docs/RELEASE_NOTES.md`, `docs/MIGRATION_GUIDE.md`, `docs/ROLLBACK_GUIDE.md`, `docs/engineering/WAVE13_RELEASE_GATES.md`, `docs/engineering/WAVE13_SPEECH_EVAL.md` |
+| **Limitations** | Native Windows CI on this branch/commit unrun; macOS `NOT_VERIFIED`; Windows AppContainer `NOT_IMPLEMENTED`; human usability + consented natural VI speech evaluation unexecuted; true version-upgrade and low-resource limits not run; Flagship A/B/C E2E remains blocked on P06/P08 dependencies in this worktree |
+| **Missing requirements** | Native Windows CI run, macOS validation, true upgrade/low-resource checks, human usability + natural VI speech evaluation, full Flagship A/B/C E2E |
+| **Recommended action** | Run native Windows/macOS CI and human evaluations in the release environment; keep unverified items marked `NOT_VERIFIED` |
 | **Priority** | `P1` |
 
 ### P12: Optional Ecosystem Expansion
@@ -299,13 +299,13 @@ Notice the five-column verification legend used in the summary table: `Impl` (co
 | **Feature ID** | `P12-01` |
 | **Name** | Template/Plugin SDK, Marketplace, AI Dubbing, Background Removal & Advanced 3D |
 | **Related phase** | `P12` |
-| **Current status** | `MISSING` (Explicitly deferred) |
+| **Current status** | `DEFERRED` (RFC gate framework only; no ecosystem implementation) |
 | **Existing modules** | `src/vidcraft/providers/registry.py`, `src/vidcraft/ai/registry.py` (internal registries only) |
 | **Existing MCP tools** | None for ecosystem/SDK |
 | **Existing CLI commands** | None |
-| **Existing tests** | None |
-| **Documentation references** | `docs/VIDCRAFT_PLAN.md` (`Phase P12`, `Features to Defer`) |
-| **Limitations** | Deferred until P00-P11 stabilize and user demand evidence is gathered |
-| **Missing requirements** | Design RFCs with cost, performance budget, acceptance criteria, and rollback plan per proposal |
-| **Recommended action** | Keep deferred until P11 completion |
+| **Existing tests** | `tests/test_p11_hardening.py::test_p12_rfc_gate_docs_exist_and_stay_deferred` |
+| **Documentation references** | `docs/rfcs/README.md`, `docs/rfcs/RFC-0000-template.md`, `docs/VIDCRAFT_PLAN.md` (`Phase P12`, `Features to Defer`) |
+| **Limitations** | Deferred until P00-P11 stabilize and user demand evidence is gathered; P11 remains `PARTIAL` |
+| **Missing requirements** | Per-proposal approved RFCs with cost, performance budget, acceptance criteria, and rollback plan |
+| **Recommended action** | Keep deferred until P11 `DONE` plus documented demand evidence |
 | **Priority** | `P3` |

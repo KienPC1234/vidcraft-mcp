@@ -473,6 +473,203 @@ def retarget_cmd(project_id: str, profile: str) -> None:
                           indent=2, ensure_ascii=False))
 
 
+@main.command("validate-package")
+@click.argument("package_path")
+def validate_package_cmd(package_path: str) -> None:
+    """Validate a portable handoff ZIP without extracting it."""
+    import json
+
+    from vidcraft.app.service import validate_package
+
+    report = validate_package(package_path)
+    click.echo(json.dumps(report, indent=2, ensure_ascii=False))
+    if not report["valid"]:
+        raise SystemExit(1)
+
+
+@main.command("import-package")
+@click.argument("package_path")
+@click.option("--project-id", default="", help="Target project id for single-project packages")
+def import_package_cmd(package_path: str, project_id: str) -> None:
+    """Validate and import a handoff ZIP into a fresh workspace."""
+    import json
+
+    from vidcraft.app.service import import_package
+
+    report = import_package(SETTINGS, package_path, project_id=project_id or None)
+    click.echo(json.dumps(report, indent=2, ensure_ascii=False))
+
+
+@main.command("delivery")
+@click.argument("project_id")
+@click.option("--profile", default="", help="Delivery/safe-zone profile (defaults to project profile)")
+def delivery_cmd(project_id: str, profile: str) -> None:
+    """Structured delivery and platform safe-zone report."""
+    import json
+
+    from vidcraft.app.service import delivery_report
+
+    click.echo(json.dumps(delivery_report(SETTINGS, project_id, profile),
+                          indent=2, ensure_ascii=False))
+
+
+@main.command("missing-media")
+@click.argument("project_id")
+def missing_media_cmd(project_id: str) -> None:
+    """Structured report of missing/offline assets."""
+    import json
+
+    from vidcraft.app.service import missing_media_report
+
+    click.echo(json.dumps(missing_media_report(SETTINGS, project_id),
+                          indent=2, ensure_ascii=False))
+
+
+@main.group("variants")
+def variants_grp() -> None:
+    """Non-destructive variants, snapshots, diffs, and selective caption sync."""
+
+
+@variants_grp.command("list")
+@click.argument("project_id")
+def variants_list_cmd(project_id: str) -> None:
+    """List variants and named snapshots."""
+    import json
+
+    from vidcraft.app.service import list_snapshots, list_variants
+
+    click.echo(json.dumps({
+        "variants": list_variants(SETTINGS, project_id),
+        "snapshots": list_snapshots(SETTINGS, project_id),
+    }, indent=2, ensure_ascii=False))
+
+
+@variants_grp.command("create")
+@click.argument("project_id")
+@click.argument("name")
+@click.option("--from-variant", default="", help="Base variant (default: main timeline)")
+@click.option("--base-revision", default=0, type=int)
+def variants_create_cmd(project_id: str, name: str, from_variant: str,
+                        base_revision: int) -> None:
+    """Create an independent variant from main or another variant."""
+    import json
+
+    from vidcraft.app.service import create_variant
+
+    report = create_variant(SETTINGS, project_id, name,
+                            from_variant=from_variant or None,
+                            base_revision=base_revision or None)
+    click.echo(json.dumps(report, indent=2, ensure_ascii=False))
+
+
+@variants_grp.command("patch")
+@click.argument("project_id")
+@click.argument("name")
+@click.argument("ops_json")
+@click.option("--base-revision", default=0, type=int)
+@click.option("--dry-run", is_flag=True)
+def variants_patch_cmd(project_id: str, name: str, ops_json: str,
+                       base_revision: int, dry_run: bool) -> None:
+    """Apply a JSON list of timeline ops to one variant."""
+    import json
+
+    from vidcraft.app.service import variant_patch
+
+    ops = json.loads(ops_json)
+    if not isinstance(ops, list):
+        raise click.ClickException("ops_json must be a JSON list of ops")
+    report = variant_patch(SETTINGS, project_id, name, ops,
+                           base_revision=base_revision or None, dry_run=dry_run)
+    click.echo(json.dumps(report, indent=2, ensure_ascii=False))
+
+
+@variants_grp.command("snapshot")
+@click.argument("project_id")
+@click.argument("name")
+@click.option("--label", default="")
+@click.option("--variant", default="", help="Snapshot this variant instead of main")
+@click.option("--base-revision", default=0, type=int)
+def variants_snapshot_cmd(project_id: str, name: str, label: str,
+                          variant: str, base_revision: int) -> None:
+    """Create an immutable named snapshot."""
+    import json
+
+    from vidcraft.app.service import create_snapshot
+
+    report = create_snapshot(SETTINGS, project_id, name, label=label,
+                             variant=variant or None,
+                             base_revision=base_revision or None)
+    click.echo(json.dumps(report, indent=2, ensure_ascii=False))
+
+
+@variants_grp.command("restore")
+@click.argument("project_id")
+@click.argument("name")
+@click.option("--variant", default="", help="Restore into this variant instead of main")
+@click.option("--base-revision", default=0, type=int)
+def variants_restore_cmd(project_id: str, name: str, variant: str,
+                         base_revision: int) -> None:
+    """Restore a named snapshot as a new revision."""
+    import json
+
+    from vidcraft.app.service import restore_snapshot
+
+    report = restore_snapshot(SETTINGS, project_id, name,
+                              target_variant=variant or None,
+                              base_revision=base_revision or None)
+    click.echo(json.dumps(report, indent=2, ensure_ascii=False))
+
+
+@variants_grp.command("diff")
+@click.argument("project_id")
+@click.argument("source")
+@click.argument("target")
+def variants_diff_cmd(project_id: str, source: str, target: str) -> None:
+    """Deterministic timeline diff (use 'main' or a variant name)."""
+    import json
+
+    from vidcraft.app.service import diff_variants
+
+    click.echo(json.dumps(diff_variants(SETTINGS, project_id, source, target),
+                          indent=2, ensure_ascii=False))
+
+
+@variants_grp.command("sync")
+@click.argument("project_id")
+@click.argument("source_variant")
+@click.argument("target_variant")
+@click.option("--scope", default="captions",
+              type=click.Choice(["captions", "markers", "audio", "all"]))
+@click.option("--dry-run", is_flag=True)
+def variants_sync_cmd(project_id: str, source_variant: str, target_variant: str,
+                      scope: str, dry_run: bool) -> None:
+    """Selectively sync one scope between variants (refuses conflicts)."""
+    import json
+
+    from vidcraft.app.service import selective_sync
+
+    report = selective_sync(SETTINGS, project_id, source_variant, target_variant,
+                            scope=scope, dry_run=dry_run)
+    click.echo(json.dumps(report, indent=2, ensure_ascii=False))
+
+
+@variants_grp.command("revert")
+@click.argument("project_id")
+@click.argument("name")
+@click.argument("revision", type=int)
+@click.option("--base-revision", default=0, type=int)
+def variants_revert_cmd(project_id: str, name: str, revision: int,
+                        base_revision: int) -> None:
+    """Revert a variant to a prior variant revision (monotonic)."""
+    import json
+
+    from vidcraft.app.service import revert_variant
+
+    report = revert_variant(SETTINGS, project_id, name, revision,
+                            base_revision=base_revision or None)
+    click.echo(json.dumps(report, indent=2, ensure_ascii=False))
+
+
 @main.command("scan")
 @click.argument("project_id")
 @click.argument("asset_id")

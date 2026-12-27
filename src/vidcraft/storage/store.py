@@ -108,7 +108,10 @@ def sync_manifest_revision(s: Settings, project: Project, extra: dict[str, Any] 
             }
         bkit = getattr(project, "brand_kit", None) or {}
         if bkit:
-            m["brand_kit"] = dict(bkit)
+            if isinstance(bkit, dict):
+                m["brand_kit"] = dict(bkit)
+            else:
+                m["brand_kit"] = bkit
         if extra:
             m.update(extra)
         write_manifest(s, project.project_id, m)
@@ -119,6 +122,62 @@ def sync_manifest_revision(s: Settings, project: Project, extra: dict[str, Any] 
 def assets_snapshot_path(s: Settings, project_id: str, revision: int) -> Path:
     """Revision-pinned copy of the asset manifest (edit stacks included)."""
     return dot_dir(s, project_id) / f"assets.v{revision}.json"
+
+
+# ------------------------------------------------------------------ P10
+# Strictly additive variant/snapshot metadata. Legacy manifests simply omit
+# these optional top-level keys and keep loading unchanged; all reads default
+# to an empty mapping instead of mutating or migrating legacy files.
+
+def safe_artifact_name(name: str, *, max_len: int = 40) -> str:
+    """Portable case-insensitive artifact stem (letters/digits/-/_)."""
+    safe = "".join(c if c.isalnum() or c in ("-", "_") else "_" for c in name)[:max_len]
+    if not safe or safe.strip("_-") == "":
+        return ""
+    return safe
+
+
+def variants_dir(s: Settings, project_id: str) -> Path:
+    return dot_dir(s, project_id) / "variants"
+
+
+def variant_history_dir(s: Settings, project_id: str) -> Path:
+    return variants_dir(s, project_id) / "history"
+
+
+def snapshots_dir(s: Settings, project_id: str) -> Path:
+    return dot_dir(s, project_id) / "snapshots"
+
+
+def manifest_section(s: Settings, project_id: str, key: str) -> dict[str, Any]:
+    """Optional manifest metadata mapping (never creates files)."""
+    data = read_manifest(s, project_id)
+    value = data.get(key) if isinstance(data, dict) else None
+    if not isinstance(value, dict):
+        return {}
+    return {str(k): v for k, v in value.items() if isinstance(v, dict)}
+
+
+def update_manifest_section(s: Settings, project_id: str, key: str,
+                            name: str, meta: dict[str, Any] | None) -> None:
+    """Additive update of one optional metadata entry in project.json.
+
+    Preserves every existing manifest key (including unknown legacy keys).
+    ``meta=None`` removes the entry; the empty section is removed as well.
+    """
+    m = read_manifest(s, project_id) or {}
+    section = m.get(key)
+    entries: dict[str, Any] = dict(section) if isinstance(section, dict) else {}
+    if meta is None:
+        entries.pop(name, None)
+        if entries:
+            m[key] = entries
+        else:
+            m.pop(key, None)
+    else:
+        entries[name] = dict(meta)
+        m[key] = entries
+    write_manifest(s, project_id, m)
 
 
 def save_revision(s: Settings, project: Project) -> Path:

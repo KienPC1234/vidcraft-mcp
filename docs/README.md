@@ -14,6 +14,8 @@
 | Understand architecture, contracts, and internals | [Developer Guide](DEVELOPER_GUIDE.md) and [Current architecture](architecture/README.md) |
 | Run checks or change the project | [Contributing](../CONTRIBUTING.md) and [repository rules](../AGENTS.md) |
 | Track Creator Experience roadmap and progress | [Creator Plan](VIDCRAFT_PLAN.md) and [Progress Tracker](VIDCRAFT_PROGRESS.md) |
+| Read release, upgrade, or rollback guidance | [Release Notes](RELEASE_NOTES.md), [Migration Guide](MIGRATION_GUIDE.md), and [Rollback Guide](ROLLBACK_GUIDE.md) |
+| Propose a deferred ecosystem feature (P12 gate) | [RFC Gate](rfcs/README.md) and [RFC Template](rfcs/RFC-0000-template.md) |
 | See outstanding work | [Engineering priorities](engineering/NEXT_ACTIONS.md) |
 
 ## Feature guides

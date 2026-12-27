@@ -476,12 +476,13 @@ P12 requires P11 completion plus demand evidence
 - **Existing modules to reuse**: `src/vidcraft/storage/store.py`, `src/vidcraft/app/maintain.py`, `src/vidcraft/app/director_revision.py`, `src/vidcraft/resources/formats.yaml`.
 - **Expected file/module impact**: `src/vidcraft/app/variants.py`, `src/vidcraft/storage/store.py`, `src/vidcraft/app/maintain.py`, `src/vidcraft/resources/formats.yaml`, `tests/test_p10_versioning_handoff.py`.
 - **Dependencies**: `P05`, `P09`.
+- **Status**: `DONE` on Linux (`tests/test_p10_versioning_handoff.py`; see `docs/VIDCRAFT_PROGRESS.md`).
 - **Implementation checklist**:
-  - [ ] Implement independent non-destructive project variants and named snapshots.
-  - [ ] Implement timeline diff, visual A/B diff, and selective change application (caption sync preserving audio).
-  - [ ] Add TikTok, YouTube Shorts, and Instagram Reels profiles with platform safe zones.
-  - [ ] Add structured missing-media, relink, delivery, and portable-validation reports.
-  - [ ] Verify backward compatibility against existing saved Wave 1-13 project fixtures.
+  - [x] Implement independent non-destructive project variants and named snapshots.
+  - [x] Implement timeline diff, visual A/B diff, and selective change application (caption sync preserving audio).
+  - [x] Add TikTok, YouTube Shorts, and Instagram Reels profiles with platform safe zones.
+  - [x] Add structured missing-media, relink, delivery, and portable-validation reports.
+  - [x] Verify backward compatibility against existing saved Wave 1-13 project fixtures.
 - **Unit tests**: Timeline diffing, conflict refusal on auto-merge, selective caption transfer preserving audio tracks, legacy project schema loading.
 - **Integration tests**: Package project ZIP -> extract in clean workspace -> validate -> relink moved external footage -> export.
 - **End-to-end tests**: Create two independent variants -> edit captions on A -> selectively sync captions to B (audio untouched) -> revert A -> package & reopen in clean workspace.
@@ -509,11 +510,12 @@ P12 requires P11 completion plus demand evidence
 - **Existing modules to reuse**: `.github/workflows/ci.yml`, `.github/scripts/test_shard.py`, `bench/soak_wave13_longform.py`, `bench/eval_wave13_speech.py`, `bench/bench_creator_baseline.py`.
 - **Expected file/module impact**: `.github/workflows/ci.yml`, `docs/RELEASE_NOTES.md`, `docs/MIGRATION_GUIDE.md`, `docs/ROLLBACK_GUIDE.md`, `docs/STATUS.md`, `tests/test_p11_hardening.py`.
 - **Dependencies**: Applied incrementally after every milestone (`M1`, `M2`, `M3`) and completed for overall release acceptance after `P10`.
+- **Status**: `PARTIAL` (Linux hardening, offline fresh-wheel smoke, and release docs verified; native Windows CI, macOS, human usability, natural Vietnamese speech, true version upgrade, low-resource checks, and full Flagship A/B/C E2E remain `NOT_VERIFIED`/open — see `docs/VIDCRAFT_PROGRESS.md`).
 - **Implementation checklist**:
-  - [ ] Validate all 3 flagship workflows end-to-end on Linux (and Windows CI / macOS if runner available).
-  - [ ] Run fresh install, upgrade, uninstall, dependency-failure, missing-media, Unicode-path, long-running-job, and low-resource tests.
-  - [ ] Conduct human usability evaluation and consented natural Vietnamese speech evaluation.
-  - [ ] Audit all docs against verified behavior and publish Release Notes, Known Limitations, Migration Guide, and Rollback Guide.
+  - [ ] Validate all 3 flagship workflows end-to-end on Linux (and Windows CI / macOS if runner available). *(Blocked on missing P06/P08 dependencies in this worktree; Windows CI/macOS `NOT_VERIFIED`.)*
+  - [ ] Run fresh install, upgrade, uninstall, dependency-failure, missing-media, Unicode-path, long-running-job, and low-resource tests. *(Linux fresh offline wheel build/install/uninstall, dependency/missing-media failure injection, Unicode-path, and job cancel/recovery verified; true version upgrade and low-resource limits remain open.)*
+  - [ ] Conduct human usability evaluation and consented natural Vietnamese speech evaluation. *(`NOT_VERIFIED`.)*
+  - [x] Audit all docs against verified behavior and publish Release Notes, Known Limitations, Migration Guide, and Rollback Guide.
 - **Unit tests**: Path encoding/Unicode, upgrade/migration compatibility, failure injection checks.
 - **Integration tests**: Fresh wheel install + setup + demo in clean isolated venv; long-running job cancellation & recovery.
 - **End-to-end tests**: Full runs of Flagship Workflows A, B, and C across verified platforms.
@@ -541,9 +543,10 @@ P12 requires P11 completion plus demand evidence
 - **Existing modules to reuse**: `src/vidcraft/providers/registry.py`, `src/vidcraft/ai/registry.py`, `src/vidcraft/codevideo/trust.py`, `src/vidcraft/templates/`.
 - **Expected file/module impact**: `docs/rfcs/` (future proposals only).
 - **Dependencies**: `P11` plus documented user demand evidence.
+- **Status**: `DEFERRED` (no marketplace/plugin/template SDK built; RFC gating framework and `DEFERRED` template added in `docs/rfcs/README.md` and `docs/rfcs/RFC-0000-template.md`).
 - **Implementation checklist**:
-  - [ ] Confirm P11 `DONE` and core workflows stable.
-  - [ ] Author RFC with user need, evidence, design, maintenance cost, perf budget, acceptance, and rollback plan per item.
+  - [ ] Confirm P11 `DONE` and core workflows stable. *(P11 remains `PARTIAL`; gate intentionally open.)*
+  - [ ] Author RFC with user need, evidence, design, maintenance cost, perf budget, acceptance, and rollback plan per item. *(Framework + template shipped; per-proposal RFCs stay `DEFERRED` until demand evidence and P11 sign-off.)*
 - **Unit tests**: Per-RFC requirement.
 - **Integration tests**: Per-RFC requirement.
 - **End-to-end tests**: Per-RFC requirement.

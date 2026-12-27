@@ -1,5 +1,35 @@
 # Current capabilities and release status
 
+## Creator Experience P10-P12 (branch `feat/creator-p10-p12`)
+
+Verified natively on Linux (`x86_64`) in this branch/worktree:
+
+- **P10 `DONE` (Linux):** independent project variants, named snapshots,
+  deterministic timeline diff, visual A/B frame diff, captions-only selective
+  sync preserving audio tracks, conflict refusal (no auto-merge), TikTok /
+  YouTube Shorts / Instagram Reels delivery/safe-zone profiles, structured
+  missing-media/relink/delivery/portable-validation reports, and offline
+  package validate/import with legacy Wave 1-13 project compatibility
+  (`tests/test_p10_versioning_handoff.py`).
+- **P11 `PARTIAL`:** offline hardening checks for Unicode/space workspaces,
+  legacy migration, missing-media/dependency failure injection, background job
+  cancellation and interrupted-job recovery, CLI setup/doctor/demo smoke,
+  fresh offline wheel build/install/uninstall smoke, and doc-link audit
+  (`tests/test_p11_hardening.py`). Release, migration, and rollback guides are
+  published in [RELEASE_NOTES.md](RELEASE_NOTES.md),
+  [MIGRATION_GUIDE.md](MIGRATION_GUIDE.md), and
+  [ROLLBACK_GUIDE.md](ROLLBACK_GUIDE.md).
+- **P12 `DEFERRED`:** no marketplace/plugin/template SDK was built; the RFC
+  gate and `DEFERRED` template live in [docs/rfcs/README.md](rfcs/README.md).
+
+**`NOT_VERIFIED` on this branch:** native Windows CI, macOS, human usability
+evaluation, consented natural Vietnamese speech evaluation, and full Flagship
+Workflows A/B/C E2E (their P06/P08 dependencies are not present in this
+worktree). MCP Full Mode remains `42` tools and Simple Mode remains `10` tools
+under its schema/size gate.
+
+## Wave 13 baseline status
+
 The Wave 13 Linux integration candidate on `feat/wave13-production` (`ff0d38d` /
 `3f01462` code, branched from verified `master` `a4fd26c`) passed `1,736` tests
 with `10` skipped (`0` failures) across four Linux shards plus `35 passed` in the
@@ -15,7 +45,7 @@ workflow. [Regression commands](../CONTRIBUTING.md#checklist-before-pr)
 | Workflow | Verified behavior | Boundary |
 |---|---|---|
 | Core edit | Atomic typed patches and history, rational frame timing, immutable media ingest, nested sequences and manual multicam | Inspect the current revision and use dry-run before commit |
-| Workspace handoff | Portable project discovery, revision-aware retarget and revert, and ZIP handoff for transitive mounts with per-project checksums | Relink external media in the receiving workspace |
+| Workspace handoff | Portable project discovery, revision-aware retarget and revert, ZIP handoff for transitive mounts with per-project checksums, plus P10 variants/snapshots, structured missing-media/delivery/portable reports, offline `validate-package`/`import-package`, and selective captions-only sync with explicit `CONFLICT` refusal | Captions-only sync preserves audio tracks; conflicts are never auto-merged. Relink external media in the receiving workspace; platform safe-zone insets are approximate and need live-platform preview |
 | Production delivery | V1 FFmpeg renders preview, final video (with safe content-addressed incremental chunk reuse on single/multi-shot edits), plus audio-only output and SRT. Commercial rights checks run before queueing. QA can pin timeline and manifest inputs with a review token | Unsupported rate-control/HDR/resampling profiles and stubbed runners fall back cleanly to full V1 graph execution |
 | Interactive preview | MCP PNG screenshots and frame diagnostics via `v2-slice` / `v2-vcm-overlay` with pooled Chromium reuse, image/luma-video track mattes, static and karaoke ASS captions, and up to 6 simultaneous VCM layers; unsupported stacks route explicitly to `v1-preview` | Non-normal blends, `transitions + VCM`, RGBA non-VCM video overlays, video `alpha`/`alpha_inv` mattes, dynamic `motion`, VFR+VCM, adjustment layers, and `>6` VCM layers remain on `v1-preview` |
 | RenderIR v2 slice | Opt-in cuts, crossfades, constant speed, exact VFR frame selection, static image overlays, gain, supported duck/loudness, static timed captions and attached fonts | Production delivery still uses v1 (with incremental chunking). `plan_to_slice` keeps `SliceOverlay` low-level matte fields unbridged and rejects `\kf` karaoke (`words`), dynamic grades, motion, HDR, and browser VCM nodes (`Interactive preview` handles track mattes and `\kf` karaoke captions directly) |

@@ -33,6 +33,46 @@ square_social:
   fps_den: 1
   safe: {top: 80, bottom: 120, left: 60, right: 60}
 
+# --- Platform delivery / safe-zone profiles (P10, additive) ---
+# `safe` insets are approximate UI reservations in output pixels; creators
+# should still preview burned-in captions against the live platform chrome.
+tiktok_vertical:
+  width: 1080
+  height: 1920
+  fps_num: 30
+  fps_den: 1
+  safe: {top: 132, bottom: 520, left: 60, right: 120}
+  platform: tiktok
+  delivery:
+    aspect: "9:16"
+    container: mp4
+    max_duration_sec: 180
+    safe_zone_note: "Approximate TikTok in-feed UI: top bar 132px, bottom caption/CTA 520px, right action rail 120px, left 60px"
+youtube_shorts:
+  width: 1080
+  height: 1920
+  fps_num: 30
+  fps_den: 1
+  safe: {top: 140, bottom: 420, left: 60, right: 60}
+  platform: youtube_shorts
+  delivery:
+    aspect: "9:16"
+    container: mp4
+    max_duration_sec: 180
+    safe_zone_note: "Approximate YouTube Shorts player chrome: top 140px, bottom 420px, side insets 60px"
+instagram_reels:
+  width: 1080
+  height: 1920
+  fps_num: 30
+  fps_den: 1
+  safe: {top: 220, bottom: 480, left: 60, right: 60}
+  platform: instagram_reels
+  delivery:
+    aspect: "9:16"
+    container: mp4
+    max_duration_sec: 180
+    safe_zone_note: "Approximate Instagram Reels UI: top 220px, bottom caption/audio 480px, side insets 60px"
+
 # --- 1080p frame-rate variants (cinema 24, PAL 25, high frame rate 50/60) ---
 youtube_landscape_24:
   width: 1920

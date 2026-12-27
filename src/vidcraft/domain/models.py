@@ -169,6 +169,24 @@ class Project(BaseModel):
     template_params: dict = Field(default_factory=dict)
     brand_kit: dict = Field(default_factory=dict)
 
+    @field_validator("brand_kit", mode="before")
+    @classmethod
+    def _coerce_legacy_brand_kit(cls, value):
+        if isinstance(value, str):
+            text = value.strip()
+            if not text:
+                return {}
+            if text.startswith("{"):
+                import json
+                try:
+                    parsed = json.loads(text)
+                    if isinstance(parsed, dict):
+                        return parsed
+                except Exception:  # noqa: BLE001 — keep legacy string as name
+                    pass
+            return {"name": text[:80]}
+        return value or {}
+
     @field_validator("markers")
     @classmethod
     def _tag_legacy_markers(cls, markers: list[dict]) -> list[dict]:

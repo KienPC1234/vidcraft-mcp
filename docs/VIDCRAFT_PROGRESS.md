@@ -2,11 +2,11 @@
 
 ## Program Overview
 
-- **Current development baseline**: `master` after P04-P09 integration
-- **Active phase**: `P10` (next; `P04`-`P09` complete)
-- **Completed phases**: `P00`, `P00.1`, `P01`, `P02`, `P03`, `P04`, `P05`, `P06`, `P07`, `P08`, `P09`
-- **Remaining phases**: `P10`, `P11`, `P12`
-- **Current blockers**: None on Linux; native Windows Wave 13 CI, macOS, and natural human Vietnamese speech evaluation remain external environment dependencies for `P11`.
+- **Current development baseline**: `master` after P04-P10 integration
+- **Active phase**: `P11` remains `PARTIAL` pending external environment checks; `P10` is `DONE`; `P12` is `DEFERRED`
+- **Completed phases**: `P00`, `P00.1`, `P01`, `P02`, `P03`, `P04`, `P05`, `P06`, `P07`, `P08`, `P09`, `P10`
+- **Remaining phases**: `P11` external items (`NOT_VERIFIED`), `P12` deferred
+- **Current blockers**: native Windows CI, macOS, human usability and consented natural Vietnamese speech evaluation remain `NOT_VERIFIED`
 
 ## Phase Status Summary
 
@@ -23,9 +23,9 @@
 | `P07` | Podcast to Shorts and Auto Reframe | `DONE` | `P05`, `P06` |
 | `P08` | Creative Automation | `DONE` | `P04`, `P05` |
 | `P09` | Creative QA and Render Performance | `DONE` | `P00`, `P05` |
-| `P10` | Advanced Versioning and Project Handoff | `TODO` | `P05`, `P09` |
-| `P11` | Cross-Platform Hardening and Release | `TODO` | Continuous after M1/M2/M3; final after `P10` |
-| `P12` | Optional Ecosystem Expansion | `TODO` | `P11` + demand evidence |
+| `P10` | Advanced Versioning and Project Handoff | `DONE` (Linux) | `P05`, `P09` |
+| `P11` | Cross-Platform Hardening and Release | `PARTIAL` (Linux verified; Windows/macOS/Human `NOT_VERIFIED`) | Continuous after M1/M2/M3; final after `P10` |
+| `P12` | Optional Ecosystem Expansion | `DEFERRED` (RFC gate + template only) | `P11` + demand evidence |
 
 ---
 
@@ -523,3 +523,87 @@
   - Remove `render/creative_qa.py`, `run_project_creative_qa`/`creative_qa` action, additive cache key helpers/signature fields/telemetry fields, `compare_reports`, and P09 docs/tests; technical `qa.py` and the v1 reference renderer remain default.
 - **Known limitations**:
   - Creative QA contrast/face/audio detectors require supplied measurements/boxes when not present on the timeline (no invented values); V2 preview still falls back to v1 reference for complex stacks (telemetry reports the reason); verified on Linux only.
+---
+
+## Phase P10: Advanced Versioning and Project Handoff
+
+- **Phase ID**: `P10`
+- **Name**: Advanced Versioning and Project Handoff
+- **Status**: `DONE` (Linux `x86_64`, 2026-12-27)
+- **Dependencies**: `P05`, `P09` (implementation is additive and independent of their UI/QA surfaces in this worktree)
+- **Implemented**:
+  - `src/vidcraft/app/variants.py`: independent non-destructive variants (`create_variant`, `variant_patch`, `list_variants`, `get_variant`, `revert_variant`), immutable named snapshots (`create_snapshot`, `list_snapshots`, `restore_snapshot`), deterministic structured `timeline_diff`/`diff_variants`, visual A/B `visual_frame_diff`/`frame_diff`, and selective cross-variant sync (`selective_sync`/`apply_selective_sync`, default `scope="captions"`). Divergent target edits raise `CONFLICT`; `merge_variants` refuses auto-merge on conflicts.
+  - Selective caption sync replaces only text tracks and verifies target audio tracks are unchanged; variant `base_project` is stored for three-way conflict detection.
+  - `src/vidcraft/storage/store.py`: strictly additive optional `variants` / `snapshots` metadata in `.vidcraft/project.json`, preserving legacy keys and loading Wave 1-13 manifests and v1 root `timeline.json` unchanged.
+  - `src/vidcraft/resources/formats.yaml` + `presets/formats.yaml`: additive `tiktok_vertical`, `youtube_shorts`, `instagram_reels` delivery/safe-zone profiles with platform and delivery metadata (preset parity preserved).
+  - `src/vidcraft/app/maintain.py`: structured `missing_media_report`, additive `relink_project` report fields (`relinked_details`, `summary`, `hash_mismatch_details`, `missing_media`), `delivery_report`, `validate_project_portable`, `validate_package`, `import_package`; `project_health` now includes `missing_media`, `delivery`, `portable_validation`; `package_project` includes `portable_validation` and `package_validation`.
+  - Additive app service exports and CLI commands: `vidcraft delivery`, `vidcraft missing-media`, `vidcraft validate-package`, `vidcraft import-package`, `vidcraft variants list|create|patch|snapshot|restore|diff|sync|revert`. MCP Full Mode stayed at `42` tools and Simple Mode at `10` tools/size gate.
+- **Tests added**: `tests/test_p10_versioning_handoff.py` (`7` tests) covering deterministic timeline diff, independent variants, captions-only sync preserving audio, conflict refusal on selective sync and merge, snapshots/revert/restore preserving assets, visual frame diff, delivery profiles/reports, legacy schema loading, and package -> fresh-workspace import -> validate -> relink moved external footage -> FFmpeg export (`1080x1920` verified with `ffprobe`).
+- **Verification commands & results**:
+  - `PYTHONPATH=src uv run --no-sync ruff check src tests`: `All checks passed!`
+  - `PYTHONPATH=src uv run --no-sync mypy src`: `Success: no issues found in 207 source files`
+  - Required suite (`tests/test_p10_versioning_handoff.py`, `tests/test_p11_hardening.py`, `tests/test_relink_hash.py`, `tests/test_p00_1_stabilization.py`, `tests/test_p03_simple_mcp.py`, `tests/test_p02_setup.py`): `38 passed`
+  - Regression check (`tests/test_p01_presentation_and_demo.py`, `tests/test_expansion_skills.py`, `tests/test_history.py`, `tests/test_wave1_packaging.py`, `tests/test_jobs.py`): `34 passed`
+- **Files created / changed**:
+  - `src/vidcraft/app/variants.py` (new)
+  - `src/vidcraft/storage/store.py`, `src/vidcraft/app/maintain.py`, `src/vidcraft/app/service.py`, `src/vidcraft/cli.py`
+  - `src/vidcraft/resources/formats.yaml`, `presets/formats.yaml`
+  - `tests/test_p10_versioning_handoff.py`
+- **Known limitations**:
+  - Platform safe-zone insets are approximate UI reservations and require previewing against live platform chrome.
+  - Variant conflicts are refused, never auto-merged; captions-only sync intentionally does not copy video/audio/policy changes.
+  - Verified on Linux only; Windows/macOS runtime remains `NOT_VERIFIED` under P11.
+- **Next recommended tasks**:
+  - Continue external P11 platform/human checks; use `delivery_report` safe zones when P04 caption wrapping lands.
+
+---
+
+## Phase P11: Cross-Platform Hardening and Release
+
+- **Phase ID**: `P11`
+- **Name**: Cross-Platform Hardening and Release
+- **Status**: `PARTIAL` (Linux hardening verified; environment blockers remain open/`NOT_VERIFIED`)
+- **Dependencies**: Continuous; final release acceptance after `P10`
+- **Implemented / verified on Linux (2026-12-27)**:
+  - `tests/test_p11_hardening.py` (`8` tests, `0` skipped in this environment): Unicode/space workspace roundtrip; legacy manifest/timeline migration preserving unknown keys; missing-media failure injection + structured reports/relink; missing `ffmpeg`/`ffprobe` diagnostics and strict ingest rejection; background job cancellation/abort cleanup and persisted running/queued recovery to `interrupted` + retry; CLI `setup`/`doctor`/`demo --smoke`; offline fresh-wheel build (`uv build --wheel --offline`) + isolated venv install + installed `vidcraft setup --dry-run --json` + uninstall smoke; doc-link/anchor audit.
+  - `docs/RELEASE_NOTES.md`, `docs/MIGRATION_GUIDE.md`, `docs/ROLLBACK_GUIDE.md`, updated `docs/STATUS.md` and `README.md` with truthful Linux-only evidence and `NOT_VERIFIED` labels.
+  - `.github/workflows/ci.yml` left unchanged: existing shard discovery automatically includes new `tests/test_*.py`, and the existing Linux wheel smoke remains valid; no CI run result is claimed from this local environment.
+- **Open / `NOT_VERIFIED` (not claimed)**:
+  - Native Windows CI on this branch/commit and macOS runtime/packaging checks.
+  - Human usability evaluation and consented natural Vietnamese speech listening evaluation.
+  - True cross-version upgrade and low-resource limit checks (same-version reinstall/fresh install/uninstall smoke only).
+  - Full Flagship Workflows A/B/C E2E (P06/P08 dependencies not present in this worktree).
+- **Files created / changed**: `tests/test_p11_hardening.py`, `docs/RELEASE_NOTES.md`, `docs/MIGRATION_GUIDE.md`, `docs/ROLLBACK_GUIDE.md`, `docs/STATUS.md`, `README.md`, `docs/README.md`, `docs/rfcs/*`.
+- **Next recommended tasks**:
+  - Run native Windows/macOS CI and human/natural-speech evaluation in the release environment; update `docs/STATUS.md` and these checkboxes only with recorded evidence.
+
+---
+
+## Phase P12: Optional Ecosystem Expansion
+
+- **Phase ID**: `P12`
+- **Name**: Optional Ecosystem Expansion
+- **Status**: `DEFERRED`
+- **Dependencies**: `P11` `DONE` + documented demand evidence
+- **Implemented (gating framework only)**:
+  - `docs/rfcs/README.md`: P11-first gate, evidence-before-design rule, required RFC sections, status vocabulary (`DRAFT`/`PROPOSED`/`APPROVED`/`IMPLEMENTED`/`REJECTED`/`DEFERRED`), and candidate list (all deferred).
+  - `docs/rfcs/RFC-0000-template.md`: `DEFERRED` template covering user need, evidence/demand, design, maintenance cost/ownership, performance budget, acceptance criteria/test plan, rollback plan, and decision log.
+  - `tests/test_p11_hardening.py::test_p12_rfc_gate_docs_exist_and_stay_deferred` verifies docs exist and no marketplace/plugin SDK implementation was added.
+- **Not built (intentionally deferred)**: Template SDK, community gallery/marketplace, plugin SDK, new providers, background removal, AI dubbing, advanced multicam/3D, additional render backends.
+- **Known limitations**: P11 is still `PARTIAL`; no P12 proposal has demand evidence or an approved RFC.
+- **Next recommended tasks**:
+  - Revisit only after P11 `DONE` and documented user demand; copy `RFC-0000-template.md` per proposal and keep status `DEFERRED` until approved.
+
+---
+
+## P10-P12 Verification Evidence (2026-12-27, Linux `x86_64`)
+
+| Command | Result |
+|---|---|
+| `PYTHONPATH=src uv run --no-sync ruff check src tests` | `All checks passed!` |
+| `PYTHONPATH=src uv run --no-sync mypy src` | `Success: no issues found in 207 source files` |
+| `PYTHONPATH=src uv run --no-sync pytest tests/test_p10_versioning_handoff.py tests/test_p11_hardening.py tests/test_relink_hash.py tests/test_p00_1_stabilization.py tests/test_p03_simple_mcp.py tests/test_p02_setup.py -q` | `38 passed` |
+| `PYTHONPATH=src uv run --no-sync pytest tests/test_p01_presentation_and_demo.py tests/test_expansion_skills.py tests/test_history.py tests/test_wave1_packaging.py tests/test_jobs.py -q` | `34 passed` |
+| `tests/test_p11_hardening.py` fresh wheel test | Built wheel offline, installed into isolated venv with cached deps, ran installed `vidcraft setup --dry-run --json`, uninstalled and verified import fails (`0` skipped in this environment) |
+
+No Windows CI, macOS, human usability, or natural Vietnamese speech evaluation result is claimed or invented here.

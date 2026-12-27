@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import json
+import os
+import tempfile
 import zipfile
 from contextlib import ExitStack
 from hashlib import sha256
@@ -17,7 +19,62 @@ from vidcraft.platforms import replace_file
 from vidcraft.settings import Settings, is_path_allowed
 from vidcraft.storage.atomic import copy_file, sync_directory
 from vidcraft.storage.locks import project_lock
-from vidcraft.storage.store import load_project, sha256_file
+from vidcraft.storage.store import load_project, read_manifest, sha256_file
+
+REPORT_SCHEMA_VERSION = "1.0"
+
+
+def _recorded_asset_filename(info: dict[str, Any]) -> str:
+    raw = str(info.get("source_path") or info.get("path") or info.get("rel") or "")
+    return Path(raw).name if raw else ""
+
+
+def missing_media_report(s: Settings, project_id: str, *,
+                         manifest: dict[str, dict] | None = None) -> dict:
+    """Structured report of manifest assets whose bytes are not on disk."""
+    try:
+        project = load_project(s, project_id)
+    except FileNotFoundError:
+        raise err("NOT_FOUND", f"Project {project_id} not found",
+                  location={"project_id": project_id}) from None
+    items_manifest = manifest if manifest is not None else get_assets_manifest(s, project_id)
+    missing: list[dict[str, Any]] = []
+    copy_missing = link_missing = 0
+    for aid in sorted(items_manifest):
+        info = items_manifest[aid]
+        resolved = _resolve_asset(s, project_id, info)
+        if resolved.is_file():
+            continue
+        mode = str(info.get("media_mode", "copy"))
+        if mode == "link":
+            link_missing += 1
+        else:
+            copy_missing += 1
+        missing.append({
+            "asset_id": aid,
+            "kind": info.get("kind", "unknown"),
+            "media_mode": mode,
+            "filename": _recorded_asset_filename(info),
+            "recorded_path": str(info.get("source_path") or info.get("path") or ""),
+            "relative_path": str(info.get("rel") or ""),
+            "expected_sha256": str(info.get("sha256") or ""),
+            "expected_size": int(info.get("size") or 0),
+            "status": "missing",
+            "reason": "file_not_found",
+            "relinkable": True,
+            "probe_error": str(info.get("probe_error") or "")[:200],
+        })
+    return {
+        "schema_version": REPORT_SCHEMA_VERSION,
+        "project_id": project_id,
+        "revision": project.revision,
+        "status": "ok" if not missing else "missing_media",
+        "count": len(missing),
+        "assets_total": len(items_manifest),
+        "copy_missing": copy_missing,
+        "link_missing": link_missing,
+        "missing": missing,
+    }
 
 
 def relink_project(s: Settings, project_id: str,
@@ -51,8 +108,11 @@ def relink_project(s: Settings, project_id: str,
     roots += [p for p in s.allowed_roots]
     manifest = get_assets_manifest(s, project_id)
     relinked, still_missing, hash_mismatch = [], [], []
+    relinked_details: list[dict[str, Any]] = []
+    mismatch_details: list[dict[str, Any]] = []
     candidates: dict[str, Path] = {}
-    for aid, info in manifest.items():
+    for aid in sorted(manifest):
+        info = manifest[aid]
         if _resolve_asset(s, project_id, info).is_file():
             continue
         target = Path(info.get("source_path", "")).name or Path(info.get("path", "")).name
@@ -62,6 +122,12 @@ def relink_project(s: Settings, project_id: str,
         if found is None:
             if mismatched:
                 hash_mismatch.append(aid)
+                mismatch_details.append({
+                    "asset_id": aid,
+                    "filename": target,
+                    "expected_sha256": want,
+                    "reason": "sha256_mismatch",
+                })
             still_missing.append(aid)
             continue
         # A candidate under an allowed root may still be a symlink pointing
@@ -73,7 +139,8 @@ def relink_project(s: Settings, project_id: str,
     if candidates:
         with project_lock(s, project_id):
             current = get_assets_manifest(s, project_id)
-            for aid, found in candidates.items():
+            for aid in sorted(candidates):
+                found = candidates[aid]
                 info = current.get(aid)
                 if info is None or _resolve_asset(s, project_id, info).is_file():
                     continue
@@ -97,17 +164,55 @@ def relink_project(s: Settings, project_id: str,
                     if want and sha256_file(dest) != want:
                         dest.unlink(missing_ok=True)
                         hash_mismatch.append(aid)
+                        mismatch_details.append({
+                            "asset_id": aid,
+                            "filename": _recorded_asset_filename(info),
+                            "expected_sha256": want,
+                            "reason": "sha256_mismatch_after_copy",
+                        })
                         still_missing.append(aid)
                         continue
                 else:
                     info["path"] = str(found)
                     info["source_path"] = str(found)
                 relinked.append(aid)
+                relinked_details.append({
+                    "asset_id": aid,
+                    "media_mode": info.get("media_mode", "copy"),
+                    "resolved_path": str(_resolve_asset(s, project_id, info)),
+                    "sha256": str(info.get("sha256") or ""),
+                })
             if relinked:
                 save_assets_manifest(s, project_id, current)
-    report: dict[str, Any] = {"relinked": relinked, "still_missing": still_missing}
+    missing_after = missing_media_report(s, project_id)
+    if still_missing:
+        status = "partial" if relinked else "missing"
+    elif relinked:
+        status = "relinked"
+    else:
+        status = "ok"
+    report: dict[str, Any] = {
+        "schema_version": REPORT_SCHEMA_VERSION,
+        "project_id": project_id,
+        "status": status,
+        "relinked": relinked,
+        "still_missing": still_missing,
+        "relinked_details": relinked_details,
+        "missing_media": missing_after["missing"],
+        "summary": {
+            "relinked": len(relinked),
+            "still_missing": len(still_missing),
+            "hash_mismatch": len(set(hash_mismatch)),
+            "missing_after": missing_after["count"],
+            "search_roots": len(roots),
+        },
+    }
     if hash_mismatch:
         report["hash_mismatch"] = sorted(set(hash_mismatch))
+        report["hash_mismatch_details"] = sorted(
+            {item["asset_id"]: item for item in mismatch_details}.values(),
+            key=lambda item: item["asset_id"],
+        )
         report["note"] = ("candidates matched name/size but not sha256; "
                           "refusing them is deliberate (never trust a "
                           "same-name file)")
@@ -263,12 +368,541 @@ def package_project(s: Settings, project_id: str, dest: str = "", *,
             sync_directory(out.parent)
     finally:
         staging.unlink(missing_ok=True)
+    portable = validate_project_portable(s, project_id)
+    package_check = dict(validate_package(out))
+    package_check.pop("handoff", None)
     return {"package": str(out), "bytes": out.stat().st_size,
             "revision": project.revision,
             "linked_asset_ids": [aid for aid, info in manifests[project_id].items()
                                  if info.get("media_mode") == "link"],
             "handoff": handoff,
+            "portable_validation": portable,
+            "package_validation": package_check,
             "skipped_links": skipped_links, "skipped_cache_files": skipped_cache}
+
+
+def delivery_report(s: Settings, project_id: str, profile: str = "") -> dict:
+    """Structured delivery/safe-zone report for a project or target profile."""
+    from vidcraft.app.projects import _formats
+
+    try:
+        project = load_project(s, project_id)
+    except FileNotFoundError:
+        raise err("NOT_FOUND", f"Project {project_id} not found",
+                  location={"project_id": project_id}) from None
+    formats = _formats()
+    selected_name = profile or project.profile_id
+    if selected_name not in formats:
+        raise err(
+            "SCHEMA",
+            f"Unknown profile {selected_name}",
+            location={"profile": selected_name},
+            suggestions=[{"profile": key} for key in sorted(formats)][:8],
+        )
+    profile_data = formats[selected_name] or {}
+    width = int(profile_data.get("width", project.canvas.width))
+    height = int(profile_data.get("height", project.canvas.height))
+    fps_num = int(profile_data.get("fps_num", project.timebase.fps_num))
+    fps_den = int(profile_data.get("fps_den", project.timebase.fps_den))
+    raw_safe = profile_data.get("safe")
+    safe: dict[str, Any] = raw_safe if isinstance(raw_safe, dict) else {}
+    platform_profiles: dict[str, Any] = {}
+    for name in sorted(formats):
+        raw = formats[name] or {}
+        if raw.get("platform") or name in (
+                "tiktok_vertical", "youtube_shorts", "instagram_reels"):
+            platform_profiles[name] = {
+                "platform": raw.get("platform", name),
+                "canvas": {"width": int(raw.get("width", 0)),
+                           "height": int(raw.get("height", 0))},
+                "timebase": {"fps_num": int(raw.get("fps_num", 30)),
+                             "fps_den": int(raw.get("fps_den", 1))},
+                "safe": raw.get("safe") or {},
+                "delivery": raw.get("delivery") or {},
+            }
+    canvas_match = (project.canvas.width, project.canvas.height) == (width, height)
+    timebase_match = (project.timebase.fps_num, project.timebase.fps_den) == (fps_num, fps_den)
+    missing = missing_media_report(s, project_id)
+    warnings: list[dict[str, Any]] = []
+    checks: list[dict[str, Any]] = [
+        {"name": "canvas", "ok": canvas_match,
+         "project": [project.canvas.width, project.canvas.height],
+         "profile": [width, height]},
+        {"name": "timebase", "ok": timebase_match,
+         "project": [project.timebase.fps_num, project.timebase.fps_den],
+         "profile": [fps_num, fps_den]},
+        {"name": "safe_zone_defined",
+         "ok": all(key in safe for key in ("top", "bottom", "left", "right")),
+         "safe_zone": safe},
+        {"name": "timeline_non_empty", "ok": project.duration_frames() > 0,
+         "duration_frames": project.duration_frames()},
+        {"name": "media_present", "ok": missing["count"] == 0,
+         "missing_count": missing["count"]},
+    ]
+    for track in project.tracks:
+        if track.type != "text":
+            continue
+        for clip in track.clips:
+            if not clip.enabled or not clip.text:
+                continue
+            lines = clip.text.split("\n")
+            if len(lines) > 3 or any(len(line) > 60 for line in lines):
+                warnings.append({
+                    "code": "TEXT_OVERFLOW_RISK",
+                    "clip_id": clip.id,
+                    "track_id": track.id,
+                    "message": "caption may exceed platform safe area/line length",
+                })
+    export_ready = bool(project.duration_frames() > 0 and missing["count"] == 0)
+    if not canvas_match:
+        warnings.append({
+            "code": "PROFILE_CANVAS_MISMATCH",
+            "message": f"project canvas {project.canvas.width}x{project.canvas.height} "
+                       f"differs from {selected_name} {width}x{height}",
+            "suggestion": "project_maintain(retarget) or package this profile as a variant",
+        })
+    status = "blocked" if not export_ready else ("warnings" if warnings else "ok")
+    return {
+        "schema_version": REPORT_SCHEMA_VERSION,
+        "project_id": project_id,
+        "revision": project.revision,
+        "status": status,
+        "profile": selected_name,
+        "platform": profile_data.get("platform", ""),
+        "canvas": {"width": width, "height": height},
+        "timebase": {"fps_num": fps_num, "fps_den": fps_den},
+        "safe_zone": safe,
+        "delivery": profile_data.get("delivery") or {},
+        "platform_profiles": platform_profiles,
+        "checks": checks,
+        "warnings": warnings,
+        "export_ready": export_ready,
+        "missing_media": missing["missing"],
+    }
+
+
+def validate_project_portable(s: Settings, project_id: str) -> dict:
+    """Read-only portability check of a project folder before/after handoff."""
+    root = s.project_dir(project_id)
+    errors: list[dict[str, Any]] = []
+    warnings: list[dict[str, Any]] = []
+    checks: list[dict[str, Any]] = []
+    try:
+        resolved_root = root.resolve()
+        expected = (s.data_dir.resolve() / project_id)
+        root_ok = resolved_root == expected
+    except Exception:  # noqa: BLE001
+        root_ok = False
+        resolved_root = root
+    checks.append({"name": "folder_inside_workspace", "ok": root_ok})
+    if not root_ok:
+        errors.append({
+            "code": "PROJECT_FOLDER_ESCAPE",
+            "message": "project folder resolves outside its workspace location",
+        })
+    manifest_file = resolved_root / ".vidcraft" / "project.json"
+    checks.append({"name": "manifest_present", "ok": manifest_file.is_file()})
+    manifest: dict[str, Any] = {}
+    if not manifest_file.is_file():
+        errors.append({"code": "MANIFEST_MISSING",
+                       "message": ".vidcraft/project.json is missing"})
+    else:
+        try:
+            loaded_manifest = read_manifest(s, project_id)
+            if not isinstance(loaded_manifest, dict) or not loaded_manifest:
+                errors.append({"code": "MANIFEST_INVALID",
+                               "message": ".vidcraft/project.json is empty or invalid"})
+            else:
+                manifest = loaded_manifest
+        except Exception as exc:  # noqa: BLE001
+            errors.append({"code": "MANIFEST_INVALID", "message": str(exc)[:200]})
+    project: Project | None = None
+    try:
+        project = load_project(s, project_id)
+        checks.append({"name": "timeline_loadable", "ok": True,
+                       "revision": project.revision})
+    except Exception as exc:  # noqa: BLE001
+        checks.append({"name": "timeline_loadable", "ok": False})
+        errors.append({"code": "TIMELINE_INVALID", "message": str(exc)[:200]})
+    assets_manifest = get_assets_manifest(s, project_id)
+    missing = missing_media_report(s, project_id, manifest=assets_manifest)
+    for item in missing["missing"]:
+        if item["media_mode"] == "link":
+            warnings.append({
+                "code": "LINKED_MEDIA_EXTERNAL",
+                "asset_id": item["asset_id"],
+                "message": "linked footage is external to the portable folder; "
+                           "relink in the receiving workspace",
+                "hint": "project_maintain(relink)",
+            })
+        else:
+            errors.append({
+                "code": "MISSING_COPY_ASSET",
+                "asset_id": item["asset_id"],
+                "message": f"portable copy-mode asset {item['asset_id']} is missing",
+            })
+    for aid, info in sorted(assets_manifest.items()):
+        if str(info.get("media_mode", "copy")) != "copy":
+            continue
+        resolved = _resolve_asset(s, project_id, info)
+        if resolved.is_file():
+            try:
+                inside = resolved.resolve().is_relative_to(resolved_root)
+            except Exception:  # noqa: BLE001
+                inside = False
+            if not inside:
+                errors.append({
+                    "code": "COPY_ASSET_OUTSIDE_PROJECT",
+                    "asset_id": aid,
+                    "message": "copy-mode asset resolves outside the project folder",
+                })
+    raw_variants = manifest.get("variants")
+    variants: dict[str, Any] = raw_variants if isinstance(raw_variants, dict) else {}
+    for name, meta in sorted(variants.items()):
+        rel = str(meta.get("file") or "") if isinstance(meta, dict) else ""
+        ok = bool(rel) and (resolved_root / rel).resolve().is_relative_to(resolved_root) \
+            and (resolved_root / rel).is_file()
+        checks.append({"name": f"variant:{name}", "ok": ok})
+        if not ok:
+            errors.append({
+                "code": "VARIANT_MISSING",
+                "variant": name,
+                "message": f"variant metadata for {name!r} points at a missing/invalid file",
+            })
+    raw_snapshots = manifest.get("snapshots")
+    snapshots: dict[str, Any] = raw_snapshots if isinstance(raw_snapshots, dict) else {}
+    for name, meta in sorted(snapshots.items()):
+        rel = str(meta.get("file") or "") if isinstance(meta, dict) else ""
+        ok = bool(rel) and (resolved_root / rel).resolve().is_relative_to(resolved_root) \
+            and (resolved_root / rel).is_file()
+        checks.append({"name": f"snapshot:{name}", "ok": ok})
+        if not ok:
+            errors.append({
+                "code": "SNAPSHOT_MISSING",
+                "snapshot": name,
+                "message": f"snapshot metadata for {name!r} points at a missing/invalid file",
+            })
+    if resolved_root.exists():
+        for p in resolved_root.rglob("*"):
+            if p.is_symlink():
+                warnings.append({
+                    "code": "SYMLINK_SKIPPED_BY_HANDOFF",
+                    "path": p.relative_to(resolved_root).as_posix(),
+                    "message": "symlinks are skipped when packaging a portable handoff",
+                })
+    status = "invalid" if errors else ("warnings" if warnings else "ok")
+    return {
+        "schema_version": REPORT_SCHEMA_VERSION,
+        "project_id": project_id,
+        "revision": project.revision if project is not None else None,
+        "valid": not errors,
+        "status": status,
+        "errors": errors,
+        "warnings": warnings,
+        "checks": checks,
+        "missing_media": missing["missing"],
+    }
+
+
+def _safe_zip_member_name(info: zipfile.ZipInfo) -> tuple[str | None, str | None]:
+    name = info.filename
+    if not name or name.startswith("/") or "\\" in name:
+        return None, "unsafe_archive_path"
+    mode = (info.external_attr >> 16) & 0o170000
+    if mode == 0o120000:
+        return None, "symlink_in_archive"
+    parts = name.split("/")
+    if any(part in ("", ".", "..") for part in parts[:-1]):
+        return None, "archive_path_traversal"
+    if parts[-1] in (".", "..") or ":" in parts[0]:
+        return None, "unsafe_archive_path"
+    return name, None
+
+
+def validate_package(package_path: str | Path) -> dict[str, Any]:
+    """Validate a packaged handoff ZIP without extracting it."""
+    path = Path(package_path).expanduser()
+    errors: list[dict[str, Any]] = []
+    warnings: list[dict[str, Any]] = []
+    projects_report: dict[str, Any] = {}
+    handoff: dict[str, Any] = {}
+    if not path.is_file():
+        raise err("NOT_FOUND", f"Package {path} not found", location={"path": str(path)})
+    if not zipfile.is_zipfile(path):
+        errors.append({"code": "PACKAGE_NOT_ZIP", "message": "file is not a readable ZIP archive"})
+        return {
+            "schema_version": REPORT_SCHEMA_VERSION,
+            "package": str(path),
+            "valid": False,
+            "status": "invalid",
+            "layout": "",
+            "root_project_id": "",
+            "project_ids": [],
+            "projects": {},
+            "errors": errors,
+            "warnings": warnings,
+            "handoff": handoff,
+        }
+    try:
+        with zipfile.ZipFile(path, "r") as archive:
+            infos = archive.infolist()
+            bad = archive.testzip()
+            if bad is not None:
+                errors.append({"code": "ZIP_CORRUPT", "member": bad,
+                               "message": "ZIP CRC check failed"})
+            names: dict[str, zipfile.ZipInfo] = {}
+            for info in infos:
+                safe_name, problem = _safe_zip_member_name(info)
+                if problem is not None:
+                    errors.append({"code": "UNSAFE_ARCHIVE_ENTRY",
+                                   "member": info.filename, "reason": problem})
+                    continue
+                assert safe_name is not None
+                if safe_name in names:
+                    errors.append({"code": "DUPLICATE_ARCHIVE_ENTRY",
+                                   "member": safe_name})
+                names[safe_name] = info
+            if "vidcraft-handoff.json" not in names:
+                errors.append({"code": "HANDOFF_MANIFEST_MISSING",
+                               "message": "vidcraft-handoff.json is missing"})
+            else:
+                try:
+                    loaded = json.loads(
+                        archive.read("vidcraft-handoff.json").decode("utf-8"))
+                    if isinstance(loaded, dict):
+                        handoff = loaded
+                    else:
+                        errors.append({"code": "HANDOFF_MANIFEST_INVALID",
+                                       "message": "handoff manifest is not an object"})
+                except Exception as exc:  # noqa: BLE001
+                    errors.append({"code": "HANDOFF_MANIFEST_INVALID",
+                                   "message": str(exc)[:200]})
+            layout = str(handoff.get("layout") or "")
+            root_pid = str(handoff.get("root_project_id") or "")
+            projects_meta = handoff.get("projects")
+            if not isinstance(projects_meta, dict) or not projects_meta:
+                if handoff:
+                    errors.append({"code": "HANDOFF_PROJECTS_MISSING",
+                                   "message": "handoff manifest has no projects"})
+                projects_meta = {}
+            if layout not in ("project", "workspace") and handoff:
+                errors.append({"code": "HANDOFF_LAYOUT_INVALID",
+                               "layout": layout,
+                               "message": "layout must be project or workspace"})
+            if layout == "project" and root_pid and list(projects_meta) != [root_pid] \
+                    and set(projects_meta) != {root_pid}:
+                warnings.append({"code": "BUNDLE_FLAG_MISMATCH",
+                                 "message": "project layout contains multiple projects"})
+            for pid, project_meta in sorted(projects_meta.items()):
+                prefix = f"{pid}/" if layout == "workspace" else ""
+                p_errors_before = len(errors)
+                manifest_name = f"{prefix}.vidcraft/project.json"
+                timeline_name = f"{prefix}.vidcraft/timeline.json"
+                if manifest_name not in names:
+                    errors.append({"code": "PROJECT_MANIFEST_MISSING",
+                                   "project_id": pid, "member": manifest_name})
+                else:
+                    try:
+                        m = json.loads(archive.read(manifest_name).decode("utf-8"))
+                        if not isinstance(m, dict) or not m:
+                            errors.append({"code": "PROJECT_MANIFEST_INVALID",
+                                           "project_id": pid})
+                    except Exception as exc:  # noqa: BLE001
+                        errors.append({"code": "PROJECT_MANIFEST_INVALID",
+                                       "project_id": pid, "message": str(exc)[:200]})
+                if timeline_name not in names:
+                    errors.append({"code": "PROJECT_TIMELINE_MISSING",
+                                   "project_id": pid, "member": timeline_name})
+                else:
+                    try:
+                        Project.model_validate(
+                            json.loads(archive.read(timeline_name).decode("utf-8")))
+                    except Exception as exc:  # noqa: BLE001
+                        errors.append({"code": "PROJECT_TIMELINE_INVALID",
+                                       "project_id": pid, "message": str(exc)[:200]})
+                assets_checked = 0
+                assets = project_meta.get("assets") if isinstance(project_meta, dict) else None
+                if not isinstance(assets, dict):
+                    errors.append({"code": "HANDOFF_ASSETS_INVALID", "project_id": pid})
+                    assets = {}
+                for aid, entry in sorted(assets.items()):
+                    assets_checked += 1
+                    if not isinstance(entry, dict):
+                        errors.append({"code": "HANDOFF_ASSET_INVALID",
+                                       "project_id": pid, "asset_id": aid})
+                        continue
+                    linked = bool(entry.get("linked"))
+                    arc = entry.get("archive_path")
+                    expected = str(entry.get("sha256") or "")
+                    if linked:
+                        if arc:
+                            warnings.append({
+                                "code": "LINKED_ASSET_EMBEDDED",
+                                "project_id": pid, "asset_id": aid,
+                                "archive_path": arc,
+                            })
+                        continue
+                    if not arc:
+                        errors.append({
+                            "code": "COPY_ASSET_NOT_PACKAGED",
+                            "project_id": pid, "asset_id": aid,
+                            "message": "copy-mode asset is missing from the handoff archive",
+                        })
+                        continue
+                    arc_name = str(arc)
+                    if arc_name not in names:
+                        errors.append({
+                            "code": "COPY_ASSET_ARCHIVE_ENTRY_MISSING",
+                            "project_id": pid, "asset_id": aid,
+                            "archive_path": arc_name,
+                        })
+                        continue
+                    try:
+                        digest = sha256()
+                        with archive.open(arc_name, "r") as handle:
+                            for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+                                digest.update(chunk)
+                        actual = digest.hexdigest()
+                        if expected and actual != expected.removeprefix("sha256:").lower():
+                            errors.append({
+                                "code": "COPY_ASSET_HASH_MISMATCH",
+                                "project_id": pid, "asset_id": aid,
+                                "archive_path": arc_name,
+                                "expected": expected, "actual": actual,
+                            })
+                    except Exception as exc:  # noqa: BLE001
+                        errors.append({
+                            "code": "COPY_ASSET_UNREADABLE",
+                            "project_id": pid, "asset_id": aid,
+                            "archive_path": arc_name, "message": str(exc)[:200],
+                        })
+                projects_report[pid] = {
+                    "revision": project_meta.get("revision") if isinstance(project_meta, dict) else None,
+                    "assets_checked": assets_checked,
+                    "valid": len(errors) == p_errors_before,
+                    "manifest_member": manifest_name,
+                    "timeline_member": timeline_name,
+                }
+    except zipfile.BadZipFile as exc:
+        errors.append({"code": "PACKAGE_NOT_ZIP", "message": str(exc)[:200]})
+    valid = not errors
+    return {
+        "schema_version": REPORT_SCHEMA_VERSION,
+        "package": str(path),
+        "valid": valid,
+        "status": "ok" if valid and not warnings else ("warnings" if valid else "invalid"),
+        "layout": str(handoff.get("layout") or ""),
+        "root_project_id": str(handoff.get("root_project_id") or ""),
+        "project_ids": sorted(projects_report),
+        "projects": projects_report,
+        "errors": errors,
+        "warnings": warnings,
+        "handoff": handoff,
+    }
+
+
+def import_package(s: Settings, package_path: str | Path, *,
+                   project_id: str | None = None) -> dict[str, Any]:
+    """Validate and safely extract a handoff ZIP into a fresh workspace."""
+    from vidcraft.storage.project_id import validate_project_id
+
+    path = Path(package_path).expanduser()
+    report = validate_package(path)
+    if not report["valid"]:
+        raise err(
+            "SCHEMA",
+            "Package validation failed; refusing to import",
+            location={"package": str(path)},
+            details={"errors": report["errors"]},
+        )
+    handoff = report["handoff"]
+    layout = report["layout"]
+    root_pid = report["root_project_id"]
+    projects_meta = handoff.get("projects") if isinstance(handoff.get("projects"), dict) else {}
+    if layout == "workspace":
+        target_pids = sorted(projects_meta)
+    elif layout == "project":
+        target_pids = [project_id or root_pid]
+    else:
+        raise err("SCHEMA", "Package has an unknown layout", location={"layout": layout})
+    if not target_pids or any(not pid for pid in target_pids):
+        raise err("SCHEMA", "Package has no importable project id", location={"package": str(path)})
+    for pid in target_pids:
+        validate_project_id(pid)
+    existing = [pid for pid in target_pids if (s.data_dir / pid).exists()]
+    if existing:
+        raise err(
+            "CONFLICT",
+            f"Import would overwrite existing project folder(s): {', '.join(existing)}",
+            location={"project_ids": existing},
+            suggestions=[{"action": "choose a fresh workspace or remove the existing project"}],
+        )
+    s.data_dir.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix=".vidcraft-import-", dir=s.data_dir) as tmp:
+        staging = Path(tmp)
+        try:
+            with zipfile.ZipFile(path, "r") as archive:
+                for info in archive.infolist():
+                    if info.is_dir():
+                        continue
+                    safe_name, _problem = _safe_zip_member_name(info)
+                    if safe_name is None:
+                        raise err("POLICY", "Unsafe archive entry during import",
+                                  location={"member": info.filename})
+                    if layout == "project":
+                        rel = Path(target_pids[0]) / safe_name
+                    else:
+                        if safe_name == "vidcraft-handoff.json":
+                            continue
+                        rel = Path(safe_name)
+                    dest = (staging / rel).resolve()
+                    if not dest.is_relative_to(staging.resolve()):
+                        raise err("POLICY", "Archive entry escapes import root",
+                                  location={"member": info.filename})
+                    dest.parent.mkdir(parents=True, exist_ok=True)
+                    with archive.open(info, "r") as src, dest.open("wb") as out:
+                        for chunk in iter(lambda: src.read(1024 * 1024), b""):
+                            out.write(chunk)
+            moved: list[Path] = []
+            try:
+                for pid in target_pids:
+                    staged_project = staging / pid
+                    if not staged_project.is_dir():
+                        raise err("SCHEMA", f"Imported package is missing project {pid}",
+                                  location={"project_id": pid})
+                    target = s.data_dir / pid
+                    os.replace(staged_project, target)
+                    moved.append(target)
+            except Exception:
+                for target in moved:
+                    import shutil
+
+                    shutil.rmtree(target, ignore_errors=True)
+                raise
+        except Exception:
+            raise
+    opened: dict[str, Any] = {}
+    from vidcraft.app.projects import open_project
+
+    try:
+        for pid in target_pids:
+            opened[pid] = open_project(s, pid)
+    except Exception:
+        for pid in target_pids:
+            import shutil
+
+            shutil.rmtree(s.data_dir / pid, ignore_errors=True)
+        raise
+    return {
+        "schema_version": REPORT_SCHEMA_VERSION,
+        "imported": True,
+        "workspace": str(s.data_dir),
+        "layout": layout,
+        "root_project_id": root_pid,
+        "project_ids": target_pids,
+        "opened": opened,
+        "validation": {key: value for key, value in report.items() if key != "handoff"},
+    }
 
 
 def cleanup_project(s: Settings, project_id: str) -> dict:
@@ -447,10 +1081,18 @@ def project_health(s: Settings, project_id: str) -> dict:
     has_export = any((root / "exports").glob("*.mp4")) if (root / "exports").exists() else False
     from vidcraft.storage.store import list_revisions
 
+    missing_report = missing_media_report(s, project_id, manifest=manifest)
+    delivery = delivery_report(s, project_id)
+    portable = validate_project_portable(s, project_id)
     return {"project_id": project_id, "revision": p.revision,
             "issues": issues, "issue_count": len(issues),
+            "status": "ok" if not issues else "issues",
             "assets": len(manifest), "has_export": has_export,
             "revisions": len(list_revisions(s, project_id)),
+            "missing_media": missing_report["missing"],
+            "missing_media_report": missing_report,
+            "delivery": delivery,
+            "portable_validation": portable,
             "codevideo": codevideo}
 
 

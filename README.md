@@ -132,6 +132,7 @@ In **Full Mode** (default `42` tools: `project_create`, `asset_ingest`, `timelin
 
 - [Showcase Gallery](docs/SHOWCASE.md): 5 reproducible offline workflows with actual rendered preview images.
 - [20 Copy-Paste Prompts](docs/PROMPTS.md): Bilingual (English + Vietnamese) prompts ready to send to your AI agent.
+- [Release Notes](docs/RELEASE_NOTES.md), [Migration Guide](docs/MIGRATION_GUIDE.md), and [Rollback Guide](docs/ROLLBACK_GUIDE.md): verified P10 versioning/handoff changes, upgrade compatibility, and rollback steps.
 
 ---
 
@@ -159,7 +160,8 @@ Full matrix: [Capabilities Matrix](docs/CAPABILITIES.md).
 
 ## Known Limitations
 
-- **Platform verification**: Linux (`x86_64`) is verified across current checks; Windows Wave 13+ native CI and macOS remain unverified ([Current Status](docs/STATUS.md)).
+- **Platform verification**: Linux (`x86_64`) is verified across current checks; Windows Wave 13+/this branch native CI and macOS remain `NOT_VERIFIED` ([Current Status](docs/STATUS.md)).
+- **Versioning and handoff**: Independent variants, named snapshots, captions-only sync, delivery/safe-zone profiles, and offline package validate/import are verified on Linux; human usability evaluation and full Flagship A/B/C E2E remain open ([Release Notes](docs/RELEASE_NOTES.md), [RFC Gate](docs/rfcs/README.md)).
 - **Interactive UI**: Frame and video previews run via CLI/MCP artifacts today; a dedicated local Studio Web UI is planned (`P05`), and versioned creator Templates/Brand Kits are planned (`P04`).
 - **Speech & autonomous workflows**: Automatic speech transcription/TTS requires opt-in local extras and explicit weight downloads; human listening evaluation (MOS) on natural multi-accent Vietnamese speech remains open.
 
