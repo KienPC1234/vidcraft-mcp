@@ -382,6 +382,7 @@ def preview_action_core(
         store.require_trusted(module_hash)
     artifact = write_frame_artifact(settings, project_id, result, module_hashes)
     data = result.model_dump(mode="json")
+    data["renderer_telemetry"] = dict(result.telemetry)
     data["path"] = str(artifact)
     data["image_uri"] = f"vidcraft://frames/{project_id}/timeline/{artifact.name}"
     if debug:

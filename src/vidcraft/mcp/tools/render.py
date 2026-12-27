@@ -51,6 +51,19 @@ def render_compile_impl(settings, inp) -> dict:
         warnings = [d["message"] for d in diagnostics if d["severity"] == "warn"]
         segment_cache = segment_cache_report(
             plan, CacheStore(settings.shared_cache_dir / "render"))
+        blocking_codes = [str(d.get("code", "")) for d in diagnostics
+                          if d.get("severity") == "block"]
+        renderer_telemetry = {
+            "plan_renderer": "v2-ir",
+            "export_renderer": "v1-ffmpeg-reference",
+            "preview_renderer_policy": "v2-when-supported-v1-fallback",
+            "v2_plan_executable": executable,
+            "fallback_reason": ", ".join(blocking_codes) if blocking_codes else "",
+            "blocking_codes": blocking_codes,
+            "v1_reference_retained": True,
+            "backends": backends,
+            "nodes": len(plan.nodes),
+        }
         return ok({
             "plan_id": plan_id,
             "timeline_revision": p.revision,
@@ -70,6 +83,7 @@ def render_compile_impl(settings, inp) -> dict:
                 "missing_segments": segment_cache["missing_segments"],
             },
             "estimated_peak_memory_mb": None,
+            "renderer_telemetry": renderer_telemetry,
         }, p.revision, warnings=warnings,
             next_actions=["timeline_patch", "render_preview"])
     except Exception as e:  # noqa: BLE001

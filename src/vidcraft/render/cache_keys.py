@@ -343,3 +343,102 @@ def audio_bed_key(
         audio_options,
         int(ffmpeg_major),
     ))
+
+
+# ---------------------------------------------------------------------------
+# P09 additive invalidation keys (font attachments, mattes, nested sequences,
+# brand kits/templates, and offline creative presets)
+# ---------------------------------------------------------------------------
+
+
+def font_attachment_key(
+    *,
+    clip_id: str,
+    font_family: str,
+    font_hashes: Any,
+    caption_fonts: Sequence[str],
+) -> str:
+    """Key a caption/text render binding to attached font bytes and stack.
+
+    ``font_hashes`` may be a mapping or sorted list of ``{id, font_family,
+    sha256}`` entries; any attachment change (family, file bytes or global
+    fallback stack) produces a new key.
+    """
+    return hash_key(*key_payload(
+        "font_attachment",
+        str(clip_id),
+        str(font_family or ""),
+        font_hashes,
+        [str(f) for f in caption_fonts],
+    ))
+
+
+def matte_key(
+    *,
+    asset_hash: str,
+    mode: str,
+    src_in: int,
+    feather_px: float,
+    enabled: bool = True,
+) -> str:
+    """Key a track-matte compositing dependency (bytes + parameters)."""
+    return hash_key(*key_payload(
+        "matte",
+        str(asset_hash),
+        str(mode),
+        int(src_in),
+        round(float(feather_px), 6),
+        bool(enabled),
+    ))
+
+
+def nested_sequence_key(
+    *,
+    sequences: Sequence[Any],
+    asset_hashes: Any = None,
+) -> str:
+    """Key a nested-sequence mount tree (sequence identities + asset stamps)."""
+    return hash_key(*key_payload(
+        "nested_sequence",
+        list(sequences),
+        asset_hashes,
+    ))
+
+
+def brand_kit_key(brand_kit: Any) -> str:
+    """Key a brand-kit document/identity (palette, styles, spacing, logo)."""
+    return hash_key(*key_payload("brand_kit", brand_kit))
+
+
+def template_key(template_id: str, template_payload: Any) -> str:
+    """Key a template identity plus its full resolved definition."""
+    return hash_key(*key_payload(
+        "template",
+        str(template_id or ""),
+        template_payload,
+    ))
+
+
+def creative_preset_key(
+    preset: str,
+    params: Any,
+    *,
+    renderer: str = "pillow+ffmpeg",
+    width: int = 0,
+    height: int = 0,
+    duration_frames: int = 0,
+    fps_num: int = 30,
+    fps_den: int = 1,
+) -> str:
+    """Key a deterministic offline creative-preset render."""
+    return hash_key(*key_payload(
+        "creative_preset",
+        str(preset or ""),
+        params,
+        str(renderer or ""),
+        int(width),
+        int(height),
+        int(duration_frames),
+        int(fps_num),
+        int(fps_den),
+    ))

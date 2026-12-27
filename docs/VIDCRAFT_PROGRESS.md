@@ -2,10 +2,10 @@
 
 ## Program Overview
 
-- **Current development baseline**: `master` after P04-P07 integration
-- **Active phase**: `P08` (next; `P04`-`P07` complete)
-- **Completed phases**: `P00`, `P00.1`, `P01`, `P02`, `P03`, `P04`, `P05`, `P06`, `P07`
-- **Remaining phases**: `P08`, `P09`, `P10`, `P11`, `P12`
+- **Current development baseline**: `master` after P04-P09 integration
+- **Active phase**: `P10` (next; `P04`-`P09` complete)
+- **Completed phases**: `P00`, `P00.1`, `P01`, `P02`, `P03`, `P04`, `P05`, `P06`, `P07`, `P08`, `P09`
+- **Remaining phases**: `P10`, `P11`, `P12`
 - **Current blockers**: None on Linux; native Windows Wave 13 CI, macOS, and natural human Vietnamese speech evaluation remain external environment dependencies for `P11`.
 
 ## Phase Status Summary
@@ -21,8 +21,8 @@
 | `P05` | VidCraft Studio Web UI | `DONE` | `P03` |
 | `P06` | Text-Based Editing and Intelligent Cleanup | `DONE` | `P03`, `P04` |
 | `P07` | Podcast to Shorts and Auto Reframe | `DONE` | `P05`, `P06` |
-| `P08` | Creative Automation | `TODO` | `P04`, `P05` |
-| `P09` | Creative QA and Render Performance | `TODO` | `P00`, `P05` |
+| `P08` | Creative Automation | `DONE` | `P04`, `P05` |
+| `P09` | Creative QA and Render Performance | `DONE` | `P00`, `P05` |
 | `P10` | Advanced Versioning and Project Handoff | `TODO` | `P05`, `P09` |
 | `P11` | Cross-Platform Hardening and Release | `TODO` | Continuous after M1/M2/M3; final after `P10` |
 | `P12` | Optional Ecosystem Expansion | `TODO` | `P11` + demand evidence |
@@ -438,3 +438,88 @@
   - Split-screen fallback emits transparent metadata/regions and keeps editable single-clip motion keyframes; full two-region compositor layouts remain manual/agent-applied.
 - **Rollback procedure**:
   - Remove additive `app/podcast_shorts.py` and director/CLI/simple wiring; child projects are independent and can be deleted without touching the source project.
+---
+
+## Phase P08: Creative Automation
+
+- **Phase ID**: `P08`
+- **Name**: Creative Automation
+- **Status**: `DONE`
+- **Branch**: `feat/creator-p08-p09` (additive implementation; `P04`/`P05` dependencies remain separate on this branch)
+- **Dependencies**: `P04`, `P05` per roadmap (core primitives already present)
+- **Requirements implemented in P08**:
+  - `src/vidcraft/app/creative_auto.py`: offline-first B-roll matching from manifest/local metadata and Production Library metadata (lexical/tag scoring, local boost; external suggestions always `requires_approval=True` / `eligible_for_timeline=False` until explicitly approved).
+  - Strict external asset gate `acquire_external_asset`: `POLICY` before any resolve/fetch when unapproved, not acquisition-eligible, or license policy refuses (`DENIED`/`UNKNOWN`/`REVIEW_REQUIRED` without explicit opt-in); accepted candidates delegate to existing `providers.service.acquire`.
+  - Beat alignment: exact rational seconds→integer frames from `media_scan` beats / supplied beat grids; `nearest|before|after` snapping with max shift, monotonic `min_gap_frames` cut alignment, beat-aligned shot planner.
+  - Speech-aware ducking: emits existing `set_ducking` op (`compile_ducking_plan`) plus deterministic attack/release gain envelope; speech ranges from transcript cues or inverted classical silence detection.
+  - SFX suggestion/placement: local-first + Production Library SFX suggestions; explicit `add_track` + `insert_clip(at_frame=...)` placement with optional beat snap; unapproved external overrides raise `POLICY`.
+  - Editable motion-graphics presets: `animated_title`, `lower_third`, `callout`, `progress_bar`, `kinetic_typography`, `logo_animation`, `animated_chart`, `intro_outro`; compile into standard `timeline_patch` ops (`add_track`/`add_text`/`insert_clip`/`set_transform`/`motion_add`/`caption_words`) with explicit frame anchors (no append/ripple shift).
+  - Offline deterministic Pillow frame renderer + Pillow frames → pinned FFmpeg MP4 (`render_preset_frame` / `render_preset_offline`), temporary frames always cleaned and output published atomically; Chromium not required. Optional VCM metadata only.
+  - Additive MCP exposure via existing `director(action="creative_auto")`; Full 42-tool and Simple 10-tool surfaces preserved.
+  - Documentation: `docs/CREATIVE_AUTOMATION.md`.
+- **P08 Acceptance Checklist**:
+  - [x] Offline-first B-roll matching and beat-synchronized cut alignment implemented and tested.
+  - [x] Automatic speech-aware ducking (`set_ducking` + envelope) and SFX placement implemented and tested.
+  - [x] All eight editable presets compile to standard ops and render via offline Pillow/FFmpeg fallback without Chromium.
+  - [x] Rights-policy/approval gates block unapproved/denied/unknown external assets before download; tested with mocked fetch guard.
+  - [x] Timing preservation verified: applying preset/SFX/ducking ops leaves unrelated V1 clip start/duration unchanged.
+  - [x] Flagship Workflow B (fixtures → B-roll/beats/ducking/SFX/preset → export → ffprobe) and Workflow C (prompt → preset → editable edit → offline render/export → ffprobe) pass offline.
+- **Files created / changed**:
+  - `src/vidcraft/app/creative_auto.py`
+  - `src/vidcraft/mcp/contracts.py`, `src/vidcraft/mcp/tools/director.py`
+  - `src/vidcraft/domain/models.py` (additive `brand_kit`/`template_id` identity fields used by P09 signatures)
+  - `tests/test_p08_creative_automation.py`
+  - `docs/CREATIVE_AUTOMATION.md`, `docs/VIDCRAFT_PLAN.md`, `docs/VIDCRAFT_PROGRESS.md`
+- **Tests added**:
+  - `tests/test_p08_creative_automation.py` (6 tests: beat snapping, ducking/speech ranges, presets offline/timing, approval gate, Workflow B E2E, Workflow C E2E).
+- **Rollback procedure**:
+  - Remove `app/creative_auto.py`, the `creative_auto` action in `mcp/contracts.py`/`mcp/tools/director.py`, additive `Project.brand_kit/template_id` fields (or leave defaults), and `tests/test_p08_creative_automation.py`; core timeline/VCM/qa behavior is untouched.
+- **Known limitations**:
+  - B-roll matching is metadata/lexical (optional CLIP search remains opt-in separate); VCM Chromium preset enhancement is optional metadata only, not wired as a second renderer; verified on Linux.
+
+---
+
+## Phase P09: Creative QA and Render Performance
+
+- **Phase ID**: `P09`
+- **Name**: Creative QA and Render Performance
+- **Status**: `DONE`
+- **Branch**: `feat/creator-p08-p09`
+- **Dependencies**: `P00`, `P05` per roadmap
+- **Requirements implemented in P09**:
+  - `src/vidcraft/render/creative_qa.py`: deterministic advisory detectors for caption overflow, caption readability contrast (WCAG ratio from supplied background samples), safe-zone violations, face obstruction (supplied boxes), shot pacing, transition density, audio clipping and audio balance (supplied metrics or explicit clip-gain fallback). Every finding has `frame`, `timestamp_sec`, `evidence`, `measurements`, `severity` in `advisory|warn`, `advisory_only=True`; no block/fail/delete/taste verdict.
+  - Unified reporting: `CreativeQAReport` + `findings_as_evidence` maps into existing `inspect_evidence` `EvidenceFinding` schema (`category="creative"`, creative `warn`→`warn`, `advisory`→`info`); `app.review_evidence.run_project_creative_qa` and additive `director(action="creative_qa")`.
+  - Additive cache invalidation helpers in `render/cache_keys.py` (`font_attachment_key`, `matte_key`, `nested_sequence_key`, `brand_kit_key`, `template_key`, `creative_preset_key`) + preview signatures include font/matte/nested/brand-kit/template identity; `FRAME_SIGNATURE_VERSION` bumped to `preview-frame/5`.
+  - Renderer/fallback telemetry: `ProjectFrameResult.telemetry` + MCP `renderer_telemetry` (renderer, v2/v1 path, cache hit, fallback reason, v2 refusal code); `render_compile` exposes plan/export/preview policy telemetry; preview/export job artifacts carry `renderer_telemetry` and incremental render record.
+  - Performance/parity evidence: `bench/bench_creator_baseline.py::compare_reports` helper; golden-fixture v2 preview vs v1 FFmpeg export pixel parity; clean vs incremental audio-bed parity; stale-cache-never-served E2E after caption + brand-kit edits; cancellation cleanup (killed/reaped child, no partial/temp, `on_abort` cleanup).
+  - Documentation: `docs/CREATIVE_QA.md`.
+- **P09 Acceptance Checklist**:
+  - [x] Deterministic Creative QA detectors implemented, separate from `render/qa.py`, with advisory/warn severity only and frame/timestamp/measurement evidence.
+  - [x] Unified reporting helper compatible with existing `inspect_evidence` schema and additive director action.
+  - [x] Cache invalidation matrix tested for timeline edits, font attachments, mattes, nested sequences, brand-kit/template mutations, incremental chunk fonts/captions/mattes and audio bed duck/loudness.
+  - [x] Stale cache never served E2E (preview cache miss + changed output after edits); technical + creative QA run on edited revision.
+  - [x] Telemetry recorded for v2 preview, v1 fallback reason, compile/export plan outputs and render artifacts.
+  - [x] V1/V2 parity: small golden fixture v2 preview vs v1 export frame MAE measured `1.374` (bound `< 12.0`); clean vs incremental audio parity asserted `< 0.02` MAE; existing Wave 13 cancellation soak test passes; existing memory/FD soak tests remain the load checks.
+  - [x] Benchmark comparison helper against P00 baseline added and tested; real run recorded below without invented claims.
+- **Files created / changed**:
+  - `src/vidcraft/render/creative_qa.py`
+  - `src/vidcraft/render/cache_keys.py`, `src/vidcraft/preview/signature.py`, `src/vidcraft/preview/contracts.py`, `src/vidcraft/preview/evaluator.py`
+  - `src/vidcraft/domain/models.py`, `src/vidcraft/app/projects.py`
+  - `src/vidcraft/app/execution.py`, `src/vidcraft/app/review_evidence.py`
+  - `src/vidcraft/mcp/contracts.py`, `src/vidcraft/mcp/tools/director.py`, `src/vidcraft/mcp/tools/render.py`, `src/vidcraft/mcp/tools/common.py`, `src/vidcraft/mcp/simple_tools.py`
+  - `bench/bench_creator_baseline.py` (additive `compare_reports` helper)
+  - `tests/test_p09_qa_and_perf.py`
+  - `docs/CREATIVE_QA.md`, `docs/VIDCRAFT_PLAN.md`, `docs/VIDCRAFT_PROGRESS.md`
+- **Verification commands & results**:
+  - `PYTHONPATH=src uv run --no-sync ruff check src tests`: `All checks passed!` (also checked `bench/bench_creator_baseline.py`).
+  - `PYTHONPATH=src uv run --no-sync mypy src`: `Success: no issues found in 208 source files`.
+  - `PYTHONPATH=src uv run --no-sync pytest tests/test_p08_creative_automation.py tests/test_p09_qa_and_perf.py tests/test_p03_simple_mcp.py tests/test_wave13_incremental_render.py tests/test_golden_m1.py -q`: `30 passed` (P08 6 + P09 8 + existing 16).
+  - `PYTHONPATH=src uv run --no-sync pytest tests/core/test_cache_keys.py tests/test_cache_invalidation.py tests/test_creator_p00_baseline.py -q`: `49 passed`.
+  - `PYTHONPATH=src uv run --no-sync pytest tests/test_wave13_soak.py::test_soak_mid_encode_and_mid_mux_cancel_no_partial_or_orphans -q`: `1 passed`.
+- **Benchmark reference (honest, single run on this Linux host)**:
+  - `PYTHONPATH=src uv run --no-sync python bench/bench_creator_baseline.py --samples 1 --out /tmp/opencode/p09_creator_bench.json` (640x360, 2s clips, cold then warm): `42` tools, `63,942` B payload (`-75` B vs documented P00 `64,017` B), `19` calls, `0.0` failure rate; `server_startup_ms=1354.99`, `mcp_tool_discovery_ms=295.64`, `project_create_ms=175.37`, `asset_ingest_ms=500.77`, `timeline_dry_run_ms=18.42`, `timeline_commit_ms=7.02`, `frame_preview_cold_ms=529.93`, `frame_preview_warm_ms=17.77`, `render_preview_cold_ms=3492.23`, `render_preview_warm_ms=84.99`, `render_export_cold_ms=3422.06`, `render_export_warm_ms=84.63`, `caption_edit_to_preview_ms=697.06`; client peak RSS `100.61 MiB`, child `1067.27 MiB`.
+  - Compared via `compare_reports` against documented P00 3-sample medians: preview/export cold improved (`-3.47%` / `-6.54%`) and warm export `-0.69%`; startup/ingest/frame-preview cold and project create were slower in this single sample (`+9.54%`, `+2.04%`, `+11.28%`, `+233.02%`). This is a single sample vs P00 3-sample median, not an apples-to-apples speed claim; no regression was hidden.
+- **Rollback procedure**:
+  - Remove `render/creative_qa.py`, `run_project_creative_qa`/`creative_qa` action, additive cache key helpers/signature fields/telemetry fields, `compare_reports`, and P09 docs/tests; technical `qa.py` and the v1 reference renderer remain default.
+- **Known limitations**:
+  - Creative QA contrast/face/audio detectors require supplied measurements/boxes when not present on the timeline (no invented values); V2 preview still falls back to v1 reference for complex stacks (telemetry reports the reason); verified on Linux only.

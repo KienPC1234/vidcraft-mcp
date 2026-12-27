@@ -13,7 +13,7 @@ mapping is known.
 from __future__ import annotations
 
 from enum import Enum
-from typing import Literal
+from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
@@ -94,6 +94,9 @@ class ProjectFrameResult(BaseModel):
     render_ms: float = 0.0
     stale: bool = False
     authored_frame: int | None = None
+    #: Additive P09 renderer/fallback metadata: renderer, path (v2|v1),
+    #: cache_hit, fallback_reason, v2_refusal_code.
+    telemetry: dict[str, Any] = Field(default_factory=dict)
     #: Bounded PNG payload; excluded from serialization by default.
     png_bytes: bytes = Field(default=b"", exclude=True, repr=False)
 

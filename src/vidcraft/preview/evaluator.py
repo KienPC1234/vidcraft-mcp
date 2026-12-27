@@ -724,6 +724,23 @@ def _bound_model_hashes(settings: Settings, overlays: list[Clip],
     return fingerprints
 
 
+def _renderer_telemetry(
+    backend: str,
+    *,
+    cache_hit: bool,
+    fallback_reason: str = "",
+    refusal_code: str = "",
+) -> dict[str, Any]:
+    """Additive P09 telemetry describing path/fallback decisions."""
+    return {
+        "renderer": str(backend),
+        "path": "v2" if str(backend).startswith("v2") else "v1",
+        "cache_hit": bool(cache_hit),
+        "fallback_reason": str(fallback_reason or "")[:500],
+        "v2_refusal_code": str(refusal_code or ""),
+    }
+
+
 def render_project_frame(
     settings: Settings,
     project: Project,
@@ -912,7 +929,9 @@ def render_project_frame(
                     warnings=warnings, limitations=limitations,
                     render_ms=round((time.perf_counter() - started) * 1000, 2),
                     stale=current_rev != current.revision,
-                    authored_frame=authored, png_bytes=png)
+                    authored_frame=authored,
+                    telemetry=_renderer_telemetry(backend, cache_hit=True),
+                    png_bytes=png)
         try:
             image = compose_slice_frame(spec, frame_index, settings=settings,
                                         plan=schedule)
@@ -984,6 +1003,7 @@ def render_project_frame(
             render_ms=round((time.perf_counter() - started) * 1000, 2),
             stale=current_rev != current.revision,
             authored_frame=_authored_frame(spec, schedule, frame_index),
+            telemetry=_renderer_telemetry(backend, cache_hit=False),
             png_bytes=png)
     except _V2Refusal as exc:
         v2_refusal = exc
@@ -1039,7 +1059,13 @@ def render_project_frame(
                 warnings=warnings, limitations=limitations,
                 render_ms=round((time.perf_counter() - started) * 1000, 2),
                 stale=current_rev != current.revision,
-                authored_frame=None, png_bytes=png)
+                authored_frame=None,
+                telemetry=_renderer_telemetry(
+                    "v1-preview", cache_hit=True,
+                    fallback_reason=(v2_refusal.message if v2_refusal is not None else ""),
+                    refusal_code=(v2_refusal.code if v2_refusal is not None else ""),
+                ),
+                png_bytes=png)
 
     reference, frame_count, ref_meta, ref_warnings = _ensure_reference_preview(
         settings, current, assets, meta, trust_store=trust_store,
@@ -1076,4 +1102,10 @@ def render_project_frame(
         limitations=limitations,
         render_ms=round((time.perf_counter() - started) * 1000, 2),
         stale=current_rev != current.revision,
-        authored_frame=None, png_bytes=png)
+        authored_frame=None,
+        telemetry=_renderer_telemetry(
+            "v1-preview", cache_hit=False,
+            fallback_reason=(v2_refusal.message if v2_refusal is not None else ""),
+            refusal_code=(v2_refusal.code if v2_refusal is not None else ""),
+        ),
+        png_bytes=png)

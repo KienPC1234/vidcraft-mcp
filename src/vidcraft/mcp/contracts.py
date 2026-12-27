@@ -197,6 +197,8 @@ class DirectorIn(BaseModel):
         "inspect_evidence",
         "transcript_edit",
         "podcast_shorts",
+        "creative_auto",
+        "creative_qa",
     ] = "plan_assets"
     project_id: str = ""
     brief: dict = Field(default_factory=dict)

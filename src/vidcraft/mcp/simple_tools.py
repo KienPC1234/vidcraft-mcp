@@ -1720,6 +1720,7 @@ class SimpleToolsService:
                         "height": pdata.get("height"),
                         "render_backend": pdata.get("render_backend"),
                         "cache_hit": pdata.get("cache_hit"),
+                        "renderer_telemetry": pdata.get("renderer_telemetry") or pdata.get("telemetry") or {},
                     },
                     warnings=warns,
                     next_actions=["video_edit", "video_export"],

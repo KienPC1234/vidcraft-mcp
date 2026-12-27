@@ -412,11 +412,11 @@ P12 requires P11 completion plus demand evidence
 - **Expected file/module impact**: `src/vidcraft/app/creative_auto.py`, `src/vidcraft/render/motion_graphics.py`, `src/vidcraft/codevideo/primitives.py`, `src/vidcraft/domain/edit_plan.py`, `tests/test_p08_creative_automation.py`.
 - **Dependencies**: `P04`, `P05`.
 - **Implementation checklist**:
-  - [ ] Implement offline-first B-roll matching and beat-synchronized cut alignment.
-  - [ ] Implement automatic speech-aware music ducking and SFX cue placement.
-  - [ ] Implement editable presets for titles, lower thirds, callouts, progress bars, kinetic typography, logo animation, animated charts, and intro/outro (with non-browser fallback).
-  - [ ] Enforce rights-policy/approval gates when external assets are suggested.
-  - [ ] Verify Flagship Workflows B and C end-to-end.
+  - [x] Implement offline-first B-roll matching and beat-synchronized cut alignment.
+  - [x] Implement automatic speech-aware music ducking and SFX cue placement.
+  - [x] Implement editable presets for titles, lower thirds, callouts, progress bars, kinetic typography, logo animation, animated charts, and intro/outro (with non-browser fallback).
+  - [x] Enforce rights-policy/approval gates when external assets are suggested.
+  - [x] Verify Flagship Workflows B and C end-to-end.
 - **Unit tests**: Beat-alignment frame snapping, ducking envelope generation, offline fallback without Chromium, approval gate blocking unapproved downloads, timeline timing preservation.
 - **Integration tests**: Render motion graphics presets via both offline Pillow/FFmpeg fallback and VCM Chromium path.
 - **End-to-end tests**: Execute Flagship Workflow B (Raw Footage to Finished Video) and Flagship Workflow C (Prompt to Motion Graphics), verify element editability and `ffprobe` output.
@@ -445,10 +445,10 @@ P12 requires P11 completion plus demand evidence
 - **Expected file/module impact**: `src/vidcraft/render/creative_qa.py`, `src/vidcraft/render/cache_keys.py`, `src/vidcraft/render/qa.py`, `src/vidcraft/app/review_evidence.py`, `bench/bench_creator_baseline.py`, `tests/test_p09_qa_and_perf.py`.
 - **Dependencies**: `P00`, `P05`.
 - **Implementation checklist**:
-  - [ ] Implement deterministic Creative QA detectors (caption overflow, readability contrast, safe-zone, face obstruction, shot pacing, transition density, audio balance) separated from Technical QA.
-  - [ ] Audit and test cache invalidation across edits, font attachments, mattes, and nested sequences.
-  - [ ] Run V1/V2 pixel and audio parity benchmarks and record renderer/fallback metadata.
-  - [ ] Verify memory bounds, cancellation cleanup, and FD leaks under load.
+  - [x] Implement deterministic Creative QA detectors (caption overflow, readability contrast, safe-zone, face obstruction, shot pacing, transition density, audio balance) separated from Technical QA.
+  - [x] Audit and test cache invalidation across edits, font attachments, mattes, and nested sequences.
+  - [x] Run V1/V2 pixel and audio parity benchmarks and record renderer/fallback metadata.
+  - [x] Verify memory bounds, cancellation cleanup, and FD leaks under load.
 - **Unit tests**: Cache key invalidation matrix, deterministic Creative QA detectors (overflow, safe zone, face box collision, audio clipping/imbalance).
 - **Integration tests**: V1 vs V2 parity comparisons on golden fixtures, cancel-and-cleanup process/temp verification.
 - **End-to-end tests**: Edit -> verify stale cache never served -> run Technical + Creative QA -> benchmark preview/export latency against P00 baseline.

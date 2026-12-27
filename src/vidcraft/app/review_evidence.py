@@ -130,7 +130,7 @@ class EvidenceFinding(BaseModel):
     frame_range: list[int] | None = None
     time_range_sec: list[float] | None = None
     target_id: str | None = None
-    category: Literal["preflight", "visual", "audio", "caption_sync", "diff", "transcript"]
+    category: Literal["preflight", "visual", "audio", "caption_sync", "diff", "transcript", "creative"]
     severity: Literal["block", "warn", "info"]
     evidence: str
     suggested_op: str | None = None
@@ -1215,3 +1215,40 @@ def collect_review_evidence(
         audio=audio_evidence,
         findings=findings,
     )
+
+def run_project_creative_qa(
+    settings: Settings,
+    project_id: str,
+    *,
+    revision: int | None = None,
+    payload: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Run deterministic advisory Creative QA for a project revision.
+
+    Separate from Technical QA: findings never block export and have no
+    technical side effects. Optional payload keys supply measured inputs:
+    ``background_samples``, ``face_boxes``, ``element_boxes``, ``audio_metrics``.
+    """
+    from vidcraft.render.creative_qa import findings_as_evidence, run_creative_qa
+
+    validate_project_id(project_id)
+    try:
+        project = load_project(settings, project_id)
+    except FileNotFoundError:
+        raise err("NOT_FOUND", "Project does not exist in this workspace",
+                  location={"project_id": project_id}) from None
+    require_revision(project_id, project.revision, revision)
+    meta = get_assets_manifest(settings, project_id)
+    body = dict(payload or {})
+    report = run_creative_qa(
+        project,
+        meta=meta,
+        background_samples=body.get("background_samples"),
+        face_boxes=body.get("face_boxes"),
+        element_boxes=body.get("element_boxes"),
+        audio_metrics=body.get("audio_metrics"),
+    )
+    data = report.model_dump(mode="json")
+    data["revision"] = project.revision
+    data["evidence_findings"] = findings_as_evidence(report, revision=project.revision)
+    return data

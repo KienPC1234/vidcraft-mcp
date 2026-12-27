@@ -490,6 +490,40 @@ def director_impl(settings, inp, *, trust_store=None) -> dict:
                 settings, inp.project_id, dict(inp.brief or {}),
                 trust_store=trust_store,
             )
+        if action == "creative_auto":
+            from vidcraft.app.creative_auto import creative_auto_action
+
+            data = creative_auto_action(
+                settings,
+                inp.project_id,
+                dict(inp.brief or {}),
+                base_revision=inp.base_revision,
+            )
+            return ok(
+                data,
+                load_edit_revision(settings, inp.project_id).revision if inp.project_id else 0,
+                warnings=list(data.get("warnings", [])),
+                next_actions=["timeline_patch(dry_run=true)", "preview", "qa_inspect"],
+            )
+        if action == "creative_qa":
+            from vidcraft.app.review_evidence import run_project_creative_qa
+
+            if not inp.project_id:
+                raise err("SCHEMA", "creative_qa needs project_id",
+                          location={"project_id": ""})
+            data = run_project_creative_qa(
+                settings,
+                inp.project_id,
+                revision=inp.revision,
+                payload=dict(inp.brief or {}),
+            )
+            return ok(
+                data,
+                int(data.get("revision", 0)),
+                warnings=[f["evidence"] for f in data.get("findings", [])
+                          if f.get("severity") == "warn"],
+                next_actions=["director(action='post_edit_qa')", "render_export"],
+            )
         if action == "plan_assets":
             data = plan_assets(
                 settings, dict(inp.brief or {}), provider=inp.provider,

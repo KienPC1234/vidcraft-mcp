@@ -349,10 +349,20 @@ def queue_render(settings, trust_store, project_id: str, p, assets: dict, meta: 
         note = ("output already existed for this content signature; no re-encode"
                 if not seq else
                 "output already existed for these nested revisions; no re-encode")
+        cached_telemetry = {
+            "export_renderer": "v1-ffmpeg-reference",
+            "plan_renderer": "v2-ir",
+            "cache_hit": True,
+            "fallback_reason": "",
+            "incremental_used": None,
+            "revision": p.revision,
+            "kind": kind,
+        }
         artifacts: dict[str, Any] = {
             "preview" if kind == "preview" else "export": str(out),
             "revision": p.revision,
             "cached": True,
+            "renderer_telemetry": cached_telemetry,
         }
         if provenance is not None:
             artifacts.update(provenance.publish(out))
@@ -364,6 +374,7 @@ def queue_render(settings, trust_store, project_id: str, p, assets: dict, meta: 
         )
         rec = dict(rec)
         rec["delivery"] = delivery_meta
+        rec["renderer_telemetry"] = cached_telemetry
         rec["note"] = note
         actions = ["render_storyboard", "render_export"] if kind == "preview" else ["qa_inspect"]
         rec["next_actions"] = actions
@@ -430,9 +441,21 @@ def queue_render(settings, trust_store, project_id: str, p, assets: dict, meta: 
                        details={"checks": delivery_qa.get("checks", [])[:10]},
                        suggestions=[{"action": "render_export",
                                      "hint": "fix the delivery mismatch, then retry"}])
+        inc_info = render_record.get("incremental") or {}
+        renderer_telemetry = {
+            "export_renderer": "v1-ffmpeg-reference",
+            "plan_renderer": "v2-ir",
+            "cache_hit": False,
+            "incremental_used": inc_info.get("used"),
+            "fallback_reason": str(inc_info.get("fallback_reason") or ""),
+            "incremental": inc_info,
+            "revision": p.revision,
+            "kind": kind,
+        }
         artifacts = {"preview" if kind == "preview" else "export": str(out_path),
                 "revision": p.revision, "delivery": delivery_meta,
-                "codevideo": cv_report, "delivery_qa": delivery_qa}
+                "codevideo": cv_report, "delivery_qa": delivery_qa,
+                "renderer_telemetry": renderer_telemetry}
         ctx.check()
         if provenance is not None:
             artifacts.update(provenance.publish(out_path))
@@ -455,6 +478,14 @@ def queue_render(settings, trust_store, project_id: str, p, assets: dict, meta: 
                                  n_seg, preset), _work)
     rec = dict(rec)
     rec["delivery"] = delivery_meta
+    rec["renderer_telemetry"] = {
+        "export_renderer": "v1-ffmpeg-reference",
+        "plan_renderer": "v2-ir",
+        "cache_hit": False,
+        "fallback_reason": "pending",
+        "revision": p.revision,
+        "kind": kind,
+    }
     rec["poll_hint"] = (f"poll job_get no faster than every "
                         f"{rec.get('poll_interval_ms', 2000)}ms")
     rec["next_actions"] = ["job_get (poll)", "render_storyboard"]
@@ -503,7 +534,17 @@ def queue_audio_export(settings, project_id: str, p, assets: dict, seq: dict,
             duck=getattr(p, "audio_duck", None) or None,
             on_proc=lambda proc: mgr.register_proc(ctx.job_id, proc),
             is_cancelled=lambda: ctx.cancelled, sequences=sequences, asset_meta=asset_meta)
-        artifacts = {"audio": str(path), "revision": p.revision}
+        artifacts = {
+            "audio": str(path), "revision": p.revision,
+            "renderer_telemetry": {
+                "export_renderer": "v1-ffmpeg-reference-audio",
+                "plan_renderer": "v2-ir",
+                "cache_hit": False,
+                "fallback_reason": "",
+                "revision": p.revision,
+                "kind": "audio",
+            },
+        }
         ctx.check()
         artifacts.update(provenance.publish(path))
         if subtitles:

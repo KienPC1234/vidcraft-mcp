@@ -29,7 +29,7 @@ from typing import Any
 from vidcraft.domain.models import Clip, Project
 
 #: Bump when the composition semantics for a frame change.
-FRAME_SIGNATURE_VERSION = "preview-frame/4"
+FRAME_SIGNATURE_VERSION = "preview-frame/5"
 
 _AUDIO_ONLY_CLIP_KEYS = frozenset({
     "gain_db", "fade_in_frames", "fade_out_frames", "audio_layout", "eq",
@@ -148,6 +148,8 @@ def _timing_payload(project: Project) -> dict:
         "timebase": [int(project.timebase.fps_num), int(project.timebase.fps_den)],
         "profile_id": project.profile_id,
         "policy_id": project.policy_id,
+        "brand_kit": project.brand_kit,
+        "template_id": project.template_id,
         "tracks": tracks,
         "transitions": transitions,
         "multicam_groups": project.multicam_groups,
@@ -269,7 +271,7 @@ def project_content_signature(project: Project, meta: dict,
     if any(t.type == "text" and c.enabled for t in project.tracks for c in t.clips):
         ids.update(_font_stamps(meta).keys())
     payload = {
-        "version": "preview-project/2",
+        "version": "preview-project/3",
         "project": project.model_dump(mode="json"),
         "assets": {aid: _asset_stamp(meta, aid) for aid in sorted(ids)},
         "paths": {
@@ -301,7 +303,9 @@ def reference_preview_signature(project: Project, assets: dict[str, Path],
         info = meta.get(aid, {}) or {}
         stamp = {"sha256": info.get("sha256", ""),
                  "edit_stack": info.get("edit_stack", []),
-                 "edit_stack_version": info.get("edit_stack_version", 0)}
+                 "edit_stack_version": int(info.get("edit_stack_version", 0) or 0),
+                 "kind": info.get("kind", ""),
+                 "font_family": info.get("font_family", "")}
         if not stamp["sha256"]:
             try:
                 st = Path(path).stat()
@@ -310,7 +314,7 @@ def reference_preview_signature(project: Project, assets: dict[str, Path],
                 stamp["stat"] = ["missing"]
         stamps[aid] = stamp
     payload = {
-        "version": "preview-reference/1",
+        "version": "preview-reference/2",
         "project": project.model_dump(mode="json"),
         "assets": stamps,
         "delivery": delivery_tag,

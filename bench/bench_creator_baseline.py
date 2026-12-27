@@ -524,3 +524,86 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
+
+def compare_reports(
+    baseline: dict[str, Any],
+    candidate: dict[str, Any],
+    *,
+    metrics: list[str] | None = None,
+) -> dict[str, Any]:
+    """Deterministic comparison helper against a recorded P00 baseline report.
+
+    Pure function; it never invents numbers. It compares medians from
+    ``summary_ms`` when available (falling back to one-sample ``metrics_ms``),
+    reports absolute/percent deltas and ``improved`` flags using the documented
+    direction ``lower_is_better`` for latency metrics. Missing metrics are
+    listed explicitly rather than treated as zero.
+    """
+    def _metric_map(report: dict[str, Any]) -> dict[str, float]:
+        out: dict[str, float] = {}
+        summary = report.get("summary_ms") or {}
+        if isinstance(summary, dict) and summary:
+            for key, row in summary.items():
+                if isinstance(row, dict) and row.get("median_ms") is not None:
+                    try:
+                        out[str(key)] = float(row["median_ms"])
+                    except (TypeError, ValueError):
+                        continue
+        samples = report.get("samples") or []
+        if samples and isinstance(samples[0], dict):
+            for key, val in (samples[0].get("metrics_ms") or {}).items():
+                out.setdefault(str(key), float(val))
+        return out
+
+    base_map = _metric_map(baseline)
+    cand_map = _metric_map(candidate)
+    keys = metrics if metrics is not None else sorted(set(base_map) | set(cand_map))
+    compared: dict[str, Any] = {}
+    missing: list[str] = []
+    for key in keys:
+        if key not in base_map or key not in cand_map:
+            missing.append(key)
+            continue
+        b, c = base_map[key], cand_map[key]
+        delta = round(c - b, 2)
+        pct = round((delta / b * 100.0), 2) if b != 0 else None
+        compared[key] = {
+            "baseline_ms": round(b, 2),
+            "candidate_ms": round(c, 2),
+            "delta_ms": delta,
+            "delta_pct": pct,
+            "direction": "lower_is_better",
+            "improved": bool(c < b),
+        }
+    schema_base = (baseline.get("mcp_schema") or {})
+    schema_cand = (candidate.get("mcp_schema") or {})
+    schema_delta = {}
+    for key in ("tool_count", "input_schema_bytes", "description_bytes", "total_payload_bytes"):
+        if key in schema_base or key in schema_cand:
+            bval = schema_base.get(key)
+            cval = schema_cand.get(key)
+            if bval is None or cval is None:
+                continue
+            schema_delta[key] = {
+                "baseline": bval, "candidate": cval,
+                "delta": (cval - bval) if isinstance(bval, (int, float)) and isinstance(cval, (int, float)) else None,
+            }
+    return {
+        "baseline_benchmark": baseline.get("benchmark", "unknown"),
+        "candidate_benchmark": candidate.get("benchmark", "unknown"),
+        "baseline_metadata": {
+            "git_commit": (baseline.get("metadata") or {}).get("git_commit"),
+            "timestamp_utc": (baseline.get("metadata") or {}).get("timestamp_utc"),
+        },
+        "candidate_metadata": {
+            "git_commit": (candidate.get("metadata") or {}).get("git_commit"),
+            "timestamp_utc": (candidate.get("metadata") or {}).get("timestamp_utc"),
+        },
+        "metrics": compared,
+        "missing_metrics": missing,
+        "schema": schema_delta,
+        "failure_rate_max": {
+            "baseline": baseline.get("failure_rate_max"),
+            "candidate": candidate.get("failure_rate_max"),
+        },
+    }
