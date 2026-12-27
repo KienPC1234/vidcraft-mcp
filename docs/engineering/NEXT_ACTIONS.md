@@ -3,6 +3,39 @@
 Use [current status](../STATUS.md) for verified behavior and
 [engineering history](HISTORY.md) for past checkpoints.
 
+## Nextgen architecture reset (2026-12-27)
+
+**Architecture decision:** Option C — capability-based hybrid engine. FFmpeg
+remains the delivery backend; VCM remains the supported lightweight/legacy
+content type; Remotion is an optional **experimental** React/TSX adapter
+(packaged as a `.vcm` extension, exact-hash trusted, Linux-isolated worker).
+See [Remotion guide](../REMOTION_OPTIONAL.md). P00–P12 remain historical
+inputs, not an automatic implementation queue.
+
+| Tier | Priority | Acceptance evidence |
+|---|---|---|
+| 0 Foundation | Fix remaining correctness/security debt: one canonical commit path (`app.transactions.commit_ops` vs MCP patch), single safe-area source, TrustStore locking (done), remove tracked bytecode/dependency drift (done) | parity tests for asset edits/SRT/trust/sequences through both commit entrypoints; one formats.yaml safe-margin source |
+| 0 Foundation | Keep preview/export performance gains measured: cache hit hot path, probe cache, V1 seek extraction, incremental chunk reuse | re-run Wave 9 / Wave 13 preview + incremental benchmarks on the same host; no stale cache or pixel regressions |
+| 1 Differentiation | Harden optional Remotion adapter: persistent browser worker for repeated stills (<1 s target), GPU/`gl` experiments, cross-platform sandbox, render-quality QA (yuvj420p → yuv420p decision), license/telemetry docs | Linux + native Windows E2E; measured cold/warm still and export; repeated prop edit without bundle rebuild; deterministic frame probe |
+| 1 Differentiation | Expand creative component library only when component reuse/quality is demonstrated; keep 10 high-quality components instead of shallow templates | contact-sheet review, Vietnamese diacritics checks, editable schema coverage |
+| 1 Differentiation | Close render-based Creative QA gaps (actual frame caption overflow, contrast, safe-zone, missing glyphs) and distinguish deterministic vs heuristic findings | golden rendered fixtures; advisory-only creative findings |
+| 2 Creator experience | Agent workflow efficiency: consistent envelopes (Director fixed), bounded waits/poll metadata, structured job failures, shared Simple/Full app services | MCP calls and end-to-end latency benchmark, no duplicate preflight |
+| 2 Creator experience | Studio integration for the Remotion Player preview and editable props as an optional panel; brand/template kits already exist | opt-in loopback UI verification; no Remotion runtime required for core Studio |
+| 3 Production workflows | Text-based editing/podcast shorts/batch production already exist; harden with real media evaluation instead of adding surface | measured accuracy, human review, failure recovery |
+| 4 Expansion | Additional providers, marketplace/plugin SDK, hosted/uploaded Remotion code | deferred until licensing review and demand evidence |
+
+**Stop expanding:** VCM React-like primitive/component surface (duplicates
+Remotion); new MCP tools for one-off actions (extend existing typed actions);
+second timeline/project/cache/job systems; YAML mirrors; default heavy ML or
+browser dependencies.
+
+**Deferred:** P12 marketplace/plugin SDK; hosted Remotion rendering service;
+browser-side `@remotion/web-renderer` delivery (evaluated from official docs
+only, not implemented); OCIO adapters on stock FFmpeg; 4K/GPU parity claims
+without hardware-specific native verification.
+
+## Historical priorities (pre-reset)
+
 | Priority | Work | Acceptance evidence |
 |---|---|---|
 | 1 | Validate native Windows preview, export, jobs, project storage, fonts and browser workflows | Recorded CI runs or equivalent native test runs on the current revision |

@@ -50,6 +50,32 @@ Read [the v3.3 master plan](docs/architecture/VIDCraft-MCP_MASTER_PLAN_v3.3_Effe
 
 New effect needs: `id` (e.g. `transition.crossfade`), `family`, `params` schema + ranges, `requires` (handles, normalization), ≥1 `implementation` (backend + status + priority), `cost`, `fallback`, `qa.golden_fixture`, `license`. Pack assets need sha256 + `can_bundle` proof. Shader/GPU = `experimental` until Windows+Linux E2E passes.
 
+## 3b. Optional Remotion adapter (experimental, nextgen branch)
+
+- Remotion is **not** a core dependency and is never bundled in the Python
+  wheel. Its pinned Node runtime lives under `integrations/remotion/` (or
+  `VIDCRAFT_REMOTION_RUNTIME`) and is installed by a human operator; MCP never
+  runs `npm install`, `npx`, package scripts or browser downloads.
+- A Remotion composition is an extension of the existing `.vcm` content type
+  (`runtime.type = "remotion"`), with editable TSX retained in the authoring
+  namespace. Registration does not grant trust: exact package SHA-256 approval
+  through the existing human-only `TrustStore` flow is required before any
+  Node/Chromium execution. No second timeline or project format is allowed.
+- Source trees must not contain `package.json`, lockfiles, `remotion.config.*`,
+  env files, symlinks or `node_modules`. The worker runs with fixed argv,
+  scrubbed env, process-tree cancellation/timeouts and Linux `bwrap`
+  (`--unshare-net` with loopback enabled for Remotion's local bundle server)
+  when available. Advertise it as `experimental` until native Windows/macOS
+  isolation and parity are verified.
+- Remotion is source-available under the Remotion License (not OSI). Keep
+  license notices and commercial-eligibility warnings visible; operators are
+  responsible for obtaining a Company License where required.
+
+## 3c. Packaged resources
+
+`src/vidcraft/resources/` is the single canonical copy of `effects.yaml` and
+`formats.yaml`. Do not recreate a `presets/*.yaml` mirror.
+
 ## 4. Security checklist (must self-review)
 
 - [ ] Path canonicalized + inside approved root? Symlink/junction re-resolved? No `..` escape, no UNC, no `/etc/`?

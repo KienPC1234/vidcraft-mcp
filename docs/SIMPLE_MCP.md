@@ -17,6 +17,14 @@ Simple Mode reduces MCP discovery payload by ~69% (`10` tools, under `20 KB`) wh
 | `video_status` | Session/project summary, bounded `wait_ms` job status, and `include_capabilities` check |
 | `video_cancel` | Cancel running/queued background render or analysis jobs cleanly |
 
+`video_caption(action="update")` treats omitted `style`, `lang`, and
+`font_family` as "unchanged" (pass `font_family=""` to clear an override).
+Queued `video_preview(kind="video")` and `video_export` responses include
+`poll_interval_ms`, `progress`, and ETA fields when available; a failed or
+cancelled job returns a structured error instead of `ok: true`.
+`video_analyze(action="capabilities")` also reports optional `remotion`
+readiness (`configured`, versions, missing prerequisites) without host paths.
+
 ## Session & Proposal Lifecycle
 
 1. Call `video_project(action="create", name="Demo", media_paths=[...])` or `video_project(action="open", project_id="...")`.

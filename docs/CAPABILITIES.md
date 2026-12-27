@@ -9,7 +9,7 @@ This matrix summarizes what works out of the box, what requires optional depende
 | Onboarding, setup & unified doctor | Ready | `vidcraft setup`, `vidcraft doctor [--json]` | Profiles (`basic`, `creator`, `studio`, `custom`), `--dry-run`, `--json`, safe MCP merge (`opencode`, `codex`, `claude-code`, `cursor`, `vscode`, `claude-desktop`), stdio `--verify`, `--repair` |
 | Project workspace & portable storage | Ready | `project_create`, `project_open`, `project_list`, `vidcraft projects` | Self-contained folders under `VIDCRAFT_WORKSPACE` |
 | Media ingest & verification | Ready | `asset_ingest`, `asset_inspect` | Verifies video/audio (`ffprobe`), images (Pillow), LUTs (`.cube`), fonts, GLBs; rejects empty/corrupt files at MCP boundary |
-| Frame-accurate timeline editing | Ready | `timeline_patch`, `timeline_get`, `op_catalog`, `op_inspect` | `52` typed ops (`insert`, `trim`, `split`, `ripple_delete`, `slip`, `slide`, `roll`, `jcut`, `remove_silence`, `mount_sequence`) |
+| Frame-accurate timeline editing | Ready | `timeline_patch`, `timeline_get`, `op_catalog`, `op_inspect` | `53` typed ops (`insert`, `trim`, `split`, `ripple_delete`, `slip`, `slide`, `roll`, `jcut`, `remove_silence`, `mount_sequence`) |
 | Atomic revisions & undo | Ready | `timeline_history` | `dry_run`, optimistic locking, idempotency keys, monotonic revert |
 | Transitions & Ken Burns motion | Ready | `set_transition`, `motion_add`, `set_transform`, `set_layout` | Crossfade, dip to black, wipes, slides, 2D pan/scale/opacity keyframes |
 | Audio mixing & cleanup | Ready | `set_gain`, `set_fade`, `set_eq`, `set_ducking`, `set_loudness`, `set_audio_space`, `set_audio_clean` | Sidechain ducking, two-pass loudnorm, RNNoise/spectral cleanup (GTCRN needs `--extra audio-ai`) |

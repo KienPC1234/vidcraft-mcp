@@ -51,7 +51,8 @@ intact.
 
 ## Delivery/safe-zone profiles
 
-`formats.yaml` (and `presets/formats.yaml`) gains additive profiles:
+`src/vidcraft/resources/formats.yaml` gains additive profiles (the legacy
+`presets/` mirror was removed in the nextgen cleanup):
 `tiktok_vertical`, `youtube_shorts`, and `instagram_reels`. Existing profile
 ids and canvas/timebase fields are unchanged. Safe-zone insets are
 approximate UI reservations; preview burned-in captions against the live

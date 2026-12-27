@@ -27,10 +27,10 @@ Read only the specialist package matching the request when Simple Mode is insuff
 
 | Request scope | Specialist skill |
 |---|---|
-| Direct 52-op framing/masks/tracks/multicam in Full Mode | [Core Editing](../vidcraft-core-editing/SKILL.md) |
+| Direct 53-op framing/masks/tracks/multicam in Full Mode | [Core Editing](../vidcraft-core-editing/SKILL.md) |
 | Brief -> EDL compilation or stock candidate planning | [Video Director](../vidcraft-video-director/SKILL.md) |
 | End-to-end Full Mode project packaging | [Project Workflow](../vidcraft-project-workflow/SKILL.md) |
-| Custom `.vcm` motion packages / HTML scenes | [Code Video](../vidcraft-code-video/SKILL.md) |
+| Custom `.vcm` motion packages / HTML scenes / optional Remotion TSX | [Code Video](../vidcraft-code-video/SKILL.md) |
 | Keyframe PiP, motion ramps, and transitions | [Motion Design](../vidcraft-motion-design/SKILL.md) |
 | Pillow / HTML / TSX thumbnails | [HTML Thumbnail](../vidcraft-html-thumbnail/SKILL.md) |
 | Non-destructive still photo stacks | [Image Editing](../vidcraft-image-editing/SKILL.md) |
