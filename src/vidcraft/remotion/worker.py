@@ -8,18 +8,21 @@ actual sandbox mode in ``_adapter``.
 """
 from __future__ import annotations
 
+import atexit
 import json
 import os
 import re
 import shutil
 import subprocess
 import tempfile
+import threading as _threading
 import time
+import uuid as _uuid
 from pathlib import Path
 from typing import Any, Callable
 
 from vidcraft.codevideo.worker.compiler import scrubbed_env
-from vidcraft.domain.errors import err
+from vidcraft.domain.errors import DomainError, err
 from vidcraft.platforms import detached_process_options, kill_process_tree
 from vidcraft.remotion.probe import require_remotion
 
@@ -67,7 +70,7 @@ def _sanitize_detail(text: str, limit: int = 240) -> str:
 
 def _bwrap_prefix(*, runtime_root: Path, source_dir: Path, work_dir: Path,
                   bundle_root: Path, browser_dir: Path, node_bin: Path,
-                  timeout_sec: int) -> list[str]:
+                  timeout_sec: int, fontconfig_dir: Path | None = None) -> list[str]:
     prefix: list[str] = []
     prlimit = shutil.which("prlimit")
     if prlimit:
@@ -106,6 +109,15 @@ def _bwrap_prefix(*, runtime_root: Path, source_dir: Path, work_dir: Path,
         "--dev", "/dev",
         "--tmpfs", "/dev/shm",
         "--tmpfs", "/tmp",
+    ])
+    if fontconfig_dir is not None:
+        # Chrome inside a fresh /tmp tmpfs otherwise rebuilds fontconfig's
+        # cache (~1 s per worker). Mount a persistent cache under XDG_CACHE_HOME.
+        prefix.extend([
+            "--dir", "/tmp/.cache",
+            "--bind", str(fontconfig_dir), "/tmp/.cache/fontconfig",
+        ])
+    prefix.extend([
         "--chdir", "/runtime",
         "--clearenv",
         "--setenv", "PATH", "/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin",
@@ -186,6 +198,7 @@ def run_worker(
     timeout_sec: int | None = None,
     cancel: Callable[[], bool] | None = None,
     sandbox: str | None = None,
+    runtime: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Execute one worker request and return the parsed response mapping.
 
@@ -194,7 +207,9 @@ def run_worker(
     published by the worker: its response is written atomically only after
     success.
     """
-    info = require_remotion()
+    info = runtime if runtime is not None else require_remotion()
+    if not info.get("runtime_root") or not info.get("node_path"):
+        info = require_remotion()
     runtime_root = Path(info["runtime_root"])
     node_bin = Path(str(info["node_path"]))
     browser = str(info["browser_path"])
@@ -208,6 +223,8 @@ def run_worker(
     source_dir = Path(str(request["source_dir"])).resolve()
     work_dir.mkdir(parents=True, exist_ok=True)
     bundle_root.mkdir(parents=True, exist_ok=True)
+    fontconfig_dir = bundle_root.parent / "fontconfig"
+    fontconfig_dir.mkdir(parents=True, exist_ok=True)
     browser_exec = Path(browser)
 
     bwrap_available = bool(shutil.which("bwrap"))
@@ -236,7 +253,13 @@ def run_worker(
     })
     worker_env.pop("NODE_PATH", None)
 
-    attempts = [True, False] if (mode != "off" and bwrap_available) else [False]
+    if mode == "required" and bwrap_available:
+        # Required isolation never falls back to direct execution.
+        attempts = [True]
+    elif mode == "best_effort" and bwrap_available:
+        attempts = [True, False]
+    else:
+        attempts = [False]
     last_failure: str = ""
     for attempt_index, use_bwrap in enumerate(attempts):
         request_path = work_dir / f"request-{os.getpid()}-{time.monotonic_ns()}.json"
@@ -253,7 +276,7 @@ def run_worker(
                 runtime_root=runtime_root, source_dir=source_dir,
                 work_dir=work_dir, bundle_root=bundle_root,
                 browser_dir=browser_exec.parent, node_bin=node_bin,
-                timeout_sec=timeout,
+                timeout_sec=timeout, fontconfig_dir=fontconfig_dir,
             )
             argv = prefix + [
                 f"/nodebin/{node_bin.name}", "/runtime/worker.mjs",
@@ -364,3 +387,394 @@ __all__ = [
     "run_worker_in_tempdir",
     "sandbox_mode",
 ]
+
+
+# ---------------------------------------------------------------- persistent still sessions
+
+_SESSION_LOCK = _threading.Lock()
+_SESSIONS: dict[str, "_PersistentSession"] = {}
+_SESSION_IDLE_SEC = 60.0
+_SESSION_MAX = 2
+
+
+class _PersistentSession:
+    """One sandboxed, long-lived ``worker.mjs --serve`` process for stills.
+
+    The Node worker keeps a single Chromium browser and serve-url bundle;
+    every request still gets a fresh work subdirectory and Python re-checks
+    trust/package bytes before dispatching. One session is keyed by project,
+    exact package hash, sandbox mode and runtime/browser fingerprint so
+    different projects/packages never share browser state.
+    """
+
+    def __init__(self, *, key: str, runtime_root: Path, node_bin: Path,
+                 browser_executable: Path, source_dir: Path, bundle_root: Path,
+                 work_dir: Path, use_bwrap: bool, env: dict[str, str],
+                 fontconfig_dir: Path, requested_mode: str = "best_effort"):
+        import subprocess
+
+        self.key = key
+        self.runtime_root = runtime_root
+        self.node_bin = node_bin
+        self.browser_executable = browser_executable
+        self.source_dir = source_dir
+        self.bundle_root = bundle_root
+        self.work_dir = work_dir
+        self.use_bwrap = use_bwrap
+        self.requested_mode = requested_mode
+        self.env = env
+        self.lock = _threading.Lock()
+        self.last_used = time.monotonic()
+        self.created = self.last_used
+        self._stderr = tempfile.TemporaryFile()
+        self.work_dir.mkdir(parents=True, exist_ok=True)
+        if use_bwrap:
+            prefix = _bwrap_prefix(
+                runtime_root=runtime_root, source_dir=source_dir,
+                work_dir=work_dir, bundle_root=bundle_root,
+                browser_dir=browser_executable.parent, node_bin=node_bin,
+                timeout_sec=3600, fontconfig_dir=fontconfig_dir,
+            )
+            argv = prefix + [f"/nodebin/{node_bin.name}", "/runtime/worker.mjs", "--serve"]
+        else:
+            argv = [str(node_bin), str(runtime_root / "worker.mjs"), "--serve"]
+        self.proc = subprocess.Popen(
+            argv, cwd=str(runtime_root), env=env, stdin=subprocess.PIPE,
+            stdout=subprocess.DEVNULL, stderr=self._stderr, shell=False,
+            **detached_process_options(),
+        )
+        self._reaper: _threading.Timer | None = None
+        self._schedule_reap(_SESSION_IDLE_SEC)
+
+    def _schedule_reap(self, delay: float) -> None:
+        timer = _threading.Timer(max(1.0, delay), self._maybe_reap)
+        timer.daemon = True
+        self._reaper = timer
+        timer.start()
+
+    def _maybe_reap(self) -> None:
+        if not self.lock.acquire(blocking=False):
+            self._schedule_reap(1.0)
+            return
+        try:
+            idle = time.monotonic() - self.last_used
+            if idle < _SESSION_IDLE_SEC:
+                self._schedule_reap(_SESSION_IDLE_SEC - idle)
+                return
+            with _SESSION_LOCK:
+                if _SESSIONS.get(self.key) is self:
+                    _SESSIONS.pop(self.key, None)
+            self.close()
+        finally:
+            self.lock.release()
+
+    def alive(self) -> bool:
+        return self.proc.poll() is None
+
+    def stderr_text(self) -> str:
+        try:
+            self._stderr.seek(0)
+            return self._stderr.read(16 * 1024).decode("utf-8", errors="replace")
+        except (OSError, ValueError):
+            return ""
+
+    def request(self, request: dict[str, Any], *, timeout: float,
+                cancel: Callable[[], bool] | None,
+                error_prefix: str = "") -> dict[str, Any]:
+        import json as _json
+
+        with self.lock:
+            if not self.alive():
+                raise RuntimeError("persistent Remotion worker is not running")
+            request_id = _uuid.uuid4().hex[:12]
+            req_dir = self.work_dir / f"req-{request_id}"
+            req_dir.mkdir(parents=True, exist_ok=True)
+            effective = dict(request)
+            if self.use_bwrap:
+                effective["source_dir"] = "/source"
+                effective["work_dir"] = f"/work/{req_dir.name}"
+                effective["bundle_root"] = "/bundles"
+                effective["browser_executable"] = f"/browser/{self.browser_executable.name}"
+                output_name = str(effective.pop("output_name", "frame.png"))
+                effective["output"] = f"/work/{req_dir.name}/{Path(output_name).name}"
+                node_req = f"/work/req-{request_id}.json"
+                node_resp = f"/work/resp-{request_id}.json"
+            else:
+                effective["source_dir"] = str(self.source_dir)
+                effective["work_dir"] = str(req_dir)
+                effective["bundle_root"] = str(self.bundle_root)
+                effective["browser_executable"] = str(self.browser_executable)
+                output_name = str(effective.pop("output_name", "frame.png"))
+                effective["output"] = str(req_dir / Path(output_name).name)
+                node_req = str(self.work_dir / f"req-{request_id}.json")
+                node_resp = str(self.work_dir / f"resp-{request_id}.json")
+            request_host = self.work_dir / f"req-{request_id}.json"
+            response_host = self.work_dir / f"resp-{request_id}.json"
+            request_host.write_text(_json.dumps(effective, ensure_ascii=False), encoding="utf-8")
+            line = _json.dumps({"request": node_req, "response": node_resp}) + "\n"
+            try:
+                assert self.proc.stdin is not None
+                self.proc.stdin.write(line.encode("utf-8"))
+                self.proc.stdin.flush()
+            except (BrokenPipeError, OSError) as exc:
+                raise RuntimeError(f"persistent Remotion worker pipe closed: {exc}") from exc
+            started = time.perf_counter()
+            cancelled = False
+            timed_out = False
+            keep_output = False
+            payload: dict[str, Any] | None = None
+            while True:
+                if cancel is not None and cancel():
+                    cancelled = True
+                    kill_process_tree(self.proc)
+                    break
+                if time.perf_counter() - started > timeout:
+                    timed_out = True
+                    kill_process_tree(self.proc)
+                    break
+                if response_host.is_file():
+                    try:
+                        parsed = _json.loads(response_host.read_text(encoding="utf-8"))
+                    except (OSError, ValueError):
+                        parsed = None
+                    if isinstance(parsed, dict):
+                        payload = parsed
+                        break
+                if not self.alive():
+                    break
+                time.sleep(0.015)
+            self.last_used = time.monotonic()
+            if cancelled:
+                self.close()
+                raise err("CANCELLED", "Remotion render was cancelled",
+                          location={"backend": "remotion"}, details={"reason": "cancelled"})
+            if timed_out:
+                self.close()
+                raise err(
+                    "REMOTION_TIMEOUT",
+                    f"Remotion worker exceeded the {int(timeout)}s budget and was terminated",
+                    location={"backend": "remotion"}, details={"timeout_sec": int(timeout)},
+                )
+            try:
+                if payload is None:
+                    detail = _sanitize_detail(self.stderr_text() or "worker exited without a response")
+                    self.close()
+                    raise RuntimeError(detail)
+                if not payload.get("ok"):
+                    error = payload.get("error") if isinstance(payload, dict) else {}
+                    code = str((error or {}).get("code", "REMOTION_RENDER_FAILED"))
+                    message = _sanitize_detail(str((error or {}).get("message", "Remotion worker failed")), 500)
+                    safe_codes = {"SCHEMA": "SCHEMA", "POLICY": "POLICY", "NEEDS_EXTRA": "NEEDS_EXTRA"}
+                    mapped = safe_codes.get(code, "REMOTION_RENDER_FAILED")
+                    raise err(
+                        mapped, f"Remotion worker failed ({code}): {message}",
+                        location={"backend": "remotion"},
+                        details={"worker_code": code, "sandbox": "bwrap" if self.use_bwrap else "direct"},
+                    )
+                payload = dict(payload)
+                payload["_adapter"] = {
+                    "sandbox": "bwrap" if self.use_bwrap else "direct",
+                    "isolation_requested": self.requested_mode,
+                    "elapsed_ms": round((time.perf_counter() - started) * 1000, 2),
+                    "worker_version": payload.get("worker_version") or "remotion-worker/2",
+                    "persistent": True,
+                }
+                payload["work_output"] = str(req_dir / Path(output_name).name)
+                payload["work_dir"] = str(req_dir)
+                keep_output = True
+                return payload
+            finally:
+                # Request/response JSON are transport only; the output under
+                # req_dir is removed by the service after it copies the PNG.
+                for path in (request_host, response_host):
+                    try:
+                        path.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+                if not keep_output and req_dir.is_dir():
+                    shutil.rmtree(req_dir, ignore_errors=True)
+
+    def close(self) -> None:
+        if self._reaper is not None:
+            try:
+                self._reaper.cancel()
+            except Exception:  # noqa: BLE001
+                pass
+        try:
+            if self.proc.poll() is None:
+                kill_process_tree(self.proc)
+                try:
+                    self.proc.wait(timeout=5)
+                except Exception:  # noqa: BLE001
+                    pass
+        finally:
+            for stream in (self.proc.stdin, self._stderr):
+                try:
+                    if stream is not None:
+                        stream.close()
+                except OSError:
+                    pass
+            shutil.rmtree(self.work_dir, ignore_errors=True)
+
+
+def close_persistent_sessions() -> None:
+    """Terminate every cached persistent worker (tests / interpreter exit)."""
+    with _SESSION_LOCK:
+        sessions = list(_SESSIONS.values())
+        _SESSIONS.clear()
+    for session in sessions:
+        session.close()
+
+
+def run_worker_still_persistent(
+    request: dict[str, Any],
+    *,
+    session_key: str,
+    timeout_sec: int | None = None,
+    cancel: Callable[[], bool] | None = None,
+    sandbox: str | None = None,
+    runtime: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Render a still through a bounded persistent sandboxed worker.
+
+    Falls back to the one-shot :func:`run_worker` for unusual failures so a
+    crashed/unsupported persistent session never breaks an approved render.
+    Cancellation/timeouts remain hard failures and tear the session down.
+    """
+    info = runtime if runtime is not None else require_remotion()
+    if not info.get("runtime_root") or not info.get("node_path"):
+        info = require_remotion()
+    runtime_root = Path(info["runtime_root"])
+    node_bin = Path(str(info["node_path"]))
+    browser_executable = Path(str(info["browser_path"]))
+    mode = (sandbox or sandbox_mode()).strip().lower()
+    if mode == "best-effort":
+        mode = "best_effort"
+    if mode not in REMOTION_SANDBOX_MODES:
+        raise err("POLICY", f"unknown Remotion sandbox mode {mode!r}", location={"sandbox": mode})
+    bundle_root = Path(str(request["bundle_root"])).resolve()
+    source_dir = Path(str(request["source_dir"])).resolve()
+    bundle_root.mkdir(parents=True, exist_ok=True)
+    fontconfig_dir = bundle_root.parent / "fontconfig"
+    fontconfig_dir.mkdir(parents=True, exist_ok=True)
+    sessions_root = bundle_root.parent / "sessions"
+    sessions_root.mkdir(parents=True, exist_ok=True)
+    timeout = int(timeout_sec or os.environ.get("VIDCRAFT_REMOTION_TIMEOUT_SEC", str(_DEFAULT_TIMEOUT_SEC)))
+    timeout = max(5, min(3600, timeout))
+    bwrap_available = bool(shutil.which("bwrap"))
+    if mode == "required" and not bwrap_available:
+        raise err(
+            "SANDBOX_UNAVAILABLE",
+            "Remotion sandbox is required but bubblewrap is unavailable",
+            location={"backend": "remotion"},
+            details={"helper": "bwrap", "mode": mode},
+        )
+    full_key = f"{session_key}|{mode}|{info.get('runtime_fingerprint', '')}|{info.get('browser_version', '')}"
+    base_env = scrubbed_env()
+    base_env.update({"NO_COLOR": "1", "FORCE_COLOR": "0", "CI": "1"})
+    base_env.pop("NODE_PATH", None)
+
+    def _new_session(use_bwrap: bool) -> _PersistentSession:
+        work_dir = Path(tempfile.mkdtemp(prefix="sess-", dir=sessions_root))
+        env = dict(base_env)
+        env.update({
+            "HOME": str(work_dir) if not use_bwrap else "/tmp",
+            "TMPDIR": str(work_dir) if not use_bwrap else "/tmp",
+            "XDG_CACHE_HOME": str(work_dir / ".cache") if not use_bwrap else "/tmp/.cache",
+            "XDG_CONFIG_HOME": str(work_dir / ".config") if not use_bwrap else "/tmp/.config",
+        })
+        return _PersistentSession(
+            key=full_key, runtime_root=runtime_root, node_bin=node_bin,
+            browser_executable=browser_executable, source_dir=source_dir,
+            bundle_root=bundle_root, work_dir=work_dir, use_bwrap=use_bwrap,
+            env=env, fontconfig_dir=fontconfig_dir, requested_mode=mode,
+        )
+
+    def _get_session() -> _PersistentSession:
+        stale: list[tuple[_PersistentSession, bool]] = []
+        with _SESSION_LOCK:
+            now = time.monotonic()
+            for existing_key, existing in list(_SESSIONS.items()):
+                if not existing.alive():
+                    if existing.lock.acquire(blocking=False):
+                        _SESSIONS.pop(existing_key, None)
+                        stale.append((existing, True))
+                elif now - existing.last_used > _SESSION_IDLE_SEC:
+                    # Never close a session whose request lock is held (a
+                    # long render can outlive the idle window).
+                    if existing.lock.acquire(blocking=False):
+                        if time.monotonic() - existing.last_used > _SESSION_IDLE_SEC:
+                            _SESSIONS.pop(existing_key, None)
+                            stale.append((existing, True))
+                        else:
+                            existing.lock.release()
+            session = _SESSIONS.get(full_key)
+            if session is None:
+                while len(_SESSIONS) >= _SESSION_MAX:
+                    victim_key = None
+                    victim = None
+                    for key, candidate in sorted(
+                            _SESSIONS.items(), key=lambda kv: kv[1].last_used):
+                        if candidate.lock.acquire(blocking=False):
+                            victim_key, victim = key, candidate
+                            break
+                    if victim is None:
+                        break
+                    assert victim_key is not None
+                    _SESSIONS.pop(victim_key, None)
+                    stale.append((victim, True))
+                use_bwrap = mode != "off" and bwrap_available
+                session = _new_session(use_bwrap)
+                _SESSIONS[full_key] = session
+        for old, locked in stale:
+            try:
+                old.close()
+            finally:
+                if locked:
+                    try:
+                        old.lock.release()
+                    except RuntimeError:
+                        pass
+        return session
+
+    original_request = dict(request)
+    persistent_request = dict(request)
+    persistent_request["output_name"] = Path(str(persistent_request.get("output", "frame.png"))).name
+    persistent_request.pop("output", None)
+    request = persistent_request
+    last_error = ""
+    for attempt in range(2):
+        session = _get_session()
+        try:
+            return session.request(request, timeout=float(timeout), cancel=cancel)
+        except DomainError:
+            raise
+        except Exception as exc:  # noqa: BLE001 — recover/fallback once
+            last_error = _sanitize_detail(str(exc))
+            with _SESSION_LOCK:
+                if _SESSIONS.get(full_key) is session:
+                    _SESSIONS.pop(full_key, None)
+            use_bwrap = session.use_bwrap
+            stderr = session.stderr_text()
+            session.close()
+            if attempt == 0 and session.use_bwrap and _looks_like_bwrap_failure(stderr + " " + last_error):
+                if mode == "required":
+                    raise err(
+                        "SANDBOX_UNAVAILABLE",
+                        "Remotion sandbox could not create an isolated namespace",
+                        location={"backend": "remotion"},
+                        details={"helper": "bwrap", "mode": mode},
+                    )
+                # best_effort: persist a direct session on the retry.
+                mode = "off"
+                full_key = f"{session_key}|{mode}|{info.get('runtime_fingerprint', '')}|{info.get('browser_version', '')}"
+                continue
+            if attempt == 0 and not use_bwrap:
+                continue
+            break
+    # Last resort: the one-shot sandboxed worker (same trust/package inputs).
+    return run_worker(original_request, timeout_sec=timeout, cancel=cancel,
+                      sandbox=mode, runtime=info)
+
+
+atexit.register(close_persistent_sessions)

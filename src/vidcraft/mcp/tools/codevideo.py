@@ -200,6 +200,7 @@ def codevideo_impl(settings, trust_store, inp) -> dict:
                     props=inp.props or None, frame=inp.frame,
                     entrypoint=inp.entrypoint or "scene", trust_store=trust_store,
                     require_os_isolation=bool(inp.require_os_isolation),
+                    package_path=raw_path,
                 )
                 return ok(_publish_remotion_still(settings, inp.project_id, module_hash, data), 0)
             data = preview_codevideo(settings, path, frame=inp.frame,

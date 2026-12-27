@@ -30,14 +30,22 @@ def remotion_root() -> Path:
     """Return the operator-installed Remotion integration/runtime directory.
 
     ``VIDCRAFT_REMOTION_RUNTIME`` (or ``VIDCRAFT_REMOTION_ROOT``) overrides the
-    default developer checkout at ``<repo>/integrations/remotion``. The wheel
-    never ships ``node_modules`` or Remotion source.
+    default developer checkout at ``<repo>/integrations/remotion``. An
+    installed wheel ships no Remotion runtime, so it also probes the current
+    working directory's ``integrations/remotion`` before reporting missing;
+    operators of a wheel install should set ``VIDCRAFT_REMOTION_RUNTIME``.
     """
     for key in ("VIDCRAFT_REMOTION_RUNTIME", "VIDCRAFT_REMOTION_ROOT"):
         raw = os.environ.get(key, "").strip()
         if raw:
             return Path(raw).expanduser().resolve()
-    return (Path(__file__).resolve().parents[3] / "integrations" / "remotion").resolve()
+    checkout = (Path(__file__).resolve().parents[3] / "integrations" / "remotion").resolve()
+    if (checkout / "worker.mjs").is_file():
+        return checkout
+    cwd_candidate = (Path.cwd() / "integrations" / "remotion").resolve()
+    if (cwd_candidate / "worker.mjs").is_file():
+        return cwd_candidate
+    return checkout
 
 
 def _version_tuple(text: str) -> tuple[int, ...]:
@@ -174,29 +182,41 @@ def runtime_fingerprint(root: Path, *, node_version: str = "") -> str:
     return digest.hexdigest()
 
 
-def _node_version(node_bin: str) -> str:
+_VERSION_CACHE: dict[tuple[str, str, int, int], str] = {}
+
+
+def _binary_version(binary: str, flag: str, *, first_line: bool) -> str:
+    """Run ``<binary> <flag>`` with a small stat-keyed cache (probe only)."""
+    try:
+        st = Path(binary).stat()
+        key = (str(Path(binary).resolve()), flag, int(st.st_size), int(st.st_mtime_ns))
+    except OSError:
+        key = None
+    if key is not None and key in _VERSION_CACHE:
+        return _VERSION_CACHE[key]
     try:
         proc = subprocess.run(
-            [node_bin, "--version"], capture_output=True, text=True,
+            [binary, flag], capture_output=True, text=True,
             timeout=10, shell=False, check=False,
         )
-        return (proc.stdout or proc.stderr or "").strip()
-    except (OSError, subprocess.SubprocessError):
-        return ""
+        text = (proc.stdout or proc.stderr or "").strip()
+        if first_line:
+            text = (text.splitlines() or [""])[0][:120]
+    except (OSError, subprocess.SubprocessError, IndexError):
+        text = ""
+    if key is not None:
+        _VERSION_CACHE[key] = text
+    return text
+
+
+def _node_version(node_bin: str) -> str:
+    return _binary_version(node_bin, "--version", first_line=False)
 
 
 def _browser_version(browser_bin: str | None) -> str:
     if not browser_bin:
         return ""
-    try:
-        proc = subprocess.run(
-            [browser_bin, "--version"], capture_output=True, text=True,
-            timeout=10, shell=False, check=False,
-        )
-        text = (proc.stdout or proc.stderr or "").strip().splitlines()[0]
-        return text[:120]
-    except (OSError, subprocess.SubprocessError, IndexError):
-        return ""
+    return _binary_version(browser_bin, "--version", first_line=True)
 
 
 def _sandbox_report() -> dict[str, Any]:
@@ -263,7 +283,8 @@ def probe_remotion(*, include_paths: bool = False) -> dict[str, Any]:
         "license_notice": REMOTION_LICENSE_NOTICE,
         "reason": reason,
         "install_hint": (
-            "operator-only: npm ci --prefix integrations/remotion; "
+            "operator-only: npm ci --prefix integrations/remotion (checkout) or "
+            "set VIDCRAFT_REMOTION_RUNTIME to an installed integrations/remotion copy; "
             "set VIDCRAFT_REMOTION_BROWSER to a local Chrome/Chromium executable"
         ),
     }

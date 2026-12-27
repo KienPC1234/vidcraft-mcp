@@ -330,3 +330,207 @@ def test_probe_missing_runtime_is_actionable_and_path_free(tmp_path, monkeypatch
         probe_mod.require_remotion()
     assert exc.value.payload["code"] == "NEEDS_EXTRA"
     assert exc.value.payload["details"]["missing"]
+
+
+def test_required_sandbox_never_falls_back_to_direct(tmp_path, monkeypatch):
+    from vidcraft.remotion import worker as worker_mod
+
+    runtime = tmp_path / "runtime"
+    runtime.mkdir()
+    (runtime / "worker.mjs").write_text("// fake\n", encoding="utf-8")
+    monkeypatch.setattr(
+        worker_mod, "require_remotion",
+        lambda: {
+            "configured": True, "runtime_root": str(runtime),
+            "node_path": sys.executable, "browser_path": sys.executable,
+            "remotion_version": "test",
+        },
+    )
+    monkeypatch.setattr(worker_mod.shutil, "which", lambda name: "/usr/bin/bwrap" if name == "bwrap" else None)
+    calls = []
+
+    def fake_execute(argv, **kwargs):
+        calls.append(argv)
+        return 1, "bwrap: setting up uid map: Permission denied", False, False
+
+    monkeypatch.setattr(worker_mod, "_execute", fake_execute)
+    work = tmp_path / "work"
+    work.mkdir()
+    bundles = tmp_path / "bundles"
+    bundles.mkdir()
+    request = {
+        "action": "still", "source_dir": str(tmp_path), "work_dir": str(work),
+        "bundle_root": str(bundles), "browser_executable": sys.executable,
+    }
+    with pytest.raises(DomainError) as exc:
+        worker_mod.run_worker(request, timeout_sec=20, sandbox="required")
+    assert exc.value.payload["code"] == "SANDBOX_UNAVAILABLE"
+    assert len(calls) == 1 and "bwrap" in calls[0][0]
+    # best_effort retries direct once and reports the fallback honestly.
+    calls.clear()
+
+    def fake_direct(argv, **kwargs):
+        calls.append(argv)
+        if len(calls) == 1:
+            return 1, "bwrap: setting up uid map: Permission denied", False, False
+        (work / "response.json").write_text('{"ok": true, "action": "still"}', encoding="utf-8")
+        return 0, "", False, False
+
+    monkeypatch.setattr(worker_mod, "_execute", fake_direct)
+    result = worker_mod.run_worker(request, timeout_sec=20, sandbox="best_effort")
+    assert result["_adapter"]["sandbox"] == "direct"
+    assert len(calls) == 2 and "bwrap" in calls[0][0] and "bwrap" not in calls[1][0]
+
+
+def test_persistent_still_cache_detects_corruption_and_malformed_meta(tmp_path, monkeypatch):
+    from vidcraft.remotion import service as service_mod
+
+    s = _settings(tmp_path)
+    project = create_project(s, "still-cache", "youtube_landscape")
+    source = _write_source(tmp_path / "src")
+    built = build_remotion_module(s, source, project.project_id)
+    trust = TrustStore(tmp_path / "trust.json")
+    trust.approve(built["sha256"], level="local", package_id=built["module_id"])
+    calls = {"n": 0}
+
+    def fake_worker(request, **kwargs):
+        calls["n"] += 1
+        out = Path(request["output"])
+        out.parent.mkdir(parents=True, exist_ok=True)
+        from PIL import Image
+
+        Image.new("RGB", (64, 36), (calls["n"] * 10 % 255, 0, 0)).save(out)
+        return {
+            "ok": True, "action": "still", "frame": request["frame"],
+            "bundle_reused": True, "_adapter": {"sandbox": "bwrap"},
+            "work_output": str(out), "work_dir": str(out.parent),
+        }
+
+    monkeypatch.setattr(service_mod, "run_worker_still_persistent", fake_worker)
+    monkeypatch.setattr(service_mod, "require_remotion", lambda: {
+        "configured": True, "runtime_root": str(tmp_path),
+        "node_path": sys.executable, "browser_path": sys.executable,
+        "remotion_version": "4.0.551", "browser_version": "test",
+        "runtime_fingerprint": "fp-1",
+    })
+    first = render_remotion_still(
+        s, project.project_id, built["module_id"], built["module_hash"],
+        frame=0, trust_store=trust,
+    )
+    assert first["cache_hit"] is False and calls["n"] == 1
+    second = render_remotion_still(
+        s, project.project_id, built["module_id"], built["module_hash"],
+        frame=0, trust_store=trust,
+    )
+    assert second["cache_hit"] is True and calls["n"] == 1
+    cached = Path(first["path"])
+    before = cached.read_bytes()
+    corrupted = bytes([before[0] ^ 0xFF]) + before[1:]
+    cached.write_bytes(corrupted)
+    third = render_remotion_still(
+        s, project.project_id, built["module_id"], built["module_hash"],
+        frame=0, trust_store=trust,
+    )
+    assert third["cache_hit"] is False and calls["n"] == 2
+    assert cached.read_bytes() != corrupted
+    # Malformed non-object metadata is a miss, never an AttributeError.
+    Path(second["path"]).with_name("meta.json").write_text("[]", encoding="utf-8")
+    fourth = render_remotion_still(
+        s, project.project_id, built["module_id"], built["module_hash"],
+        frame=0, trust_store=trust,
+    )
+    assert fourth["cache_hit"] is False
+    assert calls["n"] == 3
+
+
+def test_remotion_preview_accepts_explicit_trusted_package_path(tmp_path, monkeypatch):
+    import shutil
+
+    from vidcraft.remotion import service as service_mod
+
+    s = _settings(tmp_path)
+    p1 = create_project(s, "one", "youtube_landscape")
+    p2 = create_project(s, "two", "youtube_landscape")
+    source = _write_source(tmp_path / "src")
+    built = build_remotion_module(s, source, p1.project_id)
+    trust = TrustStore(tmp_path / "trust.json")
+    trust.approve(built["sha256"], level="local", package_id=built["module_id"])
+    original = s.project_dir(p1.project_id) / ".vidcraft" / "modules" / built["package_name"]
+    copy = tmp_path / "imported.vcm"
+    shutil.copyfile(original, copy)
+
+    def fake_worker(request, **kwargs):
+        out = Path(request["output"])
+        out.parent.mkdir(parents=True, exist_ok=True)
+        from PIL import Image
+
+        Image.new("RGB", (64, 36), (1, 2, 3)).save(out)
+        return {
+            "ok": True, "action": "still", "frame": request["frame"],
+            "bundle_reused": True, "_adapter": {"sandbox": "bwrap"},
+            "work_output": str(out), "work_dir": str(out.parent),
+        }
+
+    monkeypatch.setattr(service_mod, "run_worker_still_persistent", fake_worker)
+    monkeypatch.setattr(service_mod, "require_remotion", lambda: {
+        "configured": True, "runtime_root": str(tmp_path),
+        "node_path": sys.executable, "browser_path": sys.executable,
+        "remotion_version": "4.0.551", "browser_version": "test",
+        "runtime_fingerprint": "fp-1",
+    })
+    # Hash mismatch must be rejected before any worker runs.
+    with pytest.raises(DomainError) as exc:
+        render_remotion_still(
+            s, p2.project_id, built["module_id"], "sha256:" + "b" * 64,
+            frame=0, trust_store=trust, package_path=copy,
+        )
+    assert exc.value.payload["code"] in {"VCM_HASH_MISMATCH", "VCM_MODULE_MISSING"}
+    # A trusted package cannot be previewed under a different module_id.
+    with pytest.raises(DomainError):
+        render_remotion_still(
+            s, p2.project_id, "org.example.Other",
+            built["module_hash"], frame=0, trust_store=trust, package_path=copy,
+        )
+    data = render_remotion_still(
+        s, p2.project_id, built["module_id"], built["module_hash"],
+        frame=1, trust_store=trust, package_path=copy,
+    )
+    assert data["cache_hit"] is False and Path(data["path"]).is_file()
+
+
+@pytest.mark.skipif(
+    not pytest.importorskip("shutil").which("node"),
+    reason="Node.js not installed",
+)
+def test_remotion_player_builds_with_image_and_css_imports(tmp_path):
+    from vidcraft.remotion.probe import probe_remotion
+
+    if not probe_remotion().get("configured"):
+        pytest.skip("optional Remotion runtime not installed in this environment")
+    from vidcraft.remotion.service import build_remotion_player
+
+    s = _settings(tmp_path)
+    project = create_project(s, "player-assets", "youtube_landscape")
+    from PIL import Image
+
+    source = _write_source(tmp_path / "src-player")
+    Image.new("RGB", (8, 8), (250, 10, 10)).save(source / "swatch.png")
+    (source / "style.css").write_text("body { background: #000; }\n", encoding="utf-8")
+    (source / "Composition.tsx").write_text(
+        "import React from 'react';\n"
+        "import './style.css';\n"
+        "import swatch from './swatch.png';\n"
+        "export const TestCompComposition: React.FC<{title: string}> = ({title}) => "
+        "<div><img src={swatch} width={8} height={8} /><span>{title}</span></div>;\n",
+        encoding="utf-8",
+    )
+    built = build_remotion_module(s, source, project.project_id)
+    trust = TrustStore(tmp_path / "trust.json")
+    trust.approve(built["sha256"], level="local", package_id=built["module_id"])
+    data = build_remotion_player(
+        s, project.project_id, built["module_id"], built["module_hash"],
+        trust_store=trust,
+    )
+    html = Path(data["path"]).read_text(encoding="utf-8")
+    assert "data:image/png;base64," in html
+    assert "TestCompComposition" in html or data["bytes"] > 1000

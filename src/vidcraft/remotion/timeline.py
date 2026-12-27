@@ -8,6 +8,7 @@ props, mapped frame list, canvas, fps, renderer/worker and Remotion versions.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import shutil
@@ -37,6 +38,14 @@ def _cache_dir(s: Settings, key: str) -> Path:
     return s.shared_cache_dir / "render" / "remotion" / key[:2] / key[2:]
 
 
+def _sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
 def _cached_movie(s: Settings, key: str, filename: str,
                   *, require_bwrap: bool = False) -> Path | None:
     directory = _cache_dir(s, key)
@@ -45,8 +54,14 @@ def _cached_movie(s: Settings, key: str, filename: str,
     try:
         if movie.is_symlink() or meta_path.is_symlink() or not movie.is_file() or not meta_path.is_file():
             return None
+        size = movie.stat().st_size
         meta = json.loads(meta_path.read_text(encoding="utf-8"))
-        if meta.get("key") != key or meta.get("bytes") != movie.stat().st_size or movie.stat().st_size <= 0:
+        if (not isinstance(meta, dict) or meta.get("key") != key
+                or meta.get("bytes") != size or size <= 0):
+            return None
+        expected_sha = str(meta.get("sha256", ""))
+        if not expected_sha or _sha256_file(movie) != expected_sha:
+            # Same-size corruption/tampering is a miss, never a stale hit.
             return None
         if require_bwrap and str((meta.get("adapter") or {}).get("sandbox", "")) != "bwrap":
             return None
@@ -67,7 +82,10 @@ def _publish(s: Settings, key: str, filename: str, staged: Path, meta: dict[str,
         os.replace(tmp, target)
     finally:
         tmp.unlink(missing_ok=True)
-    payload = {**meta, "key": key, "bytes": target.stat().st_size, "file": filename}
+    payload = {
+        **meta, "key": key, "bytes": target.stat().st_size,
+        "sha256": _sha256_file(target), "file": filename,
+    }
     meta_path = directory / "meta.json"
     tmp_meta = directory / f".meta.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp"
     tmp_meta.write_text(json.dumps(payload, sort_keys=True, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
@@ -186,7 +204,7 @@ def prepare_remotion_clip_asset(
                 "output_dir": str(work / "frames"),
                 "concurrency": 4,
             }
-            response = run_worker(request, cancel=cancel, sandbox=worker_sandbox)
+            response = run_worker(request, cancel=cancel, sandbox=worker_sandbox, runtime=probe)
             rendered_dir = work / "frames"
             sequence_dir = work / "sequence"
             sequence_dir.mkdir(parents=True, exist_ok=True)
@@ -231,7 +249,7 @@ def prepare_remotion_clip_asset(
                 "crf": 18,
                 "concurrency": 4,
             }
-            response = run_worker(request, cancel=cancel, sandbox=worker_sandbox)
+            response = run_worker(request, cancel=cancel, sandbox=worker_sandbox, runtime=probe)
             staged = work / "clip.mp4"
             if not staged.is_file() or staged.stat().st_size <= 0:
                 raise err("REMOTION_RENDER_FAILED", "Remotion media worker produced no clip MP4")

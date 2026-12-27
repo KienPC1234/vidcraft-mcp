@@ -42,14 +42,28 @@ from vidcraft.remotion.probe import (
     probe_remotion,
     require_remotion,
 )
-from vidcraft.remotion.worker import effective_sandbox_mode, run_worker
+from vidcraft.remotion.worker import (
+    effective_sandbox_mode,
+    run_worker,
+    run_worker_still_persistent,
+)
 from vidcraft.settings import Settings, is_path_allowed
 from vidcraft.storage.atomic import copy_file
-from vidcraft.storage.locks import project_lock
+from vidcraft.storage.locks import file_lock, project_lock
 from vidcraft.storage.store import load_project
 
 WORKER_VERSION = "remotion-worker/2"
 RENDERER_VERSION = "remotion-adapter/1"
+
+
+def _file_sha256(path: Path) -> str:
+    import hashlib
+
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
 
 
 def _remotion_cache(s: Settings) -> Path:
@@ -247,14 +261,43 @@ def build_remotion_module(
 def _verified_remotion_package(
     s: Settings, project: Project, module_id: str, module_hash: str,
     trust_store: TrustStore,
+    package_path: str | Path | None = None,
 ) -> tuple[Path, str, dict[str, Any], Any]:
-    """Locate a project Remotion module and require exact-hash trust."""
+    """Locate a project Remotion module and require exact-hash trust.
+
+    ``package_path`` previews an explicit trusted ``.vcm`` (for example one
+    imported from another project) with the same exact-hash requirements as
+    a module already registered in this project's module directory.
+    """
     from vidcraft.render.codevideo_render import _hash_hex, _locate_module
 
     expected = _hash_hex(module_hash)
     if not expected:
         raise err("VCM_MODULE_MISSING", "Remotion module hash is missing")
-    package, info, temp = _locate_module(s, project, module_id, expected)
+    if package_path is not None:
+        candidate = Path(package_path).expanduser()
+        if not is_path_allowed(s, candidate):
+            raise err("POLICY", "Remotion package path is outside approved roots")
+        candidate = candidate.resolve()
+        if not candidate.is_file() or candidate.suffix.lower() != ".vcm":
+            raise err("VCM_MODULE_MISSING", "Remotion package path must be an existing .vcm file")
+        try:
+            info = inspect_package(candidate)
+        except Exception as exc:  # noqa: BLE001
+            raise err("VCM_SCHEMA_INVALID", f"Remotion package is unreadable: {exc}") from exc
+        if _hash_hex(info.get("sha256", "")) != expected:
+            raise err("VCM_HASH_MISMATCH", "Remotion package hash does not match module_hash")
+        package_manifest = info.get("manifest")
+        if (package_manifest is None
+                or str(getattr(package_manifest, "id", "")) != module_id):
+            raise err(
+                "VCM_MODULE_MISSING",
+                "Remotion package id does not match module_id",
+                location={"module_id": module_id},
+            )
+        package, temp = candidate, None
+    else:
+        package, info, temp = _locate_module(s, project, module_id, expected)
     try:
         package_sha = _hash_hex(info.get("sha256", ""))
         manifest = info["manifest"]
@@ -291,6 +334,35 @@ def _materialize_source(
     return source
 
 
+def _cached_source(s: Settings, package: Path, package_sha: str) -> Path:
+    """Content-addressed immutable source tree restored from a verified ``.vcm``.
+
+    Restored once per exact package hash under the shared cache, then reused
+    read-only by still renders (and persistent workers). The archive bytes
+    are always re-verified while copying into staging before publication.
+    """
+    root = _remotion_cache(s) / "sources"
+    target = root / package_sha
+    if (target / REMOTION_CONFIG_NAME).is_file() and not target.is_symlink():
+        return target
+    root.mkdir(parents=True, exist_ok=True)
+    with file_lock(root / f".lock-{package_sha}"):
+        if (target / REMOTION_CONFIG_NAME).is_file() and not target.is_symlink():
+            return target
+        staging = Path(tempfile.mkdtemp(prefix=".src-", dir=root))
+        try:
+            source = _materialize_source(s, package, package_sha, staging)
+            if target.exists() or target.is_symlink():
+                if target.is_symlink() or not target.is_dir():
+                    target.unlink(missing_ok=True)
+                else:
+                    shutil.rmtree(target, ignore_errors=True)
+            os.replace(source, target)
+        finally:
+            shutil.rmtree(staging, ignore_errors=True)
+    return target
+
+
 def _load_config_from_source(source: Path) -> RemotionSourceConfig:
     return load_source_config(source)
 
@@ -321,6 +393,7 @@ def render_remotion_still(
     cancel: Callable[[], bool] | None = None,
     timeout_sec: int | None = None,
     require_os_isolation: bool = False,
+    package_path: str | Path | None = None,
 ) -> dict[str, Any]:
     """Render one exact composition frame to a cached PNG (trust-gated)."""
     started = time.perf_counter()
@@ -328,7 +401,7 @@ def render_remotion_still(
     project = load_project(s, project_id)
     store = trust_store if trust_store is not None else TrustStore()
     package, package_sha, info, located_temp = _verified_remotion_package(
-        s, project, module_id, module_hash, store,
+        s, project, module_id, module_hash, store, package_path=package_path,
     )
     try:
         if entrypoint and entrypoint not in {ep.id for ep in info["manifest"].entrypoints}:
@@ -339,7 +412,7 @@ def render_remotion_still(
         worker_sandbox = effective_sandbox_mode(s, require_os_isolation=require_os_isolation)
         with tempfile.TemporaryDirectory(prefix="still-", dir=_work_cache(s)) as temp_name:
             work = Path(temp_name)
-            source = _materialize_source(s, package, package_sha, work)
+            source = _cached_source(s, package, package_sha)
             config = _load_config_from_source(source)
             if frame >= config.duration_frames:
                 raise err(
@@ -358,11 +431,18 @@ def render_remotion_still(
             cache_dir = _remotion_cache(s) / "stills" / cache_key[:2] / cache_key[2:]
             cached = cache_dir / "frame.png"
             meta_path = cache_dir / "meta.json"
-            if cached.is_file() and meta_path.is_file():
+            if (cached.is_file() and not cached.is_symlink() and meta_path.is_file()
+                    and not meta_path.is_symlink()):
                 try:
                     meta = json.loads(meta_path.read_text(encoding="utf-8"))
+                    if not isinstance(meta, dict):
+                        raise ValueError("cache metadata must be an object")
                     cached_sandbox = str((meta.get("adapter") or {}).get("sandbox", ""))
+                    expected_sha = str(meta.get("png_sha256", ""))
                     if (meta.get("key") == cache_key and meta.get("frame") == frame
+                            and meta.get("bytes") == cached.stat().st_size
+                            and expected_sha
+                            and _file_sha256(cached) == expected_sha
                             and (worker_sandbox != "required" or cached_sandbox == "bwrap")):
                         return {
                             **meta,
@@ -391,15 +471,26 @@ def render_remotion_still(
                 "frame": frame,
                 "output": str(work_out),
             }
-            response = run_worker(
-                request, timeout_sec=timeout_sec, cancel=cancel, sandbox=worker_sandbox,
+            response = run_worker_still_persistent(
+                request, session_key=f"{project_id}:{package_sha}:{config.composition}",
+                timeout_sec=timeout_sec, cancel=cancel, sandbox=worker_sandbox,
+                runtime=probe,
             )
-            if not work_out.is_file() or work_out.stat().st_size <= 0:
-                raise err("REMOTION_RENDER_FAILED", "Remotion still worker produced no PNG")
-            cache_dir.mkdir(parents=True, exist_ok=True)
-            staging = cache_dir / f".frame.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp"
-            shutil.copyfile(work_out, staging)
-            os.replace(staging, cached)
+            work_output = Path(str(response.pop("work_output", str(work_out))))
+            request_work_dir = response.pop("work_dir", None)
+            try:
+                if not work_output.is_file() or work_output.stat().st_size <= 0:
+                    raise err("REMOTION_RENDER_FAILED", "Remotion still worker produced no PNG")
+                cache_dir.mkdir(parents=True, exist_ok=True)
+                staging = cache_dir / f".frame.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp"
+                try:
+                    shutil.copyfile(work_output, staging)
+                    os.replace(staging, cached)
+                finally:
+                    staging.unlink(missing_ok=True)
+            finally:
+                if request_work_dir:
+                    shutil.rmtree(request_work_dir, ignore_errors=True)
             meta = {
                 "key": cache_key,
                 "backend": "remotion",
@@ -416,8 +507,12 @@ def render_remotion_still(
                 "runtime_fingerprint": probe.get("runtime_fingerprint", ""),
                 "sandbox_mode": worker_sandbox,
                 "adapter": response.get("_adapter", {}),
+                "bytes": cached.stat().st_size,
+                "png_sha256": _file_sha256(cached),
             }
-            meta_path.write_text(json.dumps(meta, sort_keys=True, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+            meta_tmp = cache_dir / f".meta.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp"
+            meta_tmp.write_text(json.dumps(meta, sort_keys=True, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+            os.replace(meta_tmp, meta_path)
             return {
                 **meta,
                 "path": str(cached),
@@ -485,6 +580,7 @@ def render_remotion_media(
             }
             response = run_worker(
                 request, timeout_sec=timeout_sec, cancel=cancel, sandbox=worker_sandbox,
+                runtime=probe,
             )
             if not work_out.is_file() or work_out.stat().st_size <= 0:
                 raise err("REMOTION_RENDER_FAILED", "Remotion media worker produced no MP4")
@@ -561,7 +657,7 @@ def build_remotion_player(
         s, project, module_id, module_hash, store,
     )
     try:
-        require_remotion()
+        probe = require_remotion()
         worker_sandbox = effective_sandbox_mode(s, require_os_isolation=require_os_isolation)
         with tempfile.TemporaryDirectory(prefix="player-", dir=_work_cache(s)) as temp_name:
             work = Path(temp_name)
@@ -585,7 +681,7 @@ def build_remotion_player(
                 "duration_frames": config.duration_frames,
                 "output": str(work_out),
             }
-            response = run_worker(request, cancel=cancel, sandbox=worker_sandbox)
+            response = run_worker(request, cancel=cancel, sandbox=worker_sandbox, runtime=probe)
             if not work_out.is_file() or work_out.stat().st_size <= 0:
                 raise err("REMOTION_RENDER_FAILED", "Remotion Player builder produced no HTML")
             target = _resolve_export_path(

@@ -30,7 +30,7 @@ type PreviewAppProps = {
 };
 
 const isColorProperty = (key: string, schema: PreviewPropertySchema): boolean =>
-  key.toLowerCase().includes('color') || /#\[0-9a-f\]|#\[0-9a-fA-F\]/i.test(schema.pattern || '');
+  key.toLowerCase().includes('color') || /#\[0-9a-fA-F\]{6}/i.test(schema.pattern || '');
 
 const JsonControl: React.FC<{
   id: string;
