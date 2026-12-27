@@ -54,8 +54,12 @@ The frame-fx executor handles `effect` and `transition` with required
 before writing either role. The manifest accepts more port types than
 individual renderers implement.
 
-Use `codevideo(action="build")` with the source `path`. Plain HTML can be
-packed directly. TSX compilation uses the fixed Node/esbuild toolchain.
+Use `codevideo(action="scaffold")` to generate a starter `manifest.json`,
+`index.html`, `main.tsx`, and typed `vidcraft_primitives.{js,d.ts}` helpers, or
+author manually and run `codevideo(action="build")` with the source `path`. Plain
+HTML can be packed directly. TSX compilation uses the fixed Node/esbuild
+toolchain; Tailwind CLI is only probed when `.css` files exist and `.d.ts`
+declaration files are excluded from compilation inputs.
 For a compiler error, inspect `details.diagnostic_code` and
 `location.source_file`. If the compiler reports a position, the one-based
 `location.line` and `location.column` identify it. The `column_encoding`

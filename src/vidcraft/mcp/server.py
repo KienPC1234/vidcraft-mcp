@@ -6,16 +6,21 @@ and forwards SETTINGS/TRUST_STORE so tests can monkeypatch them.
 """
 from __future__ import annotations
 
+import argparse
 import asyncio
 import json
+import os
+import sys
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Annotated, Literal  # noqa: F401  (re-exported for compat)
+from typing import Annotated, Any, Literal  # noqa: F401  (re-exported for compat)
 
 from fastmcp import Context, FastMCP
 from pydantic import BaseModel, Field, TypeAdapter, ValidationError  # noqa: F401
 
 from vidcraft.codevideo.trust import TrustStore
+from vidcraft.domain.errors import DomainError
+from vidcraft.mcp.mode import McpMode, resolve_mcp_mode
 from vidcraft.mcp.contracts import (
     AiModelIn,
     AssetIngestIn,
@@ -72,11 +77,13 @@ from vidcraft.settings import SETTINGS
 from vidcraft.storage import jobs as _jobs
 
 _SERVER_LOOP: asyncio.AbstractEventLoop | None = None
+_ACTIVE_SERVER: FastMCP | None = None
 
 
 async def _notify_resource_safe(uri: str) -> None:
+    srv = _ACTIVE_SERVER or mcp
     try:
-        await mcp.notify_resource_updated(uri)
+        await srv.notify_resource_updated(uri)
     except Exception:  # noqa: BLE001 — best-effort MCP notification
         pass
 
@@ -93,14 +100,16 @@ def _on_job_update(project_id: str, job_id: str, _snapshot: dict) -> None:
 
 
 @asynccontextmanager
-async def _server_lifespan(_server: FastMCP):
-    global _SERVER_LOOP
+async def _server_lifespan(server: FastMCP):
+    global _SERVER_LOOP, _ACTIVE_SERVER
     _SERVER_LOOP = asyncio.get_running_loop()
+    _ACTIVE_SERVER = server
     _jobs.add_listener(_on_job_update)
     try:
         yield {}
     finally:
         _jobs.remove_listener(_on_job_update)
+        _ACTIVE_SERVER = None
         _SERVER_LOOP = None
 
 
@@ -161,7 +170,10 @@ def codevideo(inp: CodeVideoIn) -> dict:
 
 @mcp.tool()
 def asset_ingest(inp: AssetIngestIn) -> dict:
-    """Ingest a local image/video/audio file (copy into source/ or link by reference)."""
+    """Validate and ingest a local video, audio, image, font, LUT, or GLB file (copy or link).
+
+    Returns asset metadata and readiness status; never mutates the timeline.
+    """
     return _t_project.asset_ingest_impl(SETTINGS, inp)
 
 
@@ -244,6 +256,10 @@ def effect_catalog(family: str | None = None) -> dict:
 
 @mcp.tool()
 def effect_inspect(effect_id: str) -> dict:
+    """Inspect one effect's parameters, requirements, backends, and fallbacks.
+
+    Read-only; returns NOT_FOUND for unknown effect IDs.
+    """
     return _t_timeline.effect_inspect_impl(effect_id)
 
 
@@ -659,20 +675,14 @@ def op_inspect(op: str) -> dict:
 
 @mcp.tool()
 def director(inp: DirectorIn) -> dict:
-    """Director asset workflow: derive requirements, search approved providers,
-    acquire explicitly selected candidates, and return a brief ready for
-    ``edit_plan``.
+    """Director orchestration across assets, revisions, narration, and QA.
 
-    ``plan_assets`` never downloads; it returns normalized candidates with
-    license status/creator/page URL for the agent to review. ``acquire_assets``
-    takes explicit selections (requirement_id + provider + provider_asset_id),
-    runs the normal approve/acquire/ingest/provenance path, and returns a copy
-    of the brief whose footage entries carry real manifest asset ids. It never
-    writes the timeline; continue with ``edit_plan`` + ``timeline_patch``.
-
-    ``revision_plan`` runs strict preflight on a pinned revision and validates
-    the agent's proposed operations by dry run. It returns the corresponding
-    timeline patch and the preflight findings for review.
+    ``plan_assets`` searches candidates (no download); ``acquire_assets``
+    ingests selected IDs into a brief for ``edit_plan``. ``revision_plan``
+    evaluates post-edit strict preflight by dry-run; ``narration_plan`` projects
+    aligned word timings into captions/cues; ``post_edit_qa`` and
+    ``inspect_evidence`` collect technical QA, frame diffs, and audio stats;
+    ``attach_creative_review`` persists subjective review notes separately.
     """
     return _t_director.director_impl(SETTINGS, inp, trust_store=TRUST_STORE)
 
@@ -688,8 +698,54 @@ def edit_plan(inp: EditPlanIn) -> dict:
     return _t_edit_plan.edit_plan_impl(inp)
 
 
-def main() -> None:
-    mcp.run()
+def _register_resources(server: FastMCP) -> None:
+    """Attach canonical MCP resources to any server mode."""
+
+    @server.resource("vidcraft://frames/{project_id}/{kind}/{filename}", mime_type="image/png")
+    def _frame_res(project_id: str, kind: str, filename: str) -> bytes:
+        return frame_screenshot(project_id, kind, filename)
+
+    @server.resource("vidcraft://jobs/{project_id}/{job_id}", mime_type="application/json")
+    def _job_res(project_id: str, job_id: str) -> str:
+        return job_status_resource(project_id, job_id)
+
+
+def create_server(
+    mode: McpMode | str | None = None,
+    *,
+    session_manager: Any = None,
+) -> FastMCP:
+    """Return a FastMCP server configured for 'full' (42 tools) or 'simple' (10 tools)."""
+    resolved = resolve_mcp_mode(mode)
+    if resolved == "full":
+        return mcp
+    from vidcraft.mcp.simple_tools import register_simple_tools
+
+    simple_server = FastMCP("vidcraft", lifespan=_server_lifespan)
+    _register_resources(simple_server)
+    register_simple_tools(
+        simple_server,
+        get_settings=lambda: SETTINGS,
+        get_trust_store=lambda: TRUST_STORE,
+        session_manager=session_manager,
+    )
+    return simple_server
+
+
+def main(argv: list[str] | None = None, *, mode: str | None = None) -> None:
+    parser = argparse.ArgumentParser(prog="vidcraft-mcp", add_help=True)
+    parser.add_argument(
+        "--mode",
+        default=None,
+        help="MCP tool exposure mode: simple or full (overrides VIDCRAFT_MCP_MODE).",
+    )
+    args, _unknown = parser.parse_known_args(argv)
+    try:
+        resolved = resolve_mcp_mode(mode if mode is not None else args.mode, os.environ)
+    except DomainError as exc:
+        print(json.dumps(exc.envelope(), ensure_ascii=False), file=sys.stderr)
+        raise SystemExit(2) from None
+    create_server(resolved).run()
 
 
 if __name__ == "__main__":

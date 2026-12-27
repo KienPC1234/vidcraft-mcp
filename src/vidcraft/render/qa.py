@@ -657,8 +657,12 @@ def _check_clip_matte(track, clip, matte, assets: dict, meta: dict,
 
 def _check_asset_kind(track, clip, info: dict, blocks: list[str], warns: list[str]) -> None:
     """Only media kinds render on a track. Fonts/LUTs never decode as picture
-    or sound; video overlays and V1 embedded audio are honest silent-skips
-    (warned, P2), everything else blocks."""
+    or sound; unverified/probe-failed media blocks; video overlays and V1
+    embedded audio are honest silent-skips (warned, P2)."""
+    if info and (info.get("probe_error") or info.get("status") == "unverified" or info.get("ready") is False):
+        code = info.get("probe_error_code") or "PROBE_ERROR"
+        blocks.append(f"UNVERIFIED_ASSET: {clip.id} -> {clip.asset_id} ({code})")
+        return
     kind = (info or {}).get("kind", "")
     if not kind:
         return  # unknown (offline/missing): MISSING_ASSET already blocks

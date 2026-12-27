@@ -1,0 +1,4 @@
+interface:
+  display_name: "VIDCraft Video Assistant"
+  short_description: "Edit, caption, preview, and export local videos via MCP"
+  default_prompt: "Use $vidcraft to create, edit, preview, or export my video project via VidCraft MCP."

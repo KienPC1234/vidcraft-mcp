@@ -58,7 +58,7 @@ class MaintainIn(BaseModel):
 class CodeVideoIn(BaseModel):
     action: Literal[
         "validate", "describe", "library", "build", "trust_request", "trust_status",
-        "preview", "model_scene",
+        "preview", "model_scene", "scaffold",
     ] = "validate"
     project_id: str = ""
     path: str = ""
@@ -76,6 +76,13 @@ class CodeVideoIn(BaseModel):
     at_frame: int = Field(default=0, ge=0, description="model_scene: timeline start for the suggested clip")
     bindings: dict[str, str] = Field(default_factory=dict, max_length=2)
     props: dict = Field(default_factory=dict)
+    module_id: str = Field(default="", description="scaffold: reverse-domain module id")
+    title: str = Field(default="", description="scaffold: composition title")
+    width: int = Field(default=1920, ge=16, le=3840)
+    height: int = Field(default=1080, ge=16, le=2160)
+    fps_num: int = Field(default=24, ge=1, le=240)
+    fps_den: int = Field(default=1, ge=1, le=1001)
+    include_primitives: bool = Field(default=True, description="scaffold: include vidcraft_primitives.js/.d.ts")
 
 
 
@@ -157,7 +164,7 @@ class AssetProviderIn(BaseModel):
 
 
 class DirectorIn(BaseModel):
-    """Director workflow: assets, revision plans, narration plans, post-edit QA, and creative reviews.
+    """Director workflow: assets, revision plans, narration plans, post-edit QA, evidence inspection, and creative reviews.
 
     ``plan_assets`` never downloads: it derives missing footage requirements
     from a brief and returns normalized provider candidates + license status.
@@ -165,8 +172,10 @@ class DirectorIn(BaseModel):
     footage entries carry real manifest asset ids. ``revision_plan`` evaluates
     projected post-edit strict preflight without mutating disk. ``post_edit_qa``
     runs revision-scoped strict QA, region diffs, targeted preview sampling,
-    and post-export checks. ``attach_creative_review`` persists subjective
-    review notes separately from deterministic technical QA.
+    and post-export checks. ``inspect_evidence`` collects multimodal visual
+    keyframes, before/after pixel diffs, bounded audio slices, and structured
+    findings. ``attach_creative_review`` persists subjective review notes
+    separately from deterministic technical QA.
     """
     action: Literal[
         "plan_assets",
@@ -175,6 +184,7 @@ class DirectorIn(BaseModel):
         "narration_plan",
         "post_edit_qa",
         "attach_creative_review",
+        "inspect_evidence",
     ] = "plan_assets"
     project_id: str = ""
     brief: dict = Field(default_factory=dict)
@@ -199,6 +209,13 @@ class DirectorIn(BaseModel):
     revision: int | None = Field(default=None, ge=1)
     previous_revision: int | None = Field(default=None, ge=1)
     sample_frames: list[int] = Field(default_factory=list, max_length=8)
+    time_range_sec: list[float] | None = Field(
+        default=None,
+        max_length=2,
+        description="inspect_evidence: bounded [start_sec, end_sec] audio slice (<= 60.0 s)",
+    )
+    include_visual: bool = True
+    include_audio: bool = True
     artifact: str = Field(default="", max_length=1024)
     strict: bool = True
     commercial: bool | None = None

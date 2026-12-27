@@ -3,13 +3,15 @@ import ast
 import json
 import re
 from pathlib import Path
-from typing import get_args
+from typing import get_args, get_type_hints
 
 import pytest
 import yaml
 
 from vidcraft.codevideo.manifest import CompositionManifest
 from vidcraft.mcp import contracts
+from vidcraft.mcp.mode import SIMPLE_TOOL_NAMES
+from vidcraft.mcp.simple_tools import SimpleToolsService
 
 ROOT = Path(__file__).resolve().parents[1]
 SKILLS = sorted((ROOT / "skills").glob("*/SKILL.md"))
@@ -36,6 +38,21 @@ def _tool_models():
     return tools
 
 
+def _simple_tool_actions() -> dict[str, set[str]]:
+    actions: dict[str, set[str]] = {}
+    for name in SIMPLE_TOOL_NAMES:
+        fn = getattr(SimpleToolsService, name, None)
+        if fn is None:
+            continue
+        try:
+            hints = get_type_hints(fn)
+        except Exception:  # noqa: BLE001
+            hints = getattr(fn, "__annotations__", {})
+        raw_action = hints.get("action")
+        actions[name] = set(get_args(raw_action)) if raw_action is not None else set()
+    return actions
+
+
 @pytest.mark.parametrize("skill", SKILLS, ids=lambda path: path.parent.name)
 def test_skill_discovery_metadata(skill):
     text = skill.read_text(encoding="utf-8")
@@ -58,9 +75,20 @@ def test_skill_discovery_metadata(skill):
 
 def test_mcp_call_examples_use_registered_tools_and_literal_actions():
     tools = _tool_models()
-    guides = [ROOT / "docs/MCP_WORKFLOW.md", ROOT / "docs/ASSET_PROVIDERS.md"]
-    for path in guides + [path for path in MCP_DOCS if (ROOT / "skills") in path.parents]:
+    simple_tools = set(SIMPLE_TOOL_NAMES)
+    simple_actions = _simple_tool_actions()
+    guides = [
+        ROOT / "docs/MCP_WORKFLOW.md",
+        ROOT / "docs/ASSET_PROVIDERS.md",
+        ROOT / "docs/SIMPLE_MCP.md",
+        ROOT / "docs/MCP_MODES.md",
+    ]
+    for path in [p for p in guides if p.exists()] + [path for path in MCP_DOCS if (ROOT / "skills") in path.parents]:
         for name, action in TOOL_CALL.findall(path.read_text(encoding="utf-8")):
+            if name in simple_tools:
+                if action and simple_actions.get(name):
+                    assert action in simple_actions[name], (path, name, action)
+                continue
             assert name in tools, (path, name)
             model = tools[name]
             if action and model and (field := model.model_fields.get("action")):

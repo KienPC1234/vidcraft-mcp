@@ -1,7 +1,8 @@
 # Editing and delivery through MCP
 
 [Start the server](../README.md#mcp-client-setup) and open or create a project.
-The examples use names from the MCP server. Clients that show a single
+This guide covers **Full Mode** (`42` engine tools, default). For common creator tasks with lower context overhead (`10` session-aware tools, `VIDCRAFT_MCP_MODE=simple`), see [MCP Modes](MCP_MODES.md), [Simple MCP](SIMPLE_MCP.md), and [Agent Workflows](AGENT_WORKFLOWS.md).
+The examples below use names from the Full Mode MCP server. Clients that show a single
 `inp` parameter expect the fields for that input model nested inside it.
 
 ## Edit a revision

@@ -3,11 +3,11 @@ from __future__ import annotations
 
 import atexit
 import contextlib
-import io
+import hashlib
 import json
 import os
 import queue
-import selectors
+import re
 import shutil
 import signal
 import subprocess
@@ -15,15 +15,24 @@ import tempfile
 import threading
 import time
 import unicodedata
+import wave
+import weakref
 from collections.abc import Callable
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
 from vidcraft.ai.tts import TtsCapabilities, TtsRequest, TtsSpan, TtsVoice
 from vidcraft.domain.errors import DomainError, err
-from vidcraft.platforms import process_rss_mb
+from vidcraft.platforms import process_rss_mb, replace_file
+from vidcraft.storage.locks import file_lock
 from vidcraft.storage.store import sha256_file
+
+try:
+    from vidcraft.platforms.windows import WindowsJobObject
+except Exception:  # noqa: BLE001
+    WindowsJobObject = None  # type: ignore[assignment,misc]
 
 _MODEL_REVISION = "61b85e3d937fbbacb387714180e8182823512523"
 _CODEC_REVISION = "ceff0d0749bfb3fa2d61149794ec6feef0d1e1ae"
@@ -34,6 +43,14 @@ _MAX_PENDING = 4
 _DEFAULT_TIMEOUT_SEC = 180
 _DEFAULT_IDLE_SEC = 180.0
 _DEFAULT_THREADS = 2
+_DEFAULT_MAX_RSS_MB = 3072
+_TTS_CACHE_VERSION = "1"
+_MAX_WAV_BYTES = 64 * 1024 * 1024
+_HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
+_APPROVED_VOICES: dict[str, str] = {"minh-quan": "Minh Quân"}
+_CUSTOM_VOICE_ATTRS = ("voice_path", "voice_file", "ref_audio", "reference_audio", "speaker_wav", "prompt_audio")
+_CREATE_NO_WINDOW = 0x08000000
+_CREATE_NEW_PROCESS_GROUP = 0x00000200
 _ORIG_SUBPROCESS_RUN = subprocess.run
 
 _MODEL_HASHES = {
@@ -84,6 +101,7 @@ _WORKER_PREAMBLE = _CHECK_SDK + r"""
 import json
 import logging
 import os
+import random
 from pathlib import Path
 
 logging.disable(logging.CRITICAL)
@@ -111,6 +129,7 @@ text = json.load(sys.stdin)
 output = Path(sys.argv[5])
 engine = Vieneu(mode="v3turbo", backend="onnx", device="cpu", threads=2,
                 backbone_repo=str(output.parent), onnx_dir=sys.argv[2])
+random.seed(0)
 np.random.seed(0)
 audio = engine.infer(text, voice="Minh Quân", max_chars=180, batch_size=1)
 if engine.sample_rate != 48000 or audio.ndim != 1 or not 0 < len(audio) <= 48000 * 300:
@@ -193,9 +212,10 @@ for raw_line in sys.stdin:
             continue
         try:
             out_path = Path(output).resolve()
-            if not out_path.is_relative_to(staging_root) or out_path.suffix.lower() != ".wav":
+            if not out_path.is_relative_to(staging_root) or out_path.suffix.lower() != ".wav" or out_path.is_symlink():
                 _emit({"ok": False, "error": "invalid_output_path"})
                 continue
+            random.seed(0)
             np.random.seed(0)
             audio = engine.infer(text, voice=voice, max_chars=180, batch_size=1)
             n_samples = int(len(audio))
@@ -257,14 +277,26 @@ def _idle_sec() -> float:
 
 
 def _max_rss_mb() -> int | None:
-    raw = os.environ.get("VIDCRAFT_VIENEU_MAX_MB", "").strip()
+    raw = ""
+    for env_name in ("VIDCRAFT_VIENEU_MAX_RSS_MB", "VIDCRAFT_VIENEU_MAX_MB"):
+        candidate = os.environ.get(env_name, "").strip()
+        if candidate:
+            raw = candidate
+            break
     if not raw:
-        return None
+        return _DEFAULT_MAX_RSS_MB
     try:
         val = int(raw)
     except ValueError:
-        return None
+        return _DEFAULT_MAX_RSS_MB
     return val if val > 0 else None
+
+
+def tts_cache_enabled() -> bool:
+    raw = os.environ.get("VIDCRAFT_TTS_CACHE", "").strip().lower()
+    if not raw:
+        return True
+    return raw not in {"0", "false", "no", "off"}
 
 
 def _threads() -> int:
@@ -385,7 +417,344 @@ def _validate_runtime_version(runtime: Any) -> str:
     return runtime
 
 
-def _kill_proc(proc: subprocess.Popen[Any] | None) -> None:
+def _resolve_approved_voice(request: Any) -> str:
+    for attr in _CUSTOM_VOICE_ATTRS:
+        if getattr(request, attr, None):
+            raise err(
+                "POLICY",
+                "Custom voice files are not permitted for VieNeu synthesis",
+                location={"field": attr},
+            )
+    voice_id = getattr(request, "voice_id", None)
+    if not isinstance(voice_id, str) or not voice_id.strip():
+        raise err("SCHEMA", "Voice identifier must be a non-empty preset identifier")
+    if "/" in voice_id or "\\" in voice_id or ".." in voice_id or Path(voice_id).is_absolute():
+        raise err(
+            "POLICY",
+            "Arbitrary voice file paths are not permitted; use an approved preset",
+            location={"voice_id": voice_id},
+        )
+    preset = _APPROVED_VOICES.get(voice_id)
+    if preset is None:
+        raise err(
+            "POLICY",
+            "Voice is not an approved VieNeu preset",
+            location={"voice_id": voice_id},
+            details={"approved_voices": sorted(_APPROVED_VOICES)},
+        )
+    return preset
+
+
+def verify_pcm16_wav(
+    wav_path: Path,
+    *,
+    expected_sample_rate: int | None = None,
+) -> tuple[int, int, int, str]:
+    """Validate a non-empty PCM16 WAV file and return (samples, rate, channels, sha256)."""
+    if wav_path.is_symlink() or not wav_path.is_file():
+        raise ValueError("WAV path is not a regular file")
+    size = wav_path.stat().st_size
+    if not 0 < size <= _MAX_WAV_BYTES:
+        raise ValueError("WAV size exceeds limits")
+    with wave.open(str(wav_path), "rb") as reader:
+        samples = reader.getnframes()
+        rate = reader.getframerate()
+        channels = reader.getnchannels()
+        sampwidth = reader.getsampwidth()
+        comptype = reader.getcomptype()
+        if (
+            sampwidth != 2
+            or comptype != "NONE"
+            or samples <= 0
+            or rate <= 0
+            or channels not in (1, 2)
+        ):
+            raise ValueError("invalid PCM16 WAV header")
+        if expected_sample_rate is not None and rate != expected_sample_rate:
+            raise ValueError("unexpected WAV sample rate")
+        expected_pcm_bytes = samples * channels * sampwidth
+        if expected_pcm_bytes > _MAX_WAV_BYTES or size < 44 + expected_pcm_bytes:
+            raise ValueError("truncated PCM16 WAV payload")
+        remaining = samples
+        while remaining:
+            frames = min(65_536, remaining)
+            chunk = reader.readframes(frames)
+            if len(chunk) != frames * channels * sampwidth:
+                raise ValueError("truncated WAV frames")
+            remaining -= frames
+    return samples, rate, channels, sha256_file(wav_path)
+
+
+def compute_lexicon_digest(
+    lexicon: tuple[Any, ...],
+    *,
+    rate: float = 1.0,
+    span_langs: tuple[str, ...] = (),
+) -> str:
+    """Compute a deterministic SHA-256 digest for approved pronunciation rules and prosody."""
+    approved_entries = []
+    for entry in lexicon:
+        if not getattr(entry, "approved", False):
+            continue
+        approved_entries.append({
+            "id": str(getattr(entry, "id", "")),
+            "version": int(getattr(entry, "version", 1)),
+            "term": unicodedata.normalize("NFC", str(getattr(entry, "term", ""))),
+            "reading": unicodedata.normalize("NFC", str(getattr(entry, "reading", ""))),
+            "lang": str(getattr(entry, "lang", "")),
+            "voice_id": getattr(entry, "voice_id", None),
+        })
+    approved_entries.sort(
+        key=lambda item: (item["lang"], item["voice_id"] or "", item["id"], item["version"]),
+    )
+    payload = json.dumps(
+        {
+            "entries": approved_entries,
+            "rate": float(rate),
+            "span_langs": list(span_langs),
+        },
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+    ).encode("utf-8")
+    return hashlib.sha256(payload).hexdigest()
+
+
+def compute_tts_cache_key(
+    *,
+    cache_version: str = _TTS_CACHE_VERSION,
+    backend_id: str,
+    model_revision: str,
+    codec_revision: str,
+    voice_id: str,
+    normalized_text: str,
+    sample_rate: int,
+    lexicon_digest: str,
+) -> str:
+    """Build the content-addressed SHA-256 cache key for synthesized speech."""
+    payload = json.dumps(
+        [
+            cache_version,
+            backend_id,
+            model_revision,
+            codec_revision,
+            voice_id,
+            unicodedata.normalize("NFC", normalized_text),
+            int(sample_rate),
+            lexicon_digest,
+        ],
+        ensure_ascii=False,
+        separators=(",", ":"),
+    ).encode("utf-8")
+    return hashlib.sha256(payload).hexdigest()
+
+
+@dataclass(frozen=True)
+class CachedTtsEntry:
+    key: str
+    wav_path: Path
+    meta_path: Path
+    sha256: str
+    samples: int
+    sample_rate: int
+    channels: int
+    backend: str
+    model: str
+    model_version: str
+
+
+class TtsDiskCache:
+    """Content-addressed, atomically published disk cache for verified PCM16 WAVs."""
+
+    def __init__(self, cache_dir: Path) -> None:
+        self.cache_dir = cache_dir
+        self._lock = threading.Lock()
+
+    def _entry_paths(self, key: str) -> tuple[Path, Path]:
+        if not _HEX64_RE.fullmatch(key):
+            raise ValueError("invalid TTS cache key")
+        return self.cache_dir / f"{key}.wav", self.cache_dir / f"{key}.meta.json"
+
+    def _purge_corrupt(self, wav_path: Path, meta_path: Path) -> None:
+        for path in (wav_path, meta_path):
+            with contextlib.suppress(OSError):
+                path.unlink(missing_ok=True)
+
+    def _cache_lock(self):
+        return file_lock(self.cache_dir / ".tts-cache.lock")
+
+    @staticmethod
+    def _is_strict_int(value: Any) -> bool:
+        return isinstance(value, int) and not isinstance(value, bool)
+
+    def get(
+        self,
+        key: str,
+        *,
+        expected_sample_rate: int | None = None,
+    ) -> CachedTtsEntry | None:
+        try:
+            wav_path, meta_path = self._entry_paths(key)
+        except ValueError:
+            return None
+        if not self.cache_dir.is_dir():
+            return None
+        with self._lock, self._cache_lock():
+            if wav_path.is_symlink() or meta_path.is_symlink():
+                self._purge_corrupt(wav_path, meta_path)
+                return None
+            has_wav = wav_path.is_file()
+            has_meta = meta_path.is_file()
+            if not (has_wav and has_meta):
+                if has_wav or has_meta or wav_path.exists() or meta_path.exists():
+                    self._purge_corrupt(wav_path, meta_path)
+                return None
+            try:
+                meta = json.loads(meta_path.read_text(encoding="utf-8"))
+                if not isinstance(meta, dict):
+                    raise ValueError("invalid meta payload")
+                if meta.get("cache_version") != _TTS_CACHE_VERSION or meta.get("key") != key:
+                    raise ValueError("cache metadata version/key mismatch")
+                wav_sha = meta.get("wav_sha256")
+                if not isinstance(wav_sha, str) or not _HEX64_RE.fullmatch(wav_sha):
+                    raise ValueError("invalid wav_sha256")
+                meta_rate = meta.get("sample_rate")
+                meta_samples = meta.get("samples")
+                meta_channels = meta.get("channels")
+                backend = meta.get("backend")
+                model = meta.get("model")
+                model_version = meta.get("model_version")
+                if (
+                    not self._is_strict_int(meta_rate)
+                    or not self._is_strict_int(meta_samples)
+                    or not self._is_strict_int(meta_channels)
+                    or not isinstance(backend, str)
+                    or not isinstance(model, str)
+                    or not isinstance(model_version, str)
+                ):
+                    raise ValueError("incomplete metadata fields")
+                if expected_sample_rate is not None and meta_rate != expected_sample_rate:
+                    raise ValueError("sample rate mismatch")
+                samples, rate, channels, actual_sha = verify_pcm16_wav(
+                    wav_path,
+                    expected_sample_rate=meta_rate,
+                )
+                if (samples, rate, channels, actual_sha) != (meta_samples, meta_rate, meta_channels, wav_sha):
+                    raise ValueError("cached WAV does not match metadata digest")
+            except (OSError, ValueError, wave.Error, EOFError):
+                self._purge_corrupt(wav_path, meta_path)
+                return None
+            return CachedTtsEntry(
+                key=key,
+                wav_path=wav_path,
+                meta_path=meta_path,
+                sha256=actual_sha,
+                samples=samples,
+                sample_rate=rate,
+                channels=channels,
+                backend=backend,
+                model=model,
+                model_version=model_version,
+            )
+
+    def put(
+        self,
+        key: str,
+        source_wav: Path,
+        *,
+        backend: str,
+        model: str,
+        model_version: str,
+        model_revision: str,
+        codec_revision: str,
+        voice_id: str,
+        sample_rate: int,
+        lexicon_digest: str,
+    ) -> CachedTtsEntry:
+        wav_path, meta_path = self._entry_paths(key)
+        with self._lock:
+            self.cache_dir.mkdir(parents=True, mode=0o700, exist_ok=True)
+            with self._cache_lock():
+                nonce = uuid4().hex
+                tmp_wav = self.cache_dir / f".{key}.{nonce}.wav.tmp"
+                tmp_meta = self.cache_dir / f".{key}.{nonce}.meta.json.tmp"
+                try:
+                    shutil.copyfile(source_wav, tmp_wav)
+                    samples, rate_hz, channels, wav_sha256 = verify_pcm16_wav(
+                        tmp_wav,
+                        expected_sample_rate=sample_rate,
+                    )
+                    meta_payload = {
+                        "cache_version": _TTS_CACHE_VERSION,
+                        "key": key,
+                        "backend": backend,
+                        "model": model,
+                        "model_version": model_version,
+                        "model_revision": model_revision,
+                        "codec_revision": codec_revision,
+                        "voice_id": voice_id,
+                        "sample_rate": rate_hz,
+                        "channels": channels,
+                        "samples": samples,
+                        "wav_sha256": wav_sha256,
+                        "lexicon_digest": lexicon_digest,
+                    }
+                    tmp_meta.write_text(
+                        json.dumps(meta_payload, ensure_ascii=True, separators=(",", ":")) + "\n",
+                        encoding="utf-8",
+                    )
+                    for staged in (tmp_wav, tmp_meta):
+                        with staged.open("r+b") as handle:
+                            with contextlib.suppress(OSError):
+                                os.fsync(handle.fileno())
+                    replace_file(tmp_wav, wav_path)
+                    replace_file(tmp_meta, meta_path)
+                except BaseException:
+                    for staged in (tmp_wav, tmp_meta):
+                        with contextlib.suppress(OSError):
+                            staged.unlink(missing_ok=True)
+                    raise
+        return CachedTtsEntry(
+            key=key,
+            wav_path=wav_path,
+            meta_path=meta_path,
+            sha256=wav_sha256,
+            samples=samples,
+            sample_rate=rate_hz,
+            channels=channels,
+            backend=backend,
+            model=model,
+            model_version=model_version,
+        )
+
+
+_CACHE_STATS_LOCK = threading.Lock()
+_CACHE_HITS = 0
+_CACHE_MISSES = 0
+_LAST_CACHE_HIT: bool | None = None
+
+
+def record_tts_cache_event(*, hit: bool) -> None:
+    """Record a speech disk cache hit/miss for telemetry."""
+    global _CACHE_HITS, _CACHE_MISSES, _LAST_CACHE_HIT
+    with _CACHE_STATS_LOCK:
+        if hit:
+            _CACHE_HITS += 1
+        else:
+            _CACHE_MISSES += 1
+        _LAST_CACHE_HIT = hit
+
+
+def _is_windows() -> bool:
+    return os.name == "nt"
+
+
+def _kill_proc(proc: subprocess.Popen[Any] | None, *, job: Any = None) -> None:
+    if job is not None:
+        with contextlib.suppress(OSError, RuntimeError):
+            job.terminate(exit_code=1)
+        with contextlib.suppress(OSError, RuntimeError):
+            job.close()
     if proc is None:
         return
     if proc.poll() is not None:
@@ -411,15 +780,60 @@ def _write_json_line(proc: subprocess.Popen[Any], payload: dict[str, Any]) -> No
     stdin.flush()
 
 
-def _stream_fd(stream: Any) -> int | None:
-    fileno_fn = getattr(stream, "fileno", None)
-    if not callable(fileno_fn):
-        return None
-    try:
-        fd = fileno_fn()
-    except (OSError, ValueError, io.UnsupportedOperation):
-        return None
-    return fd if isinstance(fd, int) and fd >= 0 else None
+class _PipeLineReader:
+    """Cross-platform persistent background reader over a worker stdout stream."""
+
+    def __init__(self, stream: Any) -> None:
+        self._stream = stream
+        self._queue: queue.Queue[bytes | str | BaseException | None] = queue.Queue()
+        self._closed = threading.Event()
+        self._thread = threading.Thread(
+            target=self._pump,
+            name="vieneu-stdout-reader",
+            daemon=True,
+        )
+        self._thread.start()
+
+    def _pump(self) -> None:
+        try:
+            while not self._closed.is_set():
+                line = self._stream.readline()
+                if not line:
+                    self._queue.put(None)
+                    return
+                self._queue.put(line)
+        except BaseException as exc:  # noqa: BLE001
+            if self._closed.is_set():
+                self._queue.put(None)
+            else:
+                self._queue.put(exc)
+
+    def get(self, timeout: float) -> bytes | str | BaseException | None:
+        return self._queue.get(timeout=timeout)
+
+    def is_alive(self) -> bool:
+        return self._thread.is_alive()
+
+    def close(self) -> None:
+        self._closed.set()
+
+    def join(self, timeout: float = 0.2) -> None:
+        if self._thread.is_alive():
+            self._thread.join(timeout=timeout)
+
+
+_PIPE_READERS_LOCK = threading.Lock()
+_PIPE_READERS: weakref.WeakKeyDictionary[Any, _PipeLineReader] = weakref.WeakKeyDictionary()
+
+
+def _get_pipe_reader(stdout: Any) -> _PipeLineReader:
+    with _PIPE_READERS_LOCK:
+        reader = _PIPE_READERS.get(stdout)
+        if reader is None or (not reader.is_alive() and reader._queue.empty()):
+            reader = _PipeLineReader(stdout)
+            with contextlib.suppress(TypeError):
+                _PIPE_READERS[stdout] = reader
+        return reader
 
 
 def _read_json_line(
@@ -429,65 +843,21 @@ def _read_json_line(
     timeout: float,
     cancel: Callable[[], bool] | None,
     max_mb: int | None,
+    reader: _PipeLineReader | None = None,
 ) -> dict[str, Any]:
     stdout = proc.stdout
     if stdout is None:
         raise _WorkerCrashed("worker stdout unavailable")
+    nl = rx_buf.find(b"\n")
+    if nl != -1:
+        raw = bytes(rx_buf[:nl + 1])
+        del rx_buf[:nl + 1]
+        return _parse_json_line(raw.decode("utf-8", errors="strict"))
+
+    pipe_reader = reader if reader is not None else _get_pipe_reader(stdout)
     deadline = time.monotonic() + timeout
-    fd = _stream_fd(stdout)
-    if fd is not None:
-        with selectors.DefaultSelector() as sel:
-            sel.register(fd, selectors.EVENT_READ)
-            while True:
-                nl = rx_buf.find(b"\n")
-                if nl != -1:
-                    raw = bytes(rx_buf[:nl + 1])
-                    del rx_buf[:nl + 1]
-                    return _parse_json_line(raw.decode("utf-8", errors="strict"))
-                if cancel is not None and cancel():
-                    raise _WorkerCancelled()
-                if max_mb is not None and getattr(proc, "pid", None):
-                    rss = process_rss_mb(proc.pid)
-                    if rss is not None and rss > max_mb:
-                        raise _WorkerMemoryExceeded(rss)
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    raise _WorkerTimedOut()
-                events = sel.select(timeout=min(0.05, remaining))
-                if not events:
-                    if proc.poll() is not None and not rx_buf:
-                        try:
-                            chunk = os.read(fd, 4096)
-                        except OSError as exc:
-                            raise _WorkerCrashed("worker pipe closed") from exc
-                        if not chunk:
-                            raise _WorkerCrashed("worker exited unexpectedly")
-                        rx_buf.extend(chunk)
-                    continue
-                try:
-                    chunk = os.read(fd, 4096)
-                except OSError as exc:
-                    raise _WorkerCrashed("worker read failed") from exc
-                if not chunk:
-                    if rx_buf:
-                        raw = bytes(rx_buf)
-                        rx_buf.clear()
-                        return _parse_json_line(raw.decode("utf-8", errors="strict"))
-                    raise _WorkerCrashed("worker closed stdout")
-                rx_buf.extend(chunk)
-
-    # Fallback for non-fd streams (e.g. unit-test mocks using StringIO/BytesIO).
-    result_q: queue.Queue[str | bytes | BaseException] = queue.Queue(maxsize=1)
-
-    def _reader() -> None:
-        try:
-            line = stdout.readline()
-            result_q.put(line)
-        except BaseException as exc:  # noqa: BLE001
-            result_q.put(exc)
-
-    thread = threading.Thread(target=_reader, daemon=True)
-    thread.start()
+    dead_since: float | None = None
+    item: bytes | str | BaseException | None = None
     while True:
         if cancel is not None and cancel():
             raise _WorkerCancelled()
@@ -499,19 +869,54 @@ def _read_json_line(
         if remaining <= 0:
             raise _WorkerTimedOut()
         try:
-            item = result_q.get(timeout=min(0.05, remaining))
+            item = pipe_reader.get(timeout=min(0.05, remaining))
             break
         except queue.Empty:
-            if proc.poll() is not None and not thread.is_alive():
-                raise _WorkerCrashed("worker exited unexpectedly") from None
+            if proc.poll() is not None:
+                try:
+                    item = pipe_reader._queue.get_nowait()
+                    break
+                except queue.Empty:
+                    pass
+                if not pipe_reader.is_alive():
+                    if cancel is not None and cancel():
+                        raise _WorkerCancelled() from None
+                    raise _WorkerCrashed("worker exited unexpectedly") from None
+                now = time.monotonic()
+                if dead_since is None:
+                    dead_since = now
+                elif now - dead_since >= 0.5:
+                    if cancel is not None and cancel():
+                        raise _WorkerCancelled() from None
+                    raise _WorkerCrashed("worker exited unexpectedly") from None
             continue
+
+    if item is None:
+        if cancel is not None and cancel():
+            raise _WorkerCancelled()
+        if rx_buf:
+            raw = bytes(rx_buf)
+            rx_buf.clear()
+            return _parse_json_line(raw.decode("utf-8", errors="strict"))
+        raise _WorkerCrashed("worker closed stdout")
     if isinstance(item, BaseException):
+        if cancel is not None and cancel():
+            raise _WorkerCancelled() from item
         raise _WorkerCrashed("worker stdout read error") from item
     if isinstance(item, bytes):
+        if rx_buf:
+            item = bytes(rx_buf) + item
+            rx_buf.clear()
         text = item.decode("utf-8", errors="strict")
     else:
-        text = item
+        if rx_buf:
+            text = bytes(rx_buf).decode("utf-8", errors="strict") + item
+            rx_buf.clear()
+        else:
+            text = item
     if not text:
+        if cancel is not None and cancel():
+            raise _WorkerCancelled()
         raise _WorkerCrashed("worker closed stdout")
     return _parse_json_line(text)
 
@@ -535,10 +940,14 @@ class _VieneuWarmWorker:
         self._state_lock = threading.Lock()
         self._pending = 0
         self._proc: subprocess.Popen[Any] | None = None
+        self._job: Any = None
+        self._reader: _PipeLineReader | None = None
         self._rx_buf = bytearray()
         self._staging: tempfile.TemporaryDirectory[str] | None = None
         self._epoch = 0
         self._requests_served = 0
+        self._rss_recycles = 0
+        self._last_rss_mb: float | None = None
         self._model_version: str | None = None
         self._model_load_sec: float | None = None
         self._last_used_at: float | None = None
@@ -582,7 +991,11 @@ class _VieneuWarmWorker:
         with self._state_lock:
             self._cancel_idle_timer_locked()
             proc = self._proc
+            job = self._job
+            reader = self._reader
             staging = self._staging
+        if reader is not None:
+            reader.close()
         if proc is not None:
             if graceful and proc.poll() is None:
                 try:
@@ -591,17 +1004,27 @@ class _VieneuWarmWorker:
                         with contextlib.suppress(OSError):
                             proc.stdin.close()
                     proc.wait(timeout=2)
+                    if job is not None:
+                        with contextlib.suppress(OSError, RuntimeError):
+                            job.close()
                 except (OSError, subprocess.SubprocessError, _WorkerCrashed):
-                    _kill_proc(proc)
+                    _kill_proc(proc, job=job)
             else:
-                _kill_proc(proc)
+                _kill_proc(proc, job=job)
             for pipe in (proc.stdin, proc.stdout):
                 if pipe is not None:
                     with contextlib.suppress(OSError):
                         pipe.close()
+        elif job is not None:
+            with contextlib.suppress(OSError, RuntimeError):
+                job.close()
+        if reader is not None:
+            reader.join(timeout=0.2)
         with self._state_lock:
             if self._proc is proc:
                 self._proc = None
+                self._job = None
+                self._reader = None
                 self._staging = None
                 self._rx_buf.clear()
                 self._requests_served = 0
@@ -624,6 +1047,11 @@ class _VieneuWarmWorker:
         self._teardown_worker(graceful=False)
 
     def status(self) -> dict[str, Any]:
+        with _CACHE_STATS_LOCK:
+            cache_hits = _CACHE_HITS
+            cache_misses = _CACHE_MISSES
+            last_cache_hit = _LAST_CACHE_HIT
+        max_mb = _max_rss_mb()
         with self._state_lock:
             proc = self._proc
             alive = proc is not None and proc.poll() is None
@@ -636,7 +1064,13 @@ class _VieneuWarmWorker:
                     "idle_sec": 0.0,
                     "idle_timeout_sec": _idle_sec(),
                     "rss_mb": None,
+                    "max_rss_mb": max_mb,
+                    "rss_recycles": self._rss_recycles,
+                    "last_rss_mb": self._last_rss_mb,
                     "model_load_sec": None,
+                    "cache_hits": cache_hits,
+                    "cache_misses": cache_misses,
+                    "last_cache_hit": last_cache_hit,
                 }
             idle_elapsed = 0.0
             if not self._busy and self._last_used_at is not None:
@@ -651,7 +1085,13 @@ class _VieneuWarmWorker:
                 "idle_sec": idle_elapsed,
                 "idle_timeout_sec": _idle_sec(),
                 "rss_mb": round(rss, 2) if rss is not None else None,
+                "max_rss_mb": max_mb,
+                "rss_recycles": self._rss_recycles,
+                "last_rss_mb": self._last_rss_mb,
                 "model_load_sec": self._model_load_sec,
+                "cache_hits": cache_hits,
+                "cache_misses": cache_misses,
+                "last_cache_hit": last_cache_hit,
             }
 
     def _ensure_checkpoints_verified(
@@ -723,16 +1163,19 @@ class _VieneuWarmWorker:
             json.dumps(tuple(_CODEC_HASHES)),
             _MODEL_REVISION, _CODEC_REVISION, str(threads), staging.name,
         ]
-        if max_mb is not None and os.name == "posix":
+        if max_mb is not None and os.name == "posix" and not _is_windows():
             prlimit_bin = shutil.which("prlimit")
             if prlimit_bin is not None:
                 cmd = [prlimit_bin, f"--rss={max_mb * 1024 * 1024}", "--", *cmd]
 
         popen_kwargs: dict[str, Any] = {}
-        if os.name == "posix":
+        if _is_windows():
+            popen_kwargs["creationflags"] = (
+                getattr(subprocess, "CREATE_NO_WINDOW", _CREATE_NO_WINDOW)
+                | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", _CREATE_NEW_PROCESS_GROUP)
+            )
+        elif os.name == "posix":
             popen_kwargs["start_new_session"] = True
-        elif os.name == "nt":
-            popen_kwargs["creationflags"] = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
 
         t0 = time.perf_counter()
         try:
@@ -750,13 +1193,31 @@ class _VieneuWarmWorker:
             staging.cleanup()
             raise _WorkerCrashed("failed to launch VieNeu worker") from exc
 
-        if on_proc is not None:
-            with contextlib.suppress(Exception):
-                on_proc(proc)
+        job: Any = None
+        reader: _PipeLineReader | None = None
         rx_buf = bytearray()
         try:
+            if _is_windows() and WindowsJobObject is not None:
+                try:
+                    job = WindowsJobObject(memory_mb=max_mb, kill_on_close=True)
+                    job.assign(proc)
+                except OSError:
+                    if job is not None:
+                        with contextlib.suppress(Exception):
+                            job.close()
+                    job = None
+
+            reader = _PipeLineReader(proc.stdout) if proc.stdout is not None else None
+            if reader is not None:
+                with _PIPE_READERS_LOCK:
+                    with contextlib.suppress(TypeError):
+                        _PIPE_READERS[proc.stdout] = reader
+
+            if on_proc is not None:
+                with contextlib.suppress(Exception):
+                    on_proc(proc)
             ready_msg = _read_json_line(
-                proc, rx_buf, timeout=timeout, cancel=cancel, max_mb=max_mb,
+                proc, rx_buf, timeout=timeout, cancel=cancel, max_mb=max_mb, reader=reader,
             )
             if not ready_msg.get("ready"):
                 raise _WorkerCrashed("worker did not emit ready handshake")
@@ -767,12 +1228,28 @@ class _VieneuWarmWorker:
                 raise _WorkerCrashed("worker revision mismatch")
             runtime = _validate_runtime_version(ready_msg.get("runtime"))
         except (_WorkerCancelled, _WorkerTimedOut, _WorkerMemoryExceeded):
-            _kill_proc(proc)
+            if reader is not None:
+                reader.close()
+            _kill_proc(proc, job=job)
+            for pipe in (proc.stdin, proc.stdout):
+                if pipe is not None:
+                    with contextlib.suppress(OSError):
+                        pipe.close()
+            if reader is not None:
+                reader.join(timeout=0.2)
             staging.cleanup()
             raise
         except Exception as exc:
             rc = proc.poll()
-            _kill_proc(proc)
+            if reader is not None:
+                reader.close()
+            _kill_proc(proc, job=job)
+            for pipe in (proc.stdin, proc.stdout):
+                if pipe is not None:
+                    with contextlib.suppress(OSError):
+                        pipe.close()
+            if reader is not None:
+                reader.join(timeout=0.2)
             staging.cleanup()
             if rc == 2:
                 raise err("NEEDS_EXTRA", "VieNeu requires SDK 3.8.3 and sea-g2p 0.10.0") from exc
@@ -787,6 +1264,8 @@ class _VieneuWarmWorker:
         with self._state_lock:
             self._epoch += 1
             self._proc = proc
+            self._job = job
+            self._reader = reader
             self._rx_buf = rx_buf
             self._staging = staging
             self._requests_served = 0
@@ -803,12 +1282,15 @@ class _VieneuWarmWorker:
         model: Path,
         codec: Path,
         text: str,
+        voice: str = "Minh Quân",
         destination: Path,
         on_proc: Callable[[subprocess.Popen | None], None] | None,
         cancel: Callable[[], bool] | None,
     ) -> str:
         if cancel is not None and cancel():
             raise err("INTERRUPTED", "VieNeu synthesis cancelled")
+        if voice not in _APPROVED_VOICES.values():
+            raise err("POLICY", "Voice is not an approved VieNeu preset", location={"voice": voice})
 
         with self._queue_lock:
             if self._pending >= _MAX_PENDING:
@@ -827,6 +1309,7 @@ class _VieneuWarmWorker:
                     model=model,
                     codec=codec,
                     text=text,
+                    voice=voice,
                     destination=destination,
                     on_proc=on_proc,
                     cancel=cancel,
@@ -845,6 +1328,7 @@ class _VieneuWarmWorker:
         model: Path,
         codec: Path,
         text: str,
+        voice: str,
         destination: Path,
         on_proc: Callable[[subprocess.Popen | None], None] | None,
         cancel: Callable[[], bool] | None,
@@ -875,6 +1359,7 @@ class _VieneuWarmWorker:
 
                 with self._state_lock:
                     proc = self._proc
+                    reader = self._reader
                     need_start = proc is None or proc.poll() is not None
 
                 if not need_start and proc is not None:
@@ -886,7 +1371,7 @@ class _VieneuWarmWorker:
                         _write_json_line(proc, {"op": "ping"})
                         pong = _read_json_line(
                             proc, self._rx_buf, timeout=min(5.0, float(timeout)),
-                            cancel=cancel, max_mb=max_mb,
+                            cancel=cancel, max_mb=max_mb, reader=reader,
                         )
                         if not pong.get("ok"):
                             raise _WorkerCrashed("ping failed")
@@ -938,6 +1423,7 @@ class _VieneuWarmWorker:
 
                 with self._state_lock:
                     proc = self._proc
+                    reader = self._reader
                     staging = self._staging
                     model_version = self._model_version
                     if proc is None or staging is None or model_version is None:
@@ -954,11 +1440,11 @@ class _VieneuWarmWorker:
                         "op": "synthesize",
                         "text": text,
                         "output": str(req_wav),
-                        "voice": "Minh Quân",
+                        "voice": voice,
                     })
                     resp = _read_json_line(
                         proc, self._rx_buf, timeout=float(timeout),
-                        cancel=cancel, max_mb=max_mb,
+                        cancel=cancel, max_mb=max_mb, reader=reader,
                     )
                 except _WorkerCancelled:
                     self._teardown_worker(graceful=False)
@@ -984,15 +1470,29 @@ class _VieneuWarmWorker:
                     raise err("MEDIA", "VieNeu could not synthesize and verify audio")
 
                 try:
+                    if not req_wav.is_file() or req_wav.stat().st_size <= 44:
+                        raise OSError("missing or empty synthesized WAV")
                     shutil.copyfile(req_wav, destination)
                 except OSError as exc:
                     raise err("MEDIA", "VieNeu could not synthesize and verify audio") from exc
                 finally:
                     req_wav.unlink(missing_ok=True)
 
+                pid = getattr(proc, "pid", None)
+                post_rss = (
+                    process_rss_mb(pid)
+                    if max_mb is not None and isinstance(pid, int) and pid > 0
+                    else None
+                )
                 with self._state_lock:
                     self._requests_served += 1
                     self._last_used_at = time.monotonic()
+                    if post_rss is not None:
+                        self._last_rss_mb = round(post_rss, 2)
+                if post_rss is not None and max_mb is not None and post_rss > max_mb:
+                    with self._state_lock:
+                        self._rss_recycles += 1
+                    self._teardown_worker(graceful=True)
                 return model_version
 
             raise err("MEDIA", "VieNeu could not synthesize and verify audio")
@@ -1085,7 +1585,10 @@ class VieneuTurboTts:
         *,
         on_proc: Callable[[subprocess.Popen | None], None] | None = None,
         cancel: Callable[[], bool] | None = None,
+        cache_dir: Path | None = None,
+        use_cache: bool | None = None,
     ) -> str:
+        voice = _resolve_approved_voice(request)
         if request.rate != 1.0:
             raise err("UNSUPPORTED", "VieNeu Turbo only supports the preset speaking rate")
         if cancel is not None and cancel():
@@ -1097,19 +1600,76 @@ class VieneuTurboTts:
         model, codec = _checkpoints(cache)
         text = _join_spans(spans)
 
+        effective_use_cache = (
+            (use_cache if use_cache is not None else (cache_dir is not None))
+            and tts_cache_enabled()
+        )
+        disk_cache: TtsDiskCache | None = None
+        cache_key: str | None = None
+        lexicon_digest = ""
+        if effective_use_cache:
+            if cache_dir is None:
+                from vidcraft.settings import Settings
+
+                resolved_cache_dir = Settings().shared_cache_dir / "tts_cache"
+            else:
+                resolved_cache_dir = cache_dir
+            lexicon_digest = compute_lexicon_digest(
+                getattr(request, "lexicon", ()),
+                rate=request.rate,
+                span_langs=tuple(s.lang for s in spans),
+            )
+            cache_key = compute_tts_cache_key(
+                backend_id="vieneu-turbo",
+                model_revision=_MODEL_REVISION,
+                codec_revision=_CODEC_REVISION,
+                voice_id=request.voice_id,
+                normalized_text=unicodedata.normalize("NFC", text),
+                sample_rate=48000,
+                lexicon_digest=lexicon_digest,
+            )
+            disk_cache = TtsDiskCache(resolved_cache_dir)
+            cached = disk_cache.get(cache_key, expected_sample_rate=48000)
+            if cached is not None:
+                try:
+                    destination.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copyfile(cached.wav_path, destination)
+                    record_tts_cache_event(hit=True)
+                    return cached.model_version
+                except OSError:
+                    pass
+
         if subprocess.run is not _ORIG_SUBPROCESS_RUN:
             _verify_all_checkpoints(cache, model, codec)
-            return _synthesize_oneshot(
+            model_version = _synthesize_oneshot(
                 python=python, model=model, codec=codec, text=text, destination=destination,
             )
+        else:
+            model_version = _WARM_WORKER.synthesize(
+                python=python,
+                cache=cache,
+                model=model,
+                codec=codec,
+                text=text,
+                voice=voice,
+                destination=destination,
+                on_proc=on_proc,
+                cancel=cancel,
+            )
 
-        return _WARM_WORKER.synthesize(
-            python=python,
-            cache=cache,
-            model=model,
-            codec=codec,
-            text=text,
-            destination=destination,
-            on_proc=on_proc,
-            cancel=cancel,
-        )
+        if disk_cache is not None and cache_key is not None:
+            disk_cache.put(
+                cache_key,
+                destination,
+                backend="vieneu-turbo",
+                model=_CAPABILITIES.model,
+                model_version=model_version,
+                model_revision=_MODEL_REVISION,
+                codec_revision=_CODEC_REVISION,
+                voice_id=request.voice_id,
+                sample_rate=48000,
+                lexicon_digest=lexicon_digest,
+            )
+            record_tts_cache_event(hit=False)
+
+        return model_version

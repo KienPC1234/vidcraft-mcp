@@ -114,13 +114,20 @@ def project_maintain_impl(settings, inp) -> dict:
 
 
 def asset_ingest_impl(settings, inp) -> dict:
-    from vidcraft.app.service import ingest_local
+    from vidcraft.app.assets import ingest_local
     from vidcraft.storage.store import load_project
 
     try:
-        meta = ingest_local(settings, inp.project_id, Path(inp.path).expanduser(), mode=inp.mode)
+        meta = ingest_local(
+            settings,
+            inp.project_id,
+            Path(inp.path).expanduser(),
+            mode=inp.mode,
+            strict_probe=True,
+        )
+        next_acts = ["project_maintain"] if meta.get("kind") == "font" else ["timeline_patch"]
         return ok({"asset": meta}, load_project(settings, inp.project_id).revision,
-                   next_actions=["timeline_patch"])
+                   next_actions=next_acts)
     except Exception as e:  # noqa: BLE001
         return fail(e)
 

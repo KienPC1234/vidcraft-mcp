@@ -17,11 +17,11 @@ _ISOLATION_POLICIES: tuple[IsolationPolicy, ...] = (
 )
 
 
-def _browser_isolation() -> IsolationPolicy:
-    """Resolve browser isolation policy from ``VIDCRAFT_BROWSER_ISOLATION``."""
-    raw = os.environ.get("VIDCRAFT_BROWSER_ISOLATION", "").strip()
+def _isolation_policy(env_name: str, default: IsolationPolicy) -> IsolationPolicy:
+    """Resolve and validate an isolation policy from environment variable ``env_name``."""
+    raw = os.environ.get(env_name, "").strip()
     if not raw:
-        return "ISOLATION_BEST_EFFORT"
+        return default
     if raw == "ISOLATION_REQUIRED":
         return "ISOLATION_REQUIRED"
     if raw == "ISOLATION_BEST_EFFORT":
@@ -30,11 +30,21 @@ def _browser_isolation() -> IsolationPolicy:
         return "TRUSTED_LOCAL_ONLY"
     raise err(
         "POLICY",
-        f"invalid VIDCRAFT_BROWSER_ISOLATION {raw!r}; expected one of {', '.join(_ISOLATION_POLICIES)}",
-        location={"env": "VIDCRAFT_BROWSER_ISOLATION"},
+        f"invalid {env_name} {raw!r}; expected one of {', '.join(_ISOLATION_POLICIES)}",
+        location={"env": env_name},
         details={"value": raw, "allowed": list(_ISOLATION_POLICIES)},
         suggestions=[{"action": "set_valid_isolation_policy"}],
     )
+
+
+def _browser_isolation() -> IsolationPolicy:
+    """Resolve browser isolation policy from ``VIDCRAFT_BROWSER_ISOLATION``."""
+    return _isolation_policy("VIDCRAFT_BROWSER_ISOLATION", "ISOLATION_BEST_EFFORT")
+
+
+def _untrusted_isolation() -> IsolationPolicy:
+    """Resolve untrusted/draft isolation policy from ``VIDCRAFT_UNTRUSTED_ISOLATION``."""
+    return _isolation_policy("VIDCRAFT_UNTRUSTED_ISOLATION", "ISOLATION_REQUIRED")
 
 
 def _data_dir() -> Path:
@@ -147,6 +157,7 @@ class Settings:
     max_duration_sec: float = float(os.environ.get("VIDCRAFT_MAX_DURATION_SEC", "7200"))
     max_pixels: int = int(os.environ.get("VIDCRAFT_MAX_PIXELS", "33177600"))
     browser_isolation: IsolationPolicy = field(default_factory=_browser_isolation)
+    untrusted_isolation: IsolationPolicy = field(default_factory=_untrusted_isolation)
     # approved roots for local ingest (master §17.1, AGENTS §4).
     # Default = data dir + system temp; cwd only via VIDCRAFT_ALLOW_CWD_TMP=1
     # (or when cwd is inside the data dir).

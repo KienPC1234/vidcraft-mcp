@@ -145,9 +145,9 @@ def test_v1_fallback_caption_frame_matches_v1_export(tmp_path):
     preview = render_project_frame(s, p, assets, meta, 10, quality="full",
                                    cache=cache,
                                    trust_store=TrustStore(tmp_path / "trust.json"))
-    assert preview.render_backend == "v1-preview"
+    assert preview.render_backend == "v2-slice"
     exported = _export_frame(s, export, 10)
     diff = _mean_abs(_preview_rgb(preview), exported)
-    assert diff < 20.0, diff
-    # The caption is present in both (non-flat frame), not a silent omission.
+    assert diff < 6.0, diff
+    # The caption is really burned (non-flat frame), not a silent omission.
     assert len(np.unique(_preview_rgb(preview).reshape(-1, 3), axis=0)) > 1

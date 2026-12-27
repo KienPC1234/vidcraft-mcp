@@ -119,13 +119,18 @@ def parse_tailwind_version(raw: str) -> str:
 
 def probe_toolchain(
     probe_version: Any | None = None,
+    *,
+    require_tailwind: bool = False,
 ) -> dict[str, Any]:
     """Report the pinned toolchain without executing any package code.
 
     ``probe_version(name, path)`` is an injectable ``--version`` runner used
     by tests; production passes ``None`` and probes via a sandboxed argv run
-    in :mod:`vidcraft.codevideo.worker.compiler`. The report never contains
-    absolute host paths — only binary names and version strings.
+    in :mod:`vidcraft.codevideo.worker.compiler`. When ``require_tailwind`` is
+    ``False`` (default for TS/TSX-only builds with no ``.css`` inputs), a
+    missing or failing Tailwind CLI is reported as ``tailwind_available: False``
+    rather than raising ``NEEDS_EXTRA``. The report never contains absolute
+    host paths — only binary names and version strings.
     """
     node = which("node")
     esbuild = which("esbuild")
@@ -145,18 +150,35 @@ def probe_toolchain(
 
         versions["node"] = _check_node_version(_run_version("node", node))
         versions["esbuild"] = _check_esbuild_version(_run_version("esbuild", esbuild))
-        if tailwind:
-            versions["tailwindcss"] = parse_tailwind_version(
-                _run_version("tailwindcss", tailwind))
     else:
         versions["node"] = _check_node_version(probe_version("node", node))
         versions["esbuild"] = _check_esbuild_version(probe_version("esbuild", esbuild))
-        if tailwind:
-            versions["tailwindcss"] = parse_tailwind_version(
-                str(probe_version("tailwindcss", tailwind)))
+
+    tailwind_available = False
+    if tailwind:
+        try:
+            if probe_version is None:
+                from .compiler import run_version as _run_version
+
+                raw_tw = _run_version("tailwindcss", tailwind)
+            else:
+                raw_tw = str(probe_version("tailwindcss", tailwind))
+            versions["tailwindcss"] = parse_tailwind_version(raw_tw)
+            tailwind_available = True
+        except DomainError:
+            if require_tailwind:
+                raise
+            tailwind_available = False
+    elif require_tailwind:
+        raise _needs_extra(
+            "missing tailwindcss: CSS inputs need the pinned Tailwind CLI; "
+            "VIDCraft never installs or downloads it",
+            missing=["tailwindcss"],
+        )
+
     return {
         "configured": True,
         "binaries": sorted(ALLOWED_BINARIES),
         "versions": versions,
-        "tailwind_available": tailwind is not None,
+        "tailwind_available": tailwind_available,
     }

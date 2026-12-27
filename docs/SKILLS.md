@@ -8,6 +8,7 @@ a configured VIDCraft MCP server and do not install or start it themselves.
 
 | User intent | Skill |
 |---|---|
+| General creator video workflows (auto-routes Simple vs Full MCP) | [VIDCraft Primary](../skills/vidcraft/SKILL.md) |
 | Cut, arrange or change an existing timeline and manage revisions | [Core Editing](../skills/vidcraft-core-editing/SKILL.md) |
 | Resolve missing footage and compile a brief into a shot plan and EDL | [Video Director](../skills/vidcraft-video-director/SKILL.md) |
 | Deliver an editable project, media, QA and credits from a complete brief | [Project Workflow](../skills/vidcraft-project-workflow/SKILL.md) |
@@ -25,7 +26,7 @@ workflow is needed, such as Code Video for an HTML title inside a social edit.
 
 Use an explicit trigger, a short procedure, and local references for
 conditional details. Keep UI metadata under `interface` in
-`agents/openai.yaml`. Check quoted tool names against the live MCP contract,
+`agents/openai.yaml`. Check quoted tool names against the live MCP contract (`simple` or `full` mode),
 op options against `op_inspect`, and feature boundaries against [current status](STATUS.md).
 A dated engineering report is evidence for its checkpoint.
 

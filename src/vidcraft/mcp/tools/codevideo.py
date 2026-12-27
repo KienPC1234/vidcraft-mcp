@@ -14,6 +14,24 @@ def codevideo_impl(settings, trust_store, inp) -> dict:
     from vidcraft.domain.errors import err
 
     try:
+        if inp.action == "scaffold":
+            from vidcraft.codevideo.primitives import scaffold_vcm_module
+
+            data = scaffold_vcm_module(
+                settings,
+                path=inp.path,
+                module_id=inp.module_id,
+                title=inp.title or "Untitled Composition",
+                width=int(inp.width),
+                height=int(inp.height),
+                fps_num=int(inp.fps_num),
+                fps_den=int(inp.fps_den),
+                duration_frames=int(inp.duration_frames or 120),
+                project_id=inp.project_id,
+                force=bool(inp.force),
+                include_primitives=bool(inp.include_primitives),
+            )
+            return ok(data, 0, next_actions=["codevideo(action='build')"])
         if inp.action == "model_scene":
             from vidcraft.codevideo.model_scene import create_model_scene
 

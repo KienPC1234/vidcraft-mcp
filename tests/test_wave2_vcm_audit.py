@@ -143,7 +143,7 @@ def test_mcp_codevideo_action_set_has_no_approve_path() -> None:
     server ever calls ``TrustStore.approve`` (CLI/GUI-only)."""
     action_ann = CodeVideoIn.model_fields["action"].annotation
     assert set(typing.get_args(action_ann)) == {
-        "validate", "describe", "library", "build",
+        "validate", "describe", "library", "build", "scaffold",
         "trust_request", "trust_status", "preview", "model_scene",
     }
     tool_src = (SRC / "mcp" / "tools" / "codevideo.py").read_text(encoding="utf-8")

@@ -530,16 +530,6 @@ def _write_export_subtitles(project, output: Path, windows: dict | None = None) 
 
 def artifact_scopes(art: Path, samples: int = 3) -> list[dict]:
     """Measure scopes on evenly spaced frames (measurements, never verdicts)."""
-    from vidcraft.render import frames as _frames
-    from vidcraft.render import scopes as _scopes
+    from vidcraft.app.execution import artifact_scopes as _impl
 
-    dur = float(_frames.duration_sec(art) or 0.0)
-    times = [0.0] if dur <= 0 else [
-        round(dur * i / samples, 3) for i in range(samples)]
-    out: list[dict] = []
-    for t in times:
-        grabbed = _frames.grab_frames(art, [t])
-        if not grabbed:
-            continue
-        out.append({"t": t, **_scopes.scopes_bundle(grabbed[0])})
-    return out
+    return _impl(art, samples)

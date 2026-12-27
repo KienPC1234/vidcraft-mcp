@@ -169,6 +169,10 @@ def _run_graph(stream: Any, s: Settings, timeout: int = 600, cwd: Path | None = 
     _run(cmd, timeout=timeout, cwd=cwd, on_proc=on_proc, is_cancelled=is_cancelled)
 
 
+_ORIG_RUN = _run
+_ORIG_RUN_GRAPH = _run_graph
+
+
 def encode_alpha_png_sequence(s: Settings, frames_dir: Path, pattern: str,
                               fps_num: int, fps_den: int, out: Path,
                               timeout: int = 600) -> Path:
@@ -1419,7 +1423,8 @@ def render_project(s: Settings, project: Project, assets: dict[str, Path], out: 
                    progress=None, cancel=None, on_proc=None,
                    sequences: dict[str, Project] | None = None,
                    delivery: dict | None = None,
-                   record: dict | None = None) -> Path:
+                   record: dict | None = None,
+                   incremental: bool | None = None) -> Path:
     """M1 renderer. Renders EXACTLY what compiler.compile_project emits.
 
     ``record`` (optional, caller-owned dict) receives render facts the
@@ -1736,24 +1741,201 @@ def render_project(s: Settings, project: Project, assets: dict[str, Path], out: 
     def _xshift(frame: int) -> float:
         return _xfade_shift(frame, _node_end, xfade_spans)
 
+    total = project.duration_frames() / fps
+    out_dur = max(0.1, total - xfade_applied)  # overlap transitions shrink output
+    same_rate = out_fps_num * plan.fps_den == plan.fps_num * out_fps_den
+    output_frames = 0
+    if same_rate:
+        folded_frames = sum(overlap_frames[left, right] for left, right, _ in xfade_spans)
+        output_frames = max(1, project.duration_frames() - folded_frames)
+        out_dur = output_frames / fps
+
+    if hdr is not None:
+        # Stock ffmpeg drops -color_trc/-color_primaries on some builds
+        # (verified here), so belt-and-braces: standard tags plus encoder VUI.
+        out_opts.update({"color_primaries": hdr["primaries"],
+                         "color_trc": hdr["transfer"],
+                         "colorspace": hdr["space"]})
+        if delivery is not None and not delivery.get("ten_bit"):
+            codec = str(delivery.get("codec") or "h264")
+            if codec not in ("hevc", "prores"):
+                raise err("UNSUPPORTED",
+                          "HDR passthrough needs a 10-bit delivery codec "
+                          "(hevc or prores); h264/av1 10-bit is not offered here",
+                          location={"codec": codec},
+                          suggestions=[{"codec": "hevc"}, {"codec": "prores"}])
+            # HDR is inherently 10-bit: upgrade a compatible profile honestly
+            out_pix_fmt = "yuv422p10le" if codec == "prores" else "yuv420p10le"
+        if out_opts.get("vcodec") == "libx264":
+            out_opts["x264opts"] = (f"transfer={hdr['transfer']}:"
+                                    f"colorprim={hdr['primaries']}:"
+                                    f"colormatrix={hdr['space']}")
+        elif out_opts.get("vcodec") == "libx265":
+            out_opts["x265-params"] = (f"colorprim={hdr['primaries']}:"
+                                       f"transfer={hdr['transfer']}:"
+                                       f"colormatrix={hdr['space']}")
+    out_opts["pix_fmt"] = out_pix_fmt
+
+    from vidcraft.render import incremental as _incremental
+
+    if _incremental.try_render_incremental(
+        s,
+        project=project,
+        plan=plan,
+        assets=assets,
+        meta=meta,
+        out=out,
+        cache=cache,
+        tmp=tmp,
+        seg_files=seg_files,
+        seg_durs=seg_durs,
+        xfade_spans=xfade_spans,
+        xfade_applied=xfade_applied,
+        captions=captions,
+        node_end=_node_end,
+        W=W,
+        H=H,
+        out_w=out_w,
+        out_h=out_h,
+        out_fps_num=out_fps_num,
+        out_fps_den=out_fps_den,
+        same_rate=same_rate,
+        ten_bit=ten_bit,
+        out_pix_fmt=out_pix_fmt,
+        out_opts=out_opts,
+        audio_opts=audio_opts,
+        delivery=delivery,
+        output_frames=output_frames,
+        out_dur=out_dur,
+        incremental=incremental,
+        progress=progress,
+        cancel=cancel,
+        on_proc=on_proc,
+        record=record,
+    ):
+        _report("done", len(segments) + 2, len(segments) + 2)
+        return out
+
     list_file = tmp / "concat.txt"
     list_file.write_text("\n".join(f"file '{p.resolve().as_posix()}'" for p in seg_files),
                          encoding="utf-8")
     v = ffmpeg.input(str(list_file), f="concat", safe=0).video
 
-    # Overlays: image PiP or video PiP, composited in track order, each with
-    # its own timing window. Static transform (x/y/scale/flip) applies first;
-    # motion.{x,y,scale} keyframes animate on top; motion.opacity fades.
-    # blend switches the compositor to screen/multiply/add/darken/lighten.
-    # Track mattes (alpha/alpha_inv/luma/luma_inv) modulate the overlay alpha.
-    # Overlay video renders picture only; its audio is ignored with a QA warn
-    # (put the same asset on an audio track to mix its sound — same rule as
-    # V1 AUDIO_OF_VIDEO_IGNORED).
+    v = _apply_overlays_to_stream(
+        s,
+        v,
+        project=project,
+        plan=plan,
+        assets=assets,
+        meta=meta,
+        fps=fps,
+        plan_fps=plan_fps,
+        W=W,
+        H=H,
+        xfade_spans=xfade_spans,
+        node_end=_node_end,
+    )
+
+    # T1 text burn via libass (Unicode, any script), layered ABOVE overlays so
+    # full-frame VCM/GLB scenes never cover native captions. No-op when no text clips.
+    # Bare filename with cwd=tmp: absolute Windows paths break the ass
+    # filter's filename:original_size split (drive-letter colon), even escaped.
+    # Project fonts (ingested .ttf/.otf with declared families) ride along via
+    # fontsdir, same cwd-relative trick.
+    ass_path = tmp / "subs.ass"
+    fonts_dir = _stage_project_fonts(s, assets, meta, tmp)
+    if write_ass(captions, ass_path, fonts=s.caption_fonts) is not None:
+        if fonts_dir:
+            v = v.filter("ass", "subs.ass", fontsdir=fonts_dir)
+        else:
+            v = v.filter("ass", "subs.ass")
+
+    v = _apply_adjustments_to_stream(
+        v,
+        plan=plan,
+        fps=fps,
+        xfade_spans=xfade_spans,
+        node_end=_node_end,
+    )
+
+    v = v.filter("tpad", stop=-1, stop_mode="clone", stop_duration=f"{out_dur:.3f}")
+    if same_rate:
+        # Millisecond mux durations round up for some frame counts. End the
+        # picture by integer index before the muxer cutoff can emit another frame.
+        v = v.filter("trim", end_frame=output_frames)
+    if (out_w, out_h) != (W, H):
+        v = v.filter("scale", out_w, out_h, flags="lanczos")
+    if not same_rate:
+        # rational resample; the timeline itself stays on its timebase
+        v = v.filter("fps", fps=f"{out_fps_num}/{out_fps_den}")
+
+    _check()
+    _report("assembly", len(segments) + 1, len(segments) + 2)
+    mixed = _mix_audio_bed(s, plan, assets, fps, out_dur,
+                           duck=getattr(project, "audio_duck", None) or None,
+                           loudness=getattr(project, "audio_loudness", None) or None,
+                           tmp=tmp, cache=cache,
+                           on_proc=on_proc, is_cancelled=cancel,
+                           asset_meta=meta, xfade_spans=xfade_spans)
+    graph_kwargs: dict[str, Any] = {"cwd": tmp, "on_proc": on_proc, "is_cancelled": cancel}
+    if hdr is None:
+        # JPEG/PNG stills can carry a full-range (yuvj420p) signal through the
+        # graph; convert to limited-range SDR so the delivered file matches the
+        # requested yuv420p profile instead of failing the delivery check after
+        # a successful encode.
+        v = v.filter("scale", out_w, out_h, flags="lanczos", out_range="tv")
+        v = v.filter("format", out_pix_fmt)
+        out_opts["color_range"] = "tv"
+    with _atomic_path(out) as _out_tmp:
+        if mixed is not None:
+            _run_graph(ffmpeg.output(v, mixed, str(_out_tmp), t=f"{out_dur:.3f}",
+                                     **audio_opts, **out_opts), s, **graph_kwargs)
+        else:
+            _run_graph(ffmpeg.output(v, str(_out_tmp), t=f"{out_dur:.3f}",
+                                     **out_opts), s, **graph_kwargs)
+    _report("done", len(segments) + 2, len(segments) + 2)
+    return out
+
+
+def _apply_overlays_to_stream(
+    s: Settings,
+    v: Any,
+    *,
+    project: Project,
+    plan: Any,
+    assets: dict[str, Path],
+    meta: dict,
+    fps: float,
+    plan_fps: str,
+    W: int,
+    H: int,
+    xfade_spans: list[tuple[str, str, float]],
+    node_end: dict[str, int],
+    chunk_start_frame: int = 0,
+    chunk_end_frame: int | None = None,
+    chunk_dur: float | None = None,
+) -> Any:
+    """Composite plan overlay nodes onto ``v`` (full timeline or chunk-local)."""
+    from vidcraft.render import compiler
+
+    overlap_frames = {(tr.left_clip_id, tr.right_clip_id): tr.duration_frames
+                      for tr in project.transitions}
+    applied_folds = [
+        (node_end[left], overlap_frames[left, right])
+        for left, right, _ in xfade_spans if left in node_end
+    ]
+
+    def _xshift(frame: int) -> float:
+        return _xfade_shift(frame, node_end, xfade_spans)
+
     ov_inputs = count()
 
     def _ov_video_input(path: Path, **window: Any) -> Any:
         split = ffmpeg.input(str(path), **window).video.filter_multi_output("split")
         return split.stream(next(ov_inputs))
+
+    chunked = chunk_end_frame is not None
+    chunk_t0 = chunk_start_frame / fps
 
     for ov in compiler.overlay_nodes(plan):
         osrc = assets.get(ov.params["asset_id"])
@@ -1765,20 +1947,13 @@ def render_project(s: Settings, project: Project, assets: dict[str, Path], out: 
         matte_cfg = ov.params.get("matte")
         has_matte = isinstance(matte_cfg, dict) and bool(matte_cfg.get("enabled", True))
         if has_matte and _is_image(osrc):
-            # Still image overlays (especially RGBA PNGs) must keep their
-            # alpha channel explicit so the track matte multiplies rather than
-            # stripping existing transparency via yuv420p.
             alpha = True
         overlay_pix = "rgba" if alpha else "yuv420p"
-        # Post-shrink window: content after a folded xfade sits earlier in
-        # the output than on the authored timeline (see _xshift above).
         clip_start = ov.start_frame
         clip_end = clip_start + ov.duration_frames
         if full_frame_vcm:
             start_frame = clip_start - sum(
                 span for boundary, span in applied_folds if boundary <= clip_start)
-            # A fold at the excluded end belongs to the next authored frame.
-            # A clip crossing that boundary keeps the existing shortened window.
             end_frame = clip_end - sum(
                 span for boundary, span in applied_folds if boundary < clip_end)
             if end_frame <= start_frame:
@@ -1787,17 +1962,54 @@ def render_project(s: Settings, project: Project, assets: dict[str, Path], out: 
                     location={"clip_id": ov.id, "start_frame": clip_start, "end_frame": clip_end},
                     suggestions=[{"hint": "Place the overlay on one side of the transition or extend it"}],
                 )
-            start, end = start_frame / fps, end_frame / fps
+            if chunked:
+                assert chunk_end_frame is not None
+                c_start = max(chunk_start_frame, start_frame)
+                c_end = min(chunk_end_frame, end_frame)
+                if c_end <= c_start:
+                    continue
+                vcm_skip_frames = c_start - start_frame
+                vcm_keep_frames = c_end - c_start
+                loc_start_frame = c_start - chunk_start_frame
+                loc_end_frame = c_end - chunk_start_frame
+                start = loc_start_frame / fps
+                end = loc_end_frame / fps
+                dur = vcm_keep_frames / fps
+            else:
+                vcm_skip_frames = 0
+                vcm_keep_frames = end_frame - start_frame
+                loc_start_frame = start_frame
+                loc_end_frame = end_frame
+                start, end = start_frame / fps, end_frame / fps
+                dur = ov.duration_frames / fps
+            skip_sec = vcm_skip_frames / fps
         else:
-            start = clip_start / fps - _xshift(clip_start)
-            end = clip_end / fps - _xshift(clip_end)
+            g_start = clip_start / fps - _xshift(clip_start)
+            g_end = clip_end / fps - _xshift(clip_end)
+            if chunked:
+                assert chunk_end_frame is not None and chunk_dur is not None
+                gsf = int(round(g_start * fps))
+                gef = int(round(g_end * fps))
+                if gef < chunk_start_frame or gsf >= chunk_end_frame:
+                    continue
+                start = max(0.0, g_start - chunk_t0)
+                end = min(chunk_dur, g_end - chunk_t0)
+                skip_sec = max(0.0, chunk_t0 - g_start)
+                dur = max(0.04, end - start)
+            else:
+                start, end = g_start, g_end
+                skip_sec = 0.0
+                dur = ov.duration_frames / fps
+            vcm_skip_frames = 0
+            vcm_keep_frames = 0
+            loc_start_frame = 0
+            loc_end_frame = 0
+
         om = ov.params.get("motion", {}) or {}
         tf = ov.params.get("transform", {}) or {}
         blend = str(tf.get("blend", "normal") or "normal")
         if blend not in ("normal", "screen", "multiply", "add", "darken", "lighten"):
             blend = "normal"
-        # Overlay source clock: stamped rate when present, project rate
-        # otherwise (legacy, byte-identical — overlay nodes predate stamps).
         orn, ord_ = _stamped_src_rate(ov.params, plan.fps_num, plan.fps_den)
         ov_src_in = int(ov.params.get("src_in", 0) or 0)
         ov_seek_base = _seek_sec(ov_src_in, orn, ord_)
@@ -1806,19 +2018,26 @@ def render_project(s: Settings, project: Project, assets: dict[str, Path], out: 
         _vfr_remap_guard(info, where=f"overlay {ov.id}", src_in=ov_src_in,
                          speed=ov_rate, curve=ov_curve,
                          effects=ov.params.get("effects", []) or [])
-        dur = ov.duration_frames / fps
         if _is_image(osrc):
             if has_matte:
                 pip = (_ov_video_input(Path(osrc), loop=1, t=f"{max(0.04, dur):.3f}")
                        .filter("fps", fps=plan_fps).filter("format", overlay_pix))
             else:
                 pip = _ov_video_input(Path(osrc))
+        elif full_frame_vcm and chunked:
+            pip = (
+                _ov_video_input(Path(osrc))
+                .filter("fps", fps=plan_fps)
+                .filter("format", overlay_pix)
+            )
+            if vcm_skip_frames > 0 or vcm_keep_frames < (end_frame - start_frame):
+                pip = (pip.filter("trim", start_frame=vcm_skip_frames,
+                                  end_frame=vcm_skip_frames + vcm_keep_frames)
+                       .filter("setpts", "PTS-STARTPTS"))
         else:
             curve = ov.params.get("speed_curve", []) or []
             interp = ov.params.get("speed_interp", "linear") or "linear"
             if curve:
-                # Overlay ramp: same mean-rate pieces as V1; overlay motion is
-                # absolute-timeline so it applies after concat, unchanged.
                 from vidcraft.render import motion as _ramp
 
                 parts, in_off = [], 0.0
@@ -1838,35 +2057,20 @@ def render_project(s: Settings, project: Project, assets: dict[str, Path], out: 
                 rate = ov_rate
                 read_len = dur * rate
                 oopts: dict[str, Any] = {}
-                if ov_src_in > 0:
-                    oopts["ss"] = f"{float(ov_seek_base):.3f}"
+                ss_total = (float(ov_seek_base) if ov_src_in > 0 else 0.0) + skip_sec * rate
+                if ss_total > 0:
+                    oopts["ss"] = f"{ss_total:.3f}"
                 oopts["t"] = f"{read_len:.3f}"
                 pip = _ov_video_input(Path(osrc), **oopts)
                 if rate != 1.0:
                     pip = pip.filter("setpts", f"PTS/{rate}")
                 pip = pip.filter("fps", fps=plan_fps).filter("format", overlay_pix)
-        # Secondary-clock alignment (ramp and plain paths alike): the decoded
-        # window carries timestamps 0..dur (input -ss resets the clock) while
-        # the enable window sits at [start, end]. Without this offset
-        # framesync EOF-repeats the last input frame, so every video overlay
-        # with start_frame > 0 rendered frozen. Shifting by the same
-        # post-shrink `start` the enable expression uses restores 1:1 frame
-        # mapping. Image inputs share the branch: a single still shifted to
-        # `start` keeps repeating through the window (verified by
-        # test_image_overlay_starting_past_zero_is_visible).
         if full_frame_vcm:
-            # Prepared VCM input has one timestamp tick per project frame.
-            # Shifting by integer ticks keeps local frame zero aligned after a fold.
-            if start_frame > 0:
-                pip = pip.filter("setpts", f"PTS+{start_frame}")
+            if loc_start_frame > 0:
+                pip = pip.filter("setpts", f"PTS+{loc_start_frame}")
         elif start > 0:
             pip = pip.filter("setpts", f"PTS+{start:.6f}/TB")
-        # A code-video overlay is rendered at the full project canvas. Unless
-        # the clip author supplies an explicit scale/motion, place it 1:1 at
-        # (0,0); the generic PiP default (480px wide, bottom-right) is for
-        # footage overlays and would push a full-canvas composition off-screen.
-        # Authored scale/motion are fractions of the overlay canvas, not of a
-        # 480px PiP box.
+
         authored_scale = ("scale" in tf) or bool(om.get("scale"))
         width_base = float(W) if full_frame_vcm else 480.0
         if full_frame_vcm and not authored_scale:
@@ -1877,8 +2081,6 @@ def render_project(s: Settings, project: Project, assets: dict[str, Path], out: 
                                 base_width=width_base)
         pip = pip.filter("scale", pw, -1)
         if alpha:
-            # QTRLE decodes as straight ARGB; keep the alpha plane explicit
-            # through scale/grade/fade and let overlay pick a compatible format.
             pip = pip.filter("format", "rgba")
         if str(tf.get("flip", "none")) in ("h", "hv"):
             pip = pip.filter("hflip")
@@ -1907,14 +2109,15 @@ def render_project(s: Settings, project: Project, assets: dict[str, Path], out: 
                 )
                 m_seek_base = _seek_sec(m_src_in, mrn, mrd)
                 mopts: dict[str, Any] = {"t": f"{max(0.04, dur):.3f}"}
-                if m_src_in > 0:
-                    mopts["ss"] = f"{float(m_seek_base):.3f}"
+                m_ss_total = (float(m_seek_base) if m_src_in > 0 else 0.0) + skip_sec
+                if m_ss_total > 0:
+                    mopts["ss"] = f"{m_ss_total:.3f}"
                 m_stream = (_ov_video_input(Path(msrc), **mopts)
                             .filter("setpts", "PTS-STARTPTS")
                             .filter("fps", fps=plan_fps))
             if full_frame_vcm:
-                if start_frame > 0:
-                    m_stream = m_stream.filter("setpts", f"PTS+{start_frame}")
+                if loc_start_frame > 0:
+                    m_stream = m_stream.filter("setpts", f"PTS+{loc_start_frame}")
             elif start > 0:
                 m_stream = m_stream.filter("setpts", f"PTS+{start:.6f}/TB")
             if m_mode == "luma":
@@ -1923,7 +2126,7 @@ def render_project(s: Settings, project: Project, assets: dict[str, Path], out: 
                 m_stream = m_stream.filter("format", "gray").filter("negate")
             elif m_mode == "alpha":
                 m_stream = m_stream.filter("format", "rgba").filter("alphaextract")
-            else:  # alpha_inv
+            else:
                 m_stream = m_stream.filter("format", "rgba").filter("alphaextract").filter("negate")
             scaled_matte = ffmpeg.filter_multi_output([m_stream, pip], "scale2ref", w="rw", h="rh")
             m_mask = scaled_matte.stream(0).filter("format", "gray")
@@ -1942,14 +2145,12 @@ def render_project(s: Settings, project: Project, assets: dict[str, Path], out: 
                 overlay_pix = "rgba"
         pip = _apply_overlay_opacity(pip, om, start, end, fps)
         if full_frame_vcm:
-            # Default origin is top-left for code-video, including when only
-            # one axis has motion keys; explicit transform/motion still wins.
             vcm_tf = {"x": 0, "y": 0, **tf}
             ox, oy = _overlay_xy(om, start, end, fps, vcm_tf)
         else:
             ox, oy = _overlay_xy(om, start, end, fps, tf)
         if full_frame_vcm:
-            en = f"between(n,{start_frame},{end_frame - 1})"
+            en = f"between(n,{loc_start_frame},{loc_end_frame - 1})"
         else:
             en = f"between(t,{start:.3f},{end:.3f})"
         if blend == "normal":
@@ -1976,106 +2177,42 @@ def render_project(s: Settings, project: Project, assets: dict[str, Path], out: 
                 full = full.filter("format", overlay_pix)
                 v = ffmpeg.filter([v, full], "blend", all_mode=blend,
                                   all_opacity=1, enable=en)
+    return v
 
-    # T1 text burn via libass (Unicode, any script), layered ABOVE overlays so
-    # full-frame VCM/GLB scenes never cover native captions. No-op when no text clips.
-    # Bare filename with cwd=tmp: absolute Windows paths break the ass
-    # filter's filename:original_size split (drive-letter colon), even escaped.
-    # Project fonts (ingested .ttf/.otf with declared families) ride along via
-    # fontsdir, same cwd-relative trick.
-    ass_path = tmp / "subs.ass"
-    fonts_dir = _stage_project_fonts(s, assets, meta, tmp)
-    if write_ass(captions, ass_path, fonts=s.caption_fonts) is not None:
-        if fonts_dir:
-            v = v.filter("ass", "subs.ass", fontsdir=fonts_dir)
-        else:
-            v = v.filter("ass", "subs.ass")
 
-    # Adjustment layers: full-frame grades over a timeline range. Effects
-    # only (look.* etc.); per-clip transforms on a grade are ignored with a
-    # QA warn. Applied in track order after overlays, before the tail pad.
-    # Same post-shrink clock as overlays: a folded xfade moves the grade
-    # window left with the picture (zero spans shift nothing).
+def _apply_adjustments_to_stream(
+    v: Any,
+    *,
+    plan: Any,
+    fps: float,
+    xfade_spans: list[tuple[str, str, float]],
+    node_end: dict[str, int],
+    chunk_start_frame: int = 0,
+    chunk_dur: float | None = None,
+) -> Any:
+    """Apply adjustment layer grades onto ``v`` (full timeline or chunk-local)."""
+    from vidcraft.render import compiler
+
+    def _xshift(frame: int) -> float:
+        return _xfade_shift(frame, node_end, xfade_spans)
+
+    chunk_t0 = chunk_start_frame / fps
     for gr in compiler.adjustment_nodes(plan):
         gstart = gr.start_frame / fps - _xshift(gr.start_frame)
         gend = (gr.start_frame + gr.duration_frames) / fps - _xshift(
             gr.start_frame + gr.duration_frames)
+        if chunk_dur is not None:
+            gstart = max(0.0, gstart - chunk_t0)
+            gend = min(chunk_dur, gend - chunk_t0)
+            if gend <= gstart:
+                continue
         gsplit = v.filter_multi_output("split")
         gmain, gsrc = gsplit.stream(0), gsplit.stream(1)
         gpatch = _apply_effects_tone(gsrc, gr.params.get("effects", []) or [])
         v = ffmpeg.overlay(gmain, gpatch,
                            x=0, y=0,
                            enable=f"between(t,{gstart:.3f},{gend:.3f})")
-
-    total = project.duration_frames() / fps
-    out_dur = max(0.1, total - xfade_applied)  # overlap transitions shrink output
-    same_rate = out_fps_num * plan.fps_den == plan.fps_num * out_fps_den
-    if same_rate:
-        folded_frames = sum(overlap_frames[left, right] for left, right, _ in xfade_spans)
-        output_frames = max(1, project.duration_frames() - folded_frames)
-        out_dur = output_frames / fps
-    v = v.filter("tpad", stop=-1, stop_mode="clone", stop_duration=f"{out_dur:.3f}")
-    if same_rate:
-        # Millisecond mux durations round up for some frame counts. End the
-        # picture by integer index before the muxer cutoff can emit another frame.
-        v = v.filter("trim", end_frame=output_frames)
-    if (out_w, out_h) != (W, H):
-        v = v.filter("scale", out_w, out_h, flags="lanczos")
-    if not same_rate:
-        # rational resample; the timeline itself stays on its timebase
-        v = v.filter("fps", fps=f"{out_fps_num}/{out_fps_den}")
-
-    _check()
-    _report("assembly", len(segments) + 1, len(segments) + 2)
-    mixed = _mix_audio_bed(s, plan, assets, fps, out_dur,
-                           duck=getattr(project, "audio_duck", None) or None,
-                           loudness=getattr(project, "audio_loudness", None) or None,
-                           tmp=tmp, cache=cache,
-                           on_proc=on_proc, is_cancelled=cancel,
-                           asset_meta=meta, xfade_spans=xfade_spans)
-    graph_kwargs: dict[str, Any] = {"cwd": tmp, "on_proc": on_proc, "is_cancelled": cancel}
-    if hdr is not None:
-        # Stock ffmpeg drops -color_trc/-color_primaries on some builds
-        # (verified here), so belt-and-braces: standard tags plus encoder VUI.
-        out_opts.update({"color_primaries": hdr["primaries"],
-                         "color_trc": hdr["transfer"],
-                         "colorspace": hdr["space"]})
-        if delivery is not None and not delivery.get("ten_bit"):
-            codec = str(delivery.get("codec") or "h264")
-            if codec not in ("hevc", "prores"):
-                raise err("UNSUPPORTED",
-                          "HDR passthrough needs a 10-bit delivery codec "
-                          "(hevc or prores); h264/av1 10-bit is not offered here",
-                          location={"codec": codec},
-                          suggestions=[{"codec": "hevc"}, {"codec": "prores"}])
-            # HDR is inherently 10-bit: upgrade a compatible profile honestly
-            out_pix_fmt = "yuv422p10le" if codec == "prores" else "yuv420p10le"
-        if out_opts.get("vcodec") == "libx264":
-            out_opts["x264opts"] = (f"transfer={hdr['transfer']}:"
-                                    f"colorprim={hdr['primaries']}:"
-                                    f"colormatrix={hdr['space']}")
-        elif out_opts.get("vcodec") == "libx265":
-            out_opts["x265-params"] = (f"colorprim={hdr['primaries']}:"
-                                       f"transfer={hdr['transfer']}:"
-                                       f"colormatrix={hdr['space']}")
-    out_opts["pix_fmt"] = out_pix_fmt
-    if hdr is None:
-        # JPEG/PNG stills can carry a full-range (yuvj420p) signal through the
-        # graph; convert to limited-range SDR so the delivered file matches the
-        # requested yuv420p profile instead of failing the delivery check after
-        # a successful encode.
-        v = v.filter("scale", out_w, out_h, flags="lanczos", out_range="tv")
-        v = v.filter("format", out_pix_fmt)
-        out_opts["color_range"] = "tv"
-    if mixed is not None:
-        _run_graph(ffmpeg.output(v, mixed, str(out), t=f"{out_dur:.3f}",
-                                 **audio_opts, **out_opts), s, **graph_kwargs)
-        _report("done", len(segments) + 2, len(segments) + 2)
-        return out
-    _run_graph(ffmpeg.output(v, str(out), t=f"{out_dur:.3f}",
-                             **out_opts), s, **graph_kwargs)
-    _report("done", len(segments) + 2, len(segments) + 2)
-    return out
+    return v
 
 
 def _hdr_delivery(plan, meta: dict | None) -> dict | None:

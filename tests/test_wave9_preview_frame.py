@@ -189,8 +189,7 @@ def test_captions_use_explicit_v1_fallback_and_burn(tmp_path):
     result = render_project_frame(s, p, assets, meta, 10, quality="full",
                                   cache=cache,
                                   trust_store=TrustStore(tmp_path / "trust.json"))
-    assert result.render_backend == "v1-preview"
-    assert any(item.code == "UNSUPPORTED" for item in result.limitations)
+    assert result.render_backend == "v2-slice"
     # The caption is really burned: the solid red frame now has non-red pixels.
     with Image.open(__import__("io").BytesIO(result.png_bytes)) as im:
         rgb = im.convert("RGB")
@@ -200,7 +199,26 @@ def test_captions_use_explicit_v1_fallback_and_burn(tmp_path):
                                  cache=cache,
                                  trust_store=TrustStore(tmp_path / "trust.json"))
     assert again.cache_hit is True
-    assert again.render_backend == "v1-preview"
+    assert again.render_backend == "v2-slice"
+
+    # Adjustment-layer grades stay on explicit v1-preview fallback and still cache.
+    from vidcraft.domain.models import EffectInstance
+    p.tracks.append(Track(id="G1", type="adjustment", clips=[
+        Clip(id="g", asset_id="", track_id="G1", start_frame=0, duration_frames=60,
+             effects=[EffectInstance(id="look.brightness_contrast", params={"brightness": 0.2})]),
+    ]))
+    save_revision(s, p)
+    p = load_project(s, p.project_id)
+    fb = render_project_frame(s, p, assets, meta, 10, quality="full",
+                              cache=cache,
+                              trust_store=TrustStore(tmp_path / "trust.json"))
+    assert fb.render_backend == "v1-preview"
+    assert any(item.code == "UNSUPPORTED" for item in fb.limitations)
+    fb_again = render_project_frame(s, p, assets, meta, 10, quality="full",
+                                    cache=cache,
+                                    trust_store=TrustStore(tmp_path / "trust.json"))
+    assert fb_again.cache_hit is True
+    assert fb_again.render_backend == "v1-preview"
 
 
 def test_signature_ignores_audio_and_offframe_text_but_not_visuals(tmp_path):

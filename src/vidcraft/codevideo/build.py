@@ -53,6 +53,7 @@ module adds no signature or trust level.
 from __future__ import annotations
 
 import hashlib
+import inspect
 import json
 import os
 import shutil
@@ -451,7 +452,8 @@ def _stage_controlled(
     files = _stage(source_dir, staged, skip_suffixes=_WORKER_SOURCE_EXTENSIONS)
     probe = probe_build()
     esbuild_bin = probe.get("esbuild")
-    tailwind_bin = shutil.which("tailwindcss")
+    has_styles = bool(_compiler.plan_sources(source_dir)["styles"])
+    tailwind_bin = shutil.which("tailwindcss") if (not draft and has_styles) else None
     if not esbuild_bin:
         raise _needs_extra(list(reasons), probe)
     worker = _compiler.compile_tree(
@@ -573,10 +575,16 @@ def _build_source(s: Settings, source: Path, *, out_path: str | Path | None,
     if reasons and controlled:
         # Pinned offline toolchain required; a missing one is NEEDS_EXTRA and
         # writes nothing. The probe is read-only (``--version`` only).
+        from vidcraft.codevideo.worker import compiler as _compiler
         from vidcraft.codevideo.worker import toolchain as _toolchain
 
+        has_styles = bool(_compiler.plan_sources(source)["styles"])
         try:
-            _toolchain.probe_toolchain()
+            sig = inspect.signature(_toolchain.probe_toolchain)
+            if "require_tailwind" in sig.parameters:
+                _toolchain.probe_toolchain(require_tailwind=has_styles)
+            else:
+                _toolchain.probe_toolchain()
         except DomainError:
             raise _needs_extra(reasons, probe_build()) from None
 

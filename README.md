@@ -1,8 +1,13 @@
 <p align="center">
-  <img src="assets/logo.svg" alt="VIDCraft logo" width="112" height="112">
+  <img src="assets/logo.svg" alt="VidCraft logo" width="112" height="112">
 </p>
 
-<h1 align="center">VIDCraft-MCP</h1>
+<h1 align="center">VidCraft</h1>
+
+<p align="center">
+  <strong>Edit videos by talking to your AI.</strong><br>
+  A local-first, editable video creation and editing engine for AI agents via MCP.
+</p>
 
 <p align="center">
   <a href="https://github.com/KienPC1234/vidcraft-mcp/actions/workflows/ci.yml"><img src="https://github.com/KienPC1234/vidcraft-mcp/actions/workflows/ci.yml/badge.svg?branch=master&amp;event=push" alt="CI on master"></a>
@@ -10,32 +15,85 @@
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-AGPL--3.0--only-7C3AED" alt="AGPL-3.0-only license"></a>
 </p>
 
-VIDCraft-MCP gives an MCP agent an editable video timeline on your machine.
-Use it to cut footage, mix audio, place captions and graphics, and export a
-video through FFmpeg. Edits are revisioned, so you can review a proposed
-change, inspect the rendered frames, and reopen the project later.
+VidCraft gives your AI assistant a real, revisioned video timeline on your own machine. Import footage, describe cuts, transitions, audio mixes, and captions in plain language, inspect rendered frames before exporting, and undo or reopen any project later.
+
+---
+
+## Hero Demo
+
+Run `uv run vidcraft demo` offline (no API keys, no AI model downloads, no browser required) to build a real 18-second `1080x1920` showcase project with 5 scenes, Ken Burns motion, crossfade/dip transitions, burned-in multilingual captions, and a procedural stereo audio bed:
+
+<p align="center">
+  <img src="assets/showcase/demo_contact_sheet.jpg" alt="6-frame contact sheet from uv run vidcraft demo" width="760">
+</p>
+
+*Contact sheet generated directly from `uv run vidcraft demo` (`1080x1920`, `30 fps`, `18.0s`, `libass` UTF-8 captions, FFmpeg local render).*
+
+---
+
+## Example Prompt and Actual Output
+
+Once connected over MCP, ask your AI agent to edit the demo project you just created:
+
+> **Prompt**: *"Open the demo project, change the first caption to 'My First VidCraft Video', shorten scene 2 by 0.5 seconds, preview a frame, and export a 1080p MP4."*
+
+VidCraft translates that request into validated timeline operations (`dry_run` first), updates the project to a new revision while keeping earlier revisions intact, renders a PNG preview frame for visual review, runs strict preflight QA, and exports the final MP4 with optional `.srt` subtitles and a portable `.zip` project handoff.
+
+---
+
+## What You Can Create
+
+| Use Case | What VidCraft Handles | Showcase |
+|---|---|---|
+| Vertical Social Edits (9:16) | Multi-clip cuts, crossfades, dips, safe-zone framing | [Multi-Clip Vertical Edit](docs/SHOWCASE.md#3-multi-clip-vertical-edit) |
+| Multilingual & Vietnamese Captions | UTF-8 `libass` burn-in, `.srt`/`.vtt` import/export, custom `.ttf`/`.otf` fonts | [Vietnamese Caption Editing](docs/SHOWCASE.md#2-vietnamese-caption-editing) |
+| Product Intros & Motion | Ken Burns zoom/pan, keyframe opacity/position overlays | [Motion Typography](docs/SHOWCASE.md#4-motion-typography) |
+| Audio Mixing & Delivery | Fade-in/out, per-clip EQ/gain, voice-over-music ducking, strict QA, ZIP handoff | [Audio Mixing and Delivery](docs/SHOWCASE.md#5-audio-mixing-and-editable-delivery) |
+
+---
+
+## Why VidCraft
+
+- **Local-first**: Projects, footage, and renders stay on your disk under `VIDCRAFT_WORKSPACE`. Core editing works completely offline.
+- **Editable and reversible**: Every AI change uses atomic revisioned patches with `dry_run` preview and monotonic `revert` without touching original source files.
+- **Visual review before export**: Inspect single PNG frames (`preview`), 6-frame contact sheets (`render_storyboard`), and low-res motion previews (`render_preview`) before committing to a full export.
+- **Rights and quality gates**: Built-in preflight checks catch missing media, unverified files, font fallbacks, and license restrictions before rendering.
+
+---
 
 ## Quickstart
 
-Install Python 3.11 or later, `uv`, and FFmpeg with `ffprobe`. Use an FFmpeg
-build with libass to burn captions into video. Run these commands from the
-checkout.
+Install Python 3.11+, [`uv`](https://docs.astral.sh/uv/), and FFmpeg with `ffprobe` and `libass`:
 
 ```bash
+git clone https://github.com/KienPC1234/vidcraft-mcp.git
+cd vidcraft-mcp
 uv sync --frozen
-uv run vidcraft-doctor
-uv run vidcraft demo
+uv run vidcraft setup --demo
 ```
 
-The demo generates its own images and prints the path to a three-second
-vertical MP4. Set `VIDCRAFT_WORKSPACE` to choose where projects and footage
-live outside the checkout. For an example with captions, voice and music,
-see the [vertical delivery demo](bench/demo_vertical_delivery.py).
+- `uv run vidcraft setup --demo` inspects your environment, initializes your workspace cleanly, optionally generates or merges your MCP client config, and renders an 18-second vertical showcase project (`vidcraft demo`).
+- `uv run vidcraft doctor` runs unified diagnostics with actionable fixes.
+- `uv run vidcraft demo --smoke` runs the fast 3-second three-color smoke check.
+- See the [Installation Guide](docs/INSTALLATION.md) for `Creator`, `Studio`, and `Custom` profiles, `--dry-run`, `--json`, and `--repair`.
 
-## MCP client setup
+---
 
-Add VIDCraft to a client that supports local MCP servers over stdio.
-Replace the example checkout path with the absolute path on your machine.
+## MCP Client Setup
+
+VidCraft supports two MCP exposure modes (`simple` with **10** compact creator tools under `20 KB`, or `full` with all **42** engine tools; see [MCP Modes](docs/MCP_MODES.md)):
+
+Generate a snippet, safely merge an existing client config with automatic `.bak` backup, and verify a real MCP `stdio` handshake:
+
+```bash
+uv run vidcraft setup --client opencode --mcp-mode simple --non-interactive --apply-client --verify
+uv run vidcraft setup --client codex --mcp-mode simple --non-interactive --apply-client --verify
+uv run vidcraft setup --client claude-code --mcp-mode simple --non-interactive --apply-client
+uv run vidcraft setup --client cursor --mcp-mode simple --non-interactive --apply-client
+uv run vidcraft setup --client vscode --client-scope project --mcp-mode simple --non-interactive --apply-client
+```
+
+Or add the generic `stdio` configuration manually (replace `/absolute/path/to/vidcraft-mcp` with your checkout path):
 
 ```json
 {
@@ -45,95 +103,70 @@ Replace the example checkout path with the absolute path on your machine.
       "args": [
         "--directory", "/absolute/path/to/vidcraft-mcp",
         "run", "python", "-m", "vidcraft.mcp.server"
-      ]
+      ],
+      "env": {
+        "VIDCRAFT_WORKSPACE": "/absolute/path/to/vidcraft-workspace",
+        "VIDCRAFT_ALLOWED_ROOTS": "/absolute/path/to/your/footage"
+      }
     }
   }
 }
 ```
 
-Set `VIDCRAFT_WORKSPACE` in the server's environment or the client's `env`
-settings. For footage stored outside the workspace, add its parent
-directory to `VIDCRAFT_ALLOWED_ROOTS`. Call `settings_capabilities` to check
-what the server can run on that machine.
+---
 
-## Workflows
+## First Editing Workflow
 
-1. Create or open a project with `project_create` or `project_open`. Use
-   `asset_ingest` for local media. Keep the project ID and current revision.
-2. Send a typed `timeline_patch` with `base_revision` and `dry_run=true`.
-   Review the proposed edit, then commit it against the same revision.
-3. Use `preview(action="frame", debug=true)` for a screenshot and active clip
-   diagnostics. Open the PNG through its `image_uri`. Use `render_preview`
-   to review motion and audio.
-4. Run `qa_inspect` or `director(action="post_edit_qa")` before
-   `render_export`. Use `job_get(..., wait_ms=15000)` (or `wait_ms=0` for
-   instant poll) to wait efficiently for queued jobs with MCP progress
-   updates; verified cache hits complete synchronously. Export an MP4 with
-   an optional SRT sidecar. For an editable handoff, use
-   `project_maintain(action="package")` to create a project ZIP.
-   [MCP workflow](docs/MCP_WORKFLOW.md)
+In **Simple Mode** (`VIDCRAFT_MCP_MODE=simple`):
 
-Use `asset_provider` to find stock media and production assets such as
-sound effects, music, video effects and fonts. The Google Fonts adapter
-indexes a curated set of fonts locally. The Khronos catalog supplies GLBs
-for 3D scenes. Acquired assets carry source and license records that the
-export checks use to generate credits and enforce rights policy.
-[Asset provider guide](docs/ASSET_PROVIDERS.md)
+1. **Create or open a project** with `video_project` (optionally pass `media_paths` to ingest files in the same call).
+2. **Propose and apply edits safely** with `video_edit` (`mode="propose"` dry-run first -> `mode="apply"` with `proposal_id`).
+3. **Add captions & inspect frames** with `video_caption` and `video_preview` (`kind="frame"`), or undo anytime via `video_history`.
+4. **Verify and export** with `video_export` (orchestrates strict QA, rights check, render, and post-export verification).
 
-## Browser graphics and 3D
+In **Full Mode** (default `42` tools: `project_create`, `asset_ingest`, `timeline_patch`, `qa_inspect`, `render_export`, `project_maintain`), see [Creator Guide](docs/CREATOR_GUIDE.md) and [MCP Workflow](docs/MCP_WORKFLOW.md).
 
-Install managed Chromium if you use browser thumbnails or Code Video.
+---
 
-```bash
-uv sync --frozen --extra codevideo-render
-uv run playwright install chromium
-```
+## More Examples
 
-Code Video renders approved VCM packages under configurable isolation
-(`VIDCRAFT_BROWSER_ISOLATION=ISOLATION_REQUIRED|ISOLATION_BEST_EFFORT|TRUSTED_LOCAL_ONLY`).
-Product Orbit binds a GLB to a scene with editable camera and light
-keyframes, and overlay clips support alpha/luma track mattes
-(`set_clip_matte`) alongside H2 media slots. For covers, use the Pillow
-renderer or capture HTML/TSX through Chromium. TypeScript and JSX builds
-need Node and esbuild. Tailwind source needs its CLI.
-[Product Orbit workflow](docs/engineering/VIDEO_3D.md#product-orbit-workflow) ·
-[Choose a skill](docs/SKILLS.md)
+- [Showcase Gallery](docs/SHOWCASE.md): 5 reproducible offline workflows with actual rendered preview images.
+- [20 Copy-Paste Prompts](docs/PROMPTS.md): Bilingual (English + Vietnamese) prompts ready to send to your AI agent.
 
-## Local AI and footage review
+---
 
-Optional models can transcribe speech, find spoken passages across
-languages, rank sampled footage with CLIP, and detect objects with YOLO.
-Results point back to source cues or frames so the agent can review them
-before editing. Check `ai_status` for available backends and cached weights.
-Install the relevant dependency extra and fetch model weights explicitly
-with `vidcraft models fetch`. [Source media review](docs/MCP_WORKFLOW.md#review-source-media) ·
-[Model setup](docs/GPU_SETUP.md)
+## Core vs Optional Capabilities
 
-Use `speech_synthesize` with an installed local voice or a pinned voice
-profile (with warm isolated VieNeu worker lifecycle when configured). Use
-`job_get` for the verified WAV and `asset_ingest` to add the selected
-narration to the timeline's source library. Optional local alignment
-(`vidcraft.media.align`) and `director(action="narration_plan")` project
-verified word timings into karaoke captions and VCM cues. Cancellation
-terminates active worker processes and discards uncommitted results.
+| Tier | Capabilities | Dependencies |
+|---|---|---|
+| **Core (Included)** | Timeline editing (`52` ops), transitions, Ken Burns motion, audio ducking/fades, UTF-8 captions, frame preview, MP4/SRT export, ZIP handoff | Python 3.11+, FFmpeg (`libass`) |
+| **Optional: Local AI & Speech** | Faster Whisper transcription/alignment, OpenCLIP search, YOLOv8 detection, GTCRN speech cleanup, VieNeu neural TTS | Opt-in extras (`--extra stt`, `vision`, `text-ai`, `audio-ai`) + `vidcraft models fetch` |
+| **Optional: Code Video & HTML** | TSX/HTML/Tailwind motion modules and 3D GLB Product Orbit under browser isolation | `--extra codevideo-render` + Playwright Chromium (+ Node/esbuild/Tailwind) |
+
+Full matrix: [Capabilities Matrix](docs/CAPABILITIES.md).
+
+---
 
 ## Documentation
 
-The [documentation index](docs/README.md) links to architecture, feature
-guides and contribution checks. Use the
-[current status matrix](docs/STATUS.md) for supported workflows, renderer
-limits and Linux and Windows verification.
+| Audience | Guide |
+|---|---|
+| Creators & Agent Users | [Installation Guide](docs/INSTALLATION.md) · [Creator Guide](docs/CREATOR_GUIDE.md) · [Simple MCP Reference](docs/SIMPLE_MCP.md) · [MCP Modes](docs/MCP_MODES.md) · [20 Prompts](docs/PROMPTS.md) · [Showcase Gallery](docs/SHOWCASE.md) · [Troubleshooting](docs/TROUBLESHOOTING.md) |
+| Capabilities & Status | [Capabilities Matrix](docs/CAPABILITIES.md) · [Current Status](docs/STATUS.md) · [Benchmarks](docs/BENCHMARKS.md) |
+| Developers & Contributors | [Developer Guide](docs/DEVELOPER_GUIDE.md) · [MCP Workflow](docs/MCP_WORKFLOW.md) · [Agent Workflows](docs/AGENT_WORKFLOWS.md) · [Architecture](docs/architecture/README.md) · [Documentation Index](docs/README.md) |
 
-## License & commercial use
+---
 
-VIDCraft-MCP is available under `AGPL-3.0-only` and under a separate
-commercial license. Section 13 of the AGPL covers source availability for
-modified versions that users interact with over a network. For proprietary
-licensing, contact **hatrikien@acmc.vn**.
-[Open-source license](LICENSE) · [Commercial licensing](COMMERCIAL.md)
+## Known Limitations
 
-VIDCraft invokes FFmpeg as an external process. Optional models and acquired
-media retain their own license terms.
+- **Platform verification**: Linux (`x86_64`) is verified across current checks; Windows Wave 13+ native CI and macOS remain unverified ([Current Status](docs/STATUS.md)).
+- **Interactive UI**: Frame and video previews run via CLI/MCP artifacts today; a dedicated local Studio Web UI is planned (`P05`), and versioned creator Templates/Brand Kits are planned (`P04`).
+- **Speech & autonomous workflows**: Automatic speech transcription/TTS requires opt-in local extras and explicit weight downloads; human listening evaluation (MOS) on natural multi-accent Vietnamese speech remains open.
 
-Contributions require a signed CLA.
-[Contributing](CONTRIBUTING.md) · [CLA](CLA.md)
+---
+
+## Contributing and License
+
+VidCraft-MCP is dual-licensed under `AGPL-3.0-only` and a separate commercial license. Section 13 of the AGPL covers source availability for modified versions that users interact with over a network. For commercial licensing inquiries, contact **hatrikien@acmc.vn**.
+
+Contributions require a signed CLA. See [Contributing](CONTRIBUTING.md), [CLA](CLA.md), [Open-source license](LICENSE), and [Commercial licensing](COMMERCIAL.md).

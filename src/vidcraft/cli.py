@@ -1,8 +1,7 @@
 """Human CLI: doctor + demo. Cross-platform (pathlib, no shell=True)."""
 from __future__ import annotations
 
-import shutil
-import subprocess
+import os
 import sys
 from collections.abc import Callable
 from functools import wraps
@@ -19,64 +18,358 @@ if TYPE_CHECKING:
 _draft_parameters = ParamSpec("_draft_parameters")
 
 
+def _active_settings():
+    import vidcraft.settings as _vs
+
+    return SETTINGS if SETTINGS is not _vs.SETTINGS else _vs.Settings()
+
+
 @click.group()
 def main() -> None:
     """VIDCraft local tools."""
 
 
-@main.command("doctor")
-def doctor_cmd() -> None:
-    """Check python/ffmpeg/env — exit non-zero on fail."""
-    ok = True
-    click.echo(f"python: {sys.version.split()[0]}")
-    for name, b in (("ffmpeg", SETTINGS.ffmpeg_bin), ("ffprobe", SETTINGS.ffprobe_bin)):
-        found = shutil.which(b) if not Path(b).exists() else b
-        has_ass = None
-        if found:
-            try:
-                r = subprocess.run([b, "-hide_banner", "-filters"],
-                                   capture_output=True, text=True, timeout=15, shell=False)
-                has_ass = "ass" in (r.stdout or "")
-            except Exception:  # noqa: BLE001
-                has_ass = False
-        status = "OK" if found else "MISSING"
-        click.echo(f"{name}: {b} [{status}] libass={has_ass}")
-        if not found:
-            ok = False
-    d = SETTINGS.data_dir
-    try:
-        d.mkdir(parents=True, exist_ok=True)
-        probe = d / ".write_test"
-        probe.write_text("ok", encoding="utf-8")
-        probe.unlink()
-        click.echo(f"data_dir: {d} [writable]")
-    except Exception as e:  # noqa: BLE001
-        click.echo(f"data_dir: {d} [FAIL: {e}]")
-        ok = False
-    click.echo(f"workspace: {SETTINGS.data_dir} (VIDCRAFT_WORKSPACE or VIDCRAFT_DATA)")
-    try:
-        from vidcraft.storage import registry as _reg
+@main.command("setup")
+@click.option("--profile", default="basic", type=click.Choice(["basic", "creator", "studio", "custom"], case_sensitive=False),
+              help="Setup profile (basic requires no Chromium, Node, GPU, or AI weights)")
+@click.option("--capability", "capabilities", multiple=True,
+              help="Custom capability (use with --profile custom; repeatable)")
+@click.option("--interactive/--non-interactive", "interactive", default=None,
+              help="Prompt interactively (auto-disabled when non-TTY, --dry-run, or --json)")
+@click.option("--dry-run", is_flag=True, help="Plan setup without modifying workspace, config, or client files")
+@click.option("--json", "as_json", is_flag=True, help="Output machine-readable JSON only to stdout")
+@click.option("--workspace", default="", help="Workspace directory path for projects and renders")
+@click.option("--client", default="generic",
+              type=click.Choice(["generic", "opencode", "codex", "claude-code", "cursor", "vscode", "claude-desktop"], case_sensitive=False),
+              help="MCP client target for configuration generation/merge")
+@click.option("--client-config", default="", help="Override target MCP client config file path")
+@click.option("--client-scope", default="user", type=click.Choice(["user", "project"], case_sensitive=False),
+              help="Client config scope when applicable (user or project)")
+@click.option("--mcp-mode", default="", help="MCP tool exposure mode: simple or full (preserves existing if omitted)")
+@click.option("--apply-client", "apply_client", is_flag=True,
+              help="Write the VidCraft entry into the target MCP client config (creates .bak backup)")
+@click.option("--yes", "-y", is_flag=True, help="Confirm planned file changes without prompting")
+@click.option("--stt-model", default="", help="Manual Whisper model preset override (e.g. tiny, base, small)")
+@click.option("--verify", is_flag=True, help="Verify real MCP stdio handshake after planning/applying")
+@click.option("--demo", is_flag=True, help="Render the offline P01 flagship demo after setup")
+@click.option("--repair", is_flag=True, help="Diagnose broken config/workspace/client entries cleanly")
+@click.option("--no-color", is_flag=True, help="Disable ANSI color sequences")
+def setup_cmd(
+    profile: str,
+    capabilities: tuple[str, ...],
+    interactive: bool | None,
+    dry_run: bool,
+    as_json: bool,
+    workspace: str,
+    client: str,
+    client_config: str,
+    client_scope: str,
+    mcp_mode: str,
+    apply_client: bool,
+    yes: bool,
+    stt_model: str,
+    verify: bool,
+    demo: bool,
+    repair: bool,
+    no_color: bool,
+) -> None:
+    """Inspect environment, initialize workspace, configure MCP client, and verify setup."""
+    import json
 
-        rows = _reg.list_all(SETTINGS)
-        click.echo(f"registry: {SETTINGS.registry_path} [{len(rows)} projects]")
-    except Exception as e:  # noqa: BLE001
-        click.echo(f"registry: FAIL {e}")
-    if not ok:
+    from vidcraft.config import mcp_clients, setup as _setup
+    from vidcraft.domain.errors import DomainError
+    from vidcraft.settings import Settings
+
+    use_color = (
+        not as_json
+        and not no_color
+        and "NO_COLOR" not in os.environ
+        and bool(sys.stdout.isatty())
+    )
+
+    def _paint(text: str, *, fg: str | None = None, bold: bool = False) -> str:
+        if not use_color:
+            return text
+        return click.style(text, fg=fg, bold=bold)
+
+    active_settings = _active_settings()
+    is_interactive = (
+        False
+        if (as_json or dry_run or interactive is False)
+        else (bool(sys.stdin.isatty()) if interactive is None else True)
+    )
+
+    client_cfg_path = Path(client_config).expanduser() if client_config else None
+
+    if repair:
+        rep = _setup.repair_setup(
+            active_settings,
+            apply=bool(yes and not dry_run),
+            client=client.lower(),
+            client_config_path=client_cfg_path,
+            client_scope=client_scope.lower(),
+        )
+        if as_json:
+            click.echo(json.dumps(rep, indent=2, ensure_ascii=False))
+        else:
+            click.echo(_paint("VidCraft Repair Check", bold=True))
+            click.echo(f"Status:    {'OK' if rep['ok'] else 'NEEDS_ATTENTION'}")
+            click.echo(f"Workspace: {rep['workspace_path']}")
+            click.echo(f"Config:    {rep['config_path']}")
+            if rep["findings"]:
+                click.echo("Findings:")
+                for f in rep["findings"]:
+                    click.echo(f"  [{f['severity'].upper()}] {f['code']}: {f['message']}")
+                    click.echo(f"    Fix: {f['recommended_action']}")
+            else:
+                click.echo("Findings:  None (core workspace and config look healthy).")
+            if rep["actions_taken"]:
+                click.echo("Actions taken:")
+                for act in rep["actions_taken"]:
+                    click.echo(f"  - {act}")
+            elif rep["findings"] and not yes:
+                click.echo("Next:      Run `vidcraft setup --repair --yes` to apply safe workspace/backup fixes.")
+        if not rep["ok"]:
+            raise SystemExit(1)
+        return
+
+    chosen_profile = profile.lower()
+    chosen_workspace = workspace
+    chosen_client = client.lower()
+    chosen_apply_client = bool(apply_client)
+    chosen_demo = bool(demo)
+    chosen_verify = bool(verify)
+
+    if is_interactive:
+        try:
+            click.echo(_paint("VidCraft Guided Setup", bold=True))
+            chosen_profile = click.prompt(
+                "Profile (basic=core editing, creator=+AI recommendations, studio=+browser codevideo, custom)",
+                type=click.Choice(["basic", "creator", "studio", "custom"], case_sensitive=False),
+                default=chosen_profile,
+            ).lower()
+            default_ws = chosen_workspace or str(active_settings.data_dir)
+            ws_in = click.prompt("Workspace directory (press Enter to keep default)", default=default_ws)
+            chosen_workspace = "" if ws_in == str(active_settings.data_dir) and not workspace else ws_in
+            chosen_client = click.prompt(
+                "MCP client config target",
+                type=click.Choice(["generic", "opencode", "codex", "claude-code", "cursor", "vscode", "claude-desktop"], case_sensitive=False),
+                default=chosen_client,
+            ).lower()
+        except (click.Abort, EOFError, KeyboardInterrupt):
+            click.echo("\nSetup cancelled. No files were modified.", err=True)
+            raise SystemExit(130)
+
+    try:
+        plan = _setup.plan_setup(
+            active_settings,
+            profile=chosen_profile,
+            custom_capabilities=list(capabilities),
+            workspace=chosen_workspace or None,
+            client=chosen_client,
+            client_config_path=client_cfg_path,
+            client_scope=client_scope.lower(),
+            stt_model=stt_model,
+            mcp_mode=mcp_mode or None,
+        )
+    except (ValueError, DomainError) as exc:
+        if as_json:
+            msg = exc.payload if isinstance(exc, DomainError) else str(exc)
+            click.echo(json.dumps({"schema_version": _setup.SCHEMA_VERSION, "ok": False, "error": msg}))
+        else:
+            click.echo(f"Setup configuration error: {exc}", err=True)
+        raise SystemExit(2)
+
+    if is_interactive and not yes and chosen_client != "generic" and plan["mcp_plan"]["action"] in ("create", "update"):
+        try:
+            chosen_apply_client = click.confirm(
+                f"Write `{chosen_client}` MCP config to `{plan['mcp_plan']['target_path']}` (a .bak backup will be created)?",
+                default=False,
+            )
+            chosen_verify = click.confirm("Verify live MCP server handshake over stdio?", default=True)
+            chosen_demo = chosen_demo or click.confirm("Run the 18s offline demo after setup?", default=False)
+        except (click.Abort, EOFError, KeyboardInterrupt):
+            click.echo("\nSetup cancelled before writing files.", err=True)
+            raise SystemExit(130)
+
+    apply_res = _setup.apply_setup(
+        plan,
+        dry_run=dry_run,
+        apply_workspace=not dry_run,
+        apply_config=not dry_run,
+        apply_client_config=bool(chosen_apply_client and not dry_run and (yes or is_interactive or apply_client)),
+        client_config_path=client_cfg_path,
+        client_scope=client_scope.lower(),
+    )
+
+    verify_res: dict | None = None
+    if chosen_verify:
+        srv = plan["mcp_plan"].get("server_spec") or plan["mcp_plan"]["entry"]
+        verify_res = mcp_clients.verify_mcp_stdio(
+            srv["command"],
+            srv["args"],
+            srv.get("env"),
+            expected_mode=plan.get("mcp_mode"),
+        )
+
+    demo_res: dict | None = None
+    if chosen_demo and not dry_run and plan["ok"]:
+        demo_settings = Settings(
+            data_dir=Path(plan["workspace_plan"]["path"]),
+            ffmpeg_bin=active_settings.ffmpeg_bin,
+            ffprobe_bin=active_settings.ffprobe_bin,
+            whisper_model=active_settings.whisper_model,
+            caption_fonts=active_settings.caption_fonts,
+            allowed_roots=active_settings.allowed_roots,
+        )
+        demo_res = _setup.run_first_demo(demo_settings)
+
+    payload = {
+        "schema_version": _setup.SCHEMA_VERSION,
+        "ok": bool(plan["ok"] and (verify_res["ok"] if verify_res is not None else True) and not apply_res.get("error")),
+        "dry_run": dry_run,
+        "plan": plan,
+        "apply": apply_res,
+        "mcp_verify": verify_res,
+        "demo": demo_res,
+    }
+
+    if as_json:
+        click.echo(json.dumps(payload, indent=2, ensure_ascii=False))
+        if not payload["ok"]:
+            raise SystemExit(1)
+        return
+
+    env = plan["environment"]
+    hw = env["hardware"]
+    ws = plan["workspace_plan"]
+    dep = plan["dependency_plan"]
+    ai_rec = plan["model_recommendations"]
+    mcp = apply_res["mcp_result"]
+
+    click.echo(_paint("VidCraft Setup", bold=True) + f" (profile={plan['profile']}, mode={'dry-run' if dry_run else 'apply'})")
+    click.echo(f"Environment: {hw['os']} ({hw['arch']}) | Python {hw['python']} | CPUs {hw['logical_cpus']} | RAM {hw['total_ram_gb'] or '?'} GB")
+    ff_ok = env["components"]["ffmpeg"]["status"] == "READY"
+    fp_ok = env["components"]["ffprobe"]["status"] == "READY"
+    libass_ok = bool(env["ffmpeg"].get("libass"))
+    click.echo(
+        f"Media Core:  ffmpeg={'READY' if ff_ok else 'MISSING'} | ffprobe={'READY' if fp_ok else 'MISSING'} | libass={'yes' if libass_ok else 'no'}"
+    )
+    ws_note = f"{'created' if apply_res['workspace_created'] else 'existing' if ws['exists'] else 'would-create'}"
+    click.echo(f"Workspace:   {ws['path']} ({ws_note}, free={ws['free_gb']} GB, projects={ws['existing_projects_count']})")
+    if ws.get("env_override_warning"):
+        click.echo(_paint(f"Notice:      {ws['env_override_warning']}", fg="yellow"))
+
+    usable_caps = [k for k, v in dep["capabilities"].items() if v["feature_usable"]]
+    missing_caps = dep["unavailable_components"]
+    click.echo(f"Ready:       {', '.join(usable_caps) or 'none'}")
+    if missing_caps:
+        click.echo(f"Optional:    {', '.join(missing_caps)} (not required for core editing)")
+    if dep.get("recommended_sync_command"):
+        click.echo(f"Install cmd: {dep['recommended_sync_command']}")
+
+    if plan["profile"] != "basic":
+        click.echo(f"AI Model:    stt={ai_rec['whisper_model']} ({ai_rec['stt_device']}) — {ai_rec['stt_reason']}")
+
+    click.echo(f"MCP Client:  {mcp['client']} ({mcp['action']}, mode={mcp.get('mcp_mode', plan.get('mcp_mode', 'full'))}, verification={mcp['verification_status']})")
+    if mcp.get("target_path"):
+        click.echo(f"Config Path: {mcp['target_path']}" + (f" (backup={mcp['backup_path']})" if mcp.get("backup_path") else ""))
+    if mcp.get("cli_command"):
+        click.echo("Client CLI:  " + " ".join(mcp["cli_command"]))
+    if mcp["action"] in ("snippet_only", "create", "error") and not apply_res["mcp_result"].get("applied"):
+        click.echo("MCP Snippet:")
+        click.echo(mcp["snippet"].rstrip())
+
+    if verify_res is not None:
+        vlabel = _paint("PASS", fg="green") if verify_res["ok"] else _paint("FAIL", fg="red")
+        click.echo(
+            f"MCP Verify:  {vlabel} (mode={verify_res.get('mcp_mode')}, server={verify_res['server_name']}, tools={verify_res['tool_count']}, "
+            f"capabilities_ok={verify_res['capabilities_ok']}, {verify_res['elapsed_ms']}ms)"
+        )
+        if not verify_res["ok"]:
+            click.echo(f"  Error [{verify_res['error_code']}]: {verify_res['error']}")
+
+    if demo_res is not None:
+        click.echo(_paint("First Demo Complete:", bold=True))
+        click.echo(f"  project_id:   {demo_res['project_id']}")
+        click.echo(f"  project_dir:  {demo_res['project_dir']}")
+        click.echo(f"  output:       {demo_res['output']}")
+        click.echo(f"  resolution:   {demo_res['resolution']} | {demo_res['duration_sec']}s | render={demo_res['render_time_sec']}s")
+        click.echo(f"  first_prompt: \"Open project {demo_res['project_id']}, change the opening title to My First Video, then render a preview.\"")
+
+    if env["issues"]:
+        click.echo("Diagnostics:")
+        for iss in env["issues"]:
+            click.echo(f"  [{iss['severity'].upper()}] {iss['code']}: {iss['message']}")
+            if iss.get("available_alternative"):
+                click.echo(f"    Alternative: {iss['available_alternative']}")
+            click.echo(f"    Fix: {iss['recommended_action']}")
+
+    click.echo("Next Actions:")
+    for act in plan["next_actions"]:
+        click.echo(f"  - {act}")
+
+    if not payload["ok"]:
         raise SystemExit(1)
-    # Optional capability lines: report honestly, never fail the doctor.
-    try:
-        from vidcraft.codevideo.runtime import probe_codevideo
 
-        cv = probe_codevideo()
+
+@main.command("doctor")
+@click.option("--json", "as_json", is_flag=True, help="Output structured JSON diagnostics")
+def doctor_cmd(as_json: bool = False) -> None:
+    """Check python/ffmpeg/env — exit non-zero on fail."""
+    import json
+
+    from vidcraft.config import diagnostics as diag
+
+    # Honor explicit read-only when --json is used? Wait: vidcraft doctor historically probes writable workspace;
+    # keep write probe on human doctor, keep inspect read-only when workspace isn't created? Let's keep
+    # create_workspace_probe=True unless dry-run (setup uses read-only inspect_environment(create_workspace_probe=False)).
+    active_settings = _active_settings()
+    report = diag.inspect_environment(active_settings, create_workspace_probe=not as_json, include_codevideo=True)
+    if as_json:
+        click.echo(json.dumps(report, indent=2, ensure_ascii=False))
+        if not report["ok"]:
+            raise SystemExit(1)
+        return
+
+    ff = report["ffmpeg"]
+    fp = report["ffprobe"]
+    ws = report["workspace"]
+    hw = report["hardware"]
+    fonts = report["fonts"]
+
+    click.echo(f"python: {hw['python']} ({hw['os']} {hw['arch']})")
+    click.echo(
+        f"ffmpeg: {active_settings.ffmpeg_bin} "
+        f"[{'OK' if ff['available'] else 'MISSING'}] libass={ff['libass']}"
+    )
+    click.echo(
+        f"ffprobe: {active_settings.ffprobe_bin} "
+        f"[{'OK' if fp['available'] else 'MISSING'}]"
+    )
+    if ws["writable"]:
+        click.echo(f"data_dir: {ws['path']} [writable]")
+    else:
+        click.echo(f"data_dir: {ws['path']} [FAIL: {ws['error'] or 'not writable'}]")
+    click.echo(f"workspace: {active_settings.data_dir} (VIDCRAFT_WORKSPACE or VIDCRAFT_DATA)")
+    if ws["registry_error"]:
+        click.echo(f"registry: FAIL {ws['registry_error']}")
+    else:
+        count = ws["project_count"] if ws["project_count"] is not None else 0
+        click.echo(f"registry: {active_settings.registry_path} [{count} projects]")
+
+    cv = report.get("codevideo") or {}
+    if cv:
         click.echo("codevideo: validate={} build={} render={}".format(
-            "yes" if cv["validate"]["configured"] else "no",
-            "yes" if cv["build"]["configured"] else "no",
-            "yes" if cv["render"]["configured"] else "no"))
+            "yes" if cv.get("validate", {}).get("configured") else "no",
+            "yes" if cv.get("build", {}).get("configured") else "no",
+            "yes" if cv.get("render", {}).get("configured") else "no"))
         for stage in ("build", "render"):
-            if not cv[stage]["configured"]:
+            if cv.get(stage) and not cv[stage].get("configured"):
                 click.echo(f"  {stage}: {str(cv[stage].get('reason', ''))[:140]}")
-    except Exception as e:  # noqa: BLE001
-        click.echo(f"codevideo: probe failed ({type(e).__name__})")
+    else:
+        click.echo("codevideo: unavailable")
+
     try:
         from vidcraft.codevideo.worker import toolchain
 
@@ -89,29 +382,32 @@ def doctor_cmd() -> None:
         reason = getattr(e, "payload", {}).get("details", {}).get("missing")
         click.echo("build tools: missing "
                    + (",".join(reason) if reason else type(e).__name__))
-    try:
-        from vidcraft.render.browser_executor import (
-            SandboxProfile,
-            resolve_sandbox_uid,
-            sandbox_status,
-        )
 
-        sb = sandbox_status(SandboxProfile())
-        click.echo(f"os sandbox: available={'yes' if sb.get('available') else 'no'} "
-                   f"helper={sb.get('helper')} uid={resolve_sandbox_uid()} "
-                   f"limits={sb.get('limits')}")
-    except Exception as e:  # noqa: BLE001
-        click.echo(f"os sandbox: probe failed ({type(e).__name__})")
-    try:
-        import importlib.util as _ilu
+    sb = report.get("os_sandbox") or {}
+    click.echo(
+        f"os sandbox: available={'yes' if sb.get('available') else 'no'} "
+        f"helper={sb.get('helper')} uid={sb.get('uid')} limits={sb.get('limits')}"
+    )
+    gui = bool(report.get("extras", {}).get("gui", {}).get("installed"))
+    click.echo(f"settings gui: dearpygui={'yes' if gui else 'no'}"
+               + ("" if gui else " (optional: uv sync --extra gui)"))
+    click.echo(
+        f"fonts: {len(active_settings.caption_fonts)} configured "
+        f"({', '.join(active_settings.caption_fonts[:3])}); "
+        f"vietnamese_fonts={fonts['vietnamese_count']}"
+    )
 
-        gui = _ilu.find_spec("dearpygui") is not None
-        click.echo(f"settings gui: dearpygui={'yes' if gui else 'no'}"
-                   + ("" if gui else " (optional: uv sync --extra gui)"))
-    except Exception:  # noqa: BLE001
-        click.echo("settings gui: dearpygui=unknown")
-    click.echo(f"fonts: {len(SETTINGS.caption_fonts)} configured "
-               f"({', '.join(SETTINGS.caption_fonts[:3])})")
+    if report["issues"]:
+        click.echo("remediation:")
+        for iss in report["issues"]:
+            click.echo(f"  [{iss['severity'].upper()}] {iss['code']}: {iss['message']}")
+            if iss.get("available_alternative"):
+                click.echo(f"    alternative: {iss['available_alternative']}")
+            click.echo(f"    fix: {iss['recommended_action']}")
+
+    if not report["ok"]:
+        click.echo("doctor: UNHEALTHY")
+        raise SystemExit(1)
     click.echo("doctor: GREEN")
 
 
@@ -733,39 +1029,27 @@ def models_remove_cmd(name: str) -> None:
 
 @main.command("demo")
 @click.option("--out", default="", help="Output mp4 path (default: demo project's renders directory)")
-def demo(out: str) -> None:
-    """Render three generated color images as a three-second vertical MP4."""
-    from PIL import Image
+@click.option("--smoke", is_flag=True, help="Render the legacy 3-second three-color smoke demo")
+def demo(out: str, smoke: bool) -> None:
+    """Render an offline showcase project (or --smoke 3-color smoke check)."""
+    from vidcraft.app.demo import run_flagship_demo, run_smoke_demo
 
-    from vidcraft.app.service import asset_paths, create_project
-    from vidcraft.storage.store import load_project, save_revision
-    from vidcraft.render import ffmpeg_backend
-    from vidcraft.timeline.transaction import apply_ops
+    out_path = Path(out).expanduser() if out else None
+    if smoke:
+        res = run_smoke_demo(SETTINGS, out=out_path)
+        click.echo(f"project: {res['project_id']}")
+        click.echo(f"output: {res['output']}")
+        return
 
-    s = SETTINGS
-    p = create_project(s, "demo", "short_vertical")
-    work = s.project_dir(p.project_id) / "demo_src"
-    work.mkdir(parents=True, exist_ok=True)
-    colors = [(90, 169, 255), (255, 120, 120), (120, 220, 150)]
-    srcs = []
-    for i, c in enumerate(colors):
-        f = work / f"frame_{i}.png"
-        Image.new("RGB", (1080, 1920), c).save(f)
-        srcs.append(f)
-    # ingest by copy (reuse service)
-    from vidcraft.app.service import ingest_local
-
-    aids = [ingest_local(s, p.project_id, f)["asset_id"] for f in srcs]
-    p = load_project(s, p.project_id)
-    ops = [{"op": "insert_clip", "track_id": "V1", "asset_id": a,
-            "duration_frames": 30} for a in aids]  # 1s each @30fps
-    nxt, _ = apply_ops(p, ops)
-    nxt.revision = p.revision + 1
-    save_revision(s, nxt)
-    dest = Path(out).expanduser() if out else s.project_dir(p.project_id) / "renders" / "demo.mp4"
-    ffmpeg_backend.render_project(s, nxt, asset_paths(s, p.project_id), dest, crf=23, preset="veryfast")
-    click.echo(f"project: {p.project_id}")
-    click.echo(f"output: {dest}")
+    res = run_flagship_demo(SETTINGS, out=out_path)
+    click.echo(f"project_id: {res['project_id']}")
+    click.echo(f"project_dir: {res['project_dir']}")
+    click.echo(f"output: {res['output']}")
+    click.echo(f"contact_sheet: {res['contact_sheet']}")
+    click.echo(f"duration: {res['duration_sec']}s ({res['resolution']} @ {res['fps']}fps)")
+    click.echo(f"render_time: {res['render_time_sec']}s")
+    click.echo("next_action: Inspect the video or contact sheet, then edit the project via MCP.")
+    click.echo(f"example_prompt: \"{res['suggested_prompt']}\"")
 
 
 @main.command("preview-serve")
@@ -824,6 +1108,15 @@ def preview_serve(port: int) -> None:
     finally:
         transport.stop()
         service.close()
+
+
+@main.command("mcp")
+@click.option("--mode", default=None, help="MCP tool exposure mode: simple or full (overrides VIDCRAFT_MCP_MODE)")
+def mcp_cmd(mode: str | None) -> None:
+    """Start the VidCraft MCP stdio server in full or simple mode."""
+    from vidcraft.mcp.server import main as _mcp_main
+
+    _mcp_main(mode=mode)
 
 
 if __name__ == "__main__":

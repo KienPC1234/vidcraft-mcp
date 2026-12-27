@@ -217,7 +217,7 @@ def plan_sources(source_dir: Path | str) -> dict[str, list[str]]:
                 continue
             rel = (Path(current) / name).relative_to(root).as_posix()
             suffix = PurePosixPath(rel).suffix.lower()
-            if suffix in (".ts", ".tsx", ".jsx"):
+            if suffix in (".ts", ".tsx", ".jsx") and not rel.lower().endswith(".d.ts"):
                 scripts.append(rel)
             elif suffix == ".css":
                 # Tailwind inputs live next to sources; already-built output in
@@ -335,6 +335,7 @@ def run_version(binary: str, path: str) -> str:
     try:
         proc = subprocess.run(
             child_argv([path, "--version"]),
+            stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
             timeout=30,
@@ -412,6 +413,7 @@ def _run_child(argv: list[str], *, cwd: Path, source_file: str) -> None:
     try:
         proc = subprocess.run(
             child_argv(argv),
+            stdin=subprocess.DEVNULL,
             capture_output=True,
             encoding="utf-8",
             errors="replace",
@@ -531,7 +533,7 @@ def compile_tree(
         compiled[targets[rel]] = _sha256_file(target)
 
     tools: dict[str, str] = {"esbuild": esbuild_bin_version(esbuild_bin)}
-    if tailwind_bin:
+    if plan["styles"] and tailwind_bin:
         try:
             from .toolchain import parse_tailwind_version
 

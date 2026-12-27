@@ -68,13 +68,16 @@ Known determinism limits
 """
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import importlib
 import io
 import os
+import signal
 import sys
 import tempfile
 import threading
+import time
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from pathlib import Path
@@ -90,10 +93,18 @@ from vidcraft.codevideo import runtime
 from vidcraft.domain.errors import DomainError, err
 from vidcraft.platforms.chromium_linux import (
     NAMESPACE_COMPOSITION,
+    cgroup_available,
     cgroup_scope_available,
+    delegated_cgroup_dir,
+    driver_containment_status,
+    make_driver_launcher,
     make_launcher,
+    userns_available,
 )
-from vidcraft.settings import IsolationPolicy, _browser_isolation
+from vidcraft.platforms.windows import windows_isolation_probe
+from vidcraft.settings import IsolationPolicy, _browser_isolation, _untrusted_isolation
+
+TrustTier = Literal["approved", "draft", "external"]
 
 __all__ = [
     "BrowserExecutor",
@@ -103,6 +114,7 @@ __all__ = [
     "IsolationPolicy",
     "Rational",
     "SandboxProfile",
+    "TrustTier",
     "enforce_browser_sandbox",
     "isolation_capabilities",
     "resolve_browser_sandbox",
@@ -190,39 +202,94 @@ def _scrubbed_driver_env(base: dict[str, str] | None = None) -> dict[str, str]:
 @contextmanager
 def _scrubbed_playwright_driver_env() -> Iterator[None]:
     """Temporarily wrap Playwright's internal driver env builder during start()."""
+    with _contained_playwright_driver(None, sandbox=None):
+        yield
+
+
+@contextmanager
+def _contained_playwright_driver(
+    driver_dir: Path | None,
+    *,
+    sandbox: SandboxProfile | None = None,
+) -> Iterator[dict[str, Any]]:
+    """Temporarily wrap Playwright driver env and executable spawn during start().
+
+    On Linux, wraps ``compute_driver_executable`` with ``make_driver_launcher``
+    (``setsid`` + ``prlimit`` without ``bwrap --disable-userns``) and restores
+    all original Playwright functions immediately in ``finally``.
+    """
+    state: dict[str, Any] = {
+        "pid_file": (driver_dir / "driver.pid") if driver_dir is not None else None,
+        "launcher": None,
+    }
     try:
         from playwright._impl import _driver as pw_driver
     except Exception:  # noqa: BLE001
-        yield
+        yield state
         return
 
-    transport_mods: list[tuple[Any, Any]] = []
+    transport_mods: list[Any] = []
     for mod_name in ("playwright._impl.transport", "playwright._impl._transport"):
         with contextlib.suppress(Exception):
-            mod = importlib.import_module(mod_name)
-            fn = getattr(mod, "get_driver_env", None)
-            if callable(fn):
-                transport_mods.append((mod, fn))
+            transport_mods.append(importlib.import_module(mod_name))
 
     with _DRIVER_ENV_LOCK:
         orig_driver_fn = getattr(pw_driver, "get_driver_env", None)
-        if not callable(orig_driver_fn):
-            yield
-            return
+        orig_compute_fn = getattr(pw_driver, "compute_driver_executable", None)
+        saved_env_attrs: list[tuple[Any, Any]] = []
+        saved_compute_attrs: list[tuple[Any, Any]] = []
 
-        def _wrapped_driver_env() -> dict[str, str]:
-            raw = dict(orig_driver_fn())
-            return _scrubbed_driver_env(raw)
+        if callable(orig_driver_fn):
+            def _wrapped_driver_env() -> dict[str, str]:
+                raw = dict(orig_driver_fn())
+                return _scrubbed_driver_env(raw)
 
-        pw_driver.get_driver_env = _wrapped_driver_env  # type: ignore[assignment]
-        for mod, _fn in transport_mods:
-            mod.get_driver_env = _wrapped_driver_env
+            pw_driver.get_driver_env = _wrapped_driver_env  # type: ignore[assignment]
+            saved_env_attrs.append((pw_driver, orig_driver_fn))
+            for mod in transport_mods:
+                mod_fn = getattr(mod, "get_driver_env", None)
+                if callable(mod_fn):
+                    saved_env_attrs.append((mod, mod_fn))
+                    mod.get_driver_env = _wrapped_driver_env
+
+        if (
+            sys.platform.startswith("linux")
+            and driver_dir is not None
+            and callable(orig_compute_fn)
+        ):
+            pid_file = state["pid_file"]
+            cpu_sec = max(300, sandbox.cpu_sec) if sandbox is not None else 300
+            max_processes = max(4096, sandbox.max_processes) if sandbox is not None else 4096
+            max_file_mb = max(512, sandbox.max_file_mb) if sandbox is not None else 512
+
+            def _wrapped_compute_driver_executable() -> tuple[str, str]:
+                node_exe, cli_js = orig_compute_fn()
+                launcher = make_driver_launcher(
+                    driver_dir,
+                    Path(node_exe),
+                    cpu_sec=cpu_sec,
+                    max_processes=max_processes,
+                    max_file_mb=max_file_mb,
+                    pid_file=pid_file,
+                )
+                state["launcher"] = launcher
+                return (str(launcher), cli_js)
+
+            pw_driver.compute_driver_executable = _wrapped_compute_driver_executable  # type: ignore[assignment]
+            saved_compute_attrs.append((pw_driver, orig_compute_fn))
+            for mod in transport_mods:
+                mod_compute = getattr(mod, "compute_driver_executable", None)
+                if callable(mod_compute):
+                    saved_compute_attrs.append((mod, mod_compute))
+                    mod.compute_driver_executable = _wrapped_compute_driver_executable
+
         try:
-            yield
+            yield state
         finally:
-            pw_driver.get_driver_env = orig_driver_fn
-            for mod, orig_fn in transport_mods:
-                mod.get_driver_env = orig_fn
+            for obj, orig_fn in saved_compute_attrs:
+                obj.compute_driver_executable = orig_fn
+            for obj, orig_fn in saved_env_attrs:
+                obj.get_driver_env = orig_fn
 
 
 def _chromium_env() -> dict[str, str | float | bool]:
@@ -684,24 +751,31 @@ def isolation_capabilities(platform: str | None = None) -> dict[str, Any]:
     same_host = target == host_platform
     status = sandbox_status(platform=target)
     render_probe = runtime.probe_render() if platform is None else runtime.probe_render(platform=target)
+    win_probe: dict[str, Any] | None = None
 
     if target.startswith("linux"):
         non_root = getattr(os, "geteuid", lambda: 1)() != 0 if same_host else True
         has_bwrap = bool(status.get("available"))
         has_prlimit = status.get("limits") == "prlimit"
-        has_cgroup = cgroup_scope_available() if same_host else False
-        os_enforced = bool(non_root and has_bwrap and has_prlimit)
+        has_userns = userns_available() if same_host else True
+        has_systemd_cg = cgroup_scope_available() if same_host else False
+        has_delegated_cg = (delegated_cgroup_dir() is not None) if same_host else False
+        has_cgroup = bool(has_systemd_cg or has_delegated_cg)
+        os_enforced = bool(non_root and has_bwrap and has_prlimit and has_userns)
         limitation: str | None = None
         if not non_root:
             limitation = "Linux Chromium namespace requires a non-root user"
         elif not has_bwrap:
             limitation = str(status.get("reason") or "bubblewrap not found on PATH")
+        elif not has_userns:
+            limitation = "unprivileged user namespaces are disabled or blocked (bwrap --unshare-user failed)"
         elif not has_prlimit:
             limitation = "prlimit not found on PATH"
         process_containment: dict[str, Any] = {
             "enforced": os_enforced,
             "mechanism": "bwrap_pid_user_ipc_namespaces" if os_enforced else "none",
             "non_root": non_root,
+            "userns_available": has_userns,
             "appcontainer": False,
             "job_object": False,
             "kill_on_close": os_enforced,
@@ -716,24 +790,43 @@ def isolation_capabilities(platform: str | None = None) -> dict[str, Any]:
             "os_layer": "bwrap_readonly_mounts_private_tmpfs" if os_enforced else "none",
             "browser_layer": "file_scheme_confined_to_composition_dir",
         }
+        limits_mode = (
+            ("cgroup+prlimit+rss_watchdog" if has_cgroup else "prlimit+rss_watchdog")
+            if os_enforced
+            else "none"
+        )
         resource_budgeting: dict[str, Any] = {
             "enforced": os_enforced,
             "prlimit": has_prlimit,
-            "cgroup_v2_user_scope": has_cgroup,
+            "cgroup_v2_user_scope": has_systemd_cg,
+            "delegated_cgroup_v2": has_delegated_cg,
+            "rss_watchdog": os_enforced,
+            "mode": limits_mode,
             "limits": (
                 ["memory", "cpu", "processes", "file_size", "wall_clock"]
-                if (has_prlimit and has_cgroup)
-                else (["cpu", "processes", "file_size", "wall_clock"] if has_prlimit else [])
+                if os_enforced
+                else []
             ),
         }
+        driver_containment = driver_containment_status(target, has_prlimit=has_prlimit)
         if limitation:
             process_containment["limitation"] = limitation
             network_isolation["limitation"] = limitation
             filesystem_isolation["limitation"] = limitation
     elif target.startswith("win"):
+        raw_win_probe = windows_isolation_probe()
+        win_probe = {
+            "target_platform": target,
+            "host_platform": host_platform,
+            "job_object_containment": bool(raw_win_probe["job_object_containment"]),
+            "restricted_token_api": bool(raw_win_probe["restricted_token_api"]),
+            "appcontainer_api": bool(raw_win_probe["appcontainer_api"]),
+            "appcontainer_browser_sandbox": bool(raw_win_probe["appcontainer_browser_sandbox"]),
+            "reason": str(raw_win_probe["reason"]),
+        }
         win_limitation = (
             "No Windows OS browser sandbox (AppContainer) is shipped; "
-            "WindowsJobObject handles child process-tree termination and memory limits only"
+            "WindowsJobObject handles child process-tree termination and limits only"
         )
         process_containment = {
             "enforced": False,
@@ -759,9 +852,12 @@ def isolation_capabilities(platform: str | None = None) -> dict[str, Any]:
             "enforced": False,
             "prlimit": False,
             "cgroup_v2_user_scope": False,
+            "rss_watchdog": False,
             "job_object": True,
-            "limitation": "Job Object memory/process caps exist for child helpers, not Playwright OS isolation",
+            "mode": "none",
+            "limitation": "Job Object memory/process/CPU caps exist for child helpers, not Playwright OS isolation",
         }
+        driver_containment = driver_containment_status(target, has_prlimit=False)
     else:
         other_limitation = f"No OS Chromium namespace wrapper implemented for {target!r}"
         process_containment = {
@@ -787,10 +883,21 @@ def isolation_capabilities(platform: str | None = None) -> dict[str, Any]:
             "enforced": False,
             "prlimit": False,
             "cgroup_v2_user_scope": False,
+            "rss_watchdog": False,
+            "mode": "none",
             "limitation": other_limitation,
         }
+        driver_containment = driver_containment_status(target, has_prlimit=False)
 
-    return {
+    driver_detail = (
+        "Playwright Node driver runs as a host process with scrubbed credentials "
+        "and proxies outside Chromium's bwrap namespace"
+        if target.startswith("linux")
+        else "Playwright Node driver runs as a host process with scrubbed credentials "
+        "and proxies outside managed Chromium"
+    )
+
+    out: dict[str, Any] = {
         "platform": target,
         "browser_functionality": {
             "configured": bool(render_probe.get("configured")) if same_host else False,
@@ -801,12 +908,13 @@ def isolation_capabilities(platform: str | None = None) -> dict[str, Any]:
         "network_isolation": network_isolation,
         "filesystem_isolation": filesystem_isolation,
         "resource_budgeting": resource_budgeting,
+        "driver_containment": driver_containment,
         "driver_isolation": "host_process_scrubbed_env",
-        "driver_isolation_detail": (
-            "Playwright Node driver runs as a host process with scrubbed credentials "
-            "and proxies outside Chromium's bwrap namespace"
-        ),
+        "driver_isolation_detail": driver_detail,
     }
+    if win_probe is not None:
+        out["windows_probe"] = win_probe
+    return out
 
 
 def resolve_browser_sandbox(
@@ -815,20 +923,60 @@ def resolve_browser_sandbox(
     policy: IsolationPolicy | None = None,
     require_os_isolation: bool = False,
     wall_seconds: int | None = None,
+    trust_tier: TrustTier = "approved",
 ) -> tuple[SandboxProfile | None, dict[str, Any]]:
     """Resolve the browser OS isolation profile and report from policy/settings.
 
     ``ISOLATION_REQUIRED`` fails closed with ``SANDBOX_UNAVAILABLE`` if Linux
-    non-root ``bwrap`` + ``prlimit`` are unavailable.
+    non-root ``bwrap`` + ``prlimit`` + user namespaces are unavailable.
+    When ``trust_tier`` is ``"draft"`` or ``"external"``, defaults to
+    ``settings.untrusted_isolation`` (``ISOLATION_REQUIRED``) unless
+    ``VIDCRAFT_BROWSER_ISOLATION`` / ``settings.browser_isolation`` explicitly
+    opted into ``TRUSTED_LOCAL_ONLY``.
     """
-    if require_os_isolation:
+    if trust_tier not in ("approved", "draft", "external"):
+        raise err(
+            "POLICY",
+            f"invalid trust_tier {trust_tier!r}",
+            location={"trust_tier": str(trust_tier)},
+            details={"trust_tier": str(trust_tier)},
+        )
+
+    env_browser_iso = _browser_isolation()
+    settings_policy = getattr(settings, "browser_isolation", None) if settings is not None else None
+    for candidate_policy in (settings_policy, policy):
+        if candidate_policy is not None and candidate_policy not in (
+            "ISOLATION_REQUIRED",
+            "ISOLATION_BEST_EFFORT",
+            "TRUSTED_LOCAL_ONLY",
+        ):
+            raise err(
+                "POLICY",
+                f"invalid browser isolation policy {candidate_policy!r}",
+                location={"policy": str(candidate_policy)},
+                details={"policy": str(candidate_policy)},
+            )
+
+    host_required = settings_policy == "ISOLATION_REQUIRED" or env_browser_iso == "ISOLATION_REQUIRED"
+    if require_os_isolation or host_required:
         effective_policy: IsolationPolicy = "ISOLATION_REQUIRED"
     elif policy is not None:
         effective_policy = policy
-    elif settings is not None and getattr(settings, "browser_isolation", None) is not None:
-        effective_policy = settings.browser_isolation
+    elif trust_tier in ("draft", "external"):
+        env_raw = os.environ.get("VIDCRAFT_BROWSER_ISOLATION", "").strip()
+        explicit_dev_opt_out = (
+            settings_policy == "TRUSTED_LOCAL_ONLY"
+            or (env_raw == "TRUSTED_LOCAL_ONLY" and settings_policy != "ISOLATION_REQUIRED")
+        )
+        if explicit_dev_opt_out:
+            effective_policy = "TRUSTED_LOCAL_ONLY"
+        else:
+            untrusted = getattr(settings, "untrusted_isolation", None) if settings is not None else None
+            effective_policy = untrusted if untrusted is not None else _untrusted_isolation()
+    elif settings_policy is not None:
+        effective_policy = settings_policy
     else:
-        effective_policy = _browser_isolation()
+        effective_policy = env_browser_iso
 
     if effective_policy not in ("ISOLATION_REQUIRED", "ISOLATION_BEST_EFFORT", "TRUSTED_LOCAL_ONLY"):
         raise err(
@@ -842,6 +990,7 @@ def resolve_browser_sandbox(
     if effective_policy == "TRUSTED_LOCAL_ONLY":
         return None, {
             "policy": "TRUSTED_LOCAL_ONLY",
+            "trust_tier": trust_tier,
             "enforced": False,
             "helper": "none",
             "mode": "trusted_local_only",
@@ -857,7 +1006,8 @@ def resolve_browser_sandbox(
     status = sandbox_status()
     has_bwrap = bool(status.get("available"))
     has_prlimit = status.get("limits") == "prlimit"
-    available = bool(is_linux and not is_root and has_bwrap and has_prlimit)
+    has_userns = userns_available() if is_linux else False
+    available = bool(is_linux and not is_root and has_bwrap and has_prlimit and has_userns)
 
     if not available:
         if not is_linux:
@@ -866,6 +1016,8 @@ def resolve_browser_sandbox(
             reason = "The Chromium namespace requires a non-root Linux process"
         elif not has_bwrap:
             reason = str(status.get("reason") or "bubblewrap not found on PATH")
+        elif not has_userns:
+            reason = "unprivileged user namespaces are disabled or blocked (bwrap --unshare-user probe failed)"
         else:
             reason = "The Chromium namespace requires prlimit"
 
@@ -877,6 +1029,7 @@ def resolve_browser_sandbox(
             )
         return None, {
             "policy": "ISOLATION_BEST_EFFORT",
+            "trust_tier": trust_tier,
             "enforced": False,
             "helper": "none",
             "mode": "unisolated_fallback",
@@ -887,16 +1040,17 @@ def resolve_browser_sandbox(
             "capabilities": caps,
         }
 
-    cgroup = cgroup_scope_available()
-    limits = "cgroup+prlimit" if cgroup else "prlimit"
+    cgroup = cgroup_available()
+    limits = "cgroup+prlimit+rss_watchdog" if cgroup else "prlimit+rss_watchdog"
     profile = SandboxProfile(
         max_processes=4096,
         wall_seconds=effective_wall,
         policy=effective_policy,
     )
-    reason = "Linux bwrap + prlimit" + (" + systemd cgroup v2 user scope" if cgroup else "")
+    reason = "Linux bwrap + prlimit + rss_watchdog" + (" + cgroup v2" if cgroup else "")
     return profile, {
         "policy": effective_policy,
+        "trust_tier": trust_tier,
         "enforced": True,
         "helper": "bwrap",
         "mode": "linux-bwrap",
@@ -910,24 +1064,46 @@ def resolve_browser_sandbox(
 def enforce_browser_sandbox(
     sandbox: SandboxProfile | None = None,
     settings: Any = None,
+    *,
+    trust_tier: TrustTier = "approved",
 ) -> tuple[SandboxProfile | None, dict[str, Any]]:
     """Resolve or validate an explicit ``SandboxProfile`` against active policy.
 
     Always resolves via :func:`resolve_browser_sandbox` when ``sandbox`` is
     ``None`` (including when ``settings`` is ``None``). When ``sandbox`` is
     explicitly supplied, refuses ``helper="none"`` or unavailable hosts whenever
-    ``ISOLATION_REQUIRED`` is active in ``settings``, env, or ``sandbox.policy``.
+    ``ISOLATION_REQUIRED`` is active in ``settings``, env, ``sandbox.policy``,
+    or untrusted ``trust_tier``.
     """
+    if trust_tier not in ("approved", "draft", "external"):
+        raise err(
+            "POLICY",
+            f"invalid trust_tier {trust_tier!r}",
+            location={"trust_tier": str(trust_tier)},
+            details={"trust_tier": str(trust_tier)},
+        )
+    env_policy = _browser_isolation()
+
     if sandbox is None:
-        return resolve_browser_sandbox(settings)
+        return resolve_browser_sandbox(settings, trust_tier=trust_tier)
 
-    settings_required = (
-        settings is not None and getattr(settings, "browser_isolation", None) == "ISOLATION_REQUIRED"
-    )
-    env_required = os.environ.get("VIDCRAFT_BROWSER_ISOLATION", "").strip() == "ISOLATION_REQUIRED"
+    settings_policy = getattr(settings, "browser_isolation", None) if settings is not None else None
+    settings_required = settings_policy == "ISOLATION_REQUIRED"
+    env_required = env_policy == "ISOLATION_REQUIRED"
     profile_required = sandbox.policy == "ISOLATION_REQUIRED"
+    tier_required = False
+    if trust_tier in ("draft", "external"):
+        env_raw = os.environ.get("VIDCRAFT_BROWSER_ISOLATION", "").strip()
+        explicit_dev_opt_out = (
+            settings_policy == "TRUSTED_LOCAL_ONLY"
+            or (env_raw == "TRUSTED_LOCAL_ONLY" and not settings_required)
+        )
+        if not explicit_dev_opt_out:
+            untrusted = getattr(settings, "untrusted_isolation", None) if settings is not None else None
+            effective_untrusted = untrusted if untrusted is not None else _untrusted_isolation()
+            tier_required = effective_untrusted == "ISOLATION_REQUIRED"
 
-    if settings_required or env_required or profile_required:
+    if settings_required or env_required or profile_required or tier_required:
         if sandbox.helper.strip().lower() == "none" or not sandbox.no_net:
             raise _sandbox_unavailable(
                 sandbox,
@@ -938,6 +1114,7 @@ def enforce_browser_sandbox(
             settings,
             policy="ISOLATION_REQUIRED",
             wall_seconds=sandbox.wall_seconds,
+            trust_tier=trust_tier,
         )
         return sandbox, report
 
@@ -945,6 +1122,7 @@ def enforce_browser_sandbox(
         mode = "trusted_local_only" if sandbox.policy == "TRUSTED_LOCAL_ONLY" else "unisolated_fallback"
         return sandbox, {
             "policy": sandbox.policy,
+            "trust_tier": trust_tier,
             "enforced": False,
             "helper": "none",
             "mode": mode,
@@ -954,11 +1132,14 @@ def enforce_browser_sandbox(
             "capabilities": isolation_capabilities(),
         }
 
-    _, report = resolve_browser_sandbox(
+    resolved_sandbox, report = resolve_browser_sandbox(
         settings,
         policy="ISOLATION_BEST_EFFORT",
         wall_seconds=sandbox.wall_seconds,
+        trust_tier=trust_tier,
     )
+    if resolved_sandbox is None:
+        return None, {**report, "policy": sandbox.policy}
     return sandbox, {**report, "policy": sandbox.policy}
 
 
@@ -1118,6 +1299,12 @@ class BrowserExecutor:
         self.sandbox = sandbox
         self._cancel = cancel
         self._launcher_dir: tempfile.TemporaryDirectory[str] | None = None
+        self._driver_dir: tempfile.TemporaryDirectory[str] | None = None
+        self._driver_pid_file: Path | None = None
+        self._driver_pid: int | None = None
+        self._driver_pgid: int | None = None
+        self._driver_proc: Any | None = None
+        self._driver_ctx_mgr: Any | None = None
         self._isolated = sandbox is not None and sandbox.helper.strip().lower() != "none"
         self._entry_uri = (f"file://{quote(str(NAMESPACE_COMPOSITION / self.entry))}"
                            if self._isolated else target.as_uri())
@@ -1176,6 +1363,12 @@ class BrowserExecutor:
                     str(sb_status.get("helper", "bwrap")),
                     str(sb_status.get("reason") or "bubblewrap and prlimit are required"),
                 )
+            if not userns_available():
+                raise _sandbox_unavailable(
+                    self.sandbox,
+                    "bwrap",
+                    "unprivileged user namespaces are disabled or blocked (bwrap --unshare-user failed)",
+                )
 
         report = self.probe()
         if not report["configured"]:
@@ -1218,8 +1411,18 @@ class BrowserExecutor:
 
         self._check_cancelled()
         try:
-            with _scrubbed_playwright_driver_env():
+            if sys.platform.startswith("linux"):
+                self._driver_dir = tempfile.TemporaryDirectory(prefix="vidcraft-pw-driver-")
+                driver_dir_path: Path | None = Path(self._driver_dir.name)
+            else:
+                driver_dir_path = None
+            with _contained_playwright_driver(driver_dir_path, sandbox=self.sandbox) as driver_state:
+                self._driver_pid_file = driver_state.get("pid_file")
                 self._driver = sync_playwright().start()
+            self._capture_driver_process()
+        except DomainError:
+            self._shutdown()
+            raise
         except Exception as exc:  # noqa: BLE001 - driver errors are external
             self._shutdown()
             raise _browser_error(
@@ -1227,6 +1430,9 @@ class BrowserExecutor:
                 "could not start the Playwright driver",
                 location={"stage": "driver_start"},
             ) from exc
+        except BaseException:
+            self._shutdown()
+            raise
 
         self._check_cancelled()
         try:
@@ -1239,6 +1445,9 @@ class BrowserExecutor:
                 args=list(_LAUNCH_ARGS),
                 timeout=self.timeout_ms,
             )
+        except DomainError:
+            self._shutdown()
+            raise
         except Exception as exc:  # noqa: BLE001
             self._shutdown()
             if self._isolated:
@@ -1252,6 +1461,9 @@ class BrowserExecutor:
                 location={"stage": "browser_launch"},
                 suggestions=[{"action": "run_vidcraft_doctor"}],
             ) from exc
+        except BaseException:
+            self._shutdown()
+            raise
 
         self._check_cancelled()
         try:
@@ -1341,8 +1553,158 @@ class BrowserExecutor:
         """Stop the page, browser and Playwright driver.  Safe to call twice."""
         self._shutdown()
 
+    def _capture_driver_process(self) -> None:
+        """Record the spawned Playwright Node driver PID and process group when detectable."""
+        if self._driver is not None:
+            stop_fn = getattr(self._driver, "stop", None)
+            ctx_mgr = getattr(stop_fn, "__self__", None) or self._driver_ctx_mgr
+            if ctx_mgr is not None:
+                self._driver_ctx_mgr = ctx_mgr
+            client = getattr(ctx_mgr, "_client", None)
+            transport = getattr(client, "_transport", None)
+            proc = getattr(transport, "_proc", None)
+            if proc is not None:
+                self._driver_proc = proc
+                pid = getattr(proc, "pid", None)
+                if isinstance(pid, int) and pid > 0:
+                    self._driver_pid = pid
+        if self._driver_pid is None and self._driver_pid_file is not None:
+            with contextlib.suppress(OSError, ValueError):
+                raw = self._driver_pid_file.read_text(encoding="utf-8").strip()
+                if raw.isdigit():
+                    self._driver_pid = int(raw)
+        if self._driver_pid is not None and self._driver_pgid is None and hasattr(os, "getpgid"):
+            with contextlib.suppress(OSError):
+                pgid = os.getpgid(self._driver_pid)
+                if pgid > 0:
+                    self._driver_pgid = pgid
+
+    def _kill_driver_process_group(self) -> None:
+        """Force-kill the Playwright driver process group if still alive."""
+        if os.name == "nt":
+            return
+        if self._driver_proc is not None:
+            poll_fn = getattr(self._driver_proc, "poll", None)
+            if callable(poll_fn):
+                if poll_fn() is not None:
+                    return
+            elif getattr(self._driver_proc, "returncode", None) is not None:
+                return
+        sigkill = getattr(signal, "SIGKILL", None)
+        if sigkill is None:
+            return
+        try:
+            own_pgid = os.getpgrp()
+        except (AttributeError, OSError):
+            own_pgid = -1
+        pgid = self._driver_pgid
+        if pgid is not None and pgid > 0 and pgid != own_pgid and hasattr(os, "killpg"):
+            with contextlib.suppress(ProcessLookupError, OSError):
+                os.killpg(pgid, sigkill)
+        pid = self._driver_pid
+        if pid is not None and pid > 0:
+            with contextlib.suppress(ProcessLookupError, OSError):
+                os.kill(pid, sigkill)
+
+    def _wait_process_tree_exit(self, pids: tuple[int | None, ...], pgids: tuple[int | None, ...],
+                                timeout: float = 1.5) -> None:
+        """Send SIGKILL to lingering browser/launcher trees and wait briefly for exit."""
+        if os.name == "nt":
+            return
+        sigkill = getattr(signal, "SIGKILL", None)
+        own_pid = os.getpid()
+        try:
+            own_pgid = os.getpgrp()
+        except (AttributeError, OSError):
+            own_pgid = -1
+        target_pgids = sorted({pg for pg in pgids if pg is not None and pg > 0 and pg != own_pgid})
+        target_pids = sorted({p for p in pids if p is not None and p > 0 and p != own_pid})
+        if sigkill is not None:
+            if hasattr(os, "killpg"):
+                for pg in target_pgids:
+                    with contextlib.suppress(ProcessLookupError, OSError):
+                        os.killpg(pg, sigkill)
+            for p in target_pids:
+                with contextlib.suppress(ProcessLookupError, OSError):
+                    os.kill(p, sigkill)
+
+        def _is_alive(pid: int) -> bool:
+            with contextlib.suppress(ChildProcessError, OSError):
+                os.waitpid(pid, os.WNOHANG)
+            stat_path = Path(f"/proc/{pid}/stat")
+            if stat_path.exists():
+                with contextlib.suppress(OSError, ValueError):
+                    raw = stat_path.read_text(encoding="ascii", errors="ignore")
+                    rparen = raw.rfind(")")
+                    if rparen != -1:
+                        state = raw[rparen + 2:rparen + 3]
+                        return state not in ("", "Z", "X")
+                return False
+            try:
+                os.kill(pid, 0)
+                return True
+            except ProcessLookupError:
+                return False
+            except OSError:
+                return False
+
+        def _pgid_alive(pgid: int) -> bool:
+            if hasattr(os, "killpg"):
+                try:
+                    os.killpg(pgid, 0)
+                except ProcessLookupError:
+                    return False
+                except OSError:
+                    return False
+                # Double-check /proc to ignore zombies in the process group.
+                proc_root = Path("/proc")
+                if proc_root.is_dir():
+                    for entry in proc_root.iterdir():
+                        if not entry.name.isdigit():
+                            continue
+                        with contextlib.suppress(OSError, ValueError):
+                            raw = (entry / "stat").read_text(encoding="ascii", errors="ignore")
+                            rparen = raw.rfind(")")
+                            if rparen == -1:
+                                continue
+                            fields = raw[rparen + 2:].split()
+                            if len(fields) >= 3 and int(fields[2]) == pgid and fields[0] not in ("Z", "X"):
+                                return True
+                    return False
+                return True
+            return False
+
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if not any(_is_alive(p) for p in target_pids) and not any(_pgid_alive(pg) for pg in target_pgids):
+                return
+            if sigkill is not None:
+                if hasattr(os, "killpg"):
+                    for pg in target_pgids:
+                        with contextlib.suppress(ProcessLookupError, OSError):
+                            os.killpg(pg, sigkill)
+                for p in target_pids:
+                    with contextlib.suppress(ProcessLookupError, OSError):
+                        os.kill(p, sigkill)
+            time.sleep(0.02)
+
     def _shutdown(self) -> None:
         self._started = False
+        self._capture_driver_process()
+        launcher_pid: int | None = None
+        browser_pgid: int | None = None
+        if self._launcher_dir is not None:
+            ldir = Path(self._launcher_dir.name)
+            for fname, setter in (("launcher.pid", "launcher"), ("browser.pgid", "browser")):
+                with contextlib.suppress(OSError, ValueError):
+                    raw = (ldir / fname).read_text(encoding="ascii").strip()
+                    if raw.isdigit():
+                        val = int(raw)
+                        if val > 0:
+                            if setter == "launcher":
+                                launcher_pid = val
+                            else:
+                                browser_pgid = val
         for attribute in ("_page", "_context", "_browser"):
             handle = getattr(self, attribute, None)
             if handle is not None:
@@ -1351,18 +1713,65 @@ class BrowserExecutor:
                 except Exception:  # noqa: BLE001 - cleanup never masks the error
                     pass
                 setattr(self, attribute, None)
+        stop_failed = False
+        ctx_mgr = self._driver_ctx_mgr
         if self._driver is not None:
+            watchdog = threading.Timer(3.0, self._kill_driver_process_group)
+            watchdog.daemon = True
+            watchdog.start()
             try:
                 self._driver.stop()
             except Exception:  # noqa: BLE001
-                pass
+                stop_failed = True
+            finally:
+                watchdog.cancel()
             self._driver = None
-        if self._launcher_dir is not None:
-            try:
-                self._launcher_dir.cleanup()
-            except OSError:
-                pass
-            self._launcher_dir = None
+        proc_rc = getattr(self._driver_proc, "returncode", None) if self._driver_proc is not None else None
+        needs_force_kill = (
+            stop_failed
+            or (self._driver_proc is not None and proc_rc is None)
+            or (self._driver_proc is None and (self._driver_pid is not None or self._driver_pgid is not None))
+        )
+        if needs_force_kill:
+            self._kill_driver_process_group()
+        if sys.platform.startswith("linux") and (launcher_pid is not None or browser_pgid is not None or needs_force_kill):
+            self._wait_process_tree_exit(
+                (launcher_pid, self._driver_pid),
+                (browser_pgid, self._driver_pgid),
+            )
+        if stop_failed and ctx_mgr is not None:
+            with contextlib.suppress(Exception):
+                client = getattr(ctx_mgr, "_client", None)
+                transport = getattr(client, "_transport", None)
+                if transport is not None:
+                    transport.request_stop()
+                fiber = getattr(ctx_mgr, "_dispatcher_fiber", None)
+                if fiber is not None and not getattr(fiber, "dead", True):
+                    fiber.switch()
+            loop = getattr(ctx_mgr, "_loop", None)
+            if loop is not None:
+                if asyncio._get_running_loop() is loop:
+                    asyncio._set_running_loop(None)
+                if getattr(ctx_mgr, "_own_loop", False) and not loop.is_closed():
+                    with contextlib.suppress(Exception):
+                        for task in asyncio.all_tasks(loop):
+                            if not (task.done() or task.cancelled()):
+                                task.cancel()
+                        loop.run_until_complete(loop.shutdown_asyncgens())
+                        loop.close()
+        self._driver_ctx_mgr = None
+        self._driver_proc = None
+        self._driver_pid = None
+        self._driver_pgid = None
+        self._driver_pid_file = None
+        for dir_attr in ("_launcher_dir", "_driver_dir"):
+            temp_dir = getattr(self, dir_attr, None)
+            if temp_dir is not None:
+                try:
+                    temp_dir.cleanup()
+                except OSError:
+                    pass
+                setattr(self, dir_attr, None)
 
     def __enter__(self) -> BrowserExecutor:
         return self.start()

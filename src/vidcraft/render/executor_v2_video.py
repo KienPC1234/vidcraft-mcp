@@ -285,6 +285,11 @@ class SliceOverlay(BaseModel):
     dy: int = 0
     start_frame: int = Field(default=0, ge=0)
     duration_frames: int | None = Field(default=None, gt=0)
+    blend: str = "normal"
+    flip: str = "none"
+    matte_image: Any = Field(default=None, repr=False)
+    matte_mode: str = "luma"
+    matte_feather_px: float = 0.0
 
 
 class SliceAudio(BaseModel):
@@ -681,6 +686,21 @@ def check_support(spec: VideoSliceSpec) -> dict[str, Any]:
         if not 0.0 <= float(ov.opacity) <= 1.0:
             unsupported.append({"feature": "blend-modes",
                                 "overlay": i, "opacity": ov.opacity})
+        blend = str(getattr(ov, "blend", "normal") or "normal")
+        if blend not in ("normal", "screen", "multiply", "add", "darken", "lighten"):
+            unsupported.append({"feature": "blend-modes",
+                                "overlay": i, "blend": blend})
+        flip = str(getattr(ov, "flip", "none") or "none")
+        if flip not in ("none", "h", "v", "hv"):
+            unsupported.append({"feature": "motion-masks-fx",
+                                "overlay": i, "flip": flip})
+        matte_mode = str(getattr(ov, "matte_mode", "luma") or "luma")
+        if matte_mode not in ("alpha", "alpha_inv", "luma", "luma_inv"):
+            unsupported.append({"feature": "motion-masks-fx",
+                                "overlay": i, "matte_mode": matte_mode})
+        if float(getattr(ov, "matte_feather_px", 0.0) or 0.0) < 0.0:
+            unsupported.append({"feature": "motion-masks-fx",
+                                "overlay": i, "matte_feather_px": ov.matte_feather_px})
     for clip in spec.audio:
         try:
             gain = float(clip.gain_db)
@@ -1350,16 +1370,33 @@ def _grade_frame(base: Image.Image, grade: dict[str, float],
     return still.image.convert("RGBA")
 
 
+def _place_layer_rgba(over: Image.Image, cw: int, ch: int,
+                      dx: int, dy: int) -> Image.Image:
+    """Place ``over`` onto a transparent ``(cw, ch)`` canvas, clipping out-of-bounds."""
+    layer = Image.new("RGBA", (cw, ch), (0, 0, 0, 0))
+    sx0 = max(0, -dx)
+    sy0 = max(0, -dy)
+    sx1 = min(over.width, cw - dx)
+    sy1 = min(over.height, ch - dy)
+    if sx1 > sx0 and sy1 > sy0:
+        cropped = (
+            over
+            if (sx0 == 0 and sy0 == 0 and sx1 == over.width and sy1 == over.height)
+            else over.crop((sx0, sy0, sx1, sy1))
+        )
+        layer.paste(cropped, (max(0, dx), max(0, dy)))
+    return layer
+
+
 def _composite_overlays(base: Image.Image,
                         overlays: list[SliceOverlay],
                         out_frame: int) -> Image.Image:
-    """Straight-alpha ``normal``-mode Pillow overlays over a frame window.
+    """Composite Pillow overlays (normal/blend modes, flip, track mattes) over a frame window."""
+    from PIL import ImageOps
+    from vidcraft.render import compositing
 
-    Overlays whose ``[start_frame, start_frame + duration_frames)`` window
-    excludes ``out_frame`` are skipped (a ``None`` duration runs to the end
-    of the plan); the base outside an active window is untouched.
-    """
     canvas = base.convert("RGBA")
+    cw, ch = canvas.size
     for ov in overlays:
         if out_frame < ov.start_frame:
             continue
@@ -1367,13 +1404,35 @@ def _composite_overlays(base: Image.Image,
                 and out_frame >= ov.start_frame + ov.duration_frames):
             continue
         over = ov.image.convert("RGBA")
+        flip = str(getattr(ov, "flip", "none") or "none")
+        if flip in ("h", "hv"):
+            over = ImageOps.mirror(over)
+        if flip in ("v", "hv"):
+            over = ImageOps.flip(over)
+        matte_img = getattr(ov, "matte_image", None)
+        if matte_img is not None:
+            if matte_img.size != over.size:
+                matte_img = matte_img.resize(over.size, Image.Resampling.BICUBIC)
+            over = compositing.apply_track_matte(
+                over,
+                matte_img,
+                mode=str(getattr(ov, "matte_mode", "luma") or "luma"),  # type: ignore[arg-type]
+                feather_px=float(getattr(ov, "matte_feather_px", 0.0) or 0.0),
+            )
         opacity = float(ov.opacity)
-        if opacity < 1.0:
-            alpha = over.getchannel("A").point(lambda v: int(v * opacity))
-            over.putalpha(alpha)
-        layer = Image.new("RGBA", canvas.size, (0, 0, 0, 0))
-        layer.alpha_composite(over, (int(ov.dx), int(ov.dy)))
-        canvas = Image.alpha_composite(canvas, layer)
+        blend = str(getattr(ov, "blend", "normal") or "normal")
+        if blend != "normal":
+            layer = _cover_fit(over, cw, ch)
+            canvas = compositing.composite_rgba(
+                canvas, layer, blend=blend, opacity=opacity,  # type: ignore[arg-type]
+            )
+        else:
+            layer = _place_layer_rgba(over, cw, ch, int(ov.dx), int(ov.dy))
+            clamped = max(0.0, min(1.0, opacity))
+            if clamped < 1.0:
+                alpha_ch = layer.getchannel("A").point(lambda v: int(v * clamped))
+                layer.putalpha(alpha_ch)
+            canvas = Image.alpha_composite(canvas, layer)
     return canvas
 
 

@@ -53,6 +53,8 @@ from vidcraft.render.ir_v2 import IRNodeV2, RenderPlanV2
 #: Cache key scheme version.  Part of every payload; bump on any key-layout
 #: change so old artifacts are not mistaken for current ones.
 CACHE_KEY_VERSION = "1"
+INCREMENTAL_CHUNK_VERSION = "inc-chunk/1"
+AUDIO_BED_VERSION = "inc-audio/1"
 
 
 def canonical_json(obj: Any) -> str:
@@ -279,3 +281,65 @@ def delivery_key(plan_fingerprint_hex: str, delivery_settings: Any) -> str:
     """
     return hash_key(*key_payload(
         "delivery", plan_fingerprint_hex, delivery_settings))
+
+
+def incremental_chunk_key(
+    *,
+    chunk_version: str = INCREMENTAL_CHUNK_VERSION,
+    duration_frames: int,
+    start_frame: int | None = None,
+    base_slices: Sequence[Any],
+    overlays: Sequence[Any],
+    captions: Sequence[Any],
+    font_hashes: Sequence[Any],
+    caption_fonts: Sequence[str],
+    adjustments: Sequence[Any],
+    canvas: dict[str, Any],
+    video_options: dict[str, Any],
+) -> str:
+    """Key one incremental render chunk (zero host paths, zero timestamps)."""
+    return hash_key(*key_payload(
+        "incremental_chunk",
+        chunk_version,
+        int(duration_frames),
+        start_frame,
+        list(base_slices),
+        list(overlays),
+        list(captions),
+        list(font_hashes),
+        list(caption_fonts),
+        list(adjustments),
+        canvas,
+        video_options,
+    ))
+
+
+def audio_bed_key(
+    *,
+    audio_version: str = AUDIO_BED_VERSION,
+    audio_nodes: Sequence[Any],
+    xfade_spans: Sequence[Any],
+    node_ends: dict[str, int],
+    duck: Any,
+    loudness: Any,
+    out_dur_sec: str,
+    fps_num: int,
+    fps_den: int,
+    audio_options: dict[str, Any],
+    ffmpeg_major: int,
+) -> str:
+    """Key the mixed, normalized project audio bed."""
+    return hash_key(*key_payload(
+        "incremental_audio_bed",
+        audio_version,
+        list(audio_nodes),
+        list(xfade_spans),
+        node_ends,
+        duck,
+        loudness,
+        out_dur_sec,
+        int(fps_num),
+        int(fps_den),
+        audio_options,
+        int(ffmpeg_major),
+    ))

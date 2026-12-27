@@ -2,12 +2,17 @@
 
 | Task | Start here |
 |---|---|
-| Install, start the MCP server, or run a demo | [Project README](../README.md) |
-| Edit, preview, verify, and deliver through MCP | [MCP workflow](MCP_WORKFLOW.md) |
+| Install, configure MCP clients, or run a demo | [Project README](../README.md) and [Installation Guide](INSTALLATION.md) |
+| Follow a step-by-step creator workflow | [Creator Guide](CREATOR_GUIDE.md) |
+| Copy-paste 20 bilingual AI editing prompts | [20 Prompts](PROMPTS.md) |
+| Reproduce 5 offline showcase projects | [Showcase Gallery](SHOWCASE.md) |
+| Check core vs optional capabilities | [Capabilities Matrix](CAPABILITIES.md) and [Current status](STATUS.md) |
+| Resolve setup, path, or render errors | [Troubleshooting](TROUBLESHOOTING.md) |
+| Edit, preview, verify, and deliver through MCP | [MCP Modes](MCP_MODES.md), [Simple MCP](SIMPLE_MCP.md), [Agent Workflows](AGENT_WORKFLOWS.md), and [Full MCP Workflow](MCP_WORKFLOW.md) |
 | Install or choose an agent skill | [Skill guide](SKILLS.md) |
-| Check supported workflows and platform evidence | [Current status](STATUS.md) |
-| Understand code boundaries before making a change | [Current architecture](architecture/README.md) |
+| Understand architecture, contracts, and internals | [Developer Guide](DEVELOPER_GUIDE.md) and [Current architecture](architecture/README.md) |
 | Run checks or change the project | [Contributing](../CONTRIBUTING.md) and [repository rules](../AGENTS.md) |
+| Track Creator Experience roadmap and progress | [Creator Plan](VIDCRAFT_PLAN.md) and [Progress Tracker](VIDCRAFT_PROGRESS.md) |
 | See outstanding work | [Engineering priorities](engineering/NEXT_ACTIONS.md) |
 
 ## Feature guides

@@ -2,50 +2,24 @@
 from __future__ import annotations
 
 import hashlib
-import json
 from pathlib import Path
+
+from vidcraft.app.execution import (
+    compute_review_token as _review_token,
+    inspect_project_qa,
+    render_inputs as _render_inputs,
+)
 from .common import (
     BACKEND_BY_KIND,
-    artifact_scopes,
     delivery_request,
     fail,
     fail_code,
     find_existing_preview,
-    load_edit_revision,
     ok,
     queue_audio_export,
     queue_render,
     seq_context,
-    timeline_assets_sha,
 )
-
-
-def _render_inputs(settings, project_id: str, revision: int | None):
-    from vidcraft.app.assets import _resolve_asset, get_assets_manifest
-    from vidcraft.storage.locks import project_lock
-
-    with project_lock(settings, project_id):
-        p = load_edit_revision(settings, project_id, revision)
-        meta = get_assets_manifest(settings, project_id)
-    paths = {aid: _resolve_asset(settings, project_id, info) for aid, info in meta.items()}
-    return p, {aid: path for aid, path in paths.items() if path.is_file()}, meta
-
-
-def _review_token(project, assets: dict, meta: dict, seq: dict, *, strict: bool,
-                  commercial: bool | None, allow_fallbacks: list[str] | None) -> str:
-    state = {
-        "project": timeline_assets_sha(project, meta),
-        "sequences": {pid: timeline_assets_sha(child, {})[0]
-                      for pid, child in seq.get("projects", {}).items()},
-        "sequence_manifest": seq.get("meta", {}),
-        "available_assets": sorted(assets),
-        "available_sequence_assets": sorted(
-            aid for aid, path in seq.get("assets", {}).items() if Path(path).is_file()),
-        "strict": strict, "commercial": commercial,
-        "allow_fallbacks": sorted(set(allow_fallbacks or [])),
-    }
-    payload = json.dumps(state, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
-    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
 def render_compile_impl(settings, inp) -> dict:
@@ -231,48 +205,19 @@ def render_export_impl(settings, trust_store, project_id: str, audio_only: bool 
 
 
 def qa_inspect_impl(settings, trust_store, inp) -> dict:
-    from pathlib import Path as _Path
-
-    from vidcraft.render.preflight_strict import StrictPreflightPolicy, evaluate
-    from vidcraft.settings import is_path_allowed
-
     try:
-        from vidcraft.render import qa as _qa
-
-        p, assets, meta = _render_inputs(settings, inp.project_id, getattr(inp, "revision", None))
-        seq = seq_context(settings, p)
-        strict = getattr(inp, "strict", False)
-        policy = StrictPreflightPolicy(
-            allow_fallbacks=getattr(inp, "allow_fallbacks", []) or [],
-            commercial=getattr(inp, "commercial", None))
-        pre = evaluate(
-            p, {k: str(v) for k, v in assets.items()}, meta, settings,
-            seq=seq or None, trust_store=trust_store, strict=strict,
-            policy=policy)
-        if strict:
-            out: dict = {"preflight": pre, "strict": True,
-                         "legacy_preflight": pre["base"]}
-        else:
-            out = {"preflight": {**pre["base"], "ok": pre["ok"],
-                                 "blocks": pre["blocks"], "warns": pre["warns"]}}
-        if pre["ok"]:
-            out["review_token"] = _review_token(
-                p, assets, meta, seq, strict=strict, commercial=policy.commercial,
-                allow_fallbacks=policy.allow_fallbacks)
-        if inp.artifact:
-            art = _Path(inp.artifact).expanduser()
-            if not is_path_allowed(settings, art) and not art.resolve().is_relative_to(
-                    settings.project_dir(inp.project_id).resolve()):
-                return fail_code("POLICY", "Artifact is outside approved roots")
-            if not art.is_file():
-                return fail_code("NOT_FOUND", f"Artifact not found: {inp.artifact}",
-                    location={"artifact": inp.artifact},
-                    suggestions=[{"action": "render an export first, then inspect it"}])
-            post = _qa.post_export(settings, art, inp.profile)
-            out["post_export"] = post
-            if inp.scopes:
-                out["scopes"] = artifact_scopes(art)
-            return ok(out, p.revision)
-        return ok(out, p.revision)
+        out, rev = inspect_project_qa(
+            settings,
+            trust_store,
+            project_id=inp.project_id,
+            artifact=getattr(inp, "artifact", "") or "",
+            profile=getattr(inp, "profile", "final") or "final",
+            revision=getattr(inp, "revision", None),
+            scopes=bool(getattr(inp, "scopes", False)),
+            strict=bool(getattr(inp, "strict", False)),
+            allow_fallbacks=list(getattr(inp, "allow_fallbacks", []) or []),
+            commercial=getattr(inp, "commercial", None),
+        )
+        return ok(out, rev)
     except Exception as e:  # noqa: BLE001
         return fail(e)

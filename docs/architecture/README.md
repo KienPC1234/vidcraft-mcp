@@ -22,20 +22,33 @@ owns validation and atomic persistence. The render layer consumes a revision
 and sends fixed, allow-listed arguments to the host tools. The workspace keeps
 assets, project state, rebuildable cache, and exports apart from the source repo.
 
-MCP preview video and export jobs use the production v1 renderer. Interactive
-`preview` can compose supported frames directly through v2, or generate a
-reference through v1 (routing alpha/luma mattes and complex VCM compositions
-to v1). The opt-in v2 slice adapter has its own tested subset.
-VCM validation and build are separate from approval. Executing a package
-requires approval of its exact built hash and the managed browser under the
-unified isolation policy (`resolve_browser_sandbox` / `enforce_browser_sandbox`).
+MCP preview video and incremental/production export jobs use the production v1
+renderer (`render/incremental.py` partitions post-xfade timelines into
+content-addressed chunks concatenated with `-c:v copy` when safe, falling back
+to full V1 graph execution on unsupported profiles or stubbed runners).
+Interactive `preview` can compose supported frames directly through v2 (`v2-slice`
+and pooled Chromium `v2-vcm-overlay`, including image/luma-video track mattes,
+static and karaoke ASS captions, and up to 6 simultaneous VCM layers), or fall
+back explicitly to `v1-preview` for unsupported combinations (`blend != "normal"`,
+`transitions + VCM`, dynamic `motion`, RGBA non-VCM video overlays, video `alpha`
+mattes, VFR+VCM, adjustment layers, `>6` VCM layers).
+VCM validation and build are separate from approval (`codevideo/build.py` and
+`codevideo/primitives.py` provide `codevideo(action="scaffold")` and skip lazy
+Tailwind probing when no `.css` files exist). Executing a package requires
+approval of its exact built hash (`TrustStore` checked before pooled session
+reuse) and managed Chromium under the isolation policy
+(`resolve_browser_sandbox` / `enforce_browser_sandbox` with
+`VIDCRAFT_BROWSER_ISOLATION`, plus `VIDCRAFT_UNTRUSTED_ISOLATION` when invoked
+with `trust_tier="draft"|"external"`; production callers currently pass
+`approved`).
 Background jobs (`storage/jobs.py`) support bounded condition-variable waiting
 (`wait_job`), MCP progress notifications, and process-tree cancellation.
-Optional speech synthesis (`ai/tts_vieneu.py`) reuses a persistent isolated
-worker lifecycle, and optional forced alignment (`media/align.py`) maps
-canonical scripts to local Faster Whisper word timings for narration-driven
-captions and VCM cues. Director workflows (`app/director_revision.py`)
-evaluate projected post-edit preflight, `post_edit_qa`, and separated
+Optional speech synthesis (`ai/tts_vieneu.py`) reuses a hardened persistent
+isolated worker lifecycle with `_PipeLineReader` and `TtsDiskCache`, and
+optional forced alignment (`media/align.py`) maps canonical scripts to local
+Faster Whisper word timings with 1..8-gram repetition suppression. Director
+workflows (`app/director_revision.py` and `app/review_evidence.py`) provide
+`inspect_evidence`, projected post-edit preflight, `post_edit_qa`, and separated
 subjective creative reviews.
 
 A new provider registers its media capabilities and IDs in the provider registry.

@@ -39,12 +39,18 @@ Mixed-language speech decoding records a transcript-level language tag.
 Per-cue language attribution for code-switched speech needs its own
 ground-truth evaluation before the engine can emit it.
 
-## Wave 12 follow-up
+## Wave 12 follow-up (completed in Wave 13)
+
+- [x] Expanded direct preview parity (`v2-slice` / `v2-vcm-overlay`) to image and luma-video track mattes, static and `\kf` karaoke ASS captions, and up to 6 simultaneous VCM layers with pooled Chromium reuse.
+- [x] Added non-systemd Linux RSS watchdog, `delegated_cgroup_dir()` probe, `VIDCRAFT_UNTRUSTED_ISOLATION` default enforcement, and Playwright driver `prlimit` / PGID teardown.
+- [x] Built `inspect_evidence` multimodal Director review, `codevideo(action="scaffold")` primitives, Tailwind probe hang fix, and live autonomous LLM agent benchmarks (Categories A-E).
+
+## Wave 13 follow-up
 
 | Order | Work | Acceptance evidence |
 |---|---|---|
-| 1 | Verify Wave 12 candidate SHA on native Windows CI and evaluate AppContainer | Full Windows integration shard run, native `WindowsJobObject` runtime checks, and AppContainer prototype |
-| 2 | Conduct human listening evaluation across VI/EN regional accents and natural recordings | Blind human MOS / pronunciation error scores separate from synthetic Whisper WER/CER |
-| 3 | Expand V2 direct preview parity for track mattes and timed ASS captions | Pixel-level parity checks against V1 delivery before promoting matte/caption nodes into `v2-slice` |
-| 4 | Improve Playwright Node driver isolation and non-systemd Linux cgroup fallback | Driver sandboxing or explicit containment beyond env scrubbing; alternative cgroup v2 budget path |
-| 5 | Polish Wave 12 demo layouts & run autonomous LLM-driven agent benchmark | Fix `caption.punchy_vi` / GLB overlaps and `LowerThird` karaoke contrast in `bench/` demos; test true LLM planning with fault recovery |
+| 1 | Verify Wave 13 candidate SHA on native Windows CI and evaluate AppContainer | Full Windows integration shard run, native `WindowsJobObject` / ACL / VieNeu worker checks, and AppContainer feasibility verdict |
+| 2 | Conduct blind human listening evaluation on natural VI/EN recordings | Native rater scores across Northern/Central/Southern Vietnamese and mixed code-switching using exported listening sheets |
+| 3 | Add native Playwright Node driver OS namespace sandbox option where userns policy permits | OS-level isolation beyond scrubbed environment and `prlimit` |
+| 4 | Improve Cat D & Cat E autonomous visual layout heuristics (GLB prism framing and lower-third caption hints) | Follow-up independent visual review achieving `approved` across all autonomous categories |
+| 5 | Benchmark long-form 30-minute timeline soak (`VIDCRAFT_SLOW_TESTS=1`) on target production runner | Recorded RSS, FD count, incremental cache eviction, and export timing |

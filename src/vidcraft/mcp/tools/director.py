@@ -338,6 +338,39 @@ def director_impl(settings, inp, *, trust_store=None) -> dict:
             store = trust_store if trust_store is not None else TrustStore()
             data, rev, actions = _run_post_edit_qa(settings, store, inp)
             return ok(data, rev, next_actions=actions)
+        if action == "inspect_evidence":
+            from vidcraft.app.review_evidence import collect_review_evidence
+            from vidcraft.codevideo.trust import TrustStore
+
+            if not inp.project_id:
+                raise err("SCHEMA", "inspect_evidence needs project_id", location={"project_id": ""})
+            store = trust_store if trust_store is not None else TrustStore()
+            bundle = collect_review_evidence(
+                settings,
+                store,
+                project_id=inp.project_id,
+                revision=inp.revision,
+                previous_revision=inp.previous_revision,
+                sample_frames=list(inp.sample_frames) if inp.sample_frames else None,
+                time_range_sec=tuple(inp.time_range_sec) if inp.time_range_sec is not None else None,
+                include_visual=bool(inp.include_visual),
+                include_audio=bool(inp.include_audio),
+                strict=bool(inp.strict),
+                commercial=inp.commercial,
+                allow_fallbacks=list(inp.allow_fallbacks or []),
+            )
+            has_blocks = any(f.severity == "block" for f in bundle.findings)
+            next_actions = (
+                ["director(action='revision_plan')", "timeline_patch"]
+                if has_blocks
+                else ["director(action='post_edit_qa')", "director(action='attach_creative_review')"]
+            )
+            return ok(
+                bundle.model_dump(mode="json"),
+                bundle.revision,
+                warnings=[f.evidence for f in bundle.findings if f.severity == "warn"],
+                next_actions=next_actions,
+            )
         if action == "attach_creative_review":
             from vidcraft.app.director_revision import attach_creative_review
 

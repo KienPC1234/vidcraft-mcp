@@ -9,6 +9,15 @@ from typing import Any
 from vidcraft.settings import Settings
 
 
+class MediaProbeError(RuntimeError):
+    """Typed ffprobe failure preserving RuntimeError compatibility."""
+
+    def __init__(self, code: str, message: str, *, capability: dict[str, Any] | None = None):
+        super().__init__(message)
+        self.code = code
+        self.capability = dict(capability or {})
+
+
 def _rate_pair(text: object) -> tuple[int, int]:
     """Parse ``'num/den'`` safely. ``(0, 1)`` = unknown (never guessed).
 
@@ -40,10 +49,31 @@ def probe(s: Settings, path: Path, timeout: int = 30) -> dict:
     try:
         out = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, shell=False)
     except FileNotFoundError as e:
-        raise RuntimeError(f"ffprobe not found: {s.ffprobe}. Install FFmpeg 7.") from e
+        raise MediaProbeError(
+            "FFPROBE_MISSING",
+            f"ffprobe not found: {s.ffprobe}. Install FFmpeg/ffprobe.",
+            capability={"ffprobe_available": False, "ffprobe_bin": str(s.ffprobe)},
+        ) from e
+    except subprocess.TimeoutExpired as e:
+        raise MediaProbeError(
+            "PROBE_TIMEOUT",
+            f"ffprobe timed out after {timeout}s while inspecting {path.name}.",
+            capability={"ffprobe_available": True, "timeout_sec": int(timeout)},
+        ) from e
     if out.returncode != 0:
-        raise RuntimeError(f"ffprobe failed: {out.stderr[:500]}")
-    data = json.loads(out.stdout or "{}")
+        raise MediaProbeError(
+            "MEDIA_UNREADABLE",
+            f"ffprobe failed: {out.stderr[:500]}",
+            capability={"ffprobe_available": True},
+        )
+    try:
+        data = json.loads(out.stdout or "{}")
+    except json.JSONDecodeError as e:
+        raise MediaProbeError(
+            "MEDIA_UNREADABLE",
+            f"ffprobe returned invalid JSON: {e}",
+            capability={"ffprobe_available": True},
+        ) from e
     fmt = data.get("format", {})
     streams = data.get("streams", [])
     video: dict[str, Any] = next((x for x in streams if x.get("codec_type") == "video"), {})

@@ -45,6 +45,16 @@ from vidcraft.render.vcm_frame_fx import (
 from vidcraft.settings import Settings
 
 
+@pytest.fixture(autouse=True)
+def _drain_preview_pool():
+    """Ensure warm pooled preview Chromium sessions from prior tests do not skew /proc checks."""
+    from vidcraft.render.codevideo_render import close_preview_browser_pool
+
+    close_preview_browser_pool()
+    yield
+    close_preview_browser_pool()
+
+
 def _linux_bwrap_ready() -> bool:
     if not sys.platform.startswith("linux") or getattr(os, "geteuid", lambda: 0)() == 0:
         return False

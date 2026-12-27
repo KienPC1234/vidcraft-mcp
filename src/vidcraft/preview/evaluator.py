@@ -30,6 +30,8 @@ import io
 import hashlib
 import json
 import os
+import subprocess
+import tempfile
 import threading
 import time
 import uuid
@@ -70,7 +72,11 @@ from vidcraft.render.executor_v2_video import (
     slice_frame_plan,
 )
 from vidcraft.render.lowering import lower_project
-from vidcraft.render.plan_to_slice import plan_to_slice
+from vidcraft.render.plan_to_slice import (
+    compose_direct_overlay,
+    plan_to_slice,
+    validate_direct_overlay_clip,
+)
 from vidcraft.settings import Settings
 from vidcraft.storage.jobs import Cancelled
 from vidcraft.storage.store import timeline_path
@@ -80,9 +86,9 @@ V1_REFERENCE_VERSION = (
     f"preview-reference-render/5|frame-context/{FRAME_CONTEXT_VERSION}|{VCM_OVERLAY_CLOCK_VERSION}"
 )
 CACHE_HASH_LEN = 40
-# Each layer has its own Chromium capture. Bound the interactive path to the
-# pair covered by preview/delivery parity tests.
-_MAX_DIRECT_VCM_OVERLAYS = 2
+# Each layer has its own Chromium capture. Bound the interactive path to 6
+# simultaneous layers via the pooled BrowserExecutor runtime.
+_MAX_DIRECT_VCM_OVERLAYS = 6
 
 
 class _V2Refusal(Exception):
@@ -570,28 +576,130 @@ def _direct_vcm_overlays(project: Project, frame: int) -> list[Clip]:
     if project.transitions:
         return []
     visible: list[Clip] = []
+    allowed_tf = {"x", "y", "scale", "flip", "opacity", "blend"}
     for track in project.tracks:
         if track.muted:
             continue
         clips = (sorted(track.clips, key=lambda item: item.start_frame)
                  if track.type == "overlay" else track.clips)
         for clip in clips:
-            if not clip.enabled:
+            if not clip.enabled or clip.vcm is None:
                 continue
-            if track.type != "overlay" and clip.vcm is None:
-                continue
-            if track.type != "overlay" or clip.vcm is None:
+            if track.type != "overlay":
                 return []
             if clip.start_frame <= frame < clip.start_frame + clip.duration_frames:
-                if (clip.transform or clip.effects or clip.motion or clip.masks
-                        or getattr(clip, "matte", None) is not None
-                        or clip.speed_curve or clip.speed != 1.0):
+                if (clip.effects or clip.motion or clip.masks
+                        or clip.speed_curve or clip.speed != 1.0
+                        or clip.sequence_id):
                     return []
+                tf = clip.transform or {}
+                if set(tf) - allowed_tf:
+                    return []
+                matte = getattr(clip, "matte", None)
+                if matte is not None and getattr(matte, "enabled", True):
+                    if str(getattr(matte, "mode", "luma") or "luma") not in (
+                        "alpha", "alpha_inv", "luma", "luma_inv"
+                    ):
+                        return []
+                    if float(getattr(matte, "feather_px", 0.0) or 0.0) < 0.0:
+                        return []
                 visible.append(clip)
     if len(visible) > _MAX_DIRECT_VCM_OVERLAYS:
         raise _V2Refusal(f"more than {_MAX_DIRECT_VCM_OVERLAYS} overlapping VCM layers "
                          "use the reference preview")
     return visible
+
+
+def _applied_folds_from_spec(spec: VideoSliceSpec) -> list[tuple[int, int]]:
+    folds: list[tuple[int, int]] = []
+    acc = 0
+    n_bounds = max(0, len(spec.sources) - 1)
+    for i in range(n_bounds):
+        acc += int(spec.sources[i].duration_frames)
+        tid = spec.transitions[i] if i < len(spec.transitions) else "cut"
+        dur = int(spec.transition_durations[i]) if i < len(spec.transition_durations) else 0
+        if tid in ("crossfade", "transition.crossfade", "tx.crossfade") and dur > 0:
+            folds.append((acc, dur))
+    return folds
+
+
+def _overlay_window_for_clip(
+    clip: Clip,
+    applied_folds: list[tuple[int, int]],
+) -> tuple[int, int]:
+    start = int(clip.start_frame)
+    end = start + int(clip.duration_frames)
+    if not applied_folds:
+        return start, end
+    shift_s = sum(d for boundary, d in applied_folds if boundary <= start)
+    shift_e = sum(d for boundary, d in applied_folds if boundary <= end)
+    return start - shift_s, end - shift_e
+
+
+def _apply_ass_captions_single_frame(
+    settings: Settings,
+    image: Image.Image,
+    project: Project,
+    assets: dict[str, Any],
+    meta: dict,
+    frame_index: int,
+    applied_folds: list[tuple[int, int]],
+) -> Image.Image:
+    """Burn timed ASS captions (static + karaoke + project fonts) for one frame."""
+    from vidcraft.render import ffmpeg_backend
+    from vidcraft.render.subtitle_ass import write_ass
+    from vidcraft.render.subtitles import remap_captions
+
+    captions_proj = remap_captions(project, applied_folds)
+    active_any = False
+    for track in captions_proj.tracks:
+        if track.type != "text":
+            continue
+        for clip in track.clips:
+            if not clip.enabled or not (clip.text or "").strip():
+                continue
+            if clip.start_frame - 1 <= frame_index <= clip.start_frame + clip.duration_frames + 1:
+                active_any = True
+                break
+        if active_any:
+            break
+    if not active_any:
+        return image
+
+    fps_num = int(project.timebase.fps_num)
+    fps_den = max(int(project.timebase.fps_den), 1)
+    rgba = image.convert("RGBA")
+    with tempfile.TemporaryDirectory(prefix="vidcraft-ass-frame-") as tmp_dir:
+        tmp = Path(tmp_dir)
+        fonts_dir = ffmpeg_backend._stage_project_fonts(settings, assets, meta, tmp)
+        ass_path = tmp / "subs.ass"
+        if write_ass(captions_proj, ass_path, fonts=settings.caption_fonts) is None:
+            return image
+        vf = f"setpts=({int(frame_index)}*{fps_den}/{fps_num})/TB,ass=subs.ass"
+        if fonts_dir:
+            vf += f":fontsdir={fonts_dir}"
+        proc = subprocess.run(
+            [
+                settings.ffmpeg_bin, "-y", "-v", "error",
+                "-f", "rawvideo", "-pix_fmt", "rgba",
+                "-s", f"{rgba.width}x{rgba.height}",
+                "-r", f"{fps_num}/{fps_den}",
+                "-i", "pipe:0",
+                "-vf", vf,
+                "-frames:v", "1",
+                "-f", "image2pipe", "-vcodec", "png", "pipe:1",
+            ],
+            input=rgba.tobytes("raw", "RGBA"),
+            capture_output=True,
+            cwd=tmp,
+            timeout=60,
+            shell=False,
+        )
+        if proc.returncode != 0 or not proc.stdout:
+            stderr = (proc.stderr or b"").decode(errors="replace")[-400:]
+            raise RuntimeError(f"single-frame ASS subtitle burn failed: {stderr}")
+        with Image.open(io.BytesIO(proc.stdout)) as burned:
+            return burned.convert("RGBA").copy()
 
 
 def _bound_model_hashes(settings: Settings, overlays: list[Clip],
@@ -668,25 +776,74 @@ def render_project_frame(
     # ---- v2 single-frame path ------------------------------------------
     v2_refusal: _V2Refusal | None = None
     try:
-        overlays = _direct_vcm_overlays(current, frame_index) if not sequences else []
-        backend = "v2-slice"
+        has_any_vcm = False
+        has_vcm_non_overlay = False
+        has_text_clips = False
+        overlay_track_clips: list[Clip] = []
+        if not sequences:
+            for track in current.tracks:
+                if track.type == "text":
+                    for clip in track.clips:
+                        if clip.enabled and (clip.text or "").strip():
+                            has_text_clips = True
+                if track.muted:
+                    continue
+                if track.type == "overlay":
+                    for clip in sorted(track.clips, key=lambda item: item.start_frame):
+                        if not clip.enabled:
+                            continue
+                        overlay_track_clips.append(clip)
+                        if clip.vcm is not None:
+                            has_any_vcm = True
+                else:
+                    for clip in track.clips:
+                        if clip.enabled and clip.vcm is not None:
+                            has_any_vcm = True
+                            has_vcm_non_overlay = True
+
+        vcm_blocked = has_vcm_non_overlay or (has_any_vcm and bool(current.transitions))
+        overlays = (
+            _direct_vcm_overlays(current, frame_index)
+            if (not sequences and has_any_vcm and not vcm_blocked)
+            else []
+        )
+        direct_vcm_ids = {clip.id for clip in overlays}
+        if not sequences and has_any_vcm and not vcm_blocked:
+            for clip in overlay_track_clips:
+                if (clip.vcm is not None
+                        and clip.start_frame <= frame_index < clip.start_frame + clip.duration_frames
+                        and clip.id not in direct_vcm_ids):
+                    raise _V2Refusal("overlay VCM requires the reference preview")
+
+        use_direct_overlays = (
+            not sequences
+            and bool(overlay_track_clips)
+            and not vcm_blocked
+        )
+        backend = "v2-vcm-overlay" if overlays else "v2-slice"
         base = current
+        strip_types: set[str] = set()
+        if use_direct_overlays:
+            strip_types.add("overlay")
+        if not sequences and has_text_clips:
+            strip_types.add("text")
+        if strip_types:
+            base = current.model_copy(update={
+                "tracks": [track for track in current.tracks if track.type not in strip_types],
+            })
+            if base.duration_frames() != current.duration_frames():
+                raise _V2Refusal("overlay or caption extends the base timeline")
+
         overlay_sandbox: SandboxProfile | None = None
         overlay_isolation: dict[str, Any] | None = None
         if overlays:
-            base = current.model_copy(update={
-                "tracks": [track for track in current.tracks if track.type != "overlay"],
-            })
-            if base.duration_frames() != current.duration_frames():
-                raise _V2Refusal("overlay extends the base timeline")
-            backend = "v2-vcm-overlay"
             overlay_sandbox, overlay_isolation = resolve_browser_sandbox(settings)
             limitations.append(_isolation_limitation(overlay_isolation, backend))
         spec, total, schedule, refusal = _compiled_v2(settings, base, assets, meta, sequences)
         if refusal is not None:
             raise refusal
         assert spec is not None  # refusal handled above
-        if overlays and (
+        if has_any_vcm and (
             any(source.vfr_pts for source in spec.sources)
             or any(meta.get(clip.asset_id, {}).get("edit_stack")
                    for track in base.tracks for clip in track.clips if clip.enabled)
@@ -697,16 +854,41 @@ def render_project_frame(
                       f"frame {frame_index} outside rendered timeline "
                       f"[0,{total})",
                       location={"frame": frame_index, "frames": total})
+
+        applied_folds = _applied_folds_from_spec(spec)
+        active_overlay_layers: list[tuple[Clip, int]] = []
+        if use_direct_overlays:
+            try:
+                for clip in overlay_track_clips:
+                    if clip.vcm is not None:
+                        out_start = int(clip.start_frame)
+                        out_end = out_start + int(clip.duration_frames)
+                        if out_start <= frame_index < out_end:
+                            validate_direct_overlay_clip(clip, assets, meta)
+                            active_overlay_layers.append((clip, out_start))
+                    else:
+                        out_start, out_end = _overlay_window_for_clip(clip, applied_folds)
+                        if out_end > out_start and out_start <= frame_index <= out_end:
+                            validate_direct_overlay_clip(clip, assets, meta)
+                            active_overlay_layers.append((clip, out_start))
+            except DomainError as exc:
+                payload = exc.payload
+                raise _V2Refusal(
+                    str(payload.get("message", "v2 overlay unsupported")),
+                    code=str(payload.get("code", "UNSUPPORTED")),
+                ) from exc
+
         model_hashes = _bound_model_hashes(settings, overlays, assets, meta) if overlays else []
         iso_tag = _isolation_tag(overlay_isolation) if overlays else ""
         picture_path = (
-            f"v2-vcm-overlay/2|frame-context/{FRAME_CONTEXT_VERSION}{iso_tag}"
-            if overlays else "v2"
+            f"v2-vcm-overlay/3|frame-context/{FRAME_CONTEXT_VERSION}{iso_tag}"
+            if overlays else "v2/3"
         )
+        caption_fonts_tag = repr(tuple(settings.caption_fonts)) if has_text_clips else ""
         content_signature = (
             f"{current.project_id}|{base_signature}|"
             f"{picture_path}|{quality}|"
-            f"{V2_RENDERER_VERSION}|{model_hashes!r}")
+            f"{V2_RENDERER_VERSION}|{model_hashes!r}|{caption_fonts_tag}")
         key = _cache_key(content_signature, quality)
         hit = cache.get(key, expected_signature=content_signature,
                         expected_quality=quality, project_id=current.project_id)
@@ -734,21 +916,39 @@ def render_project_frame(
         try:
             image = compose_slice_frame(spec, frame_index, settings=settings,
                                         plan=schedule)
-            if overlays:
+            if active_overlay_layers:
                 from vidcraft.render.codevideo_render import capture_overlay_frame
 
                 image = image.convert("RGBA")
-                for overlay in overlays:
+                fps_num = int(current.timebase.fps_num)
+                fps_den = max(int(current.timebase.fps_den), 1)
+                for clip, out_start in active_overlay_layers:
                     if cancel is not None and cancel():
                         raise PreviewCancelled("overlay preview was cancelled")
-                    layer = capture_overlay_frame(
-                        settings, current, overlay, frame_index,
-                        trust_store=trust_store, assets=assets, meta=meta,
-                        sandbox=overlay_sandbox, cancel=cancel,
+                    vcm_layer: Image.Image | None = None
+                    if clip.vcm is not None:
+                        vcm_layer = capture_overlay_frame(
+                            settings, current, clip, frame_index,
+                            trust_store=trust_store, assets=assets, meta=meta,
+                            sandbox=overlay_sandbox, cancel=cancel,
+                        )
+                    image = compose_direct_overlay(
+                        image,
+                        clip,
+                        frame_index,
+                        out_start=out_start,
+                        fps_num=fps_num,
+                        fps_den=fps_den,
+                        assets=assets,
+                        meta=meta,
+                        vcm_image=vcm_layer,
                     )
-                    image = Image.alpha_composite(image, layer)
                 if cancel is not None and cancel():
                     raise PreviewCancelled("overlay preview was cancelled")
+            if not sequences and has_text_clips:
+                image = _apply_ass_captions_single_frame(
+                    settings, image, current, assets, meta, frame_index, applied_folds,
+                )
         except (PreviewCancelled, Cancelled):
             raise
         except DomainError as exc:

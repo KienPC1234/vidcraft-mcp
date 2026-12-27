@@ -65,19 +65,20 @@ def settings_capabilities_impl(settings) -> dict:
         from vidcraft.config import diagnostics
         from vidcraft.config.secrets import SecretsStore
 
-        info = diagnostics.collect(settings, bench=False)
+        info = diagnostics.inspect_environment(settings, create_workspace_probe=False, include_codevideo=True)
         try:
             from vidcraft import ai as _ai
 
             info["ai_backends"] = _ai.status()
         except Exception:  # noqa: BLE001
             pass
-        try:
-            from vidcraft.codevideo.runtime import probe_codevideo
+        if not info.get("codevideo"):
+            try:
+                from vidcraft.codevideo.runtime import probe_codevideo
 
-            info["codevideo"] = probe_codevideo()
-        except Exception:  # noqa: BLE001
-            pass
+                info["codevideo"] = probe_codevideo()
+            except Exception:  # noqa: BLE001
+                pass
         store = SecretsStore()
         info["providers_configured"] = [k for k, v in store.status_all().items() if v["configured"]]
         return ok(info)

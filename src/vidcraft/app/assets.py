@@ -9,7 +9,7 @@ from pydantic import BaseModel
 
 from vidcraft.domain.errors import err
 from vidcraft.media.glb import inspect_glb, read_glb
-from vidcraft.media.probe import probe
+from vidcraft.media.probe import MediaProbeError, probe
 from vidcraft.media.proxy import make_thumb
 from vidcraft.providers.contracts import AcquisitionRecord, MediaType
 from vidcraft.settings import Settings, is_path_allowed
@@ -106,6 +106,9 @@ def register_font_family(s: Settings, project_id: str, asset_ids: list[str],
                 raise err("CONFLICT", "Font asset changed during registration",
                           location={"asset_id": aid})
             current[aid]["font_family"] = fam
+            current[aid]["status"] = "ready"
+            current[aid]["ready"] = True
+            current[aid]["font_registered"] = True
         save_assets_manifest(s, project_id, current)
     out: dict = {"registered": done, "family": fam}
     if warnings:
@@ -351,9 +354,130 @@ class VerifiedProviderImport(BaseModel):
     license_notice: str | None = None
 
 
+_VIDEO_EXTS = frozenset({".mp4", ".mov", ".mkv", ".webm", ".avi", ".m4v"})
+_AUDIO_EXTS = frozenset({".mp3", ".wav", ".m4a", ".flac", ".aac", ".ogg", ".opus"})
+_IMAGE_EXTS = frozenset({".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif", ".tif", ".tiff"})
+_FONT_EXTS = frozenset({".ttf", ".otf", ".ttc"})
+_LUT_EXTS = frozenset({".cube"})
+_MODEL_EXTS = frozenset({".glb"})
+
+
+def _classify_extension(ext: str, src: Path) -> str:
+    if ext in _VIDEO_EXTS:
+        return "video"
+    if ext in _AUDIO_EXTS:
+        return "audio"
+    if ext in _IMAGE_EXTS:
+        return "image"
+    if ext in _FONT_EXTS:
+        return "font"
+    if ext in _LUT_EXTS:
+        return "lut"
+    if ext in _MODEL_EXTS:
+        return "model_3d"
+    if ext == ".gltf":
+        raise err(
+            "UNSUPPORTED",
+            "Ingest requires a self-contained .glb for 3D models",
+            location={"path": str(src)},
+            recoverable=True,
+            suggestions=[{"action": "convert the asset to binary .glb and retry"}],
+        )
+    raise err(
+        "UNSUPPORTED",
+        f"Unsupported file extension {ext or '(none)'} for asset ingest",
+        location={"path": str(src)},
+        details={
+            "extension": ext,
+            "supported_extensions": sorted(
+                _VIDEO_EXTS | _AUDIO_EXTS | _IMAGE_EXTS | _FONT_EXTS | _LUT_EXTS | _MODEL_EXTS
+            ),
+        },
+        recoverable=True,
+        suggestions=[{"action": "ingest a supported video, audio, image, font, .cube LUT, or .glb file"}],
+    )
+
+
+def _validate_av_probe(s: Settings, src_path: Path, kind: str) -> dict:
+    info = probe(s, src_path)
+    if kind == "video":
+        if not info.get("has_video") or int(info.get("width") or 0) <= 0 or int(info.get("height") or 0) <= 0:
+            raise MediaProbeError(
+                "NO_MEDIA_STREAMS",
+                f"Video file contains no valid video stream: {src_path.name}",
+                capability={"ffprobe_available": True},
+            )
+        if not str(info.get("vcodec") or "").strip():
+            raise MediaProbeError(
+                "UNSUPPORTED_CODEC",
+                f"Video stream has an unrecognized or unsupported codec: {src_path.name}",
+                capability={"ffprobe_available": True},
+            )
+    elif kind == "audio":
+        if not info.get("has_audio"):
+            raise MediaProbeError(
+                "NO_MEDIA_STREAMS",
+                f"Audio file contains no valid audio stream: {src_path.name}",
+                capability={"ffprobe_available": True},
+            )
+        if not str(info.get("acodec") or "").strip():
+            raise MediaProbeError(
+                "UNSUPPORTED_CODEC",
+                f"Audio stream has an unrecognized or unsupported codec: {src_path.name}",
+                capability={"ffprobe_available": True},
+            )
+    return info
+
+
+def _validate_lut_file(src_path: Path, src: Path) -> int:
+    try:
+        head = src_path.read_bytes()[:4096].decode("utf-8", errors="replace")
+        size = 0
+        for line in head.splitlines():
+            stripped = line.strip()
+            if stripped.startswith("LUT_3D_SIZE"):
+                size = int(stripped.split()[-1])
+                break
+        if size <= 0:
+            raise ValueError("no LUT_3D_SIZE header")
+        return size
+    except Exception as e:  # noqa: BLE001
+        raise err(
+            "SCHEMA",
+            f"Not a valid .cube LUT: {src.name}",
+            location={"path": str(src)},
+            recoverable=True,
+            suggestions=[{"action": "ingest a .cube file with a valid LUT_3D_SIZE header"}],
+        ) from e
+
+
+def _probe_failure_error(
+    src: Path,
+    kind: str,
+    code: str,
+    message: str,
+    capability: dict,
+) -> Exception:
+    if code == "FFPROBE_MISSING":
+        suggestion = [{"action": "install FFmpeg and ffprobe, then verify with vidcraft doctor"}]
+    elif code == "PROBE_TIMEOUT":
+        suggestion = [{"action": "verify the file is not truncated or stalled on slow storage and retry"}]
+    else:
+        suggestion = [{"action": f"re-encode or repair the {kind} file before ingesting"}]
+    return err(
+        "MEDIA",
+        message,
+        location={"path": str(src)},
+        details={"probe_error_code": code, "kind": kind, **capability},
+        recoverable=True,
+        suggestions=suggestion,
+    )
+
+
 def ingest_local(s: Settings, project_id: str, src: Path,
                  mode: str = "copy", *,
-                 verified: VerifiedProviderImport | None = None) -> dict:
+                 verified: VerifiedProviderImport | None = None,
+                 strict_probe: bool = False) -> dict:
     try:
         project = load_project(s, project_id)
     except FileNotFoundError:
@@ -386,32 +510,80 @@ def ingest_local(s: Settings, project_id: str, src: Path,
         )
     if not rp.is_file():
         raise err("NOT_FOUND", f"File not found: {src}", location={"path": str(src)})
-    size_mb = rp.stat().st_size / (1024 * 1024)
+    file_size = rp.stat().st_size
+    if file_size <= 0:
+        raise err(
+            "MEDIA",
+            f"File is empty (0 bytes): {rp.name}",
+            location={"path": str(src)},
+            details={"size_bytes": 0},
+            recoverable=True,
+            suggestions=[{"action": "provide a non-empty media file"}],
+        )
+    size_mb = file_size / (1024 * 1024)
     if size_mb > s.max_file_mb:
         raise err("POLICY", f"File too large ({size_mb:.1f}MB > {s.max_file_mb}MB)", location={"path": str(src)})
 
     ext = rp.suffix.lower()
-    if ext in (".mp4", ".mov", ".mkv", ".webm"):
-        kind = "video"
-    elif ext in (".mp3", ".wav", ".m4a", ".flac", ".aac", ".ogg", ".opus"):
-        kind = "audio"
-    elif ext in (".ttf", ".otf", ".ttc"):
-        kind = "font"
-    elif ext in (".cube",):
-        kind = "lut"
-    elif ext == ".glb":
-        kind = "model_3d"
-    elif ext == ".gltf":
-        raise err("UNSUPPORTED", "Ingest requires a self-contained .glb for 3D models")
-    else:
-        kind = "image"
+    kind = _classify_extension(ext, rp)
     if verified is not None and (kind != verified.media_type or mode != "copy"):
         raise err("MEDIA", "Verified download type does not match its file extension")
+
+    # Validate before copying bytes into source/ so failed ingests leave no junk copies.
     model_meta = {}
     model_payload = None
+    probed_info: dict = {}
+    probe_error: str = ""
+    probe_error_code: str = ""
+    probe_capability: dict = {}
+    asset_status = "ready"
+    asset_ready = True
+
     if kind == "model_3d" and verified is None:
         model_payload = read_glb(rp)
         model_meta = inspect_glb(model_payload).model_dump()
+    elif kind == "lut":
+        probed_info = {"lut_size": _validate_lut_file(rp, rp), "duration": 0}
+    elif kind == "font":
+        probed_info = {"duration": 0}
+        asset_status = "registered"
+        asset_ready = True
+    elif kind in ("video", "audio") and verified is None:
+        try:
+            probed_info = _validate_av_probe(s, rp, kind)
+        except MediaProbeError as exc:
+            probe_error = str(exc)[:300]
+            probe_error_code = exc.code
+            probe_capability = exc.capability
+        except Exception as exc:  # noqa: BLE001
+            probe_error = str(exc)[:300]
+            probe_error_code = "MEDIA_UNREADABLE"
+            probe_capability = {}
+        if probe_error:
+            reject_on_probe = strict_probe or (
+                mode == "copy" and probe_error_code not in ("FFPROBE_MISSING", "PROBE_TIMEOUT")
+            )
+            if reject_on_probe:
+                raise _probe_failure_error(rp, kind, probe_error_code, probe_error, probe_capability)
+            asset_status = "unverified"
+            asset_ready = False
+    elif kind == "image" and verified is None:
+        try:
+            from PIL import Image
+
+            with Image.open(rp) as im:
+                im.load()
+                if im.width <= 0 or im.height <= 0:
+                    raise ValueError("image has zero dimensions")
+                probed_info = {"width": im.width, "height": im.height, "duration": 0}
+        except Exception as exc:  # noqa: BLE001
+            probe_error = str(exc)[:300]
+            probe_error_code = "IMAGE_UNREADABLE"
+            if strict_probe or mode == "copy":
+                raise _probe_failure_error(rp, kind, probe_error_code, f"Image decode failed: {probe_error}", {}) from exc
+            asset_status = "unverified"
+            asset_ready = False
+
     prefix = {"video": "vid", "audio": "aud", "image": "img",
               "font": "fnt", "lut": "lut", "model_3d": "model"}[kind]
     aid = f"{prefix}_{uuid.uuid4().hex[:8]}{ext}"
@@ -437,58 +609,38 @@ def ingest_local(s: Settings, project_id: str, src: Path,
     if verified is not None and digest != verified.record.sha256:
         dest.unlink(missing_ok=True)
         raise err("MEDIA", "Ingest hash does not match the verified download")
-    meta: dict = {"asset_id": aid, "path": record_path, "rel": rel, "kind": kind,
-                  "sha256": digest, "origin": f"local_{mode}", "media_mode": mode,
-                  "source_path": str(rp.resolve()), "size": dest.stat().st_size}
+    meta: dict = {
+        "asset_id": aid, "path": record_path, "rel": rel, "kind": kind,
+        "sha256": digest, "origin": f"local_{mode}", "media_mode": mode,
+        "source_path": str(rp.resolve()), "size": dest.stat().st_size,
+        "status": asset_status, "ready": asset_ready,
+    }
     if verified is not None:
         meta.update(verified.metadata)
         meta["origin"] = "provider"
+        meta["status"] = "ready"
+        meta["ready"] = True
         record = verified.record.model_copy(update={"asset_id": aid}, deep=True)
         if verified.license_notice:
             relative = Path("licenses") / f"{aid}.OFL.txt"
             write_text(root / relative, verified.license_notice)
             record.source_metadata["license_file"] = relative.as_posix()
         meta["provenance"] = record.model_dump()
-    elif kind in ("video", "audio"):
-        try:
-            meta.update(probe(s, dest))
-        except Exception as e:  # noqa: BLE001
-            meta["probe_error"] = str(e)[:300]
-    elif kind == "lut":
-        # LUTs are data, never executed: validate the header, record the size.
-        try:
-            head = dest.read_bytes()[:4096].decode("utf-8", errors="replace")
-            size = 0
-            for line in head.splitlines():
-                line = line.strip()
-                if line.startswith("LUT_3D_SIZE"):
-                    size = int(line.split()[-1])
-                    break
-            if size <= 0:
-                raise ValueError("no LUT_3D_SIZE header")
-            meta.update({"lut_size": size, "duration": 0})
-        except Exception as e:  # noqa: BLE001
-            raise err("SCHEMA", f"Not a valid .cube LUT: {src.name}",
-                      location={"path": str(src)},
-                      suggestions=[{"hint": "ingest a .cube file with a LUT_3D_SIZE header"}]) from e
-    elif kind == "font":
-        meta.update({"duration": 0})  # family declared via font_attach; verified there
     elif kind == "model_3d":
         meta.update(model_meta)
-    else:
-        try:
-            from PIL import Image
-
-            with Image.open(dest) as im:
-                meta.update({"width": im.width, "height": im.height, "duration": 0})
-        except Exception as e:  # noqa: BLE001
-            meta["probe_error"] = str(e)[:300]
+    elif probed_info:
+        meta.update(probed_info)
+    if probe_error:
+        meta["probe_error"] = probe_error
+        meta["probe_error_code"] = probe_error_code
+        if probe_capability:
+            meta["capability"] = probe_capability
     try:
-        if kind not in ("audio", "font", "lut", "model_3d"):
+        if asset_ready and kind not in ("audio", "font", "lut", "model_3d"):
             make_thumb(s, dest, root / "renders" / "thumbs" / f"{aid}.jpg")
     except Exception:  # noqa: BLE001, S110 — best effort
         pass
-    if kind == "audio" or meta.get("has_audio"):
+    if asset_ready and (kind == "audio" or meta.get("has_audio")):
         try:
             from vidcraft.media.proxy import make_waveform
 

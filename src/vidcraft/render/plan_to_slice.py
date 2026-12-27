@@ -70,8 +70,10 @@ from vidcraft.render.ir_v2 import IRNodeV2, RenderPlanV2
 
 __all__ = [
     "ADAPTER_SUBSET",
+    "compose_direct_overlay",
     "plan_to_slice",
     "render_plan_slice",
+    "validate_direct_overlay_clip",
 ]
 
 #: Human-readable contract of what the adapter consumes (mirrors PARITY).
@@ -800,6 +802,232 @@ def plan_to_slice(plan: RenderPlanV2, diagnostics: list[dict] | None,
                   suggestions=[{"hint": "the plan graph and the adapter "
                                         "walk disagree; do not render"}])
     return spec
+
+
+def _is_image_asset(path: Path, info: dict[str, Any]) -> bool:
+    kind = str(info.get("kind", "") or "").lower()
+    if kind == "image":
+        return True
+    if kind == "video":
+        return False
+    return path.suffix.lower() in v2v._STILL_SUFFIXES
+
+
+def _read_video_frame_clamped(path: Path, frame_idx: int) -> Any:
+    decoder = v2v.get_decoder(path)
+    try:
+        return decoder.read(frame_idx)
+    except DomainError:
+        for probe_idx in range(frame_idx - 1, -1, -1):
+            try:
+                return decoder.read(probe_idx)
+            except DomainError:
+                continue
+        raise
+
+
+def validate_direct_overlay_clip(
+    clip: Any,
+    assets: dict[str, Any],
+    meta: dict[str, Any] | None = None,
+) -> None:
+    """Validate that an overlay clip is within the direct preview subset."""
+    infos = meta or {}
+    if not getattr(clip, "enabled", True):
+        return
+    if getattr(clip, "sequence_id", ""):
+        _unsup("motion-masks-fx", "nested overlay mount stays a v1 feature",
+               node=clip.id)
+    if (getattr(clip, "effects", None) or getattr(clip, "motion", None)
+            or getattr(clip, "masks", None) or getattr(clip, "speed_curve", None)
+            or float(getattr(clip, "speed", 1.0) or 1.0) != 1.0):
+        _unsup("motion-masks-fx", "overlay motion/effects/masks/speed stay a v1 feature",
+               node=clip.id)
+
+    tf = dict(getattr(clip, "transform", None) or {})
+    allowed_tf = {"x", "y", "scale", "flip", "opacity", "blend"}
+    extra_tf = set(tf) - allowed_tf
+    if extra_tf:
+        _unsup("motion-masks-fx",
+               f"overlay transform keys {sorted(extra_tf)} stay a v1 feature",
+               node=clip.id)
+    for axis in ("x", "y"):
+        if axis in tf:
+            val = tf[axis]
+            if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(float(val)):
+                _unsup("motion-masks-fx", f"overlay {axis} must be finite number",
+                       node=clip.id)
+    if "scale" in tf:
+        sc = tf["scale"]
+        if isinstance(sc, bool) or not isinstance(sc, (int, float)) or not math.isfinite(float(sc)) or float(sc) <= 0.0:
+            _unsup("motion-masks-fx", "overlay scale must be > 0", node=clip.id)
+    flip = str(tf.get("flip", "none") or "none")
+    if flip not in ("none", "h", "v", "hv"):
+        _unsup("motion-masks-fx", f"overlay flip {flip!r} stays a v1 feature",
+               node=clip.id)
+    if "opacity" in tf:
+        op = tf["opacity"]
+        if isinstance(op, bool) or not isinstance(op, (int, float)) or not 0.0 <= float(op) <= 1.0:
+            _unsup("blend-modes", "overlay opacity must be in [0, 1]", node=clip.id)
+    blend = str(tf.get("blend", "normal") or "normal")
+    if blend != "normal":
+        _unsup("blend-modes", f"overlay blend {blend!r} stays on v1-preview "
+                              "(v1 applies yuv420p blend)", node=clip.id)
+
+    if getattr(clip, "vcm", None) is None:
+        aid = str(getattr(clip, "asset_id", "") or "")
+        path_raw = assets.get(aid)
+        if path_raw is None or not path_raw or not Path(path_raw).exists():
+            _unsup("unknown-source", f"overlay asset {aid!r} missing", node=clip.id)
+        assert path_raw is not None
+        info = infos.get(aid, {}) or {}
+        if info.get("edit_stack"):
+            _unsup("motion-masks-fx", "overlay asset edits stay a v1 feature", node=clip.id)
+        if info.get("vfr_suspect"):
+            _unsup("vfr-pts", "VFR overlay stays a v1 feature", node=clip.id)
+        kind = str(info.get("kind", "") or "")
+        if kind and kind not in ("image", "video"):
+            _unsup("unknown-source", f"overlay asset kind {kind!r} unsupported", node=clip.id)
+        if not _is_image_asset(Path(path_raw), info) and bool(info.get("alpha")):
+            _unsup("motion-masks-fx", "RGBA video overlay stays on v1-preview", node=clip.id)
+
+    matte = getattr(clip, "matte", None)
+    if matte is not None and getattr(matte, "enabled", True):
+        mode = str(getattr(matte, "mode", "luma") or "luma")
+        if mode not in ("alpha", "alpha_inv", "luma", "luma_inv"):
+            _unsup("motion-masks-fx", f"unsupported matte mode {mode!r}", node=clip.id)
+        feather = float(getattr(matte, "feather_px", 0.0) or 0.0)
+        if not math.isfinite(feather) or feather < 0.0:
+            _unsup("motion-masks-fx", "matte feather_px must be >= 0", node=clip.id)
+        if int(getattr(matte, "src_in", 0) or 0) < 0:
+            _unsup("motion-masks-fx", "matte src_in must be >= 0", node=clip.id)
+        m_aid = str(getattr(matte, "asset_id", "") or "")
+        m_raw = assets.get(m_aid)
+        if m_raw is None or not m_raw or not Path(m_raw).exists():
+            _unsup("unknown-source", f"matte asset {m_aid!r} missing", node=clip.id)
+        assert m_raw is not None
+        m_info = infos.get(m_aid, {}) or {}
+        if m_info.get("vfr_suspect"):
+            _unsup("vfr-pts", "VFR matte stays a v1 feature", node=clip.id)
+        if mode in ("alpha", "alpha_inv") and not _is_image_asset(Path(m_raw), m_info):
+            _unsup("motion-masks-fx", f"video matte with {mode!r} mode stays on v1-preview", node=clip.id)
+
+
+def compose_direct_overlay(
+    canvas: Image.Image,
+    clip: Any,
+    frame_index: int,
+    *,
+    out_start: int,
+    fps_num: int,
+    fps_den: int,
+    assets: dict[str, Any],
+    meta: dict[str, Any] | None = None,
+    vcm_image: Image.Image | None = None,
+) -> Image.Image:
+    """Composite one overlay clip (image/video/VCM, static transforms, blend, track matte)."""
+    from PIL import ImageOps
+    from vidcraft.render import compositing
+
+    infos = meta or {}
+    validate_direct_overlay_clip(clip, assets, infos)
+    tf = dict(getattr(clip, "transform", None) or {})
+    cw, ch = canvas.size
+    full_frame_vcm = vcm_image is not None
+    local_out = min(
+        max(0, int(frame_index) - int(out_start)),
+        max(0, int(getattr(clip, "duration_frames", 1) or 1) - 1),
+    )
+
+    if full_frame_vcm:
+        assert vcm_image is not None
+        src_img = vcm_image.convert("RGBA")
+        scale = float(tf.get("scale", 1.0) or 1.0)
+        if abs(scale - 1.0) > 1e-6:
+            pw = max(1, int(round(float(cw) * scale)))
+            ph = max(1, int(round(src_img.height * pw / max(1, src_img.width))))
+            pip = src_img.resize((pw, ph), Image.Resampling.BICUBIC)
+        else:
+            pip = src_img
+        default_ox = 0
+        default_oy = 0
+    else:
+        aid = str(clip.asset_id)
+        path = Path(assets[aid])
+        info = infos.get(aid, {}) or {}
+        if _is_image_asset(path, info):
+            src_img = _decode_native_image(path)
+        else:
+            from vidcraft.domain import timemap as _tm
+
+            stamped = _tm.seek_for_node(clip, Fraction(fps_num, fps_den))
+            stamp_n = int(stamped.get("src_rate_num") or fps_num) or fps_num
+            stamp_d = int(stamped.get("src_rate_den") or fps_den) or fps_den
+            file_rn = int(info.get("fps_num") or stamp_n) or stamp_n
+            file_rd = int(info.get("fps_den") or stamp_d) or stamp_d
+            src_in_frames = int(getattr(clip, "src_in", 0) or 0)
+            t_sec = (
+                Fraction(src_in_frames * stamp_d, stamp_n)
+                + Fraction(local_out * fps_den, fps_num)
+            )
+            src_idx = int(t_sec * Fraction(file_rn, file_rd))
+            rgb = _read_video_frame_clamped(path, src_idx)
+            src_img = Image.fromarray(rgb, "RGB").convert("RGBA")
+        scale = float(tf.get("scale", 1.0) or 1.0)
+        pw = max(1, int(round(480.0 * scale)))
+        ph = max(1, int(round(src_img.height * pw / max(1, src_img.width))))
+        pip = (
+            src_img.resize((pw, ph), Image.Resampling.BICUBIC)
+            if src_img.size != (pw, ph)
+            else src_img
+        )
+        default_ox = cw - pip.width - 40
+        default_oy = ch - pip.height - 40
+
+    flip = str(tf.get("flip", "none") or "none")
+    if flip in ("h", "hv"):
+        pip = ImageOps.mirror(pip)
+    if flip in ("v", "hv"):
+        pip = ImageOps.flip(pip)
+
+    matte = getattr(clip, "matte", None)
+    if matte is not None and getattr(matte, "enabled", True):
+        m_aid = str(matte.asset_id)
+        m_path = Path(assets[m_aid])
+        m_info = infos.get(m_aid, {}) or {}
+        if _is_image_asset(m_path, m_info):
+            matte_img = _decode_native_image(m_path)
+        else:
+            mrn = int(m_info.get("fps_num") or fps_num) or fps_num
+            mrd = int(m_info.get("fps_den") or fps_den) or fps_den
+            m_idx = int(getattr(matte, "src_in", 0) or 0) + v2v.map_source_frame(
+                local_out, mrn, mrd, fps_num, fps_den,
+            )
+            m_rgb = _read_video_frame_clamped(m_path, m_idx)
+            matte_img = Image.fromarray(m_rgb, "RGB").convert("RGBA")
+        if matte_img.size != pip.size:
+            matte_img = matte_img.resize(pip.size, Image.Resampling.BICUBIC)
+        pip = compositing.apply_track_matte(
+            pip,
+            matte_img,
+            mode=str(getattr(matte, "mode", "luma") or "luma"),  # type: ignore[arg-type]
+            feather_px=float(getattr(matte, "feather_px", 0.0) or 0.0),
+        )
+
+    blend = str(tf.get("blend", "normal") or "normal")
+    opacity = float(tf.get("opacity", 1.0) if "opacity" in tf else 1.0)
+    out = canvas.convert("RGBA")
+    if blend != "normal":
+        layer = v2v._cover_fit(pip, cw, ch)
+        return compositing.composite_rgba(
+            out, layer, blend=blend, opacity=opacity,  # type: ignore[arg-type]
+        )
+    ox = int(round(float(tf["x"]))) if "x" in tf else default_ox
+    oy = int(round(float(tf["y"]))) if "y" in tf else default_oy
+    layer = v2v._place_layer_rgba(pip, cw, ch, ox, oy)
+    if opacity == 1.0:
+        return Image.alpha_composite(out, layer)
+    return compositing.composite_rgba(out, layer, blend="normal", opacity=opacity)
 
 
 def render_plan_slice(plan: RenderPlanV2, diagnostics: list[dict] | None,

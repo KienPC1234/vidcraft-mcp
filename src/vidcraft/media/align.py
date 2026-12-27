@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import contextlib
 import importlib.util
+import inspect
 import json
 import math
 import os
@@ -18,6 +19,7 @@ import sys
 import tempfile
 import unicodedata
 import wave
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
@@ -107,6 +109,7 @@ print(json.dumps({"ok": True, "model_path": model_path}))
 """
 
 _SUBPROCESS_DECODE_SCRIPT = """
+import inspect
 import json
 import os
 import sys
@@ -165,15 +168,28 @@ with wave.open(audio_wav, "rb") as wf:
 audio = np.frombuffer(raw, dtype=np.int16).astype(np.float32) / 32768.0
 
 def _run_decode(vad_filter: bool):
-    segs, info = model_obj.transcribe(
-        audio,
-        language=lang_arg,
-        beam_size=5,
-        temperature=0.0,
-        vad_filter=vad_filter,
-        word_timestamps=True,
-        condition_on_previous_text=False,
-    )
+    try:
+        sig_params = inspect.signature(model_obj.transcribe).parameters
+        accepts_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig_params.values())
+    except (ValueError, TypeError):
+        sig_params = {}
+        accepts_kw = False
+    decode_kwargs = {
+        "language": lang_arg,
+        "beam_size": 5,
+        "temperature": 0.0,
+        "vad_filter": vad_filter,
+        "word_timestamps": True,
+        "condition_on_previous_text": False,
+    }
+    for opt_name, opt_val in (
+        ("compression_ratio_threshold", 2.4),
+        ("no_speech_threshold", 0.6),
+        ("hallucination_silence_threshold", 1.0),
+    ):
+        if accepts_kw or opt_name in sig_params:
+            decode_kwargs[opt_name] = opt_val
+    segs, info = model_obj.transcribe(audio, **decode_kwargs)
     out_words = []
     for sg in segs:
         for w in (getattr(sg, "words", None) or []):
@@ -205,10 +221,11 @@ def _has_in_process_faster_whisper() -> bool:
 
 def _resolve_whisper_python(whisper_python: Path | None) -> Path | None:
     if whisper_python is not None:
-        return Path(whisper_python).expanduser().resolve()
+        # Keep venv bin/python symlinks intact so Python -I locates pyvenv.cfg site-packages.
+        return Path(os.path.abspath(os.path.expanduser(str(whisper_python))))
     env_py = os.environ.get("VIDCRAFT_WHISPER_PYTHON", "").strip()
     if env_py:
-        return Path(env_py).expanduser().resolve()
+        return Path(os.path.abspath(os.path.expanduser(env_py)))
     return None
 
 
@@ -581,6 +598,92 @@ def _enforce_monotonic_bounds(
     ]
 
 
+_INTRA_TOKEN_LOOP_RE = re.compile(r"(.{1,4})\1{4,}")
+_REPETITION_FLAG = "REPETITION_HALLUCINATION"
+
+
+def _norm_rep_token(text: str) -> str:
+    cleaned = _clean_match_form(text)
+    if cleaned:
+        return cleaned
+    return unicodedata.normalize("NFC", text).strip().casefold()
+
+
+def _is_intra_token_loop(text: str) -> bool:
+    norm = _norm_rep_token(text)
+    if len(norm) < 6:
+        return False
+    match = _INTRA_TOKEN_LOOP_RE.search(norm)
+    if match is None:
+        return False
+    return (match.end() - match.start()) >= max(5, len(norm) // 2)
+
+
+def _suppress_repetition_loops(
+    words: list[_AsrWord],
+    *,
+    max_consecutive_repeats: int = 4,
+) -> tuple[list[_AsrWord], list[tuple[int, int]]]:
+    """Strip contiguous n-gram (>max_consecutive_repeats) or intra-token hallucination loops."""
+    if not words:
+        return [], []
+    suppressed_spans: list[tuple[int, int]] = []
+    stage1: list[_AsrWord] = []
+    for w in words:
+        if _is_intra_token_loop(w.text):
+            suppressed_spans.append((w.start_ms, max(w.start_ms, w.end_ms)))
+            continue
+        stage1.append(w)
+
+    norms = [_norm_rep_token(w.text) for w in stage1]
+    cleaned: list[_AsrWord] = []
+    idx = 0
+    total = len(stage1)
+    while idx < total:
+        matched_burst_end: int | None = None
+        for n_gram in range(1, 9):
+            if idx + n_gram * (max_consecutive_repeats + 1) > total:
+                continue
+            pattern = norms[idx : idx + n_gram]
+            if not any(pattern):
+                continue
+            repeats = 1
+            pos = idx + n_gram
+            while pos + n_gram <= total and norms[pos : pos + n_gram] == pattern:
+                repeats += 1
+                pos += n_gram
+            if repeats > max_consecutive_repeats:
+                # Also strip a trailing partial prefix of the looped n-gram right after the burst.
+                partial = 0
+                while pos + partial < total and partial < n_gram and norms[pos + partial] == pattern[partial]:
+                    partial += 1
+                matched_burst_end = pos + partial
+                break
+        if matched_burst_end is not None:
+            b_start = stage1[idx].start_ms
+            b_end = max(b_start, stage1[matched_burst_end - 1].end_ms)
+            suppressed_spans.append((b_start, b_end))
+            idx = matched_burst_end
+            continue
+        cleaned.append(stage1[idx])
+        idx += 1
+    return cleaned, suppressed_spans
+
+
+def suppress_text_repetition_loops(
+    text: str,
+    *,
+    max_consecutive_repeats: int = 4,
+) -> tuple[str, bool]:
+    """Strip contiguous n-gram or intra-token repetition hallucinations from decoded text."""
+    tokens = text.split()
+    if not tokens:
+        return text, False
+    pseudo = [_AsrWord(text=tok, start_ms=i, end_ms=i + 1, probability=1.0) for i, tok in enumerate(tokens)]
+    cleaned, spans = _suppress_repetition_loops(pseudo, max_consecutive_repeats=max_consecutive_repeats)
+    return " ".join(w.text for w in cleaned), bool(spans)
+
+
 def _assemble_aligned_words(
     canon: list[_CanonicalToken],
     matched: dict[int, tuple[int, int, float, float]],
@@ -590,6 +693,8 @@ def _assemble_aligned_words(
     silence_thresh: float,
     onset_ms: int | None,
     offset_ms: int | None,
+    *,
+    suppressed_spans: list[tuple[int, int]] | None = None,
 ) -> tuple[list[AlignedWord], float, list[str]]:
     """Build AlignedWord entries from DP anchors, interpolating only inside anchored spans."""
     n = len(canon)
@@ -597,9 +702,15 @@ def _assemble_aligned_words(
     total_end = source_offset_ms + duration_ms
     anchor_indices = sorted(matched.keys())
     result_flags: list[str] = []
+    rep_spans = suppressed_spans or []
 
     if not anchor_indices:
         # Unmatched completely: pack tightly at source_offset_ms (1ms/word), NEVER stretch linearly.
+        per_word_flags = ["alignment_unmatched"]
+        res_flags = ["alignment_unmatched", "no_matched_anchors"]
+        if rep_spans:
+            per_word_flags.append(_REPETITION_FLAG)
+            res_flags.append(_REPETITION_FLAG)
         raw_words = [
             AlignedWord(
                 text=tok.text,
@@ -608,12 +719,12 @@ def _assemble_aligned_words(
                 lang=tok.lang,
                 confidence=0.0,
                 aligned=False,
-                review_flags=["alignment_unmatched"],
+                review_flags=list(per_word_flags),
             )
             for i, tok in enumerate(canon)
         ]
         bounded = _enforce_monotonic_bounds(raw_words, source_offset_ms, duration_ms)
-        return bounded, 0.0, ["alignment_unmatched", "no_matched_anchors"]
+        return bounded, 0.0, res_flags
 
     slots: list[AlignedWord | None] = [None] * n
     for idx in anchor_indices:
@@ -741,6 +852,12 @@ def _assemble_aligned_words(
                     if act_e - act_s >= 20:
                         new_st = source_offset_ms + act_s
                         new_en = source_offset_ms + act_e
+        if rep_spans:
+            rel_s = max(0, new_st - source_offset_ms)
+            rel_e = max(rel_s + 1, new_en - source_offset_ms)
+            if any(rel_e >= sp_s - 500 and rel_s <= sp_e + 500 for sp_s, sp_e in rep_spans):
+                if _REPETITION_FLAG not in flags:
+                    flags.append(_REPETITION_FLAG)
         aligned_words.append(w.model_copy(update={"start_ms": new_st, "end_ms": new_en, "review_flags": flags}))
     aligned_words = _enforce_monotonic_bounds(aligned_words, source_offset_ms, duration_ms)
 
@@ -750,6 +867,8 @@ def _assemble_aligned_words(
         result_flags.append("partial_alignment")
     if any_low_energy:
         result_flags.append("low_speech_energy")
+    if rep_spans:
+        result_flags.append(_REPETITION_FLAG)
     if matched_list and onset_ms is not None and offset_ms is not None:
         first_rel_end = matched_list[0].end_ms - source_offset_ms
         last_rel_start = matched_list[-1].start_ms - source_offset_ms
@@ -832,15 +951,28 @@ def _decode_in_process(
                 raise err("UNSUPPORTED", f"Tokenizer has no token for language: {rlang}")
 
         def _transcribe(vad_filter: bool) -> list[_AsrWord]:
-            segs, _info = model_obj.transcribe(
-                audio,
-                language=decoder_lang,
-                beam_size=5,
-                temperature=0.0,
-                vad_filter=vad_filter,
-                word_timestamps=True,
-                condition_on_previous_text=False,
-            )
+            sig_params: Mapping[str, inspect.Parameter] = {}
+            try:
+                sig_params = inspect.signature(model_obj.transcribe).parameters
+                accepts_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig_params.values())
+            except (ValueError, TypeError):
+                accepts_kw = False
+            decode_kwargs: dict[str, Any] = {
+                "language": decoder_lang,
+                "beam_size": 5,
+                "temperature": 0.0,
+                "vad_filter": vad_filter,
+                "word_timestamps": True,
+                "condition_on_previous_text": False,
+            }
+            for opt_name, opt_val in (
+                ("compression_ratio_threshold", 2.4),
+                ("no_speech_threshold", 0.6),
+                ("hallucination_silence_threshold", 1.0),
+            ):
+                if accepts_kw or opt_name in sig_params:
+                    decode_kwargs[opt_name] = opt_val
+            segs, _info = model_obj.transcribe(audio, **decode_kwargs)
             extracted: list[_AsrWord] = []
             for sg in segs:
                 for w in (getattr(sg, "words", None) or []):
@@ -930,7 +1062,7 @@ def _decode_subprocess(
             en_ms = int(w["end_ms"])
         except (KeyError, TypeError, ValueError):
             continue
-        if not wt or en_ms <= st_ms:
+        if not wt or en_ms < st_ms:
             continue
         prob_raw = w.get("probability", 0.0)
         if isinstance(prob_raw, (int, float)) and not isinstance(prob_raw, bool):
@@ -1097,17 +1229,19 @@ def align_script_to_audio(
 
     try:
         if use_in_process:
-            asr_words, resolved_model = _decode_in_process(audio, model, decoder_lang, requested_langs, hub_cache)
+            raw_asr_words, resolved_model = _decode_in_process(audio, model, decoder_lang, requested_langs, hub_cache)
             backend_name = "faster-whisper"
         else:
             assert py_path is not None
-            asr_words, resolved_model = _decode_subprocess(audio, py_path, model, decoder_lang, requested_langs, hub_cache)
+            raw_asr_words, resolved_model = _decode_subprocess(audio, py_path, model, decoder_lang, requested_langs, hub_cache)
             backend_name = "faster-whisper-subprocess"
     except DomainError:
         raise
     except Exception as exc:  # noqa: BLE001
         raise err("MEDIA", f"Forced alignment failed: {exc}", location={"audio_path": str(audio_path)}) from exc
 
+    asr_words, suppressed_spans = _suppress_repetition_loops(raw_asr_words)
+    asr_words = [w for w in asr_words if w.end_ms > w.start_ms]
     matched = _dp_align(canon, asr_words)
     aligned_words, matched_ratio, review_flags = _assemble_aligned_words(
         canon,
@@ -1118,6 +1252,7 @@ def align_script_to_audio(
         silence_thresh,
         onset_ms,
         offset_ms,
+        suppressed_spans=suppressed_spans,
     )
     return AlignmentResult(
         backend=backend_name,

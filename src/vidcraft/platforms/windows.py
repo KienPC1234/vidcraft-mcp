@@ -3,8 +3,11 @@ from __future__ import annotations
 
 import ctypes
 import errno
+import getpass
+import math
 import os
 import platform
+import re
 import shutil
 import subprocess
 import sys
@@ -13,6 +16,7 @@ from ctypes import wintypes
 from pathlib import Path
 from typing import Any, BinaryIO
 
+JOB_OBJECT_LIMIT_JOB_TIME = 0x00000004
 JOB_OBJECT_LIMIT_ACTIVE_PROCESS = 0x00000008
 JOB_OBJECT_LIMIT_JOB_MEMORY = 0x00000200
 JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x00002000
@@ -146,20 +150,28 @@ def _win32_error(kernel32: Any, message: str) -> OSError:
 
 
 class WindowsJobObject:
-    """Win32 Job Object for process-tree containment and memory/process limits."""
+    """Win32 Job Object for process-tree containment and memory/process/CPU limits."""
 
     def __init__(
         self,
         *,
         memory_mb: int | None = None,
         max_processes: int | None = None,
+        cpu_sec: int | float | None = None,
         kill_on_close: bool = True,
         kernel32: Any | None = None,
     ) -> None:
-        if memory_mb is not None and memory_mb <= 0:
+        if memory_mb is not None and (isinstance(memory_mb, bool) or memory_mb <= 0):
             raise ValueError("memory_mb must be a positive integer")
-        if max_processes is not None and max_processes <= 0:
+        if max_processes is not None and (isinstance(max_processes, bool) or max_processes <= 0):
             raise ValueError("max_processes must be a positive integer")
+        if cpu_sec is not None and (
+            isinstance(cpu_sec, bool)
+            or not isinstance(cpu_sec, (int, float))
+            or not math.isfinite(cpu_sec)
+            or cpu_sec <= 0
+        ):
+            raise ValueError("cpu_sec must be a positive finite number")
         self._kernel32 = _configure_kernel32(kernel32) if kernel32 is not None else _load_kernel32()
         handle = self._kernel32.CreateJobObjectW(None, None)
         if not handle:
@@ -176,6 +188,9 @@ class WindowsJobObject:
             if max_processes is not None:
                 flags |= JOB_OBJECT_LIMIT_ACTIVE_PROCESS
                 info.BasicLimitInformation.ActiveProcessLimit = int(max_processes)
+            if cpu_sec is not None:
+                flags |= JOB_OBJECT_LIMIT_JOB_TIME
+                info.BasicLimitInformation.PerJobUserTimeLimit = max(1, int(round(float(cpu_sec) * 10_000_000)))
             info.BasicLimitInformation.LimitFlags = flags
             if flags:
                 ok = self._kernel32.SetInformationJobObject(
@@ -294,11 +309,105 @@ def process_rss_mb(
         kernel32.CloseHandle(int(proc_handle))
 
 
+def windows_isolation_probe(
+    *,
+    advapi32: Any | None = None,
+    userenv: Any | None = None,
+) -> dict[str, Any]:
+    """Probe Windows containment APIs without claiming unshipped AppContainer sandboxing."""
+    windll = getattr(ctypes, "windll", None)
+    if advapi32 is None and sys.platform == "win32" and windll is not None:
+        try:
+            advapi32 = windll.advapi32
+        except OSError:
+            advapi32 = None
+    if userenv is None and sys.platform == "win32" and windll is not None:
+        try:
+            userenv = windll.userenv
+        except OSError:
+            userenv = None
+
+    restricted_token_api = getattr(advapi32, "CreateRestrictedToken", None) is not None if advapi32 is not None else False
+    appcontainer_api = getattr(userenv, "CreateAppContainerProfile", None) is not None if userenv is not None else False
+    return {
+        "platform": "win32" if (sys.platform == "win32" or advapi32 is not None or userenv is not None) else sys.platform,
+        "job_object_containment": True,
+        "restricted_token_api": bool(restricted_token_api),
+        "appcontainer_api": bool(appcontainer_api),
+        "appcontainer_browser_sandbox": False,
+        "reason": (
+            "WindowsJobObject handles child process-tree termination, memory, active-process, "
+            "and CPU time limits; AppContainer browser launching is not implemented"
+        ),
+    }
+
+
+_WIN_PRINCIPAL_RE = re.compile(
+    r"^(?:"
+    r"S-1-\d+(?:-\d+)*"
+    r"|(?:[A-Za-z0-9._][A-Za-z0-9._ -]{0,63}\\)[A-Za-z0-9._$][A-Za-z0-9._$ -]{0,103}"
+    r"|[A-Za-z0-9._][A-Za-z0-9._$-]{0,63}@[A-Za-z0-9][A-Za-z0-9.-]{0,127}"
+    r"|[A-Za-z0-9._$][A-Za-z0-9._$ -]{0,103}"
+    r")\Z"
+)
+
+
+def _resolve_system32_exe(exe_name: str) -> str | None:
+    """Resolve a Windows system executable from System32 before falling back to PATH."""
+    for root_var in ("SystemRoot", "WINDIR"):
+        root = os.environ.get(root_var, "").strip()
+        if root:
+            candidate = Path(root) / "System32" / exe_name
+            if candidate.is_file():
+                return str(candidate)
+    stem = exe_name[:-4] if exe_name.lower().endswith(".exe") else exe_name
+    return shutil.which(exe_name) or shutil.which(stem)
+
+
+def restrict_temp_dir_acl(
+    path: Path | str,
+    *,
+    user: str | None = None,
+    icacls_bin: str | None = None,
+) -> bool:
+    """Restrict a Windows temporary directory ACL to the current user and SYSTEM."""
+    target = Path(path).resolve()
+    if not target.is_dir():
+        raise FileNotFoundError(f"directory does not exist: {target}")
+    if sys.platform != "win32":
+        return False
+    icacls = icacls_bin or _resolve_system32_exe("icacls.exe")
+    if not icacls:
+        return False
+    principal = (user if user is not None else (os.environ.get("USERNAME") or getpass.getuser())).strip()
+    if not principal or not _WIN_PRINCIPAL_RE.match(principal):
+        raise ValueError("invalid Windows principal name")
+    try:
+        proc = subprocess.run(
+            [
+                icacls,
+                str(target),
+                "/inheritance:r",
+                "/grant:r",
+                f"{principal}:(OI)(CI)F",
+                "SYSTEM:(OI)(CI)F",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            shell=False,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return proc.returncode == 0
+
+
 def kill_process_tree(proc: subprocess.Popen[Any]) -> None:
     """Terminate a Windows process and all descendants via fixed-argv ``taskkill``."""
     if proc.poll() is not None:
         return
-    taskkill = shutil.which("taskkill") or "taskkill"
+    taskkill = _resolve_system32_exe("taskkill.exe") or "taskkill"
     try:
         subprocess.run(
             [taskkill, "/PID", str(int(proc.pid)), "/T", "/F"],

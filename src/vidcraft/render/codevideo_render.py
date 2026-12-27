@@ -110,13 +110,20 @@ Known limits
 """
 from __future__ import annotations
 
+import atexit
+import base64
 import hashlib
 import io
 import json
 import math
 import os
+import queue
 import shutil
 import tempfile
+import threading
+import time
+import contextlib
+from collections import OrderedDict
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from fractions import Fraction
@@ -148,7 +155,12 @@ from vidcraft.settings import Settings, is_path_allowed
 from vidcraft.storage.jobs import Cancelled
 from vidcraft.storage.locks import file_lock
 
-__all__ = ["capture_overlay_frame", "preflight_vcm_bindings", "prepare_codevideo_project"]
+__all__ = [
+    "capture_overlay_frame",
+    "close_preview_browser_pool",
+    "preflight_vcm_bindings",
+    "prepare_codevideo_project",
+]
 
 #: Bump when the browser/encoder pipeline changes enough to invalidate cached
 #: alpha movies.  Part of every H1/H2 overlay cache key.
@@ -2459,12 +2471,286 @@ def preflight_vcm_bindings(
             raise _frame_range_outside(clip.id, first, last, limit, ref.module_id)
 
 
+_PREVIEW_BROWSER_POOL_MAX = 3
+_PREVIEW_BROWSER_TTL_SEC = 60.0
+_PREVIEW_POOL_LOCK = threading.Lock()
+_PREVIEW_BROWSER_POOL: OrderedDict[int, tuple[tuple[Any, ...], "_PooledBrowserSession"]] = OrderedDict()
+
+
+class _PooledBrowserSession:
+    """Dedicated single-thread wrapper around one ``BrowserExecutor`` instance.
+
+    Playwright's sync API binds its greenlet to the thread that calls
+    ``sync_playwright().start()``. Running all browser lifecycle and render
+    calls on a dedicated session thread allows safe pooling across worker
+    threads while ensuring eviction and ``atexit`` cleanup run on that thread.
+    """
+
+    def __init__(self) -> None:
+        self._queue: queue.Queue[tuple[str, Any, dict[str, Any], Any]] = queue.Queue()
+        self._active_cancel: list[Callable[[], bool] | None] = [None]
+        self._browser: BrowserExecutor | None = None
+        self._closed = False
+        self.last_used = time.monotonic()
+        self._thread = threading.Thread(
+            target=self._run_loop,
+            name=f"vcm-preview-{id(self):x}",
+            daemon=True,
+        )
+        self._thread.start()
+
+    def _cancel_proxy(self) -> bool:
+        cb = self._active_cancel[0]
+        return bool(cb is not None and cb())
+
+    def _run_loop(self) -> None:
+        while True:
+            op, payload, meta, done_ev = self._queue.get()
+            if op == "close":
+                try:
+                    if self._browser is not None:
+                        self._browser.close()
+                except Exception:  # noqa: BLE001
+                    pass
+                finally:
+                    self._browser = None
+                    meta["ok"] = True
+                    done_ev.set()
+                return
+            try:
+                if op == "start":
+                    browser = BrowserExecutor(
+                        payload["composition"],
+                        payload["entry"],
+                        width=payload["width"],
+                        height=payload["height"],
+                        fps=payload["fps"],
+                        sandbox=payload["sandbox"],
+                        cancel=self._cancel_proxy,
+                    )
+                    browser.start()
+                    models = payload.get("models")
+                    if models:
+                        from vidcraft.render.model_slots import inject_models
+
+                        inject_models(browser, models)
+                    self._browser = browser
+                    meta["result"] = True
+                elif op == "render":
+                    if self._browser is None:
+                        raise RuntimeError("pooled browser session is not started")
+                    res = self._browser.render(
+                        payload["frame"],
+                        props=payload.get("props"),
+                        media=payload.get("media"),
+                    )
+                    meta["result"] = res.png
+                meta["ok"] = True
+            except BaseException as exc:  # noqa: BLE001
+                meta["ok"] = False
+                meta["error"] = exc
+                if op == "start" and self._browser is None:
+                    pass
+            finally:
+                done_ev.set()
+
+    def _call(
+        self,
+        op: str,
+        payload: dict[str, Any],
+        *,
+        cancel: Callable[[], bool] | None = None,
+    ) -> Any:
+        if self._closed:
+            raise RuntimeError("pooled browser session is closed")
+        done_ev = threading.Event()
+        meta: dict[str, Any] = {}
+        self._active_cancel[0] = cancel
+        cancelled_in_call = False
+        try:
+            self._queue.put((op, payload, meta, done_ev))
+            while not done_ev.wait(timeout=0.05):
+                if cancel is not None and cancel():
+                    cancelled_in_call = True
+                    raise Cancelled("overlay preview was cancelled")
+            if not meta.get("ok"):
+                err_obj = meta.get("error")
+                if isinstance(err_obj, BaseException):
+                    raise err_obj
+                raise RuntimeError("pooled browser call failed")
+            return meta.get("result")
+        finally:
+            if not cancelled_in_call:
+                self._active_cancel[0] = None
+
+    def start(
+        self,
+        composition: Path,
+        entry: str,
+        *,
+        width: int,
+        height: int,
+        fps: Rational,
+        sandbox: SandboxProfile | None,
+        models: dict[str, bytes] | None = None,
+        cancel: Callable[[], bool] | None = None,
+    ) -> None:
+        self._call(
+            "start",
+            {
+                "composition": composition,
+                "entry": entry,
+                "width": width,
+                "height": height,
+                "fps": fps,
+                "sandbox": sandbox,
+                "models": models,
+            },
+            cancel=cancel,
+        )
+        self.last_used = time.monotonic()
+
+    def render(
+        self,
+        frame: int,
+        *,
+        props: dict[str, Any] | None = None,
+        media: dict[str, str] | None = None,
+        cancel: Callable[[], bool] | None = None,
+    ) -> bytes | None:
+        png = self._call(
+            "render",
+            {"frame": frame, "props": props, "media": media},
+            cancel=cancel,
+        )
+        self.last_used = time.monotonic()
+        return png
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        done_ev = threading.Event()
+        meta: dict[str, Any] = {}
+        try:
+            self._queue.put(("close", {}, meta, done_ev))
+            was_cancelled = bool(self._active_cancel[0] is not None and self._active_cancel[0]())
+            wait_sec = 0.5 if was_cancelled else 5.0
+            if not done_ev.wait(timeout=wait_sec):
+                browser = self._browser
+                if browser is not None:
+                    with contextlib.suppress(Exception):
+                        browser._kill_driver_process_group()
+                done_ev.wait(timeout=2.0)
+            self._thread.join(timeout=1.0)
+        except Exception:  # noqa: BLE001
+            pass
+        finally:
+            self._active_cancel[0] = None
+
+
+def _close_sessions(sessions: list[_PooledBrowserSession]) -> None:
+    for session in sessions:
+        session.close()
+
+
+def _drain_expired_sessions_locked(now: float) -> list[_PooledBrowserSession]:
+    expired: list[_PooledBrowserSession] = []
+    for sid in list(_PREVIEW_BROWSER_POOL.keys()):
+        _, session = _PREVIEW_BROWSER_POOL[sid]
+        if now - session.last_used > _PREVIEW_BROWSER_TTL_SEC:
+            _PREVIEW_BROWSER_POOL.pop(sid, None)
+            expired.append(session)
+    return expired
+
+
+def _checkout_preview_session(key: tuple[Any, ...]) -> _PooledBrowserSession | None:
+    now = time.monotonic()
+    found: _PooledBrowserSession | None = None
+    expired: list[_PooledBrowserSession] = []
+    with _PREVIEW_POOL_LOCK:
+        expired = _drain_expired_sessions_locked(now)
+        for sid in reversed(list(_PREVIEW_BROWSER_POOL.keys())):
+            entry_key, session = _PREVIEW_BROWSER_POOL[sid]
+            if entry_key == key:
+                _PREVIEW_BROWSER_POOL.pop(sid, None)
+                found = session
+                break
+    _close_sessions(expired)
+    return found
+
+
+def _checkin_preview_session(key: tuple[Any, ...], session: _PooledBrowserSession) -> None:
+    now = time.monotonic()
+    session.last_used = now
+    to_close: list[_PooledBrowserSession] = []
+    with _PREVIEW_POOL_LOCK:
+        to_close.extend(_drain_expired_sessions_locked(now))
+        _PREVIEW_BROWSER_POOL[id(session)] = (key, session)
+        _PREVIEW_BROWSER_POOL.move_to_end(id(session))
+        while len(_PREVIEW_BROWSER_POOL) > _PREVIEW_BROWSER_POOL_MAX:
+            _, (_, evicted) = _PREVIEW_BROWSER_POOL.popitem(last=False)
+            to_close.append(evicted)
+    _close_sessions(to_close)
+
+
+def close_preview_browser_pool() -> None:
+    """Close and evict all idle pooled preview ``BrowserExecutor`` sessions."""
+    with _PREVIEW_POOL_LOCK:
+        sessions = [session for _, session in _PREVIEW_BROWSER_POOL.values()]
+        _PREVIEW_BROWSER_POOL.clear()
+    _close_sessions(sessions)
+
+
+atexit.register(close_preview_browser_pool)
+
+
+def _decode_video_slot_data_uri(
+    asset_path: Path,
+    *,
+    rel_frame: int,
+    src_in: int,
+    project_fps: Fraction,
+    info: dict[str, Any],
+) -> str:
+    from vidcraft.render.executor_v2_video import get_decoder, map_source_frame
+
+    slot_fps_num = int(info.get("fps_num") or project_fps.numerator) or project_fps.numerator
+    slot_fps_den = int(info.get("fps_den") or project_fps.denominator) or project_fps.denominator
+    start_sec = _slot_start_sec(src_in, project_fps, info)
+    slot_src_in = max(0, int(round(float(start_sec * Fraction(slot_fps_num, slot_fps_den)))))
+    target_idx = slot_src_in + map_source_frame(
+        max(0, rel_frame),
+        slot_fps_num,
+        slot_fps_den,
+        project_fps.numerator,
+        project_fps.denominator,
+    )
+    decoder = get_decoder(asset_path)
+    rgb = None
+    try:
+        rgb = decoder.read(target_idx)
+    except DomainError:
+        for probe_idx in range(target_idx - 1, -1, -1):
+            try:
+                rgb = decoder.read(probe_idx)
+                break
+            except DomainError:
+                continue
+        if rgb is None:
+            raise
+    buf = io.BytesIO()
+    Image.fromarray(rgb, "RGB").save(buf, format="PNG")
+    return "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode("ascii")
+
+
 def capture_overlay_frame(
     s: Settings, project: Project, clip: Clip, frame: int,
     *, trust_store: TrustStore | None = None, assets: dict | None = None, meta: dict | None = None,
     sandbox: SandboxProfile | None = None, cancel: Callable[[], bool] | None = None,
+    use_session_pool: bool = True,
 ) -> Image.Image:
-    """Capture a deterministic overlay with optional static model slots."""
+    """Capture a deterministic overlay with optional model, image, or video slots."""
     _check_cancelled(cancel)
     ref = clip.vcm
     assert ref is not None
@@ -2472,8 +2758,10 @@ def capture_overlay_frame(
         package, package_sha, manifest, entrypoint, role,
     ):
         _check_cancelled(cancel)
-        resolved_sandbox, _ = _resolve_isolation(s, sandbox)
-        if (role in FRAME_FX_ROLES or any(slot.type != "model_slot" for slot in manifest.media_bindings)
+        resolved_sandbox, isolation_info = _resolve_isolation(s, sandbox)
+        if (role in FRAME_FX_ROLES
+                or any(slot.type not in ("model_slot", "image_slot", "video_slot")
+                       for slot in manifest.media_bindings)
                 or (ref.bindings and not manifest.media_bindings)
                 or not manifest.runtime.deterministic or not manifest.runtime.offline
                 or manifest.runtime.seek_api != "window.VidCraft.seek"
@@ -2492,31 +2780,144 @@ def capture_overlay_frame(
         local = offset + _local_frame(frame - clip.start_frame, clip.src_in, comp_fps, fps)
         _check_cancelled(cancel)
         composition = _composition_dir(s, package, package_sha)
-        with BrowserExecutor(
-            composition, entrypoint.entry, width=project.canvas.width,
-            height=project.canvas.height,
-            fps=Rational(num=manifest.canvas.fps.num, den=manifest.canvas.fps.den),
-            sandbox=resolved_sandbox, cancel=cancel,
-        ) as browser:
-            _check_cancelled(cancel)
-            if manifest.media_bindings:
-                from vidcraft.render.model_slots import inject_models, load_model_slot
-                from vidcraft.render.videoslot import bind_slots
 
-                info = meta or {}
-                slots = bind_slots(manifest.media_bindings, ref.bindings,
-                                   {aid: row.get("kind", "") for aid, row in info.items()}, clip_id=clip.id)
-                if len(slots) > 2:
-                    raise err("MEDIA", "A module can bind at most two GLBs")
-                models = {}
-                for slot in slots:
-                    path = (assets or {}).get(slot.asset_id)
-                    models[slot.name], _ = load_model_slot(
-                        s, Path(path) if path else None, info.get(slot.asset_id, {}), slot.asset_id)
-                inject_models(browser, models)
-            _check_cancelled(cancel)
-            png = browser.render(local, props=ref.props).png
-            _check_cancelled(cancel)
+        models: dict[str, bytes] = {}
+        model_hashes: dict[str, str] = {}
+        media: dict[str, str] = {}
+        if manifest.media_bindings:
+            from vidcraft.render.model_slots import load_model_slot
+            from vidcraft.render.videoslot import bind_slots
+
+            info = meta or {}
+            slots = bind_slots(
+                manifest.media_bindings,
+                ref.bindings,
+                {aid: row.get("kind", "") for aid, row in info.items()},
+                clip_id=clip.id,
+            )
+            slot_types = {slot.name: slot.type for slot in manifest.media_bindings}
+            if sum(1 for slot in slots if slot_types.get(slot.name) == "model_slot") > 2:
+                raise err("MEDIA", "A module can bind at most two GLBs")
+            for slot in slots:
+                slot_type = slot_types.get(slot.name, "")
+                raw_path = (assets or {}).get(slot.asset_id)
+                asset_info = info.get(slot.asset_id, {}) or {}
+                if slot_type == "model_slot":
+                    payload, digest = load_model_slot(
+                        s, Path(raw_path) if raw_path else None, asset_info, slot.asset_id,
+                    )
+                    models[slot.name] = payload
+                    model_hashes[slot.name] = digest
+                elif slot_type == "image_slot":
+                    if (raw_path is None or not Path(raw_path).is_file()
+                            or not is_path_allowed(s, Path(raw_path))
+                            or asset_info.get("kind") != "image"):
+                        raise err("MEDIA", "Image slot binding needs an available image asset",
+                                  location={"clip_id": clip.id, "port": slot.name, "asset_id": slot.asset_id})
+                    media[slot.name] = _data_uri(Path(raw_path))
+                elif slot_type == "video_slot":
+                    if (raw_path is None or not Path(raw_path).is_file()
+                            or not is_path_allowed(s, Path(raw_path))
+                            or asset_info.get("kind") != "video"):
+                        raise err("MEDIA", "Video slot binding needs an available video asset",
+                                  location={"clip_id": clip.id, "port": slot.name, "asset_id": slot.asset_id})
+                    if asset_info.get("vfr_suspect"):
+                        raise _unsupported_contract(clip.id, "VFR video_slot requires the reference preview", {})
+                    media[slot.name] = _decode_video_slot_data_uri(
+                        Path(raw_path),
+                        rel_frame=frame - clip.start_frame,
+                        src_in=int(clip.src_in),
+                        project_fps=fps,
+                        info=asset_info,
+                    )
+
+        comp_rational = Rational(num=manifest.canvas.fps.num, den=manifest.canvas.fps.den)
+        if not use_session_pool:
+            with BrowserExecutor(
+                composition,
+                entrypoint.entry,
+                width=project.canvas.width,
+                height=project.canvas.height,
+                fps=comp_rational,
+                sandbox=resolved_sandbox,
+                cancel=cancel,
+            ) as browser:
+                _check_cancelled(cancel)
+                if models:
+                    from vidcraft.render.model_slots import inject_models
+
+                    inject_models(browser, models)
+                _check_cancelled(cancel)
+                png = browser.render(local, props=ref.props, media=media or None).png
+                _check_cancelled(cancel)
+        else:
+            helper = resolved_sandbox.helper if resolved_sandbox is not None else "none"
+            policy = (
+                resolved_sandbox.policy
+                if resolved_sandbox is not None
+                else str(getattr(s, "browser_isolation", "ISOLATION_BEST_EFFORT"))
+            )
+            iso_tag = _isolation_tag(resolved_sandbox, isolation_info)
+            sandbox_caps = (
+                (
+                    int(resolved_sandbox.cpu_sec),
+                    int(resolved_sandbox.memory_mb),
+                    int(resolved_sandbox.max_processes),
+                    int(resolved_sandbox.max_file_mb),
+                    int(resolved_sandbox.wall_seconds),
+                    int(resolved_sandbox.cpu_quota_pct),
+                )
+                if resolved_sandbox is not None
+                else None
+            )
+            pool_key = (
+                package_sha,
+                str(composition.resolve()),
+                entrypoint.entry,
+                int(project.canvas.width),
+                int(project.canvas.height),
+                int(manifest.canvas.fps.num),
+                int(manifest.canvas.fps.den),
+                iso_tag,
+                helper,
+                policy,
+                sandbox_caps,
+                tuple(sorted(model_hashes.items())),
+            )
+            session = _checkout_preview_session(pool_key)
+            if session is None:
+                session = _PooledBrowserSession()
+                try:
+                    session.start(
+                        composition,
+                        entrypoint.entry,
+                        width=project.canvas.width,
+                        height=project.canvas.height,
+                        fps=comp_rational,
+                        sandbox=resolved_sandbox,
+                        models=models or None,
+                        cancel=cancel,
+                    )
+                except BaseException:
+                    session.close()
+                    raise
+            try:
+                _check_cancelled(cancel)
+                png = session.render(
+                    local,
+                    props=ref.props,
+                    media=media or None,
+                    cancel=cancel,
+                )
+                _check_cancelled(cancel)
+                if not png:
+                    raise err("BROWSER_RENDER_FAILED", "overlay frame did not produce a PNG",
+                              location={"frame": frame})
+            except BaseException:
+                session.close()
+                raise
+            _checkin_preview_session(pool_key, session)
+
         if not png:
             raise err("BROWSER_RENDER_FAILED", "overlay frame did not produce a PNG",
                       location={"frame": frame})

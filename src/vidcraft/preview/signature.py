@@ -29,7 +29,7 @@ from typing import Any
 from vidcraft.domain.models import Clip, Project
 
 #: Bump when the composition semantics for a frame change.
-FRAME_SIGNATURE_VERSION = "preview-frame/3"
+FRAME_SIGNATURE_VERSION = "preview-frame/4"
 
 _AUDIO_ONLY_CLIP_KEYS = frozenset({
     "gain_db", "fade_in_frames", "fade_out_frames", "audio_layout", "eq",
@@ -97,10 +97,28 @@ def _visual_clip_payload(clip: Clip, meta: dict) -> dict:
     return body
 
 
-def _is_active(clip: Clip, frame: int, *, max_fold: int = 0) -> bool:
-    return (bool(clip.enabled)
-            and clip.start_frame - max_fold <= frame
-            < clip.start_frame + clip.duration_frames)
+def _font_stamps(meta: dict) -> dict[str, dict]:
+    out: dict[str, dict] = {}
+    for aid, info in sorted((meta or {}).items()):
+        if not isinstance(info, dict) or info.get("kind") != "font":
+            continue
+        fam = str(info.get("font_family") or "").strip()
+        if not fam:
+            continue
+        stamp = _asset_stamp(meta, aid)
+        stamp["font_family"] = fam
+        out[aid] = stamp
+    return out
+
+
+def _is_active(clip: Clip, frame: int, *, max_fold: int = 0,
+               inclusive_end: bool = False) -> bool:
+    if not bool(clip.enabled):
+        return False
+    end = clip.start_frame + clip.duration_frames
+    if inclusive_end:
+        return clip.start_frame - max_fold <= frame <= end
+    return clip.start_frame - max_fold <= frame < end
 
 
 def _timing_payload(project: Project) -> dict:
@@ -139,6 +157,7 @@ def _timing_payload(project: Project) -> dict:
 def _visible_payload(project: Project, frame: int, meta: dict) -> dict:
     visible: list[dict] = []
     has_video = False
+    has_text = False
     # A transition can show the incoming clip at an output frame before its
     # authored start (overlap fold), and shifts downstream clips earlier by up
     # to the sum of transition durations. Treat transition endpoints and any
@@ -153,22 +172,35 @@ def _visible_payload(project: Project, frame: int, meta: dict) -> dict:
         # V1 preserves list order for same-start overlay clips on a track.
         # Reversing this tie changes the composited frame and must miss cache.
         for clip in sorted(track.clips, key=lambda c: (c.start_frame, "" if track.type == "overlay" else c.id)):
-            active = _is_active(clip, frame, max_fold=max_fold)
+            active = _is_active(
+                clip,
+                frame,
+                max_fold=max_fold,
+                inclusive_end=(
+                    track.type == "text"
+                    or (track.type == "overlay" and clip.vcm is None)
+                ),
+            )
             if not active and clip.id not in transition_ids:
                 continue
             if track.type == "video":
                 has_video = True
+            if track.type == "text" and not track.muted and (clip.text or "").strip():
+                has_text = True
             visible.append({
                 "track": track.id,
                 "track_type": track.type,
                 "track_muted": track.muted,
                 "clip": _visual_clip_payload(clip, meta),
             })
-    return {
+    out: dict[str, Any] = {
         "frame": int(frame),
         "video_present": has_video,
         "visible": visible,
     }
+    if has_text:
+        out["fonts"] = _font_stamps(meta)
+    return out
 
 
 def _sequences_payload(sequences: dict[str, Project] | None,
@@ -234,6 +266,8 @@ def project_content_signature(project: Project, meta: dict,
     ids = set(_referenced_assets(project))
     for seq in (sequences or {}).values():
         ids.update(_referenced_assets(seq))
+    if any(t.type == "text" and c.enabled for t in project.tracks for c in t.clips):
+        ids.update(_font_stamps(meta).keys())
     payload = {
         "version": "preview-project/2",
         "project": project.model_dump(mode="json"),

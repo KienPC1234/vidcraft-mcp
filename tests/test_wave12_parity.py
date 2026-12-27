@@ -390,27 +390,48 @@ def test_parity_multiple_simultaneous_vcm_overlays_and_random_seeks(tmp_path):
         else:
             seen_misses.add(frame)
 
-    # Third simultaneous VCM layer exceeds direct v2 limit (2) -> refuses without fallback, matches with v1-preview.
+    # Third simultaneous VCM layer now renders directly via v2-vcm-overlay (limit raised to 6).
     rev3 = _apply_patch(s, store, pid, rev, [
         {"op": "add_track", "track_id": "O3", "type": "overlay"},
         {"op": "add_vcm_clip", "track_id": "O3", "module_id": MODULE_ID, "module_hash": digest,
          "entrypoint": "overlay", "at_frame": 4, "duration_frames": 10,
          "props": {"x0": 240, "y0": 80, "step": 4, "color": "#0000ff80"}},
     ], "three-overlays")
-    refused = preview.preview_impl(
-        s, store,
-        PreviewIn(project_id=pid, revision=rev3, frame=6, quality="full", inline=False, allow_v1_fallback=False),
-    )
-    assert not refused["ok"] and refused["error"]["code"] == "UNSUPPORTED"
     delivery3 = _run_export(s, store, pid)
     exported3 = _decode_video(delivery3)
     assert len(exported3) == 18
     for frame in (0, 6, 17):
-        info3, img3 = _preview_frame(s, store, pid, rev3, frame, allow_v1_fallback=True)
-        expected_backend = "v1-preview" if frame == 6 else "v2-vcm-overlay"
-        assert info3["render_backend"] == expected_backend
+        info3, img3 = _preview_frame(s, store, pid, rev3, frame, allow_v1_fallback=False)
+        assert info3["render_backend"] == "v2-vcm-overlay"
         mae3 = float(np.abs(img3.astype(np.int16) - exported3[frame].astype(np.int16)).mean())
         assert mae3 < 5.0, (frame, mae3)
+
+    # Exceeding _MAX_DIRECT_VCM_OVERLAYS (7 overlapping VCM layers) refuses without fallback and uses v1-preview.
+    rev7 = _apply_patch(s, store, pid, rev3, [
+        {"op": "add_track", "track_id": "O4", "type": "overlay"},
+        {"op": "add_track", "track_id": "O5", "type": "overlay"},
+        {"op": "add_track", "track_id": "O6", "type": "overlay"},
+        {"op": "add_track", "track_id": "O7", "type": "overlay"},
+        {"op": "add_vcm_clip", "track_id": "O4", "module_id": MODULE_ID, "module_hash": digest,
+         "entrypoint": "overlay", "at_frame": 4, "duration_frames": 10,
+         "props": {"x0": 60, "y0": 120, "step": 2, "color": "#ff00ff80"}},
+        {"op": "add_vcm_clip", "track_id": "O5", "module_id": MODULE_ID, "module_hash": digest,
+         "entrypoint": "overlay", "at_frame": 4, "duration_frames": 10,
+         "props": {"x0": 100, "y0": 120, "step": 2, "color": "#00ffff80"}},
+        {"op": "add_vcm_clip", "track_id": "O6", "module_id": MODULE_ID, "module_hash": digest,
+         "entrypoint": "overlay", "at_frame": 4, "duration_frames": 10,
+         "props": {"x0": 140, "y0": 120, "step": 2, "color": "#ffff0080"}},
+        {"op": "add_vcm_clip", "track_id": "O7", "module_id": MODULE_ID, "module_hash": digest,
+         "entrypoint": "overlay", "at_frame": 4, "duration_frames": 10,
+         "props": {"x0": 180, "y0": 120, "step": 2, "color": "#ffffff80"}},
+    ], "seven-overlays")
+    refused = preview.preview_impl(
+        s, store,
+        PreviewIn(project_id=pid, revision=rev7, frame=6, quality="full", inline=False, allow_v1_fallback=False),
+    )
+    assert not refused["ok"] and refused["error"]["code"] == "UNSUPPORTED"
+    info7, _ = _preview_frame(s, store, pid, rev7, 6, allow_v1_fallback=True)
+    assert info7["render_backend"] == "v1-preview"
 
 
 @needs_browser
@@ -1073,8 +1094,8 @@ def test_parity_timeline_alpha_and_luma_mattes_preview_vs_export(tmp_path):
     assert len(exported) == 12
 
     for frame in (0, 5, 11):
-        info, img = _preview_frame(s, store, pid, rev, frame, allow_v1_fallback=True)
-        assert info["render_backend"] == "v1-preview"
+        info, img = _preview_frame(s, store, pid, rev, frame, allow_v1_fallback=False)
+        assert info["render_backend"] == "v2-vcm-overlay"
         mae = float(np.abs(img.astype(np.int16) - exported[frame].astype(np.int16)).mean())
         assert mae < 5.0, (frame, mae)
         for pic in (img, exported[frame]):
@@ -1125,8 +1146,8 @@ def test_preview_static_overlay_matte_falls_back_to_v1_and_invalidates_on_matte_
     _, diags = lower_project(loaded, asset_meta=manifest)
     assert any(d["code"] == "UNSUPPORTED_FEATURE" and "track_matte" in d["message"] for d in diags)
 
-    info, img = _preview_frame(s, store, pid, rev, 2, allow_v1_fallback=True)
-    assert info["render_backend"] == "v1-preview"
+    info, img = _preview_frame(s, store, pid, rev, 2, allow_v1_fallback=False)
+    assert info["render_backend"] == "v2-slice"
     # Left quarter is red (matte white), middle-right at x=280 stays blue (matte black / unmatted bg).
     # Note: static overlay at scale=1.0 renders 480px wide, cropped/clipped to canvas or scaled at x=0..320;
     # at x=40, y=45 left half of matte is white -> red. At x=280, y=45 right half of matte is black -> blue.
@@ -1189,10 +1210,10 @@ def test_preview_vcm_overlay_with_matte_uses_v1_preview(tmp_path):
     ], "vcm-matte")
 
     loaded = load_project(s, pid)
-    assert _direct_vcm_overlays(loaded, 2) == []
+    assert [c.id for c in _direct_vcm_overlays(loaded, 2)] == ["vcm_ov"]
 
-    info, img = _preview_frame(s, store, pid, rev, 2, allow_v1_fallback=True)
-    assert info["render_backend"] == "v1-preview"
+    info, img = _preview_frame(s, store, pid, rev, 2, allow_v1_fallback=False)
+    assert info["render_backend"] == "v2-vcm-overlay"
     # Box covers x=20..64, y=20..56; matte clips at x=40 -> left side green, right side blue.
     assert img[35, 30, 1] > 200 and img[35, 30, 0] < 40, img[35, 30]
     assert img[35, 52, 0] > 200 and img[35, 52, 1] < 40, img[35, 52]
