@@ -1,0 +1,606 @@
+#!/usr/bin/env node
+/**
+ * VIDCraft optional Remotion worker.
+ *
+ * Fixed-argv Node process. The Python adapter writes a JSON request file and
+ * passes request/response paths as argv[2]/argv[3]. This worker never runs
+ * package scripts, never installs packages and never downloads a browser.
+ * Every filesystem path in the request is validated against an allowed root
+ * supplied by the adapter before Node or Chromium touches it.
+ *
+ * Actions: status | bundle | inspect | still | frames | media | preview
+ */
+import fs from 'node:fs';
+import fsp from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import {fileURLToPath} from 'node:url';
+import {createHash, randomUUID} from 'node:crypto';
+import {spawnSync} from 'node:child_process';
+import {bundle as remotionBundle} from '@remotion/bundler';
+import {
+  renderFrames,
+  renderMedia,
+  renderStill,
+  selectComposition,
+} from '@remotion/renderer';
+import {build as esbuild} from 'esbuild';
+
+const INTEGRATION_ROOT = path.dirname(fileURLToPath(import.meta.url));
+const COMPONENTS_ENTRY = path.join(INTEGRATION_ROOT, 'src', 'components', 'index.ts');
+const PLAYER_APP_ENTRY = path.join(INTEGRATION_ROOT, 'src', 'preview', 'PreviewApp.tsx');
+const PLAYER_CSS = path.join(INTEGRATION_ROOT, 'src', 'preview', 'preview.css');
+const BUNDLE_MARKER = '.vidcraft-bundle.json';
+const WORKER_VERSION = 'remotion-worker/2';
+const COMPONENTS_DIR = path.join(INTEGRATION_ROOT, 'src', 'components');
+
+const componentRuntimeHash = () => {
+  const digest = createHash('sha256');
+  const walk = (dir) => {
+    for (const entry of fs.readdirSync(dir, {withFileTypes: true}).sort((a, b) => a.name.localeCompare(b.name))) {
+      const full = path.join(dir, entry.name);
+      if (entry.isDirectory()) {
+        walk(full);
+      } else if (entry.isFile()) {
+        digest.update(path.relative(INTEGRATION_ROOT, full));
+        digest.update('\0');
+        digest.update(fs.readFileSync(full));
+        digest.update('\0');
+      }
+    }
+  };
+  try {
+    walk(COMPONENTS_DIR);
+  } catch {
+    digest.update('components-unavailable');
+  }
+  return digest.digest('hex');
+};
+const COMPONENT_RUNTIME_HASH = componentRuntimeHash();
+
+// Inside a bubblewrap network namespace the loopback interface starts down,
+// while Remotion serves the bundle over 127.0.0.1. Bring lo up with a fixed
+// argv (no shell); the parent Python adapter only sets this inside bwrap.
+if (process.env.REMOTION_BRING_LO_UP === '1') {
+  const result = spawnSync('ip', ['link', 'set', 'lo', 'up'], {stdio: 'ignore'});
+  if (result.status !== 0) {
+    process.stderr.write('warning: could not bring loopback up inside sandbox\n');
+  }
+}
+let REMOTION_VERSION = 'unknown';
+try {
+  const pkg = JSON.parse(await fsp.readFile(path.join(INTEGRATION_ROOT, 'package.json'), 'utf8'));
+  REMOTION_VERSION = String(pkg.dependencies?.remotion ?? 'unknown');
+} catch {
+  // status/inspect report the unknown version instead of failing.
+}
+
+class WorkerError extends Error {
+  constructor(code, message) {
+    super(message);
+    this.code = code;
+  }
+}
+
+const real = async (value) => fsp.realpath(value);
+const inside = (child, parent) => {
+  const relative = path.relative(parent, child);
+  return relative === '' || (!relative.startsWith('..') && !path.isAbsolute(relative));
+};
+const requireString = (value, name) => {
+  if (typeof value !== 'string' || value.trim() === '') {
+    throw new WorkerError('SCHEMA', `${name} must be a non-empty string`);
+  }
+  return value;
+};
+const requireInt = (value, name, min, max) => {
+  if (!Number.isInteger(value) || value < min || value > max) {
+    throw new WorkerError('SCHEMA', `${name} must be an integer in ${min}..${max}`);
+  }
+  return value;
+};
+const sanitize = (message) => {
+  let text = String(message || 'unknown error').replace(/\s+/g, ' ').trim();
+  for (const root of [INTEGRATION_ROOT, os.homedir()]) {
+    if (root && root.length > 1) text = text.split(root).join('<root>');
+  }
+  return text.slice(0, 500);
+};
+
+const safeDir = async (raw, root, name, {mustExist = true} = {}) => {
+  const value = requireString(raw, name);
+  if (!path.isAbsolute(value)) throw new WorkerError('SCHEMA', `${name} must be absolute`);
+  const allowedRoot = await real(root);
+  let resolved;
+  if (mustExist) {
+    resolved = await real(value);
+  } else {
+    resolved = path.resolve(value);
+    const parent = path.dirname(resolved);
+    if (fs.existsSync(parent)) {
+      const realParent = await real(parent);
+      resolved = path.join(realParent, path.basename(resolved));
+    }
+  }
+  if (!inside(resolved, allowedRoot)) {
+    throw new WorkerError('POLICY', `${name} resolves outside the allowed root`);
+  }
+  return resolved;
+};
+
+const checkBrowser = async (raw) => {
+  const value = requireString(raw, 'browser_executable');
+  if (!path.isAbsolute(value)) throw new WorkerError('SCHEMA', 'browser_executable must be absolute');
+  const resolved = await real(value);
+  const stat = await fsp.stat(resolved);
+  if (!stat.isFile()) throw new WorkerError('NEEDS_EXTRA', 'browser executable is not a file');
+  await fsp.access(resolved, fs.constants.X_OK);
+  return resolved;
+};
+
+const writeAtomic = async (target, data) => {
+  await fsp.mkdir(path.dirname(target), {recursive: true});
+  const tmp = `${target}.${process.pid}.${randomUUID()}.tmp`;
+  await fsp.writeFile(tmp, data, 'utf8');
+  await fsp.rename(tmp, target);
+};
+
+const webpackOverride = (config) => {
+  const previous = config.resolve ?? {};
+  const modules = Array.isArray(previous.modules) ? previous.modules : ['node_modules'];
+  return {
+    ...config,
+    resolve: {
+      ...previous,
+      modules: [path.join(INTEGRATION_ROOT, 'node_modules'), ...modules],
+      alias: {
+        ...(previous.alias ?? {}),
+        '@vidcraft/remotion-components': COMPONENTS_ENTRY,
+      },
+    },
+  };
+};
+
+const ensureBundle = async (request) => {
+  const sourceRoot = await safeDir(request.source_dir, request.source_dir, 'source_dir');
+  const bundleRoot = await safeDir(request.bundle_root, request.bundle_root, 'bundle_root');
+  const entryRel = requireString(request.entry, 'entry');
+  const expectedHash = requireString(request.source_hash, 'source_hash');
+  const entry = path.resolve(sourceRoot, entryRel);
+  if (!inside(entry, sourceRoot)) throw new WorkerError('POLICY', 'entry resolves outside source_dir');
+  const entryReal = await real(entry);
+  if (!inside(entryReal, sourceRoot)) throw new WorkerError('POLICY', 'entry symlink leaves source_dir');
+  const stat = await fsp.stat(entryReal);
+  if (!stat.isFile()) throw new WorkerError('SCHEMA', 'entry must be a regular file');
+
+  const bundleDir = path.join(bundleRoot, expectedHash);
+  const markerPath = path.join(bundleDir, BUNDLE_MARKER);
+  try {
+    const marker = JSON.parse(await fsp.readFile(markerPath, 'utf8'));
+    if (
+      marker.ok === true &&
+      marker.source_hash === expectedHash &&
+      marker.remotion_version === REMOTION_VERSION &&
+      marker.worker_version === WORKER_VERSION &&
+      marker.component_runtime_hash === COMPONENT_RUNTIME_HASH &&
+      fs.existsSync(path.join(bundleDir, 'index.html'))
+    ) {
+      return {serveUrl: bundleDir, bundleDir, reused: true};
+    }
+  } catch {
+    // Missing or unreadable marker means a rebuild.
+  }
+
+  await fsp.mkdir(bundleRoot, {recursive: true});
+  const tempDir = path.join(bundleRoot, `.build-${process.pid}-${randomUUID()}`);
+  const started = Date.now();
+  try {
+    await remotionBundle({
+      entryPoint: entryReal,
+      outDir: tempDir,
+      rootDir: sourceRoot,
+      publicDir: null,
+      webpackOverride,
+      onProgress: () => undefined,
+    });
+    const marker = JSON.stringify({
+      ok: true,
+      source_hash: expectedHash,
+      remotion_version: REMOTION_VERSION,
+      worker_version: WORKER_VERSION,
+      component_runtime_hash: COMPONENT_RUNTIME_HASH,
+      build_ms: Date.now() - started,
+    }, null, 2) + '\n';
+    await fsp.writeFile(path.join(tempDir, BUNDLE_MARKER), marker, 'utf8');
+    await fsp.rm(bundleDir, {recursive: true, force: true});
+    await fsp.rename(tempDir, bundleDir);
+  } catch (error) {
+    await fsp.rm(tempDir, {recursive: true, force: true});
+    throw new WorkerError('REMOTION_BUNDLE_FAILED', sanitize(error?.message || error));
+  }
+  return {serveUrl: bundleDir, bundleDir, reused: false};
+};
+
+const select = async (request, serveUrl, browserExecutable) => {
+  const compositionId = requireString(request.composition, 'composition');
+  const inputProps = request.props && typeof request.props === 'object' ? request.props : {};
+  try {
+    const composition = await selectComposition({
+      serveUrl,
+      id: compositionId,
+      inputProps,
+      browserExecutable,
+      logLevel: 'error',
+      timeoutInMilliseconds: 30000,
+      chromiumOptions: {
+        disableWebSecurity: false,
+        ignoreCertificateErrors: false,
+        headless: true,
+      },
+    });
+    return {composition, inputProps};
+  } catch (error) {
+    throw new WorkerError('REMOTION_COMPOSITION_FAILED', sanitize(error?.message || error));
+  }
+};
+
+const runStatus = async () => {
+  let nodeModules = false;
+  try {
+    await fsp.access(path.join(INTEGRATION_ROOT, 'node_modules', '@remotion', 'renderer'));
+    nodeModules = true;
+  } catch {
+    nodeModules = false;
+  }
+  return {
+    ok: true,
+    action: 'status',
+    worker_version: WORKER_VERSION,
+    remotion_version: REMOTION_VERSION,
+    node_version: process.version,
+    integration_root: INTEGRATION_ROOT,
+    node_modules: nodeModules,
+  };
+};
+
+const runBundle = async (request) => {
+  const started = Date.now();
+  const built = await ensureBundle(request);
+  return {
+    ok: true,
+    action: 'bundle',
+    bundle_reused: built.reused,
+    bundle_ms: Date.now() - started,
+    bundle_dir_name: path.basename(built.bundleDir),
+  };
+};
+
+const prepare = async (request) => {
+  const browserExecutable = await checkBrowser(request.browser_executable);
+  const built = await ensureBundle(request);
+  const selected = await select(request, built.serveUrl, browserExecutable);
+  return {browserExecutable, built, ...selected};
+};
+
+const runInspect = async (request) => {
+  const started = Date.now();
+  const ctx = await prepare(request);
+  return {
+    ok: true,
+    action: 'inspect',
+    composition: ctx.composition.id,
+    width: ctx.composition.width,
+    height: ctx.composition.height,
+    fps: ctx.composition.fps,
+    duration_in_frames: ctx.composition.durationInFrames,
+    browser_startup_included: true,
+    bundle_reused: ctx.built.reused,
+    elapsed_ms: Date.now() - started,
+  };
+};
+
+const runStill = async (request) => {
+  const started = Date.now();
+  const ctx = await prepare(request);
+  const workRoot = await safeDir(request.work_dir, request.work_dir, 'work_dir');
+  const output = await safeDir(request.output, workRoot, 'output', {mustExist: false});
+  const frame = requireInt(request.frame, 'frame', 0, Math.max(0, ctx.composition.durationInFrames - 1));
+  await fsp.mkdir(path.dirname(output), {recursive: true});
+  const selectMs = Date.now() - started;
+  try {
+    await renderStill({
+      composition: ctx.composition,
+      serveUrl: ctx.built.serveUrl,
+      inputProps: ctx.inputProps,
+      frame,
+      imageFormat: 'png',
+      output,
+      browserExecutable: ctx.browserExecutable,
+      overwrite: true,
+      logLevel: 'error',
+      timeoutInMilliseconds: 30000,
+      chromiumOptions: {disableWebSecurity: false, ignoreCertificateErrors: false, headless: true},
+    });
+  } catch (error) {
+    await fsp.rm(output, {force: true});
+    throw new WorkerError('REMOTION_STILL_FAILED', sanitize(error?.message || error));
+  }
+  return {
+    ok: true,
+    action: 'still',
+    frame,
+    width: ctx.composition.width,
+    height: ctx.composition.height,
+    fps: ctx.composition.fps,
+    duration_in_frames: ctx.composition.durationInFrames,
+    bundle_reused: ctx.built.reused,
+    select_ms: selectMs,
+    elapsed_ms: Date.now() - started,
+  };
+};
+
+const runFrames = async (request) => {
+  const started = Date.now();
+  const ctx = await prepare(request);
+  const workRoot = await safeDir(request.work_dir, request.work_dir, 'work_dir');
+  const outputDir = await safeDir(request.output_dir, workRoot, 'output_dir', {mustExist: false});
+  const startFrame = requireInt(request.start_frame ?? 0, 'start_frame', 0, ctx.composition.durationInFrames - 1);
+  const endFrame = requireInt(
+    request.end_frame ?? (ctx.composition.durationInFrames - 1),
+    'end_frame',
+    startFrame,
+    ctx.composition.durationInFrames - 1,
+  );
+  const concurrency = requireInt(request.concurrency ?? 2, 'concurrency', 1, 8);
+  await fsp.rm(outputDir, {recursive: true, force: true});
+  await fsp.mkdir(outputDir, {recursive: true});
+  let cleanup = () => undefined;
+  try {
+    const rendered = await renderFrames({
+      composition: ctx.composition,
+      serveUrl: ctx.built.serveUrl,
+      inputProps: ctx.inputProps,
+      outputDir,
+      imageFormat: 'png',
+      muted: true,
+      frameRange: [startFrame, endFrame],
+      concurrency,
+      imageSequencePattern: 'render-[frame].[ext]',
+      browserExecutable: ctx.browserExecutable,
+      logLevel: 'error',
+      timeoutInMilliseconds: 30000,
+      chromiumOptions: {disableWebSecurity: false, ignoreCertificateErrors: false, headless: true},
+      onStart: () => undefined,
+    });
+    cleanup = rendered.cleanup ?? cleanup;
+    const files = (await fsp.readdir(outputDir))
+      .filter((name) => name.endsWith('.png'))
+      .sort((a, b) => {
+        const na = Number(a.match(/(\d+)/)?.[1] ?? 0);
+        const nb = Number(b.match(/(\d+)/)?.[1] ?? 0);
+        return na - nb;
+      });
+    const expected = endFrame - startFrame + 1;
+    if (files.length !== expected) {
+      throw new WorkerError('REMOTION_FRAME_COUNT', `expected ${expected} PNG frames, got ${files.length}`);
+    }
+    for (let index = 0; index < files.length; index += 1) {
+      const from = path.join(outputDir, files[index]);
+      const to = path.join(outputDir, `frame_${String(index).padStart(6, '0')}.png`);
+      if (from !== to) await fsp.rename(from, to);
+    }
+  } catch (error) {
+    await fsp.rm(outputDir, {recursive: true, force: true});
+    if (error instanceof WorkerError) throw error;
+    throw new WorkerError('REMOTION_FRAMES_FAILED', sanitize(error?.message || error));
+  } finally {
+    try {
+      cleanup();
+    } catch {
+      // Cleanup is best effort; the adapter owns the work directory.
+    }
+  }
+  return {
+    ok: true,
+    action: 'frames',
+    start_frame: startFrame,
+    end_frame: endFrame,
+    frame_count: endFrame - startFrame + 1,
+    bundle_reused: ctx.built.reused,
+    elapsed_ms: Date.now() - started,
+  };
+};
+
+const runMedia = async (request) => {
+  const started = Date.now();
+  const ctx = await prepare(request);
+  const workRoot = await safeDir(request.work_dir, request.work_dir, 'work_dir');
+  const output = await safeDir(request.output, workRoot, 'output', {mustExist: false});
+  const concurrency = requireInt(request.concurrency ?? 4, 'concurrency', 1, 8);
+  const crf = request.crf === undefined ? 18 : Number(request.crf);
+  if (!Number.isFinite(crf) || crf < 0 || crf > 51) {
+    throw new WorkerError('SCHEMA', 'crf must be in 0..51');
+  }
+  let frameRange;
+  if (request.start_frame !== undefined || request.end_frame !== undefined) {
+    const startFrame = requireInt(request.start_frame ?? 0, 'start_frame', 0, ctx.composition.durationInFrames - 1);
+    const endFrame = requireInt(
+      request.end_frame ?? (ctx.composition.durationInFrames - 1),
+      'end_frame', startFrame, ctx.composition.durationInFrames - 1,
+    );
+    frameRange = [startFrame, endFrame];
+  }
+  await fsp.mkdir(path.dirname(output), {recursive: true});
+  try {
+    await renderMedia({
+      composition: ctx.composition,
+      serveUrl: ctx.built.serveUrl,
+      inputProps: ctx.inputProps,
+      codec: 'h264',
+      outputLocation: output,
+      pixelFormat: 'yuv420p',
+      crf,
+      concurrency,
+      ...(frameRange ? {frameRange} : {}),
+      browserExecutable: ctx.browserExecutable,
+      overwrite: true,
+      logLevel: 'error',
+      timeoutInMilliseconds: 30000,
+      chromiumOptions: {disableWebSecurity: false, ignoreCertificateErrors: false, headless: true},
+      onProgress: () => undefined,
+    });
+  } catch (error) {
+    await fsp.rm(output, {force: true});
+    throw new WorkerError('REMOTION_MEDIA_FAILED', sanitize(error?.message || error));
+  }
+  return {
+    ok: true,
+    action: 'media',
+    width: ctx.composition.width,
+    height: ctx.composition.height,
+    fps: ctx.composition.fps,
+    duration_in_frames: ctx.composition.durationInFrames,
+    bundle_reused: ctx.built.reused,
+    elapsed_ms: Date.now() - started,
+  };
+};
+
+const runPreview = async (request) => {
+  const started = Date.now();
+  const sourceRoot = await safeDir(request.source_dir, request.source_dir, 'source_dir');
+  const workRoot = await safeDir(request.work_dir, request.work_dir, 'work_dir');
+  const entryRel = requireString(request.component_entry, 'component_entry');
+  const componentName = requireString(request.component, 'component');
+  const compositionId = requireString(request.composition, 'composition');
+  const entryPath = path.resolve(sourceRoot, entryRel);
+  if (!inside(entryPath, sourceRoot)) throw new WorkerError('POLICY', 'component entry escapes source_dir');
+  const entryReal = await real(entryPath);
+  if (!inside(entryReal, sourceRoot)) throw new WorkerError('POLICY', 'component entry symlink leaves source_dir');
+  const output = await safeDir(request.output, workRoot, 'output', {mustExist: false});
+  const width = requireInt(request.width, 'width', 16, 3840);
+  const height = requireInt(request.height, 'height', 16, 2160);
+  const fps = Number(request.fps);
+  if (!Number.isFinite(fps) || fps <= 0 || fps > 240) throw new WorkerError('SCHEMA', 'fps must be positive');
+  const duration = requireInt(request.duration_frames, 'duration_frames', 1, 108000);
+  const initialProps = request.props && typeof request.props === 'object' ? request.props : {};
+  const config = {
+    compositionId,
+    componentName,
+    width,
+    height,
+    fps,
+    durationInFrames: duration,
+    initialProps,
+    propsSchema: request.props_schema ?? {},
+  };
+  const previewEntry = path.join(workRoot, `preview-entry-${randomUUID()}.tsx`);
+  const previewBundle = path.join(workRoot, `preview-${randomUUID()}.js`);
+  const entrySource = [
+    "import React from 'react';",
+    "import {createRoot} from 'react-dom/client';",
+    `import * as Source from ${JSON.stringify(entryReal)};`,
+    `import {PreviewApp} from ${JSON.stringify(PLAYER_APP_ENTRY)};`,
+    `const Component = (Source as Record<string, unknown>)[${JSON.stringify(componentName)}] ?? (Source as {default?: unknown}).default;`,
+    "if (!Component) { throw new Error('Preview component export is missing'); }",
+    "const config = (window as unknown as {__PREVIEW_CONFIG__: unknown}).__PREVIEW_CONFIG__;",
+    "createRoot(document.getElementById('root')!).render(<PreviewApp Component={Component as React.ComponentType<any>} config={config as any} />);",
+  ].join('\n');
+  await fsp.writeFile(previewEntry, entrySource, 'utf8');
+  try {
+    await esbuild({
+      entryPoints: [previewEntry],
+      outfile: previewBundle,
+      bundle: true,
+      format: 'iife',
+      platform: 'browser',
+      target: ['chrome110'],
+      jsx: 'automatic',
+      minify: true,
+      sourcemap: false,
+      logLevel: 'silent',
+      nodePaths: [path.join(INTEGRATION_ROOT, 'node_modules')],
+      alias: {'@vidcraft/remotion-components': COMPONENTS_ENTRY},
+      define: {'process.env.NODE_ENV': '"production"'},
+    });
+    const js = await fsp.readFile(previewBundle, 'utf8');
+    const css = await fsp.readFile(PLAYER_CSS, 'utf8');
+    const html = `<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>VIDCraft Remotion Player · ${compositionId.replace(/[<>&]/g, '')}</title>
+<style>${css}</style>
+</head>
+<body>
+<div id="root"><div style="padding:24px;color:#93a4c3;font-family:sans-serif">Loading Remotion Player…</div></div>
+<script>window.__PREVIEW_CONFIG__ = ${JSON.stringify(config).replace(/</g, '\\u003c')};</script>
+<script>${js}</script>
+</body>
+</html>
+`;
+    await writeAtomic(output, html);
+  } catch (error) {
+    await fsp.rm(output, {force: true});
+    if (error instanceof WorkerError) throw error;
+    throw new WorkerError('REMOTION_PREVIEW_BUILD_FAILED', sanitize(error?.message || error));
+  } finally {
+    await fsp.rm(previewEntry, {force: true});
+    await fsp.rm(previewBundle, {force: true});
+  }
+  return {
+    ok: true,
+    action: 'preview',
+    composition: compositionId,
+    html_bytes: (await fsp.stat(output)).size,
+    elapsed_ms: Date.now() - started,
+    bundle_ms: 0,
+  };
+};
+
+const handlers = {
+  status: runStatus,
+  bundle: runBundle,
+  inspect: runInspect,
+  still: runStill,
+  frames: runFrames,
+  media: runMedia,
+  preview: runPreview,
+};
+
+const main = async () => {
+  const args = process.argv.slice(2);
+  if (args.includes('--status')) {
+    process.stdout.write(JSON.stringify(await runStatus()) + '\n');
+    return;
+  }
+  if (args.length < 2) {
+    process.stdout.write(JSON.stringify({ok: false, error: {code: 'SCHEMA', message: 'usage: worker.mjs <request.json> <response.json>'}}) + '\n');
+    process.exitCode = 2;
+    return;
+  }
+  const [requestPath, responsePath] = args;
+  let response;
+  try {
+    const raw = await fsp.readFile(requestPath, 'utf8');
+    const request = JSON.parse(raw);
+    const action = requireString(request.action, 'action');
+    const handler = handlers[action];
+    if (!handler) throw new WorkerError('SCHEMA', `unknown worker action: ${action}`);
+    response = {...(await handler(request)), worker_version: WORKER_VERSION};
+  } catch (error) {
+    response = {
+      ok: false,
+      error: {
+        code: error instanceof WorkerError ? error.code : 'REMOTION_WORKER_FAILED',
+        message: sanitize(error?.message || error),
+      },
+    };
+  }
+  await writeAtomic(responsePath, JSON.stringify(response, null, 2) + '\n');
+};
+
+main().catch(async (error) => {
+  process.stderr.write(`${sanitize(error?.message || error)}\n`);
+  process.exitCode = 1;
+});

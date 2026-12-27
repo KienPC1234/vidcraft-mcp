@@ -167,7 +167,16 @@ def codevideo(inp: CodeVideoIn) -> dict:
     ``preview`` runs package JavaScript, so it requires an already-approved
     package hash; a pending trust request is not enough. ``trust_request`` only
     queues a hash for human approval and never grants trust. Use the CLI
-    (``vidcraft codevideo trust``) to approve."""
+    (``vidcraft codevideo trust``) to approve.
+
+    Optional experimental Remotion actions (operator-installed Node runtime,
+    not bundled in the wheel): ``remotion_status`` probes readiness;
+    ``remotion_build`` packages retained TSX source as a ``.vcm`` extension
+    (exact-hash approval still required); ``remotion_preview`` renders one
+    frame; ``remotion_player`` builds a local editable Remotion Player HTML;
+    ``remotion_render`` exports the composition to MP4. Existing
+    ``preview`` auto-routes trusted Remotion packages to the still renderer."""
+
     return _t_codevideo.codevideo_impl(SETTINGS, TRUST_STORE, inp)
 
 
@@ -458,7 +467,10 @@ def frame_screenshot(project_id: str, kind: str, filename: str) -> bytes:
     from vidcraft.domain.errors import err
     from vidcraft.mcp.tools.preview import MAX_INLINE_BYTES
 
-    folders = {"timeline": "preview_frames", "codevideo": "codevideo", "footage": "analysis"}
+    folders = {
+        "timeline": "preview_frames", "codevideo": "codevideo",
+        "footage": "analysis", "remotion": "remotion",
+    }
     name = unquote(filename)
     if (kind not in folders or any(char in name for char in ("\\", ":", "\0"))
             or Path(name).name != name or not name.endswith(".png")):

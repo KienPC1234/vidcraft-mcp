@@ -585,6 +585,10 @@ def _direct_vcm_overlays(project: Project, frame: int) -> list[Clip]:
         for clip in clips:
             if not clip.enabled or clip.vcm is None:
                 continue
+            if getattr(clip.vcm, "backend", "vcm") != "vcm":
+                # Remotion clips render through the isolated Node worker and
+                # the v1 reference path; they never use the direct VCM seek.
+                raise _V2Refusal("Remotion composition uses the reference preview")
             if track.type != "overlay":
                 return []
             if clip.start_frame <= frame < clip.start_frame + clip.duration_frames:

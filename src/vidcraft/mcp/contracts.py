@@ -66,13 +66,16 @@ class CodeVideoIn(BaseModel):
     action: Literal[
         "validate", "describe", "library", "build", "trust_request", "trust_status",
         "preview", "model_scene", "scaffold",
+        "remotion_status", "remotion_build", "remotion_preview",
+        "remotion_player", "remotion_render",
     ] = "validate"
     project_id: str = ""
     path: str = ""
     out_path: str = ""
     force: bool = False
     retain_source: bool = Field(default=False, description="Preserve editable source in an immutable project VCM")
-    hash: str = ""  # sha256 of a built .vcm (trust_request)
+    hash: str = ""  # sha256 of a built .vcm (trust_request/remotion_preview)
+    module_hash: str = ""  # remotion_preview/player/render: exact module sha256
     package_id: str = ""  # module/package identity (trust_request)
     level: str = "third_party"  # reserved label; approval is CLI-only
     require_os_isolation: bool = Field(default=False, description="Require Linux OS isolation for standalone VCM preview")

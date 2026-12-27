@@ -49,6 +49,9 @@ class VcmRef(BaseModel):
     module_id: str = Field(min_length=1)  # reverse-domain
     module_hash: str = Field(min_length=1)  # sha256 of the built bundle
     entrypoint: str = Field(default="scene", min_length=1)
+    # "vcm" is the browser-HTML VCM runtime; "remotion" is the optional
+    # experimental adapter. Both share the .vcm package/trust contract.
+    backend: Literal["vcm", "remotion"] = "vcm"
     props: dict = Field(default_factory=dict)
     bindings: dict[str, str] = Field(default_factory=dict)  # port -> asset_id
     local_offset_frames: int = Field(default=0, ge=0)  # trim offset inside the scene

@@ -1,0 +1,177 @@
+{
+  "format": "vidcraft.remotion.composition",
+  "version": 1,
+  "name": "Vietnamese Vertical Short",
+  "composition": "VietnameseShort",
+  "component": "VietnameseShortComposition",
+  "entry": "Root.tsx",
+  "component_entry": "Composition.tsx",
+  "license": "LicenseRef-VidCraft-Showcase",
+  "alpha": false,
+  "width": 1080,
+  "height": 1920,
+  "fps": {
+    "num": 30,
+    "den": 1
+  },
+  "duration_frames": 150,
+  "default_props": {
+    "eyebrow": "VIDCRAFT",
+    "title": "Video AI dễ như viết chữ",
+    "primaryColor": "#7C3AED",
+    "accentColor": "#22D3EE",
+    "highlightColor": "#FDE047",
+    "backgroundColor": "#090B16",
+    "safeAreaBottomPct": 0.2,
+    "words": [
+      {
+        "text": "Tạo",
+        "start_ms": 0,
+        "end_ms": 520
+      },
+      {
+        "text": "video",
+        "start_ms": 520,
+        "end_ms": 1050,
+        "highlight": true
+      },
+      {
+        "text": "chuyên",
+        "start_ms": 1050,
+        "end_ms": 1580
+      },
+      {
+        "text": "nghiệp",
+        "start_ms": 1580,
+        "end_ms": 2150
+      },
+      {
+        "text": "bằng",
+        "start_ms": 2250,
+        "end_ms": 2700
+      },
+      {
+        "text": "ngôn",
+        "start_ms": 2700,
+        "end_ms": 3150,
+        "highlight": true
+      },
+      {
+        "text": "ngữ",
+        "start_ms": 3150,
+        "end_ms": 3600,
+        "highlight": true
+      },
+      {
+        "text": "tự",
+        "start_ms": 3600,
+        "end_ms": 4000,
+        "highlight": true
+      },
+      {
+        "text": "nhiên",
+        "start_ms": 4000,
+        "end_ms": 4500,
+        "highlight": true
+      },
+      {
+        "text": "Xuất",
+        "start_ms": 4550,
+        "end_ms": 4900
+      },
+      {
+        "text": "bản",
+        "start_ms": 4900,
+        "end_ms": 5200
+      },
+      {
+        "text": "trong",
+        "start_ms": 5200,
+        "end_ms": 5600
+      },
+      {
+        "text": "vài",
+        "start_ms": 5600,
+        "end_ms": 6000
+      },
+      {
+        "text": "phút",
+        "start_ms": 6000,
+        "end_ms": 6600,
+        "highlight": true
+      }
+    ]
+  },
+  "props_schema": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": [
+      "title",
+      "words"
+    ],
+    "properties": {
+      "eyebrow": {
+        "type": "string",
+        "maxLength": 24
+      },
+      "title": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 80
+      },
+      "primaryColor": {
+        "type": "string",
+        "pattern": "^#[0-9a-fA-F]{6}$"
+      },
+      "accentColor": {
+        "type": "string",
+        "pattern": "^#[0-9a-fA-F]{6}$"
+      },
+      "highlightColor": {
+        "type": "string",
+        "pattern": "^#[0-9a-fA-F]{6}$"
+      },
+      "backgroundColor": {
+        "type": "string",
+        "pattern": "^#[0-9a-fA-F]{6}$"
+      },
+      "safeAreaBottomPct": {
+        "type": "number",
+        "minimum": 0.05,
+        "maximum": 0.35
+      },
+      "words": {
+        "type": "array",
+        "minItems": 1,
+        "maxItems": 80,
+        "items": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "text",
+            "start_ms",
+            "end_ms"
+          ],
+          "properties": {
+            "text": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 40
+            },
+            "start_ms": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "end_ms": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "highlight": {
+              "type": "boolean"
+            }
+          }
+        }
+      }
+    }
+  }
+}

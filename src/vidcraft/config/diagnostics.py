@@ -741,6 +741,7 @@ def inspect_environment(
         models_status = {"stt_cached": [], "clip_cached": [], "detect_cached": [], "text_models": []}
 
     cv_probe: dict[str, Any] = {}
+    remotion_probe: dict[str, Any] = {}
     if include_codevideo:
         try:
             from vidcraft.codevideo.runtime import probe_codevideo
@@ -748,6 +749,12 @@ def inspect_environment(
             cv_probe = probe_codevideo()
         except Exception:  # noqa: BLE001
             cv_probe = {}
+        try:
+            from vidcraft.remotion.probe import probe_remotion
+
+            remotion_probe = probe_remotion()
+        except Exception:  # noqa: BLE001
+            remotion_probe = {}
 
     sandbox_probe: dict[str, Any] = {}
     try:
@@ -939,6 +946,13 @@ def inspect_environment(
         components["codevideo_build"] = {"status": STATUS_UNVERIFIED}
         components["codevideo_render"] = {"status": STATUS_UNVERIFIED}
 
+    if remotion_probe:
+        components["remotion"] = {
+            "status": STATUS_READY if remotion_probe.get("configured") else STATUS_OPTIONAL_MISSING,
+            "experimental": True,
+            "reason": remotion_probe.get("reason", ""),
+        }
+
     components["browser_sandbox"] = {
         "status": STATUS_READY if sandbox_probe.get("available") else STATUS_OPTIONAL_MISSING,
         "helper": sandbox_probe.get("helper"),
@@ -986,6 +1000,7 @@ def inspect_environment(
         "ai": ai,
         "ai_models": models_status,
         "codevideo": cv_probe,
+        "remotion": remotion_probe,
         "os_sandbox": sandbox_probe,
         "components": components,
         "issues": issues,

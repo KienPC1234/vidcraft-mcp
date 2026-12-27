@@ -1130,6 +1130,139 @@ def codevideo_restore_source_cmd(package: Path, destination: Path) -> None:
     click.echo(str(result))
 
 
+@main.group("remotion")
+def remotion_grp() -> None:
+    """Optional experimental Remotion adapter (operator-installed runtime).
+
+    Remotion is source-available and not bundled with VidCraft. Install its
+    pinned Node packages in integrations/remotion (or VIDCRAFT_REMOTION_RUNTIME),
+    provide a local browser, and approve each exact package hash before render.
+    """
+
+
+def _remotion_props(raw: str) -> dict:
+    import json as _json
+
+    if not raw.strip():
+        return {}
+    try:
+        value = _json.loads(raw)
+    except ValueError as exc:
+        raise click.ClickException(f"--props must be a JSON object: {exc}") from exc
+    if not isinstance(value, dict):
+        raise click.ClickException("--props must be a JSON object")
+    return value
+
+
+@remotion_grp.command("status")
+@click.option("--json", "as_json", is_flag=True, help="Print machine-readable JSON only")
+def remotion_status_cmd(as_json: bool) -> None:
+    """Probe Node, pinned Remotion packages and local browser availability."""
+    import json as _json
+
+    from vidcraft.remotion.probe import probe_remotion
+
+    report = probe_remotion()
+    if as_json:
+        click.echo(_json.dumps(report, ensure_ascii=False, sort_keys=True))
+        return
+    click.echo(f"remotion: configured={report['configured']} version={report['remotion_version']} node={report['node_version']}")
+    click.echo(f"browser={report['browser']} sandbox={report['sandbox']['helper']} experimental=True")
+    click.echo(report["reason"])
+
+
+@remotion_grp.command("build")
+@click.argument("project_id")
+@click.argument("source", type=click.Path(path_type=Path, exists=True, file_okay=False))
+@click.option("--module-id", default="", help="Optional reverse-domain module id")
+def remotion_build_cmd(project_id: str, source: Path, module_id: str) -> None:
+    """Package retained Remotion TSX source as an exact-hash .vcm extension."""
+    import json as _json
+
+    from vidcraft.domain.errors import DomainError
+    from vidcraft.remotion.service import build_remotion_module
+
+    try:
+        result = build_remotion_module(_active_settings(), source, project_id, module_id=module_id)
+    except DomainError as exc:
+        raise click.ClickException(exc.payload["message"]) from exc
+    click.echo(_json.dumps(result, ensure_ascii=False, indent=2, sort_keys=True))
+    click.echo("next: vidcraft codevideo trust <sha256> (human approval required before preview/render)", err=True)
+
+
+@remotion_grp.command("still")
+@click.argument("project_id")
+@click.argument("module_id")
+@click.argument("module_hash")
+@click.option("--frame", default=0, type=int, show_default=True)
+@click.option("--props", default="", help="JSON object overriding composition props")
+def remotion_still_cmd(project_id: str, module_id: str, module_hash: str, frame: int, props: str) -> None:
+    """Render one trusted Remotion frame to the content-addressed PNG cache."""
+    import json as _json
+
+    from vidcraft.codevideo.trust import TrustStore
+    from vidcraft.domain.errors import DomainError
+    from vidcraft.remotion.service import render_remotion_still
+
+    try:
+        result = render_remotion_still(
+            _active_settings(), project_id, module_id, module_hash,
+            props=_remotion_props(props) or None, frame=frame,
+            trust_store=TrustStore(),
+        )
+    except DomainError as exc:
+        raise click.ClickException(exc.payload["message"]) from exc
+    click.echo(_json.dumps(result, ensure_ascii=False, indent=2, sort_keys=True))
+
+
+@remotion_grp.command("player")
+@click.argument("project_id")
+@click.argument("module_id")
+@click.argument("module_hash")
+@click.option("--props", default="", help="JSON object overriding composition props")
+@click.option("--out", default="", help="Optional HTML path inside approved roots")
+def remotion_player_cmd(project_id: str, module_id: str, module_hash: str, props: str, out: str) -> None:
+    """Build a self-contained local Remotion Player preview HTML (no export)."""
+    import json as _json
+
+    from vidcraft.codevideo.trust import TrustStore
+    from vidcraft.domain.errors import DomainError
+    from vidcraft.remotion.service import build_remotion_player
+
+    try:
+        result = build_remotion_player(
+            _active_settings(), project_id, module_id, module_hash,
+            props=_remotion_props(props) or None, trust_store=TrustStore(), out_path=out,
+        )
+    except DomainError as exc:
+        raise click.ClickException(exc.payload["message"]) from exc
+    click.echo(_json.dumps({k: v for k, v in result.items() if k != "worker"}, ensure_ascii=False, indent=2, sort_keys=True))
+
+
+@remotion_grp.command("render")
+@click.argument("project_id")
+@click.argument("module_id")
+@click.argument("module_hash")
+@click.option("--out", default="", help="Output MP4 path inside approved roots")
+@click.option("--props", default="", help="JSON object overriding composition props")
+def remotion_render_cmd(project_id: str, module_id: str, module_hash: str, out: str, props: str) -> None:
+    """Export a trusted Remotion composition to H.264 MP4."""
+    import json as _json
+
+    from vidcraft.codevideo.trust import TrustStore
+    from vidcraft.domain.errors import DomainError
+    from vidcraft.remotion.service import render_remotion_media
+
+    try:
+        result = render_remotion_media(
+            _active_settings(), project_id, module_id, module_hash,
+            props=_remotion_props(props) or None, out_path=out, trust_store=TrustStore(),
+        )
+    except DomainError as exc:
+        raise click.ClickException(exc.payload["message"]) from exc
+    click.echo(_json.dumps(result, ensure_ascii=False, indent=2, sort_keys=True))
+
+
 @codevideo_grp.group("draft")
 def codevideo_draft_grp() -> None:
     """Create and revise project-local VCM source drafts."""
