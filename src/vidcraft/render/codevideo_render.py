@@ -2275,8 +2275,19 @@ def _verified_module(
         if not package_sha or not store.is_trusted(package_sha):
             raise _module_untrusted(ref.module_id, package_sha or module_hash)
         manifest = info["manifest"]
+        runtime_type = str(getattr(manifest.runtime, "type", "browser-html"))
+        expected_backend = "remotion" if runtime_type == "remotion" else "vcm"
+        if str(getattr(ref, "backend", "vcm")) != expected_backend:
+            raise err(
+                "SCHEMA",
+                f"clip {clip.id!r} declares backend {getattr(ref, 'backend', 'vcm')!r} "
+                f"but module {ref.module_id!r} uses runtime {runtime_type!r}",
+                location={"clip_id": clip.id, "module_id": ref.module_id},
+                details={"backend": getattr(ref, "backend", "vcm"), "runtime": runtime_type},
+                suggestions=[{"hint": f"use add_vcm_clip/set_vcm_module with backend={expected_backend!r}"}],
+            )
         if require_browser:
-            if str(getattr(manifest.runtime, "type", "browser-html")) == "remotion":
+            if runtime_type == "remotion":
                 from vidcraft.remotion.probe import require_remotion
 
                 require_remotion()
@@ -3039,6 +3050,19 @@ def prepare_codevideo_project(
 
                 duration = int(original.duration_frames)
                 src_in = int(original.src_in)
+                if duration <= 0:
+                    raise err(
+                        "SCHEMA",
+                        f"Remotion clip {original.id!r} has no duration to render",
+                        location={"clip_id": original.id, "duration_frames": duration},
+                    )
+                if src_in < 0:
+                    raise err(
+                        "SCHEMA",
+                        f"Remotion clip {original.id!r} has a negative src_in",
+                        location={"clip_id": original.id, "src_in": src_in},
+                        suggestions=[{"hint": "trim forward or set src_in to 0"}],
+                    )
                 comp_fps = Fraction(manifest.canvas.fps.num, max(manifest.canvas.fps.den, 1))
                 local_frames = [
                     int(ref.local_offset_frames) + _local_frame(i, src_in, comp_fps, project_fps_frac)
@@ -3060,6 +3084,7 @@ def prepare_codevideo_project(
                     width=int(project.canvas.width),
                     height=int(project.canvas.height),
                     cancel=cancel,
+                    require_os_isolation=require_isolated,
                 )
                 remotion_key = str(rendered["key"])
                 remotion_asset_id = f"remotion_{remotion_key[:12]}"

@@ -97,6 +97,12 @@ def test_source_tree_rejects_package_scripts_configs_and_symlinks(tmp_path):
     with pytest.raises(DomainError):
         validate_source_tree(source)
     (source / "remotion.config.ts").unlink()
+    # Generated package names are reserved and must not crash snapshotting.
+    for reserved in ("manifest.json", "bundle.lock.json", "PACKAGE.JSON"):
+        (source / reserved).write_text("{}", encoding="utf-8")
+        with pytest.raises(DomainError):
+            validate_source_tree(source)
+        (source / reserved).unlink()
     (source / "link.tsx").symlink_to(source / "Root.tsx")
     with pytest.raises(DomainError):
         validate_source_tree(source)
@@ -114,6 +120,16 @@ def test_props_validation_rejects_bad_types_and_unknown_keys(tmp_path):
     ):
         with pytest.raises(DomainError) as exc:
             validate_props(schema, bad)
+        assert exc.value.payload["code"] == "SCHEMA"
+    # A malformed schema keyword type must be a typed SCHEMA error, not a
+    # raw TypeError from Python iteration/comparison.
+    for broken in (
+        {"type": "object", "required": "title"},
+        {"enum": 1},
+        {"type": "object", "properties": []},
+    ):
+        with pytest.raises(DomainError) as exc:
+            validate_props(broken, {"title": "ok"})
         assert exc.value.payload["code"] == "SCHEMA"
 
 
@@ -178,6 +194,41 @@ def test_remotion_clip_backend_persists_across_reopen_and_prop_edit(tmp_path):
     assert rejected["ok"] is False and rejected["error"]["code"] == "SCHEMA"
 
 
+def test_remotion_frame_resource_requires_sidecar_digest_and_live_trust(tmp_path, monkeypatch):
+    from PIL import Image
+
+    from vidcraft.mcp import server as server_mod
+    from vidcraft.mcp.tools.codevideo import _publish_remotion_still
+
+    s = _settings(tmp_path)
+    project = create_project(s, "frames", "youtube_landscape")
+    source = _write_source(tmp_path / "src")
+    built = build_remotion_module(s, source, project.project_id)
+    trust = TrustStore(tmp_path / "trust.json")
+    trust.approve(built["sha256"], level="local", package_id=built["module_id"])
+    cached_png = tmp_path / "cached.png"
+    Image.new("RGB", (32, 18), (12, 34, 56)).save(cached_png)
+    published = _publish_remotion_still(
+        s, project.project_id, built["module_hash"],
+        {"path": str(cached_png), "frame": 3, "key": "a" * 64},
+    )
+    monkeypatch.setattr(server_mod, "SETTINGS", s)
+    monkeypatch.setattr(server_mod, "TRUST_STORE", trust)
+    name = Path(published["path"]).name
+    assert server_mod.frame_screenshot(project.project_id, "remotion", name) == cached_png.read_bytes()
+    # Tampering the PNG invalidates the sidecar digest.
+    Path(published["path"]).write_bytes(Path(published["path"]).read_bytes() + b"x")
+    with pytest.raises(DomainError) as exc:
+        server_mod.frame_screenshot(project.project_id, "remotion", name)
+    assert exc.value.payload["code"] == "MEDIA"
+    # Restore content, then revoke approval: the resource must refuse it.
+    Path(published["path"]).write_bytes(cached_png.read_bytes())
+    trust.revoke(built["sha256"])
+    with pytest.raises(DomainError) as exc:
+        server_mod.frame_screenshot(project.project_id, "remotion", name)
+    assert exc.value.payload["code"] == "VCM_UNTRUSTED"
+
+
 def test_sandbox_prefix_is_offline_read_only_and_env_clean():
     from vidcraft.remotion.worker import _bwrap_prefix, _remap_request_for_sandbox
 
@@ -185,11 +236,13 @@ def test_sandbox_prefix_is_offline_read_only_and_env_clean():
     prefix = _bwrap_prefix(
         runtime_root=root, source_dir=Path("/tmp/source"),
         work_dir=Path("/tmp/work"), bundle_root=Path("/tmp/bundles"),
-        browser_dir=Path("/tmp/browser"), timeout_sec=60,
+        browser_dir=Path("/tmp/browser"), node_bin=Path("/usr/bin/node"),
+        timeout_sec=60,
     )
     assert "--unshare-net" in prefix or "--unshare-all" in prefix
     assert "--clearenv" in prefix
     assert "/runtime" in prefix and "/source" in prefix and "/work" in prefix and "/bundles" in prefix
+    assert "/nodebin" in prefix
     assert prefix.count("--ro-bind") >= 4
     remapped = _remap_request_for_sandbox({
         "source_dir": "/host/source", "work_dir": "/host/work",
@@ -200,6 +253,24 @@ def test_sandbox_prefix_is_offline_read_only_and_env_clean():
     assert remapped["bundle_root"] == "/bundles"
     assert remapped["browser_executable"] == "/browser/chrome"
     assert remapped["output"] == "/work/frame.png"
+    from vidcraft.remotion.worker import effective_sandbox_mode
+
+    class _Policy:
+        browser_isolation = "ISOLATION_REQUIRED"
+
+    monkeypatch_env = {"VIDCRAFT_REMOTION_SANDBOX": "off"}
+    import os
+
+    previous = os.environ.get("VIDCRAFT_REMOTION_SANDBOX")
+    os.environ["VIDCRAFT_REMOTION_SANDBOX"] = monkeypatch_env["VIDCRAFT_REMOTION_SANDBOX"]
+    try:
+        assert effective_sandbox_mode(_Policy()) == "required"
+        assert effective_sandbox_mode(None, require_os_isolation=True) == "required"
+    finally:
+        if previous is None:
+            os.environ.pop("VIDCRAFT_REMOTION_SANDBOX", None)
+        else:
+            os.environ["VIDCRAFT_REMOTION_SANDBOX"] = previous
 
 
 def test_worker_cancellation_kills_process_tree_and_cleans_paths(tmp_path, monkeypatch):

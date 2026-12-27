@@ -1,14 +1,16 @@
 """Fixed-argv subprocess bridge to the optional Node/Remotion worker.
 
 No shell, no package installation, no implicit browser download. Child
-environment strips credential/proxy variables. On Linux a best-effort or
-required bubblewrap prefix isolates the whole Node+Chromium process tree when
-``bwrap`` is available; required isolation fails closed.
+environment strips credential/proxy variables. On Linux a bubblewrap prefix
+isolates the whole Node+Chromium process tree when available; required
+isolation fails closed, while best-effort retries directly and reports the
+actual sandbox mode in ``_adapter``.
 """
 from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import subprocess
 import tempfile
@@ -24,6 +26,15 @@ from vidcraft.remotion.probe import require_remotion
 REMOTION_SANDBOX_MODES = ("best_effort", "required", "off")
 _DEFAULT_TIMEOUT_SEC = 300
 _POLL_SEC = 0.05
+_PATH_TOKEN = re.compile(r"(?:[A-Za-z]:)?[/\\][^\s:'\"`]+")
+_BWRAP_UNAVAILABLE = (
+    "creating new namespace failed",
+    "operation not permitted",
+    "no permissions to create new namespace",
+    "resource temporarily unavailable",
+    "setting up uid map",
+    "bwrap:",
+)
 
 
 def sandbox_mode() -> str:
@@ -35,10 +46,28 @@ def sandbox_mode() -> str:
     return "best_effort"
 
 
+def effective_sandbox_mode(settings: Any = None, *, require_os_isolation: bool = False) -> str:
+    """Combine the Remotion override with VidCraft's host isolation policy.
+
+    A required host policy (``VIDCRAFT_BROWSER_ISOLATION=ISOLATION_REQUIRED`` or
+    an explicit ``require_os_isolation=True``) overrides an ``off``/best-effort
+    Remotion setting so Remotion never claims isolation it did not apply.
+    """
+    requested = sandbox_mode()
+    policy = str(getattr(settings, "browser_isolation", "ISOLATION_BEST_EFFORT"))
+    if require_os_isolation or policy == "ISOLATION_REQUIRED":
+        return "required"
+    return requested
+
+
+def _sanitize_detail(text: str, limit: int = 240) -> str:
+    clean = _PATH_TOKEN.sub("<path>", " ".join(str(text or "").split()))
+    return clean[:limit]
+
+
 def _bwrap_prefix(*, runtime_root: Path, source_dir: Path, work_dir: Path,
-                  bundle_root: Path, browser_dir: Path, timeout_sec: int) -> list[str]:
-    uid = os.getuid() if hasattr(os, "getuid") else 0
-    gid = os.getgid() if hasattr(os, "getgid") else 0
+                  bundle_root: Path, browser_dir: Path, node_bin: Path,
+                  timeout_sec: int) -> list[str]:
     prefix: list[str] = []
     prlimit = shutil.which("prlimit")
     if prlimit:
@@ -61,9 +90,14 @@ def _bwrap_prefix(*, runtime_root: Path, source_dir: Path, work_dir: Path,
         "--ro-bind", "/usr", "/usr",
         "--ro-bind", "/bin", "/bin",
         "--ro-bind", "/lib", "/lib",
-        "--ro-bind", "/lib64", "/lib64",
+    ])
+    for optional in ("/lib64", "/sbin", "/usr/sbin"):
+        if Path(optional).exists():
+            prefix.extend(["--ro-bind", optional, optional])
+    prefix.extend([
         "--ro-bind", "/etc", "/etc",
         "--ro-bind", str(runtime_root), "/runtime",
+        "--ro-bind", str(node_bin.parent), "/nodebin",
         "--ro-bind", str(source_dir), "/source",
         "--bind", str(work_dir), "/work",
         "--bind", str(bundle_root), "/bundles",
@@ -82,8 +116,6 @@ def _bwrap_prefix(*, runtime_root: Path, source_dir: Path, work_dir: Path,
         "--setenv", "REMOTION_BRING_LO_UP", "1",
         "--",
     ])
-    # Keep unused variables referenced for platforms where uid/gid are absent.
-    _ = (uid, gid)
     return prefix
 
 
@@ -102,8 +134,50 @@ def _remap_request_for_sandbox(request: dict[str, Any], source_dir: Path,
     return mapped
 
 
-def _direct_request_paths(request: dict[str, Any]) -> dict[str, Any]:
-    return dict(request)
+def _looks_like_bwrap_failure(stderr: str) -> bool:
+    low = (stderr or "").lower()
+    return any(marker in low for marker in _BWRAP_UNAVAILABLE)
+
+
+def _execute(argv: list[str], *, cwd: Path, env: dict[str, str], timeout: float,
+             cancel: Callable[[], bool] | None) -> tuple[int | None, str, bool, bool]:
+    """Run one attempt with file-backed stderr (no pipe deadlock)."""
+    started = time.perf_counter()
+    proc: subprocess.Popen[bytes] | None = None
+    timed_out = False
+    cancelled = False
+    with tempfile.TemporaryFile() as err_file:
+        try:
+            proc = subprocess.Popen(
+                argv, cwd=str(cwd), env=env, stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL, stderr=err_file, shell=False,
+                **detached_process_options(),
+            )
+            while proc.poll() is None:
+                if cancel is not None and cancel():
+                    cancelled = True
+                    kill_process_tree(proc)
+                    break
+                if time.perf_counter() - started > timeout:
+                    timed_out = True
+                    kill_process_tree(proc)
+                    break
+                time.sleep(_POLL_SEC)
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                kill_process_tree(proc)
+                try:
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    pass
+            returncode = proc.returncode
+        finally:
+            if proc is not None and proc.poll() is None:
+                kill_process_tree(proc)
+            err_file.seek(0)
+            stderr = err_file.read(16 * 1024).decode("utf-8", errors="replace")
+    return returncode, stderr, timed_out, cancelled
 
 
 def run_worker(
@@ -115,19 +189,20 @@ def run_worker(
 ) -> dict[str, Any]:
     """Execute one worker request and return the parsed response mapping.
 
-    Raises domain errors for NEEDS_EXTRA, CANCELLED, REMOTION_TIMEOUT and
-    worker-reported failures. No partial output is published by the worker:
-    its response is written atomically only after success.
+    Raises domain errors for NEEDS_EXTRA, CANCELLED, REMOTION_TIMEOUT,
+    SANDBOX_UNAVAILABLE and worker-reported failures. No partial output is
+    published by the worker: its response is written atomically only after
+    success.
     """
     info = require_remotion()
     runtime_root = Path(info["runtime_root"])
-    node_bin = str(info["node_path"])
+    node_bin = Path(str(info["node_path"]))
     browser = str(info["browser_path"])
     mode = (sandbox or sandbox_mode()).strip().lower()
-    if mode not in REMOTION_SANDBOX_MODES and mode != "best-effort":
-        raise err("POLICY", f"unknown Remotion sandbox mode {mode!r}", location={"sandbox": mode})
     if mode == "best-effort":
         mode = "best_effort"
+    if mode not in REMOTION_SANDBOX_MODES:
+        raise err("POLICY", f"unknown Remotion sandbox mode {mode!r}", location={"sandbox": mode})
     work_dir = Path(str(request["work_dir"])).resolve()
     bundle_root = Path(str(request["bundle_root"])).resolve()
     source_dir = Path(str(request["source_dir"])).resolve()
@@ -136,24 +211,18 @@ def run_worker(
     browser_exec = Path(browser)
 
     bwrap_available = bool(shutil.which("bwrap"))
-    use_bwrap = mode != "off" and bwrap_available
-    if mode == "required" and not use_bwrap:
+    if mode == "required" and not bwrap_available:
         raise err(
             "SANDBOX_UNAVAILABLE",
             "Remotion sandbox is required but bubblewrap is unavailable",
             location={"backend": "remotion"},
             details={"helper": "bwrap", "mode": mode},
-            suggestions=[{"action": "install bubblewrap on Linux or set VIDCRAFT_REMOTION_SANDBOX=best_effort"}],
+            suggestions=[{"action": "install bubblewrap on Linux or lower the isolation policy"}],
         )
 
     timeout = int(timeout_sec or os.environ.get("VIDCRAFT_REMOTION_TIMEOUT_SEC", str(_DEFAULT_TIMEOUT_SEC)))
     timeout = max(5, min(3600, timeout))
-    request_path = work_dir / f"request-{os.getpid()}-{time.monotonic_ns()}.json"
-    response_path = work_dir / "response.json"
-    try:
-        response_path.unlink(missing_ok=True)
-    except OSError:
-        pass
+    started = time.perf_counter()
 
     worker_env = scrubbed_env()
     worker_env.update({
@@ -167,128 +236,107 @@ def run_worker(
     })
     worker_env.pop("NODE_PATH", None)
 
-    effective_request = dict(request)
-    effective_request["browser_executable"] = str(browser_exec)
-    prefix: list[str] = []
-    if use_bwrap:
-        effective_request = _remap_request_for_sandbox(effective_request, source_dir, work_dir)
-        effective_request["work_dir"] = "/work"
-        effective_request["bundle_root"] = "/bundles"
-        request_path.write_text(json.dumps(effective_request, ensure_ascii=False), encoding="utf-8")
-        prefix = _bwrap_prefix(
-            runtime_root=runtime_root,
-            source_dir=source_dir,
-            work_dir=work_dir,
-            bundle_root=bundle_root,
-            browser_dir=browser_exec.parent,
-            timeout_sec=timeout,
-        )
-        argv = prefix + [
-            node_bin, "/runtime/worker.mjs", f"/work/{request_path.name}", "/work/response.json",
-        ]
-    else:
-        request_path.write_text(json.dumps(effective_request, ensure_ascii=False), encoding="utf-8")
-        argv = [node_bin, str(runtime_root / "worker.mjs"), str(request_path), str(response_path)]
-
-    started = time.perf_counter()
-    proc: subprocess.Popen[bytes] | None = None
-    try:
-        proc = subprocess.Popen(
-            argv,
-            cwd=str(runtime_root),
-            env=worker_env,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            shell=False,
-            **detached_process_options(),
-        )
-        timed_out = False
-        cancelled = False
-        while proc.poll() is None:
-            if cancel is not None and cancel():
-                cancelled = True
-                kill_process_tree(proc)
-                break
-            if time.perf_counter() - started > timeout:
-                timed_out = True
-                kill_process_tree(proc)
-                break
-            time.sleep(_POLL_SEC)
+    attempts = [True, False] if (mode != "off" and bwrap_available) else [False]
+    last_failure: str = ""
+    for attempt_index, use_bwrap in enumerate(attempts):
+        request_path = work_dir / f"request-{os.getpid()}-{time.monotonic_ns()}.json"
+        response_path = work_dir / "response.json"
+        response_path.unlink(missing_ok=True)
+        effective_request = dict(request)
+        effective_request["browser_executable"] = str(browser_exec)
+        if use_bwrap:
+            effective_request = _remap_request_for_sandbox(effective_request, source_dir, work_dir)
+            effective_request["work_dir"] = "/work"
+            effective_request["bundle_root"] = "/bundles"
+            request_path.write_text(json.dumps(effective_request, ensure_ascii=False), encoding="utf-8")
+            prefix = _bwrap_prefix(
+                runtime_root=runtime_root, source_dir=source_dir,
+                work_dir=work_dir, bundle_root=bundle_root,
+                browser_dir=browser_exec.parent, node_bin=node_bin,
+                timeout_sec=timeout,
+            )
+            argv = prefix + [
+                f"/nodebin/{node_bin.name}", "/runtime/worker.mjs",
+                f"/work/{request_path.name}", "/work/response.json",
+            ]
+        else:
+            request_path.write_text(json.dumps(effective_request, ensure_ascii=False), encoding="utf-8")
+            argv = [str(node_bin), str(runtime_root / "worker.mjs"), str(request_path), str(response_path)]
         try:
-            _stdout, stderr = proc.communicate(timeout=5)
-        except (subprocess.TimeoutExpired, ValueError):
-            kill_process_tree(proc)
-            _stdout, stderr = proc.communicate(timeout=5)
-        if cancelled:
-            raise err(
-                "CANCELLED",
-                "Remotion render was cancelled",
-                location={"backend": "remotion"},
-                details={"reason": "cancelled"},
+            remaining = max(1.0, timeout - (time.perf_counter() - started))
+            returncode, stderr, timed_out, cancelled = _execute(
+                argv, cwd=runtime_root, env=worker_env, timeout=remaining, cancel=cancel,
             )
-        if timed_out:
-            raise err(
-                "REMOTION_TIMEOUT",
-                f"Remotion worker exceeded the {timeout}s budget and was terminated",
-                location={"backend": "remotion"},
-                details={"timeout_sec": timeout},
-                suggestions=[{"action": "reduce frame count or raise the operator timeout"}],
-            )
-        if not response_path.is_file():
-            detail = (stderr or b"").decode("utf-8", errors="replace").strip()[:300]
-            raise err(
-                "REMOTION_RENDER_FAILED",
-                "Remotion worker exited without a response"
-                + (f": {detail}" if detail else ""),
-                location={"backend": "remotion"},
-                details={"returncode": proc.returncode, "sandbox": "bwrap" if use_bwrap else "direct"},
-            )
-        try:
-            payload = json.loads(response_path.read_text(encoding="utf-8"))
-        except (OSError, UnicodeError, ValueError):
-            raise err(
-                "REMOTION_RENDER_FAILED",
-                "Remotion worker returned an unreadable response",
-                location={"backend": "remotion"},
-            ) from None
-        if not isinstance(payload, dict) or not payload.get("ok"):
-            error = payload.get("error") if isinstance(payload, dict) else {}
-            code = str((error or {}).get("code", "REMOTION_RENDER_FAILED"))
-            message = str((error or {}).get("message", "Remotion worker failed"))[:500]
-            safe_codes = {
-                "SCHEMA": "SCHEMA", "POLICY": "POLICY", "NEEDS_EXTRA": "NEEDS_EXTRA",
+            if cancelled:
+                raise err(
+                    "CANCELLED", "Remotion render was cancelled",
+                    location={"backend": "remotion"}, details={"reason": "cancelled"},
+                )
+            if timed_out:
+                raise err(
+                    "REMOTION_TIMEOUT",
+                    f"Remotion worker exceeded the {timeout}s budget and was terminated",
+                    location={"backend": "remotion"}, details={"timeout_sec": timeout},
+                    suggestions=[{"action": "reduce frame count or raise the operator timeout"}],
+                )
+            if not response_path.is_file():
+                last_failure = _sanitize_detail(stderr)
+                is_bwrap_failure = use_bwrap and _looks_like_bwrap_failure(stderr)
+                if is_bwrap_failure and attempt_index + 1 < len(attempts):
+                    # best_effort: retry without bwrap and report direct honestly.
+                    continue
+                if is_bwrap_failure and mode == "required":
+                    raise err(
+                        "SANDBOX_UNAVAILABLE",
+                        "Remotion sandbox could not create an isolated namespace",
+                        location={"backend": "remotion"},
+                        details={"helper": "bwrap", "mode": mode, "returncode": returncode},
+                        suggestions=[{"action": "enable unprivileged user namespaces or lower the isolation policy"}],
+                    )
+                raise err(
+                    "REMOTION_RENDER_FAILED",
+                    "Remotion worker exited without a response"
+                    + (f": {last_failure}" if last_failure else ""),
+                    location={"backend": "remotion"},
+                    details={"returncode": returncode, "sandbox": "bwrap" if use_bwrap else "direct"},
+                )
+            try:
+                payload = json.loads(response_path.read_text(encoding="utf-8"))
+            except (OSError, UnicodeError, ValueError):
+                raise err(
+                    "REMOTION_RENDER_FAILED",
+                    "Remotion worker returned an unreadable response",
+                    location={"backend": "remotion"},
+                ) from None
+            if not isinstance(payload, dict) or not payload.get("ok"):
+                error = payload.get("error") if isinstance(payload, dict) else {}
+                code = str((error or {}).get("code", "REMOTION_RENDER_FAILED"))
+                message = _sanitize_detail(str((error or {}).get("message", "Remotion worker failed")), 500)
+                safe_codes = {"SCHEMA": "SCHEMA", "POLICY": "POLICY", "NEEDS_EXTRA": "NEEDS_EXTRA"}
+                mapped = safe_codes.get(code, "REMOTION_RENDER_FAILED")
+                raise err(
+                    mapped,
+                    f"Remotion worker failed ({code}): {message}",
+                    location={"backend": "remotion"},
+                    details={
+                        "worker_code": code,
+                        "sandbox": "bwrap" if use_bwrap else "direct",
+                        "elapsed_ms": round((time.perf_counter() - started) * 1000, 2),
+                    },
+                )
+            payload = dict(payload)
+            payload["_adapter"] = {
+                "sandbox": "bwrap" if use_bwrap else "direct",
+                "isolation_requested": mode,
+                "elapsed_ms": round((time.perf_counter() - started) * 1000, 2),
+                "worker_version": payload.get("worker_version") or "remotion-worker/2",
             }
-            mapped = safe_codes.get(code, "REMOTION_RENDER_FAILED")
-            raise err(
-                mapped,
-                f"Remotion worker failed ({code}): {message}",
-                location={"backend": "remotion"},
-                details={
-                    "worker_code": code,
-                    "sandbox": "bwrap" if use_bwrap else "direct",
-                    "elapsed_ms": round((time.perf_counter() - started) * 1000, 2),
-                },
-            )
-        payload = dict(payload)
-        payload["_adapter"] = {
-            "sandbox": "bwrap" if use_bwrap else "direct",
-            "isolation_requested": mode,
-            "elapsed_ms": round((time.perf_counter() - started) * 1000, 2),
-            "worker_version": payload.get("worker_version") or "remotion-worker/2",
-        }
-        return payload
-    finally:
-        try:
+            return payload
+        finally:
             request_path.unlink(missing_ok=True)
-        except OSError:
-            pass
-        try:
             response_path.unlink(missing_ok=True)
-        except OSError:
-            pass
-        if proc is not None and proc.poll() is None:
-            kill_process_tree(proc)
+    raise err("REMOTION_RENDER_FAILED", "Remotion worker could not start", location={"backend": "remotion"},
+              details={"reason": last_failure})
 
 
 def run_worker_in_tempdir(
@@ -311,6 +359,7 @@ def run_worker_in_tempdir(
 
 __all__ = [
     "REMOTION_SANDBOX_MODES",
+    "effective_sandbox_mode",
     "run_worker",
     "run_worker_in_tempdir",
     "sandbox_mode",

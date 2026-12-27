@@ -31,6 +31,9 @@ REMOTION_REJECTED_NAMES = frozenset({
     "package.json", "package-lock.json", "yarn.lock", "pnpm-lock.yaml",
     "remotion.config.ts", "remotion.config.js", "vite.config.ts",
     "vite.config.js", "webpack.config.js", "tsconfig.json", ".env",
+    # Reserved generated/package names: allowing these in the editable source
+    # snapshot either collides with generated files or smuggles a VCM package.
+    "manifest.json", "bundle.lock.json", "vidcraft-authoring-v1",
 })
 _DRIVE_PREFIX = re.compile(r"^[A-Za-z]:")
 _COMPONENT_RE = re.compile(r"^[A-Za-z_$][A-Za-z0-9_$]*$")
@@ -144,6 +147,12 @@ def validate_source_tree(source_dir: Path) -> list[tuple[str, Path]]:
                     f"Remotion source must not contain {dir_name}/; dependencies belong to the operator runtime",
                     location={"entry": rel},
                 )
+            if dir_name.lower() in REMOTION_REJECTED_NAMES or dir_name.lower() == "composition.json":
+                raise err(
+                    "POLICY",
+                    "Remotion source uses a reserved file/directory name",
+                    location={"entry": rel},
+                )
             if dir_name.startswith(".") or full.is_symlink():
                 raise err(
                     "POLICY",
@@ -159,10 +168,12 @@ def validate_source_tree(source_dir: Path) -> list[tuple[str, Path]]:
             rel = full.relative_to(root).as_posix()
             if full.is_symlink() or not full.is_file():
                 raise err("POLICY", "Remotion source must contain only regular files", location={"entry": rel})
-            if name.startswith(".") or name in REMOTION_REJECTED_NAMES:
+            if (name.startswith(".")
+                    or name.lower() in REMOTION_REJECTED_NAMES
+                    or (name.lower() == "composition.json" and rel != "composition.json")):
                 raise err(
                     "POLICY",
-                    "Remotion source must not contain package metadata, config or dotfiles",
+                    "Remotion source must not contain package metadata, config, reserved or dotfiles",
                     location={"entry": rel},
                     suggestions=[{"hint": "ship only composition.json and TSX/CSS/assets; no package.json or remotion.config.*"}],
                 )
@@ -256,11 +267,22 @@ def validate_props(schema: dict[str, Any], props: dict[str, Any]) -> dict[str, A
             if expected == "integer" and not isinstance(value, int):
                 errors.append(f"{path} must be an integer")
                 return
-        if "enum" in node and value not in node["enum"]:
-            errors.append(f"{path} must be one of {node['enum']!r}")
+        if "enum" in node:
+            if not isinstance(node["enum"], list):
+                raise ValueError("enum must be a list")
+            if value not in node["enum"]:
+                errors.append(f"{path} must be one of {node['enum']!r}")
         if expected == "object":
-            properties = node.get("properties") or {}
-            for key in node.get("required") or []:
+            raw_properties = node.get("properties")
+            if raw_properties is not None and not isinstance(raw_properties, dict):
+                raise ValueError("properties must be an object")
+            raw_required = node.get("required")
+            if raw_required is not None and not isinstance(raw_required, list):
+                raise ValueError("required must be a list")
+            properties = raw_properties or {}
+            for key in raw_required or []:
+                if not isinstance(key, str):
+                    raise ValueError("required entries must be strings")
                 if key not in value:
                     errors.append(f"{path}.{key} is required")
             if node.get("additionalProperties") is False:
@@ -271,6 +293,12 @@ def validate_props(schema: dict[str, Any], props: dict[str, Any]) -> dict[str, A
                 if key in value:
                     check(value[key], child, f"{path}.{key}")
         elif expected == "array":
+            if "items" in node and not isinstance(node["items"], dict):
+                raise ValueError("items must be an object schema")
+            if "minItems" in node and not isinstance(node["minItems"], int):
+                raise ValueError("minItems must be an integer")
+            if "maxItems" in node and not isinstance(node["maxItems"], int):
+                raise ValueError("maxItems must be an integer")
             if "minItems" in node and len(value) < node["minItems"]:
                 errors.append(f"{path} needs at least {node['minItems']} item(s)")
             if "maxItems" in node and len(value) > node["maxItems"]:
@@ -297,7 +325,15 @@ def validate_props(schema: dict[str, Any], props: dict[str, Any]) -> dict[str, A
                 errors.append(f"{path} must be <= {node['maximum']}")
 
     if schema:
-        check(props, schema, "props")
+        try:
+            check(props, schema, "props")
+        except (TypeError, AttributeError, KeyError, ValueError):
+            raise err(
+                "SCHEMA",
+                "Remotion props_schema is malformed",
+                location={"props_schema": "composition.json"},
+                suggestions=[{"hint": "use JSON-schema keyword types: properties/required/enum/minimum/maximum/minLength/maxLength/pattern/minItems/maxItems/items"}],
+            ) from None
     if errors:
         raise err(
             "SCHEMA",

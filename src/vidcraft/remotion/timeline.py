@@ -26,7 +26,7 @@ from vidcraft.remotion.service import (
     _materialize_source,
     _work_cache,
 )
-from vidcraft.remotion.worker import run_worker
+from vidcraft.remotion.worker import effective_sandbox_mode, run_worker
 from vidcraft.render.cache_keys import hash_key
 from vidcraft.settings import Settings
 
@@ -37,7 +37,8 @@ def _cache_dir(s: Settings, key: str) -> Path:
     return s.shared_cache_dir / "render" / "remotion" / key[:2] / key[2:]
 
 
-def _cached_movie(s: Settings, key: str, filename: str) -> Path | None:
+def _cached_movie(s: Settings, key: str, filename: str,
+                  *, require_bwrap: bool = False) -> Path | None:
     directory = _cache_dir(s, key)
     movie = directory / filename
     meta_path = directory / "meta.json"
@@ -46,6 +47,8 @@ def _cached_movie(s: Settings, key: str, filename: str) -> Path | None:
             return None
         meta = json.loads(meta_path.read_text(encoding="utf-8"))
         if meta.get("key") != key or meta.get("bytes") != movie.stat().st_size or movie.stat().st_size <= 0:
+            return None
+        if require_bwrap and str((meta.get("adapter") or {}).get("sandbox", "")) != "bwrap":
             return None
         return movie
     except (OSError, ValueError):
@@ -56,7 +59,9 @@ def _publish(s: Settings, key: str, filename: str, staged: Path, meta: dict[str,
     directory = _cache_dir(s, key)
     directory.mkdir(parents=True, exist_ok=True)
     target = directory / filename
-    tmp = directory / f".{filename}.{os.getpid()}.tmp"
+    import uuid
+
+    tmp = directory / f".{filename}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp"
     try:
         shutil.copyfile(staged, tmp)
         os.replace(tmp, target)
@@ -64,7 +69,7 @@ def _publish(s: Settings, key: str, filename: str, staged: Path, meta: dict[str,
         tmp.unlink(missing_ok=True)
     payload = {**meta, "key": key, "bytes": target.stat().st_size, "file": filename}
     meta_path = directory / "meta.json"
-    tmp_meta = directory / f".meta.{os.getpid()}.tmp"
+    tmp_meta = directory / f".meta.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp"
     tmp_meta.write_text(json.dumps(payload, sort_keys=True, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
     os.replace(tmp_meta, meta_path)
     return target
@@ -89,6 +94,7 @@ def prepare_remotion_clip_asset(
     width: int,
     height: int,
     cancel: Callable[[], bool] | None = None,
+    require_os_isolation: bool = False,
 ) -> dict[str, Any]:
     """Render or reuse a pre-rendered movie for one Remotion timeline clip."""
     if not local_frames:
@@ -113,15 +119,17 @@ def prepare_remotion_clip_asset(
         from vidcraft.remotion.probe import require_remotion
 
         probe = require_remotion()
+        worker_sandbox = effective_sandbox_mode(s, require_os_isolation=require_os_isolation)
         key = hash_key("remotion_movie", [
             package_sha, WORKER_VERSION, RENDERER_VERSION,
             str(probe.get("remotion_version", "")), str(probe.get("browser_version", "")),
+            str(probe.get("runtime_fingerprint", "")), worker_sandbox,
             config.composition, f"{project_fps.numerator}/{project_fps.denominator}",
             width, height, alpha, min(local_frames), max(local_frames),
             len(local_frames), local_frames, effective,
         ])
         filename = "overlay.mov" if alpha else "clip.mp4"
-        cached = _cached_movie(s, key, filename)
+        cached = _cached_movie(s, key, filename, require_bwrap=worker_sandbox == "required")
         if cached is not None:
             cached_adapter: dict[str, Any] = {}
             try:
@@ -146,6 +154,11 @@ def prepare_remotion_clip_asset(
             "composition": config.composition,
             "props": effective,
             "browser_executable": probe["browser_path"],
+            "expected_width": config.width,
+            "expected_height": config.height,
+            "expected_fps_num": config.fps.num,
+            "expected_fps_den": config.fps.den,
+            "expected_duration_frames": config.duration_frames,
         }
         meta_base = {
             "backend": "remotion",
@@ -161,6 +174,8 @@ def prepare_remotion_clip_asset(
             "alpha": alpha,
             "worker_version": WORKER_VERSION,
             "renderer_version": RENDERER_VERSION,
+            "runtime_fingerprint": str(probe.get("runtime_fingerprint", "")),
+            "sandbox_mode": worker_sandbox,
         }
         if alpha:
             request = {
@@ -171,7 +186,7 @@ def prepare_remotion_clip_asset(
                 "output_dir": str(work / "frames"),
                 "concurrency": 4,
             }
-            response = run_worker(request, cancel=cancel)
+            response = run_worker(request, cancel=cancel, sandbox=worker_sandbox)
             rendered_dir = work / "frames"
             sequence_dir = work / "sequence"
             sequence_dir.mkdir(parents=True, exist_ok=True)
@@ -191,6 +206,7 @@ def prepare_remotion_clip_asset(
                 s, sequence_dir, _FRAME_PATTERN,
                 project_fps.numerator, project_fps.denominator,
                 staged, timeout=max(300, len(local_frames) * 30),
+                is_cancelled=cancel,
             )
             final = _publish(s, key, filename, staged, {
                 **meta_base,
@@ -215,7 +231,7 @@ def prepare_remotion_clip_asset(
                 "crf": 18,
                 "concurrency": 4,
             }
-            response = run_worker(request, cancel=cancel)
+            response = run_worker(request, cancel=cancel, sandbox=worker_sandbox)
             staged = work / "clip.mp4"
             if not staged.is_file() or staged.stat().st_size <= 0:
                 raise err("REMOTION_RENDER_FAILED", "Remotion media worker produced no clip MP4")

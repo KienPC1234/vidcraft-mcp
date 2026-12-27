@@ -1615,9 +1615,9 @@ class SimpleToolsService:
                 new_dur = _pick_timing(duration_sec, duration_frames, fps, field_name="duration", min_frames=1)
                 resolved_start = c_cur.start_frame if new_start is None else new_start
                 resolved_dur = c_cur.duration_frames if new_dur is None else new_dur
-                resolved_style = supplied_style if supplied_style is not None else (c_cur.style_id or style)
+                resolved_style = supplied_style if supplied_style else (c_cur.style_id or style)
                 resolved_font = c_cur.font_family if font_family is None else font_family
-                resolved_lang = supplied_lang if supplied_lang is not None else c_cur.lang
+                resolved_lang = supplied_lang if supplied_lang else c_cur.lang
                 ops.append({"op": "remove_clip", "clip_id": clip_id})
                 ops.append({
                     "op": "add_text",
@@ -1754,10 +1754,10 @@ class SimpleToolsService:
                 for key in ("poll_interval_ms", "progress", "estimate_sec", "eta_sec"):
                     if key in job:
                         out_data[key] = job[key]
-                if status in ("failed", "cancelled"):
+                if status in ("failed", "cancelled", "interrupted"):
                     return _compact_error(
                         err(
-                            "CANCELLED" if status == "cancelled" else "INTERNAL",
+                            "CANCELLED" if status in ("cancelled", "interrupted") else "INTERNAL",
                             str(job.get("error") or f"Video preview job {status}"),
                             location={"job_id": str(job.get("job_id") or "")},
                             details={"status": status, "job_id": job.get("job_id")},
@@ -1913,10 +1913,10 @@ class SimpleToolsService:
             for key in ("poll_interval_ms", "progress", "estimate_sec", "eta_sec"):
                 if key in job:
                     out_data[key] = job[key]
-            if status in ("failed", "cancelled"):
+            if status in ("failed", "cancelled", "interrupted"):
                 return _compact_error(
                     err(
-                        "CANCELLED" if status == "cancelled" else "INTERNAL",
+                        "CANCELLED" if status in ("cancelled", "interrupted") else "INTERNAL",
                         str(job.get("error") or f"Export job {status}"),
                         location={"job_id": str(job.get("job_id") or "")},
                         details={"status": status, "job_id": job.get("job_id"), "format": format},

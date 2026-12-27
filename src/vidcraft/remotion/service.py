@@ -42,7 +42,7 @@ from vidcraft.remotion.probe import (
     probe_remotion,
     require_remotion,
 )
-from vidcraft.remotion.worker import run_worker
+from vidcraft.remotion.worker import effective_sandbox_mode, run_worker
 from vidcraft.settings import Settings, is_path_allowed
 from vidcraft.storage.atomic import copy_file
 from vidcraft.storage.locks import project_lock
@@ -320,6 +320,7 @@ def render_remotion_still(
     trust_store: TrustStore | None = None,
     cancel: Callable[[], bool] | None = None,
     timeout_sec: int | None = None,
+    require_os_isolation: bool = False,
 ) -> dict[str, Any]:
     """Render one exact composition frame to a cached PNG (trust-gated)."""
     started = time.perf_counter()
@@ -335,6 +336,7 @@ def render_remotion_still(
         if isinstance(frame, bool) or not isinstance(frame, int) or frame < 0:
             raise err("SCHEMA", "Remotion preview frame must be a non-negative integer")
         probe = require_remotion()
+        worker_sandbox = effective_sandbox_mode(s, require_os_isolation=require_os_isolation)
         with tempfile.TemporaryDirectory(prefix="still-", dir=_work_cache(s)) as temp_name:
             work = Path(temp_name)
             source = _materialize_source(s, package, package_sha, work)
@@ -349,6 +351,7 @@ def render_remotion_still(
             cache_key = hash_key("remotion_still", [
                 package_sha, WORKER_VERSION, RENDERER_VERSION,
                 probe.get("remotion_version", ""), probe.get("browser_version", ""),
+                probe.get("runtime_fingerprint", ""), worker_sandbox,
                 config.composition, config.width, config.height,
                 f"{config.fps.num}/{config.fps.den}", frame, effective,
             ])
@@ -358,7 +361,9 @@ def render_remotion_still(
             if cached.is_file() and meta_path.is_file():
                 try:
                     meta = json.loads(meta_path.read_text(encoding="utf-8"))
-                    if meta.get("key") == cache_key and meta.get("frame") == frame:
+                    cached_sandbox = str((meta.get("adapter") or {}).get("sandbox", ""))
+                    if (meta.get("key") == cache_key and meta.get("frame") == frame
+                            and (worker_sandbox != "required" or cached_sandbox == "bwrap")):
                         return {
                             **meta,
                             "path": str(cached),
@@ -378,10 +383,17 @@ def render_remotion_still(
                 "composition": config.composition,
                 "props": effective,
                 "browser_executable": probe["browser_path"],
+                "expected_width": config.width,
+                "expected_height": config.height,
+                "expected_fps_num": config.fps.num,
+                "expected_fps_den": config.fps.den,
+                "expected_duration_frames": config.duration_frames,
                 "frame": frame,
                 "output": str(work_out),
             }
-            response = run_worker(request, timeout_sec=timeout_sec, cancel=cancel)
+            response = run_worker(
+                request, timeout_sec=timeout_sec, cancel=cancel, sandbox=worker_sandbox,
+            )
             if not work_out.is_file() or work_out.stat().st_size <= 0:
                 raise err("REMOTION_RENDER_FAILED", "Remotion still worker produced no PNG")
             cache_dir.mkdir(parents=True, exist_ok=True)
@@ -401,6 +413,8 @@ def render_remotion_still(
                 "props": effective,
                 "bundle_reused": bool(response.get("bundle_reused")),
                 "worker_elapsed_ms": response.get("elapsed_ms"),
+                "runtime_fingerprint": probe.get("runtime_fingerprint", ""),
+                "sandbox_mode": worker_sandbox,
                 "adapter": response.get("_adapter", {}),
             }
             meta_path.write_text(json.dumps(meta, sort_keys=True, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
@@ -431,6 +445,7 @@ def render_remotion_media(
     cancel: Callable[[], bool] | None = None,
     timeout_sec: int | None = None,
     crf: int = 18,
+    require_os_isolation: bool = False,
 ) -> dict[str, Any]:
     """Render a complete Remotion composition to an H.264 MP4."""
     started = time.perf_counter()
@@ -442,6 +457,7 @@ def render_remotion_media(
     )
     try:
         probe = require_remotion()
+        worker_sandbox = effective_sandbox_mode(s, require_os_isolation=require_os_isolation)
         with tempfile.TemporaryDirectory(prefix="media-", dir=_work_cache(s)) as temp_name:
             work = Path(temp_name)
             source = _materialize_source(s, package, package_sha, work)
@@ -458,11 +474,18 @@ def render_remotion_media(
                 "composition": config.composition,
                 "props": effective,
                 "browser_executable": probe["browser_path"],
+                "expected_width": config.width,
+                "expected_height": config.height,
+                "expected_fps_num": config.fps.num,
+                "expected_fps_den": config.fps.den,
+                "expected_duration_frames": config.duration_frames,
                 "output": str(work_out),
                 "crf": crf,
                 "concurrency": 8,
             }
-            response = run_worker(request, timeout_sec=timeout_sec, cancel=cancel)
+            response = run_worker(
+                request, timeout_sec=timeout_sec, cancel=cancel, sandbox=worker_sandbox,
+            )
             if not work_out.is_file() or work_out.stat().st_size <= 0:
                 raise err("REMOTION_RENDER_FAILED", "Remotion media worker produced no MP4")
             target = _resolve_export_path(s, project_id, out_path, f"{_safe_slug(module_id)}_{package_sha[:8]}.mp4")
@@ -522,6 +545,7 @@ def build_remotion_player(
     trust_store: TrustStore | None = None,
     out_path: str | Path = "",
     cancel: Callable[[], bool] | None = None,
+    require_os_isolation: bool = False,
 ) -> dict[str, Any]:
     """Build a self-contained local Remotion Player HTML preview (no export).
 
@@ -538,6 +562,7 @@ def build_remotion_player(
     )
     try:
         require_remotion()
+        worker_sandbox = effective_sandbox_mode(s, require_os_isolation=require_os_isolation)
         with tempfile.TemporaryDirectory(prefix="player-", dir=_work_cache(s)) as temp_name:
             work = Path(temp_name)
             source = _materialize_source(s, package, package_sha, work)
@@ -560,7 +585,7 @@ def build_remotion_player(
                 "duration_frames": config.duration_frames,
                 "output": str(work_out),
             }
-            response = run_worker(request, cancel=cancel)
+            response = run_worker(request, cancel=cancel, sandbox=worker_sandbox)
             if not work_out.is_file() or work_out.stat().st_size <= 0:
                 raise err("REMOTION_RENDER_FAILED", "Remotion Player builder produced no HTML")
             target = _resolve_export_path(

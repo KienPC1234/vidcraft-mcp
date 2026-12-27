@@ -309,6 +309,12 @@ def handle_set_vcm_module(ctx: OpCtx, op) -> None:
     module_id = str(op_get(op, "module_id", "") or "").strip()
     module_hash = str(op_get(op, "module_hash", "") or "").strip()
     entrypoint = str(op_get(op, "entrypoint", "scene") or "scene").strip()
+    backend_raw = op_get(op, "backend", None)
+    if backend_raw is not None:
+        backend_raw = str(backend_raw).strip()
+        if backend_raw not in ("vcm", "remotion"):
+            raise E.err("SCHEMA", "set_vcm_module backend must be vcm|remotion",
+                        location={"clip_id": c.id}, suggestions=[{"backend": "vcm"}])
     for fname, fval in (("module_id", module_id),
                         ("module_hash", module_hash),
                         ("entrypoint", entrypoint)):
@@ -321,6 +327,8 @@ def handle_set_vcm_module(ctx: OpCtx, op) -> None:
     vcm.module_id = module_id
     vcm.module_hash = module_hash
     vcm.entrypoint = entrypoint
+    if backend_raw is not None:
+        vcm.backend = "remotion" if backend_raw == "remotion" else "vcm"
     ctx.touched.append(c.id)
 
 

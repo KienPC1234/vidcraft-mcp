@@ -60,7 +60,9 @@ def probe(s: Settings, path: Path, timeout: int = 30) -> dict:
         stat = resolved.stat()
         cache_key = (
             str(s.ffprobe), str(resolved), stat.st_size,
-            stat.st_mtime_ns, stat.st_ctime_ns, int(timeout),
+            stat.st_mtime_ns, stat.st_ctime_ns,
+            int(getattr(stat, "st_dev", 0)), int(getattr(stat, "st_ino", 0)),
+            int(timeout),
         )
         with _probe_cache_lock:
             cached = _probe_cache.get(cache_key)

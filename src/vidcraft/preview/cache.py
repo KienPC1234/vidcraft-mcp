@@ -7,10 +7,13 @@ Two storage tiers:
 
 Cache identity is the *content signature* (plus quality/backend/renderer),
 never just ``project.revision`` — see :mod:`vidcraft.preview.signature`.
-Every hit is verified against its sidecar: file presence, byte count, SHA-256,
-PNG decodability and expected width/height. Doubt means a miss (re-render),
-never a stale hit. Publication is atomic (unique tmp + ``os.replace``), so a
-cancelled or crashed render cannot leave a truncated PNG under a valid key.
+Every disk hit is verified against its sidecar: file presence, byte count,
+SHA-256, PNG decodability and expected width/height. An in-process memory hit
+reuses the already validated tuple (entry + PNG bytes) for that exact key;
+cross-process deletion/edits of the disk copy are irrelevant until a fresh
+process loads it from disk. Doubt means a miss (re-render), never a stale hit.
+Publication is atomic (unique tmp + ``os.replace``), so a cancelled or crashed
+render cannot leave a truncated PNG under a valid key.
 """
 from __future__ import annotations
 
@@ -97,7 +100,7 @@ class PreviewFrameCache:
                         expected_width, expected_height, project_id):
                     self._mem.move_to_end(key)
                     self._hits += 1
-                    return entry
+                    return entry.model_copy(deep=True)
                 self._mem.pop(key, None)
                 self._invalid += 1
 

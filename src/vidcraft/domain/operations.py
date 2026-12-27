@@ -471,6 +471,7 @@ class SetVcmModule(BaseModel):
     module_id: str
     module_hash: str
     entrypoint: str = "scene"
+    backend: Literal["vcm", "remotion"] | None = None  # None keeps current adapter
 
 
 class MulticamGroup(BaseModel):

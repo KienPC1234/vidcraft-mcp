@@ -24,8 +24,29 @@ def _publish_remotion_still(settings, project_id: str, module_hash: str, data: d
         tmp.replace(target)
     finally:
         tmp.unlink(missing_ok=True)
+    import hashlib as _hashlib
+    import json as _json
+
+    digest = _hashlib.sha256(target.read_bytes()).hexdigest()
+    package_hex = module_hash.split(":")[-1].lower()
+    sidecar = target.with_suffix(".json")
+    tmp_meta = sidecar.with_name(f".{sidecar.name}.{_uuid.uuid4().hex[:8]}.tmp")
+    try:
+        tmp_meta.write_text(
+            _json.dumps({
+                "sha256": digest,
+                "module_hash": f"sha256:{package_hex}",
+                "frame": int(data.get("frame", 0)),
+                "key": str(data.get("key", "")),
+            }, sort_keys=True) + "\n",
+            encoding="utf-8",
+        )
+        tmp_meta.replace(sidecar)
+    finally:
+        tmp_meta.unlink(missing_ok=True)
     return {
         **data,
+        "sha256": digest,
         "path": str(target),
         "image_uri": f"vidcraft://frames/{project_id}/remotion/{quote(target.name)}",
     }
@@ -124,6 +145,7 @@ def codevideo_impl(settings, trust_store, inp) -> dict:
                     settings, inp.project_id, module_id, module_hash,
                     props=inp.props or None, frame=inp.frame,
                     entrypoint=inp.entrypoint or "scene", trust_store=trust_store,
+                    require_os_isolation=bool(inp.require_os_isolation),
                 )
                 return ok(_publish_remotion_still(settings, inp.project_id, module_hash, data), 0)
             if inp.action == "remotion_player":
@@ -131,6 +153,7 @@ def codevideo_impl(settings, trust_store, inp) -> dict:
                     settings, inp.project_id, module_id, module_hash,
                     props=inp.props or None, trust_store=trust_store,
                     out_path=inp.out_path,
+                    require_os_isolation=bool(inp.require_os_isolation),
                 )
                 return ok(data, 0)
             if inp.action == "remotion_render":
@@ -140,6 +163,7 @@ def codevideo_impl(settings, trust_store, inp) -> dict:
                     settings, inp.project_id, module_id, module_hash,
                     props=inp.props or None, out_path=inp.out_path,
                     trust_store=trust_store,
+                    require_os_isolation=bool(inp.require_os_isolation),
                 )
                 return ok(data, 0)
             raise err("SCHEMA", f"unknown codevideo action {inp.action}")
@@ -175,6 +199,7 @@ def codevideo_impl(settings, trust_store, inp) -> dict:
                     settings, inp.project_id, module_id, module_hash,
                     props=inp.props or None, frame=inp.frame,
                     entrypoint=inp.entrypoint or "scene", trust_store=trust_store,
+                    require_os_isolation=bool(inp.require_os_isolation),
                 )
                 return ok(_publish_remotion_still(settings, inp.project_id, module_hash, data), 0)
             data = preview_codevideo(settings, path, frame=inp.frame,

@@ -51,6 +51,12 @@ const componentRuntimeHash = () => {
   };
   try {
     walk(COMPONENTS_DIR);
+    for (const file of ['worker.mjs', 'package.json']) {
+      digest.update(file);
+      digest.update('\0');
+      digest.update(fs.readFileSync(path.join(INTEGRATION_ROOT, file)));
+      digest.update('\0');
+    }
   } catch {
     digest.update('components-unavailable');
   }
@@ -145,11 +151,30 @@ const writeAtomic = async (target, data) => {
   await fsp.rename(tmp, target);
 };
 
-const webpackOverride = (config) => {
+const webpackOverride = (sourceRoot) => (config) => {
   const previous = config.resolve ?? {};
   const modules = Array.isArray(previous.modules) ? previous.modules : ['node_modules'];
+  const allowedRoots = [
+    sourceRoot,
+    path.join(INTEGRATION_ROOT, 'node_modules'),
+    path.join(INTEGRATION_ROOT, 'src'),
+  ];
+  const boundaryPlugin = {
+    apply(compiler) {
+      compiler.hooks.normalModuleFactory.tap('VidCraftBoundary', (factory) => {
+        factory.hooks.afterResolve.tap('VidCraftBoundary', (resolveData) => {
+          const resource = resolveData?.createData?.resource;
+          if (typeof resource === 'string' && path.isAbsolute(resource)
+              && !allowedRoots.some((root) => inside(resource, root))) {
+            throw new WorkerError('POLICY', 'module import resolves outside the approved source/runtime boundary');
+          }
+        });
+      });
+    },
+  };
   return {
     ...config,
+    plugins: [...(config.plugins ?? []), boundaryPlugin],
     resolve: {
       ...previous,
       modules: [path.join(INTEGRATION_ROOT, 'node_modules'), ...modules],
@@ -166,6 +191,9 @@ const ensureBundle = async (request) => {
   const bundleRoot = await safeDir(request.bundle_root, request.bundle_root, 'bundle_root');
   const entryRel = requireString(request.entry, 'entry');
   const expectedHash = requireString(request.source_hash, 'source_hash');
+  if (!/^[0-9a-f]{64}$/.test(expectedHash)) {
+    throw new WorkerError('SCHEMA', 'source_hash must be a 64-character lowercase SHA-256 hex string');
+  }
   const entry = path.resolve(sourceRoot, entryRel);
   if (!inside(entry, sourceRoot)) throw new WorkerError('POLICY', 'entry resolves outside source_dir');
   const entryReal = await real(entry);
@@ -200,7 +228,7 @@ const ensureBundle = async (request) => {
       outDir: tempDir,
       rootDir: sourceRoot,
       publicDir: null,
-      webpackOverride,
+      webpackOverride: webpackOverride(sourceRoot),
       onProgress: () => undefined,
     });
     const marker = JSON.stringify({
@@ -238,6 +266,25 @@ const select = async (request, serveUrl, browserExecutable) => {
         headless: true,
       },
     });
+    // Root.tsx registration must agree with composition.json; otherwise
+    // timeline frame mapping and returned metadata would be false.
+    if (Number.isInteger(request.expected_width)
+        && (composition.width !== request.expected_width || composition.height !== request.expected_height)) {
+      throw new WorkerError('REMOTION_COMPOSITION_MISMATCH',
+        `composition canvas ${composition.width}x${composition.height} does not match composition.json ${request.expected_width}x${request.expected_height}`);
+    }
+    if (Number.isInteger(request.expected_duration_frames)
+        && composition.durationInFrames !== request.expected_duration_frames) {
+      throw new WorkerError('REMOTION_COMPOSITION_MISMATCH',
+        `composition duration ${composition.durationInFrames} does not match composition.json ${request.expected_duration_frames}`);
+    }
+    if (Number.isInteger(request.expected_fps_num) && Number.isInteger(request.expected_fps_den)) {
+      const expectedFps = request.expected_fps_num / Math.max(1, request.expected_fps_den);
+      if (Math.abs(Number(composition.fps) - expectedFps) > 1e-4 * Math.max(1, expectedFps)) {
+        throw new WorkerError('REMOTION_COMPOSITION_MISMATCH',
+          `composition fps ${composition.fps} does not match composition.json ${request.expected_fps_num}/${request.expected_fps_den}`);
+      }
+    }
     return {composition, inputProps};
   } catch (error) {
     throw new WorkerError('REMOTION_COMPOSITION_FAILED', sanitize(error?.message || error));
@@ -506,6 +553,31 @@ const runPreview = async (request) => {
     "createRoot(document.getElementById('root')!).render(<PreviewApp Component={Component as React.ComponentType<any>} config={config as any} />);",
   ].join('\n');
   await fsp.writeFile(previewEntry, entrySource, 'utf8');
+  const previewBoundaryPlugin = {
+    name: 'vidcraft-preview-boundary',
+    setup(build) {
+      const allowedRoots = [
+        sourceRoot,
+        path.join(INTEGRATION_ROOT, 'src'),
+        path.join(INTEGRATION_ROOT, 'node_modules'),
+      ];
+      build.onResolve({filter: /^\.{0,2}\//}, (args) => {
+        const resolved = path.resolve(args.resolveDir || sourceRoot, args.path);
+        // The generated preview host entry lives next to (not inside) the
+        // restored source tree; allow that one exact file, not the work dir.
+        const allowed = resolved === previewEntry || allowedRoots.some((root) => inside(resolved, root));
+        if (!allowed) {
+          const where = resolved.startsWith(sourceRoot)
+            ? `SOURCE:${path.relative(sourceRoot, resolved)}`
+            : resolved.startsWith(INTEGRATION_ROOT)
+              ? `RUNTIME:${path.relative(INTEGRATION_ROOT, resolved)}`
+              : `OTHER:${path.basename(resolved)}`;
+          return {errors: [{text: `relative import escapes the approved source_dir boundary: ${args.path} -> ${where}`}]};
+        }
+        return undefined;
+      });
+    },
+  };
   try {
     await esbuild({
       entryPoints: [previewEntry],
@@ -520,6 +592,7 @@ const runPreview = async (request) => {
       logLevel: 'silent',
       nodePaths: [path.join(INTEGRATION_ROOT, 'node_modules')],
       alias: {'@vidcraft/remotion-components': COMPONENTS_ENTRY},
+      plugins: [previewBoundaryPlugin],
       define: {'process.env.NODE_ENV': '"production"'},
     });
     const js = await fsp.readFile(previewBundle, 'utf8');

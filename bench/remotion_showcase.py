@@ -299,9 +299,13 @@ def main() -> int:
     parser.add_argument("--browser", default="", help="Local Chrome/Chromium executable")
     parser.add_argument("--sandbox", default="best_effort", choices=["best_effort", "required", "off"])
     parser.add_argument("--skip-video", action="store_true", help="Render stills/Player only")
+    parser.add_argument("--force", action="store_true", help="Allow replacing a non-empty --out directory")
     parser.add_argument("--cases", nargs="*", default=list(CASES))
     args = parser.parse_args()
     out = Path(args.out).expanduser().resolve()
+    if out.exists() and any(out.iterdir()) and not args.force:
+        print(json.dumps({"ok": False, "error": "output directory is not empty; pass --force to replace it"}, ensure_ascii=False))
+        return 2
     if out.exists():
         shutil.rmtree(out)
     out.mkdir(parents=True, exist_ok=True)

@@ -110,10 +110,68 @@ def _read_remotion_version(root: Path) -> str:
     return ""
 
 
-def _runtime_files_ok(root: Path) -> tuple[bool, bool]:
+_REQUIRED_PACKAGES = (
+    "remotion", "@remotion/renderer", "@remotion/bundler", "@remotion/player",
+    "react", "react-dom", "esbuild",
+)
+_ALIGNED_REMOTION_PACKAGES = (
+    "remotion", "@remotion/renderer", "@remotion/bundler", "@remotion/player",
+)
+
+
+def _installed_version(root: Path, name: str) -> str:
+    path = root / "node_modules" / Path(*name.split("/")) / "package.json"
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+        return str(payload.get("version", "")).strip() if isinstance(payload, dict) else ""
+    except (OSError, ValueError, UnicodeError):
+        return ""
+
+
+def _runtime_files_ok(root: Path) -> tuple[bool, bool, bool]:
     worker = root / "worker.mjs"
-    packages = root / "node_modules" / "@remotion" / "renderer"
-    return worker.is_file(), packages.is_dir()
+    packages_ok = all(
+        (root / "node_modules" / Path(*name.split("/"))).exists()
+        for name in _REQUIRED_PACKAGES
+    )
+    declared = _read_remotion_version(root)
+    installed = _installed_version(root, "remotion")
+    versions_ok = bool(
+        declared and installed == declared and all(
+            _installed_version(root, name) == declared
+            for name in _ALIGNED_REMOTION_PACKAGES
+        )
+    )
+    return worker.is_file(), packages_ok, versions_ok
+
+
+def runtime_fingerprint(root: Path, *, node_version: str = "") -> str:
+    """Hash the worker, component/preview sources and installed versions.
+
+    Included in still/movie cache keys so changing a component, the Player
+    preview builder, worker code or installed Remotion package version cannot
+    serve a stale artifact under the old key.
+    """
+    import hashlib
+
+    digest = hashlib.sha256()
+    digest.update(f"node:{node_version}\0".encode("utf-8"))
+    for name in _REQUIRED_PACKAGES:
+        digest.update(f"{name}:{_installed_version(root, name)}\0".encode("utf-8"))
+    files: list[Path] = [root / "worker.mjs", root / "package.json"]
+    for dirname in ("components", "preview"):
+        directory = root / "src" / dirname
+        if directory.is_dir():
+            files.extend(sorted(p for p in directory.rglob("*") if p.is_file()))
+    for path in files:
+        try:
+            rel = path.relative_to(root).as_posix()
+            digest.update(rel.encode("utf-8") + b"\0")
+            digest.update(path.read_bytes())
+            digest.update(b"\0")
+        except OSError:
+            digest.update(b"missing\0")
+    return digest.hexdigest()
 
 
 def _node_version(node_bin: str) -> str:
@@ -159,8 +217,10 @@ def probe_remotion(*, include_paths: bool = False) -> dict[str, Any]:
     root = remotion_root()
     node_bin = resolve_node()
     browser = resolve_browser()
-    worker_ok, node_modules_ok = _runtime_files_ok(root)
-    remotion_version = _read_remotion_version(root)
+    worker_ok, node_modules_ok, versions_ok = _runtime_files_ok(root)
+    declared_version = _read_remotion_version(root)
+    installed_version = _installed_version(root, "remotion")
+    remotion_version = installed_version or declared_version
     node_raw = _node_version(node_bin) if node_bin else ""
     node_ok = bool(node_bin and _usable_executable(node_bin)
                    and (_version_tuple(node_raw)[:1] or (0,))[0] >= REMOTION_MIN_NODE_MAJOR)
@@ -171,6 +231,8 @@ def probe_remotion(*, include_paths: bool = False) -> dict[str, Any]:
         missing.append("worker")
     if not node_modules_ok:
         missing.append("remotion-packages")
+    elif not versions_ok:
+        missing.append("remotion-version-mismatch")
     if not browser:
         missing.append("browser")
     configured = not missing
@@ -191,6 +253,10 @@ def probe_remotion(*, include_paths: bool = False) -> dict[str, Any]:
         "worker": worker_ok,
         "node_modules": node_modules_ok,
         "remotion_version": remotion_version,
+        "declared_remotion_version": declared_version,
+        "installed_remotion_version": installed_version,
+        "versions_aligned": versions_ok,
+        "runtime_fingerprint": runtime_fingerprint(root, node_version=node_raw.lstrip("v")),
         "browser": bool(browser),
         "browser_version": _browser_version(browser),
         "sandbox": _sandbox_report(),

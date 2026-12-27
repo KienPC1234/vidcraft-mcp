@@ -489,6 +489,27 @@ def frame_screenshot(project_id: str, kind: str, filename: str) -> bytes:
             raise err("POLICY", "Code Video preview needs current approval and a fresh frame reference")
         hashes = [match[1]]
         digest = match[2]
+    elif kind == "remotion":
+        metadata = target.with_suffix(".json")
+        try:
+            if metadata.is_symlink() or not metadata.is_file():
+                raise ValueError
+            with metadata.open("rb") as handle:
+                raw = handle.read(MAX_INLINE_BYTES + 1)
+            if len(raw) > MAX_INLINE_BYTES:
+                raise ValueError
+            record = json.loads(raw)
+            digest = record["sha256"]
+            package_hash = record["module_hash"]
+            if (not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest)
+                    or not isinstance(package_hash, str)
+                    or not re.fullmatch(r"sha256:[0-9a-f]{64}", package_hash)):
+                raise ValueError
+            hashes = [package_hash]
+        except (OSError, ValueError, KeyError, TypeError):
+            raise err("POLICY", "Request a fresh Remotion frame reference") from None
+        if not TRUST_STORE.is_trusted(hashes[0]):
+            raise err("VCM_UNTRUSTED", "Remotion frame approval is no longer valid")
     elif kind == "timeline":
         metadata = target.with_suffix(".json")
         try:

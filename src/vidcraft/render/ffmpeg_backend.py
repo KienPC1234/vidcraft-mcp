@@ -175,7 +175,7 @@ _ORIG_RUN_GRAPH = _run_graph
 
 def encode_alpha_png_sequence(s: Settings, frames_dir: Path, pattern: str,
                               fps_num: int, fps_den: int, out: Path,
-                              timeout: int = 600) -> Path:
+                              timeout: int = 600, is_cancelled=None) -> Path:
     """Encode a numbered PNG sequence to a lossless QTRLE alpha movie.
 
     List-only argv (no shell), pinned ``settings.ffmpeg_bin``, ``cwd`` at the
@@ -204,6 +204,7 @@ def encode_alpha_png_sequence(s: Settings, frames_dir: Path, pattern: str,
         ],
         timeout=timeout,
         cwd=Path(frames_dir),
+        is_cancelled=is_cancelled,
     )
     if not target.is_file() or target.stat().st_size <= 0:
         raise RuntimeError(f"alpha overlay encoder produced no file: {target.name}")

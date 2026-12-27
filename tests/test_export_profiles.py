@@ -381,7 +381,9 @@ def test_formats_yaml_keeps_legacy_keys_and_adds_variants():
     import yaml
 
     root = Path(__file__).resolve().parents[1]
-    formats = yaml.safe_load((root / "presets" / "formats.yaml").read_text(encoding="utf-8"))
+    resource = root / "src" / "vidcraft" / "resources" / "formats.yaml"
+    formats = yaml.safe_load(resource.read_text(encoding="utf-8"))
+    assert not (root / "presets" / "formats.yaml").exists()  # single canonical copy
     for legacy in ("short_vertical", "youtube_landscape", "podcast_landscape",
                    "slideshow_vertical", "square_social"):
         assert legacy in formats
