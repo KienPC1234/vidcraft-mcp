@@ -3,8 +3,9 @@
 > Wave 8 adds decoder, streaming-render and GTCRN measurements plus scripts:
 > see [Wave 8 benchmarks](engineering/WAVE8_BENCHMARKS.md). For interactive
 > latency see [preview benchmarks](engineering/WAVE9_PREVIEW_BENCHMARKS.md).
-> For the 2026-12-27 architecture-reset measurements (preview cache/probe/seek,
-> incremental rendering and the optional Remotion adapter), see
+> For the 2026-12-27 architecture-reset and Phase 2 measurements (preview
+> cache/probe/seek, incremental rendering, the optional Remotion adapter,
+> persistent stills and GPU/acceleration experiments), see
 > [Nextgen & Remotion evaluation](engineering/REMOTION_EVALUATION.md). Numbers
 > below are the earlier Wave 1/M1 production run, kept as history.
 

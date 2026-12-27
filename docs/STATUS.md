@@ -1,5 +1,66 @@
 # Current capabilities and release status
 
+## Phase 2 stabilization — nextgen branch (`refactor/nextgen-architecture-remotion`)
+
+Independent review of the Phase 1 commits (`0245829..69cfdee`) and targeted
+Phase 2 work (Linux x86_64 verification; details and evidence in
+[REMOTION_EVALUATION.md](engineering/REMOTION_EVALUATION.md)):
+
+- **Security / correctness fixes:** Remotion `required` sandbox mode no longer
+  retries direct when `bwrap` exists but namespace creation fails (fails closed
+  with `SANDBOX_UNAVAILABLE`); explicit trusted `.vcm` package paths now work
+  for MCP Remotion preview; still/movie caches verify SHA-256 (same-size
+  corruption is a miss) and malformed metadata cannot crash; Player preview
+  inlines allowed image/font assets and CSS imports; wheel runtime discovery
+  and install hints are accurate (`VIDCRAFT_REMOTION_RUNTIME` needed for
+  installed wheels). The CI-only `test_p05_playwright_browser_ui_optional`
+  failure was a real CSS/`hidden` race (`#frame-image { display: block }`
+  overrode `[hidden]`), fixed in Studio CSS and the test now waits for rows.
+- **Timeline transactions:** `timeline_patch` and app `commit_ops` now share
+  one atomic engine (`app/transactions.py`), closing trust/VCM, sequence
+  closure, SRT import, model-slot and asset-manifest gaps in `commit_ops`
+  while preserving both public contracts and idempotency/rollback semantics.
+- **Cache reliability:** preview cache sidecars validate through
+  `FrameCacheEntry` (malformed files ignored), publication/quarantine is
+  serialized with a cross-process lock, memory caching is byte-bounded,
+  returned entries are copies, incremental chunk quota/purge respects shared
+  in-use leases, Remotion bundle publication is locked and keyed by source +
+  runtime hash (concurrent workers tested), and asset preview signatures
+  include live file identity so unmanifested byte replacement invalidates.
+- **Preview correctness:** V1 reference previews skip audio mixing/encoding
+  (`include_audio=False`, picture identical) and the historical
+  `3863.92 → 4351.22 ms` cold difference was reproduced as run-to-run
+  variance (median 4089 vs 4274 ms across 7 alternating runs), not a code
+  regression.
+- **Output quality:** Remotion `renderMedia` now writes `yuv420p / tv /
+  bt709` (PNG capture + BT.709), and HD SDR final + incremental chunk/assembly
+  paths stamp BT.709 VUI tags (with explicit BT.709 matrix conversion) verified
+  by the golden gradient/bars fixture
+  (`tests/fixtures/golden/gradient_bars_320x180.png`). Safe margins have one
+  authoritative source (`resources/formats.yaml`) shared by
+  `design_tokens`, `creative_qa` and aspect presets (`square_social` bottom
+  fixed to 120 px, sides 60 px).
+- **Remotion performance:** one browser per request, lazy bundler/esbuild
+  imports, persistent fontconfig cache inside `bwrap`, and a bounded
+  persistent per-project still worker (`worker.mjs --serve`, capped 2
+  sessions, 60 s idle reap, process-tree cancellation). Repeated warm stills
+  now take **0.58–0.62 s** on the 640×360 smoke composition and **1.17–1.40 s**
+  at 1080p in the showcase (previously 2.9–3.7 s one-shot), with a ~13–16 s
+  cold bundle rebuild after runtime changes. The Phase 2 showcase rerun took
+  **224.66 s** (Phase 1: 258.95 s); hybrid prop-edit export 8.6 s (was 10.1 s).
+  All standalone/timeline showcase videos probe as `yuv420p / tv / bt709`.
+  Native Windows/macOS remain `NOT_TESTED`.
+- **GPU / hardware acceleration (measured, not enabled by default):** on the
+  RTX 4070 SUPER host, NVENC encode is 2.07× faster than libx264 in isolation
+  and `hwaccel=auto` makes VidCraft's 135 f export ~14% faster (only the final
+  encode switches encoder); NVENC `cq` is now calibrated to `crf+5` to avoid
+  ~64% file inflation. Remotion `gl=angle-egl` (direct host) halves 1080p
+  Product Launch (42.1 s→20.5 s) but requires GPU device passthrough inside
+  `bwrap`; that was deliberately **not** enabled because it exposes the GPU
+  driver/VRAM to untrusted compositions. NVDEC and Remotion `hardwareAcceleration`
+  had no material VidCraft end-to-end benefit. Details in
+  [REMOTION_EVALUATION.md §8.6](engineering/REMOTION_EVALUATION.md).
+
 ## Architecture reset — nextgen branch (`refactor/nextgen-architecture-remotion`)
 
 Baseline: `master` at `6784b45`. Linux (`x86_64`) verification on this branch:

@@ -10,7 +10,7 @@ single-host Linux samples, not cross-machine or human-creative claims.
 |---|---|
 | Host | Linux 7.0.0-48-generic x86_64, glibc 2.43 |
 | CPU / RAM | Intel Xeon E5-2690 v4, 28 logical CPUs, 30 GiB RAM |
-| GPU | NVIDIA GeForce RTX 4070 SUPER 12 GiB (present; not used by these software renders) |
+| GPU | NVIDIA GeForce RTX 4070 SUPER 12 GiB, driver 595.112.07, CUDA 13.2 (present; software renders in §§1–7, GPU experiments in §8.6; host GPU shared with other processes) |
 | Python / Node / npm | 3.14.6 (`uv` project venv) / 24.21.0 / 12.2.3 |
 | FFmpeg | 8.0.1-3ubuntu2 (`libx264`, `libass`) |
 | Remotion stack | `remotion`, `@remotion/bundler`, `@remotion/renderer`, `@remotion/player` = `4.0.551`; React/React DOM `19.3.1`; esbuild `0.28.1` |
@@ -44,33 +44,37 @@ sheets are preserved outside the repository in the `--out` directory.
 
 | Case | Canvas / frames | Cold still (bundle + browser) | Warm-bundle still (new frame/props) | Player HTML build | Full video (frames / wall time / rate) | Verified output |
 |---|---|---:|---:|---:|---|---|
-| Product launch | 1920×1080, 30 fps, 150 f | 16.28 s | 3.37–3.58 s (props change 2.13 s without bwrap) | 0.67 s, ~647 KB | 150 f / 41.67 s / 3.60 fps | H.264, 1920×1080, 30/1, 5.000 s, 150 frames |
-| Motion explainer | 1920×1080, 30 fps, 180 f | 15.53 s | 2.92–3.46 s | 0.67 s, ~647 KB | 180 f / 43.48 s / 4.14 fps | H.264, 1920×1080, 30/1, 6.000 s, 180 frames |
-| Vietnamese short | 1080×1920, 30 fps, 150 f | 15.68 s | 3.28–3.67 s | 0.66 s, ~647 KB | 150 f / 42.22 s / 3.55 fps | H.264, 1080×1920, 30/1, 5.000 s, 150 frames |
-| Hybrid lower third | 1920×1080 overlay, 45 f over real FFmpeg footage | n/a (timeline path) | n/a | n/a | 45 f / 23.0 s first export; 10.1 s after prop edit (bundle reused, new cache key) | H.264, 1920×1080, 30/1, 1.500 s, 45 frames |
+| Product launch | 1920×1080, 30 fps, 150 f | 14.92 s (Phase 1: 16.28 s) | 1.18–1.36 s persistent (Phase 1: 3.37–3.58 s one-shot) | 0.43 s, ~647 KB | 150 f / 42.68 s / 3.51 fps | H.264, 1920×1080, 30/1, 5.000 s, 150 frames, yuv420p/tv/bt709, 1.31 MB |
+| Motion explainer | 1920×1080, 30 fps, 180 f | 13.53 s (Phase 1: 15.53 s) | 1.17–1.40 s persistent (Phase 1: 2.92–3.46 s) | 0.43 s, ~647 KB | 180 f / 38.98 s / 4.62 fps | H.264, 1920×1080, 30/1, 6.000 s, 180 frames, yuv420p/tv/bt709, 0.95 MB |
+| Vietnamese short | 1080×1920, 30 fps, 150 f | 14.22 s (Phase 1: 15.68 s) | 1.20–1.31 s persistent (Phase 1: 3.28–3.67 s) | 0.43 s, ~647 KB | 150 f / 45.60 s / 3.29 fps | H.264, 1080×1920, 30/1, 5.000 s, 150 frames, yuv420p/tv/bt709, 1.29 MB |
+| Hybrid lower third | 1920×1080 overlay, 45 f over real FFmpeg footage | n/a (timeline path) | n/a | n/a | 45 f / 22.25 s first export; 8.60 s after prop edit (bundle reused, new cache key) | H.264, 1920×1080, 30/1, 1.500 s, 45 frames, yuv420p/tv/bt709 |
 
-Observations:
+Observations (Phase 2 rerun in `/tmp/opencode/phase2/showcase/`; Phase 1
+values in parentheses are from `/tmp/opencode/vidcraft-remotion-showcase-final4/`):
 
 - Replacing the heavy full-size CSS blur/backdrop/mask layers with a much
   smaller soft blur (2.2% of blob size instead of 6%) and cheaper gradient
   fills reduced the Product Launch 1080p export from **66.6 s to 41.7 s**
   (**1.60×**) while keeping the soft visual style; the first no-blur sample
   looked worse (hard-edged circles) and was rejected. Full showcase wall time
-  was **258.95 s** for 4 cases / 7 render/video outputs.
+  was **224.66 s** (Phase 1: 258.95 s) for 4 cases / 7 render/video outputs.
 - Even after that optimization, heavy CSS Remotion compositions are slower
-  than real time in these Linux software-rendering samples (3.55–4.14 fps at
-  1080p). The target "basic 1080p export faster than realtime where supported"
-  is **not met** for this Remotion path; native FFmpeg and incremental VCM
-  rendering remain faster for delivery.
-- The cold still cost is dominated by the first Webpack bundle (~14 s) and
-  browser startup. Bundle reuse saves most of it; repeated property changes
-  still pay per-invocation browser/startup cost (~2.9–3.7 s with `bwrap`), so the
-  `<1 s` editable-text target is met by the **Player prototype**, not by
-  server-side `renderStill` invocations.
-- Player prototype smoke (Playwright/Chromium): opening the generated HTML
-  showed the initial title, editing the title input replaced it immediately,
-  changing the primary color updated live, Play/Pause advanced the frame
-  counter `0 → 32` with no page errors. No export or bundle rebuild occurs.
+  than real time in these Linux software-rendering samples (3.29–4.62 fps at
+  1080p; Phase 1 3.55–4.14 fps). The target "basic 1080p export faster than
+  realtime where supported" is **not met** for this Remotion path with the
+  default software Chromium; native FFmpeg and incremental VCM rendering
+  remain faster for delivery. (Direct-host GPU raster `gl=angle-egl` reached
+  ~20 s on Product Launch in §8.6, but is not enabled inside the sandbox.)
+- The cold still cost is dominated by the first Webpack bundle (~12–13 s) and
+  browser startup. Bundle reuse plus the Phase 2 persistent still session
+  reduced warm 1080p stills to **1.17–1.40 s** (Phase 1: 2.92–3.67 s) and
+  640×360 smoke stills to **0.58–0.62 s**; cold starts remain ~13–15 s.
+- Player HTML build is ~0.43 s (Phase 1: 0.66–0.67 s) and prop edits in the
+  Player remain immediate. Player prototype smoke (Playwright/Chromium):
+  opening the generated HTML showed the initial title, editing the title input
+  replaced it immediately, changing the primary color updated live,
+  Play/Pause advanced the frame counter `0 → 32` with no page errors. No
+  export or bundle rebuild occurs.
 - Vietnamese diacritics rendered correctly in the vertical short and lower
   third (`Video AI dễ như viết chữ`, `Tạo video chuyên nghiệp`, `Nguyễn Minh
   Anh`, `Giám đốc sáng tạo`); contact sheets were inspected.
@@ -79,15 +83,17 @@ Observations:
   direction). The component was fixed and the hybrid render re-run; the
   corrected frame shows the lower third bottom-left with the Vietnamese name
   and role intact.
-- `renderMedia` output was reported by ffprobe as `yuvj420p` (full-range
-  H.264 from Remotion's encoder), not the `yuv420p` delivery profile. This is
-  recorded as a limitation, not silently treated as delivery-normalized.
+- All Phase 2 showcase videos now probe as `yuv420p / tv / bt709`
+  (`color_range=tv`, `color_space=bt709`, `color_transfer=bt709`,
+  `color_primaries=bt709`), including timeline hybrid exports; Phase 1
+  standalone Remotion MP4s were `yuvj420p / pc / bt470bg` and larger. Phase 2
+  renderMedia used PNG capture + BT.709; output size dropped roughly 35–40%
+  at the same CRF for the showcase compositions.
 
-Evidence directory (not committed): `/tmp/opencode/vidcraft-remotion-showcase-final4/`
+Evidence directory (not committed): `/tmp/opencode/phase2/showcase/`
 (`report.json`, `videos/*.mp4`, `stills/`, `contact_sheets/*.png`,
-`workspace/` with saved projects). Earlier audit samples are retained under
-`/tmp/opencode/vidcraft-remotion-showcase*`; the final post-fix run is the
-`final4` directory.
+`workspace/` with saved projects); Phase 1 evidence remains under
+`/tmp/opencode/vidcraft-remotion-showcase-final4/`.
 
 ## 4. Preview / cache / probe / extraction measurements
 
@@ -164,10 +170,10 @@ documented fixture differences, not a universal "fastest backend" claim.
 
 | Dimension | Native FFmpeg (V1 + incremental) | Existing VCM | Remotion Renderer + Player | Browser Renderer (`@remotion/web-renderer`) |
 |---|---|---|---|---|
-| Delivery speed | **Fastest**: 60 s 640×360 12-shot clean 13.8 s; incremental title edit 1.5 s | Hybrid 45 s 640×360 timeline ~3.3 min in historical autonomous run; cached overlays fast | Slower than real time for heavy CSS: 150 f 1080p in 41.7 s (3.6 fps); warm still 2.9–3.7 s | Not tested; WebCodecs/Mediabunny limits documented upstream |
-| Cold first frame | Full project encode; incremental cache helps | 0.21–2.47 s in Wave 13 complex previews | 15.5–16.3 s cold bundle + browser; ~2.9–3.7 s reused bundle | Unknown |
-| Interactive preview | Frame extraction / preview job | 2–7 ms warm in direct VCM paths | Player HTML: immediate prop changes, playback/seek; no server round trip | Unknown |
-| Visual quality | Exact delivery baseline; tested parity | Alpha QTRLE overlay, 2D/GLB/effects; tested | Rich React/CSS; Vietnamese verified; `yuvj420p` output caveat | Unknown |
+| Delivery speed | **Fastest**: 60 s 640×360 12-shot clean 13.7 s; incremental title edit 1.5 s | Hybrid 45 s 640×360 timeline ~3.3 min in historical autonomous run; cached overlays fast | Slower than real time for heavy CSS: 150 f 1080p in 42.7 s (3.5 fps); warm still 1.17–1.40 s (1080p) / 0.58–0.62 s (360p smoke) | Not tested; WebCodecs/Mediabunny limits documented upstream |
+| Cold first frame | Full project encode; incremental cache helps | 0.21–2.47 s in Wave 13 complex previews | 13.5–14.9 s cold bundle + browser; ~1.2–1.4 s persistent warm | Unknown |
+| Interactive preview | Frame extraction / preview job | 2–7 ms warm in direct VCM paths | Player HTML ~0.43 s; immediate prop changes, playback/seek; no server round trip | Unknown |
+| Visual quality | Exact delivery baseline; tested parity | Alpha QTRLE overlay, 2D/GLB/effects; tested | Rich React/CSS; Vietnamese verified; `yuv420p / tv / bt709` normalized | Unknown |
 | Agent experience | Stable typed ops; no browser | MCP ops + skills; manifest/trust overhead; 117-call historical autonomous run | TSX + typed props schema + Player; same trust/ops; new concepts | Not exposed |
 | Complexity | Core dependency | Existing, large (3.2k LOC renderer), no new runtime | Optional Node runtime + pinned packages + license review + component library | Would add another render path |
 | Recommended use | Default editing/delivery, captions, audio, compositing | Lightweight HTML/Canvas/GLB overlays, media slots, frame effects | Optional advanced React/TSX motion + interactive prop preview; experimental | Monitor / prototype only |
@@ -200,12 +206,254 @@ adapter frozen experimental rather than expanding it into a Studio.
 ## 7. Unverified / open items
 
 - Native Windows and macOS Remotion isolation/render parity (Linux only here).
-- `ISOLATION_REQUIRED` failure path without `bwrap` was tested in unit logic
-  only, not on a host missing bubblewrap.
+- `ISOLATION_REQUIRED` failure paths (missing `bwrap`, and `bwrap` present
+  but namespace/uid-map failure) are covered by unit fakes; a physical host
+  without bubblewrap was not exercised in Phase 2.
 - `@remotion/web-renderer`, WebGPU, WebCodecs, Mediabunny, Motion Canvas,
   PixiJS, Skia, GSAP/Motion were not installed or benchmarked; classifications
-  are based on official documentation and overlap analysis.
+  are based on official documentation and overlap analysis (Strobe,
+  HyperFrames, FFrames, Mercury Motion and `@remotion/web-renderer` were
+  additionally reviewed read-only in Phase 2, §8.7).
+- GPU experiments (§8.6) were direct-host only; GPU device passthrough inside
+  the bwrap Remotion worker was deliberately not enabled. Native Windows/macOS
+  Remotion and GPU parity remain unverified.
 - Human creative review was not performed; visual observations are the
   implementer's frame inspection of rendered contact sheets.
 - The full P00–P12 roadmap features not touched by this reset (speech,
   podcast shorts, creative automation, Studio) were not re-benchmarked.
+
+## 8. Phase 2 stabilization (2026-12-27)
+
+This section records the independent review of Phase 1 (`0245829..69cfdee`),
+the fixes implemented afterwards, and the new measurements. Same host as
+section 1. No new renderer framework was added.
+
+### 8.1 Independent review of Phase 1 and fixes
+
+| Finding | Severity | Disposition |
+|---|---|---|
+| Required Remotion isolation failed open to direct execution when `bwrap` existed but namespace creation failed (`attempts = [True, False]` also for `required`) | P0 | Fixed: `required` now attempts bwrap only and returns `SANDBOX_UNAVAILABLE` on failure; regression test covers both required and `best_effort` fallback. |
+| MCP `codevideo(action="preview", path=<trusted .vcm>)` ignored the supplied package path | P1 | Fixed: `render_remotion_still(..., package_path=...)` accepts explicit `.vcm` paths inside allowed roots, verifies exact hash and live trust, and the preview handler forwards the path. |
+| Still/movie cache hits did not verify payload bytes; non-object metadata could raise `AttributeError` | P2 | Fixed: still PNG and movie caches store and verify SHA-256 (same-size corruption is a miss); still metadata is written atomically; malformed metadata is a miss. |
+| Preview memory cache returned the stored mutable entry on disk hits | P2 | Fixed: disk hits return a deep copy; test mutates the returned entry and checks the cached copy. |
+| Player preview could not build allowed image/font/CSS imports; hex-pattern color control regex was malformed | P2 | Fixed: esbuild data-URL loaders for allowed assets, CSS imports injected as a boundary-checked `<style>`, color regex corrected. |
+| Remotion bundle publication deleted the live directory before rename (concurrent workers could delete a bundle in use) | P2 | Fixed: runtime-hash-keyed bundle dirs, per-key lock directory, temp build → rename, old temp/bundle age GC; verified with 3 concurrent workers (1 build, 2 reuse, no leftovers). |
+| Installed wheel could not discover the optional runtime; CLI still artifact wording was inaccurate | P2 | Fixed: probe checks checkout and CWD `integrations/remotion`; wheel operators set `VIDCRAFT_REMOTION_RUNTIME`; install hint and docs updated; CLI still documents cache PNG output (MCP publishes project artifact). |
+
+After the Phase 2 implementation, a second independent integration review
+caught two incremental-delivery regressions: BT.709 tags were applied only on
+the non-incremental branch, and `include_audio=False` was ignored by the
+incremental path. Both are fixed and covered end-to-end in
+`tests/test_phase2_quality.py` (incremental HD output probes `yuv420p / tv /
+bt709` with no audio stream when audio is disabled). The same review also
+caught a session-reap race (a long active render could be reaped), a dead
+cached browser after a worker-reported error, a chunk-purge TOCTOU, a preview
+cache key/filename mismatch, and missing V1 reference SHA verification; all
+were fixed and documented above.
+
+Additional Phase 2 audit findings fixed: preview cache malformed sidecars could
+break every maintenance pass; preview cache orphan sweep/quarantine could race
+a concurrent publisher; memory cache had entry but no byte cap; incremental
+chunk quota could delete a chunk another job was about to concatenate; VCM
+movie cache accepted same-size corruption; preview signatures trusted manifest
+SHA-256 even when bytes on disk were replaced; ffprobe cache key lacked binary
+identity; `commit_ops` bypassed VCM trust, sequence closure, SRT expansion and
+asset-manifest edits; `square_social` safe margins disagreed between
+`formats.yaml` and `design_tokens`.
+
+### 8.2 Timeline consolidation
+
+`timeline_patch_impl` and app-layer `commit_ops` now share
+`app.transactions.execute_timeline_transaction` (lock, optional revision
+check, raw-ops idempotency with pending journal recovery, SRT expansion, op
+cap, schema/effect/VCM/model trust, `apply_ops`, sequence closure, dry-run,
+two-file manifest+timeline commit with snapshot rollback and journal warning).
+The MCP wrapper only parses `PatchIn` and converts errors to the canonical
+envelope. Intentional differences kept: MCP requires `base_revision`, caps
+expanded ops at 200, returns `_REVIEW_ACTIONS`; app callers may omit
+`base_revision` and have no op cap. `commit_ops` now has the same safety gates
+(trusted VCM, valid nested sequences, persisted image edit stacks, SRT
+import). Characterization/parity tests: `tests/test_phase2_timeline.py`.
+
+### 8.3 Cache reliability and concurrency
+
+- Preview cache: sidecars are validated through `FrameCacheEntry` and must
+  match their filename; publication and corrupt-pair quarantine serialize on a
+  cache lock and re-check the observed generation; returned entries are
+  copies; memory cache is capped by entries and 64 MiB bytes by default;
+  orphan PNGs are reaped only under the publish lock.
+- Incremental chunks: a running job holds shared advisory leases on chunks it
+  verifies/muxes; quota eviction and corrupt purges hold an exclusive
+  non-blocking lease across the unlink and skip in-use files
+  (`tests/test_phase2_cache.py`). Leases use POSIX `flock`; on non-POSIX
+  platforms they are a no-op (documented limitation). Stale `.use.lock` files
+  are zero-byte and harmless. `.test_phase2_quality.py` covers HD incremental
+  BT.709 tags and `include_audio=False`.
+- Remotion: bundle dirs are keyed by source hash + runtime hash (including
+  installed package versions); still/movie caches verify SHA-256; source
+  trees are restored once per package hash under a lock; persistent sessions
+  are keyed by project + package hash + sandbox + runtime/browser fingerprint.
+- Preview signatures now include live asset file identity (`size`, `mtime_ns`,
+  `inode`) alongside manifest SHA-256, so replacing bytes without updating
+  `assets.json` invalidates V2 frame and V1 reference previews. V1 reference
+  preview sidecars also store and verify a SHA-256 of the rendered MP4.
+- Known cache-trust assumption: the shared restored-source cache
+  (`cache/remotion/sources/<package_sha>`) is keyed by the verified package
+  hash but its extracted files are not re-hashed on every still (same class as
+  the existing extracted composition cache). A hostile local writer to the
+  workspace cache is out of the threat model; trust approval still gates all
+  execution.
+
+### 8.4 V1 preview and the historical cold-frame "regression"
+
+Alternating 7 fresh runs of the `dynamic_motion_xfade` V1 preview scene on
+`3f01462` vs `69cfdee` gave medians **4089 ms** (3811–4500) vs **4274 ms**
+(4085–4593) — overlapping ranges and run-to-run Chromium/bwrap startup
+variance, not a code regression. Phase 2 adds `include_audio=False` to V1
+reference previews (preview only extracts a PNG): audio mixing/encoding is
+skipped with unchanged picture. Full reference generation for V1 fallback
+(synthetic 300 f/10 s: prepare 16.5 s, render 2.0 s) remains a known long-form
+bottleneck; a bounded V1 window needs exact clock/handle mapping and is left
+for a dedicated milestone (no approximate temporal effects accepted).
+
+### 8.5 Output quality and safe margins
+
+- HD SDR assembly explicitly converts to BT.709 (`out_color_matrix=bt709`)
+  before tagging; chunk encodes receive the same tags so the default
+  incremental path also delivers `yuv420p / tv / bt709` (verified).
+- Remotion `renderMedia` now uses `imageFormat: "png"` and
+  `colorSpace: "bt709"` with `pixelFormat: "yuv420p"`. Controlled fixture
+  (gradient + bars + patches + Vietnamese text) probes as `yuv420p / tv /
+  bt709` (range/matrix/transfer/primaries) vs the old `yuvj420p / pc /
+  bt470bg`; black/white/gray levels and gradient remain uncut, and PNG capture
+  removes JPEG ringing.
+- HD SDR delivery assembly (>=720p) now writes BT.709 VUI tags (including
+  x264/x265 params because stock ffmpeg dropped `-color_trc`/`-color_primaries`);
+  QA probes expose `color_range/color_space/color_primaries/color_transfer`
+  and can verify them when requested. Golden fixture:
+  `tests/fixtures/golden/gradient_bars_320x180.png`,
+  `tests/test_phase2_quality.py`.
+- Safe margins: `resources/formats.yaml` is the single source;
+  `design_tokens.SAFE_MARGINS`, `ASPECT_CANVAS_PRESETS` and
+  `creative_qa.safe_margins_for` derive from it. `square_social` is now
+  top 80 / bottom 120 / left 60 / right 60 (was 80/80/80/80 in tokens).
+
+### 8.6 GPU and hardware acceleration (RTX 4070 SUPER, driver 595.112.07)
+
+Probe: CUDA 13.2, `h264_nvenc`/`hevc_nvenc`/`av1_nvenc`/`h264_cuvid`/
+`scale_cuda` present; `/dev/nvidia*` and `/dev/dri` accessible on host.
+
+| Configuration (1080p, 30 fps, 150 f fixture) | Wall | GPU SM avg (peak) | NVENC avg (peak) | Result |
+|---|---:|---:|---:|---|
+| FFmpeg libx264 medium CRF18 (CPU) | 1916 ms | 0 | 0 | 6.13 MB, PSNR 49.83 dB vs source |
+| `h264_nvenc` p5 vbr cq18 | 928 ms | 7% (13) | 45.8% (100) | 10.08 MB, PSNR 55.38 dB (quality not matched) |
+| `h264_nvenc` p5 cq23 | 910 ms | 7% (14) | 44.9% (100) | 6.95 MB, PSNR 49.95 dB (≈ size/quality matched) |
+| NVDEC + NVENC | 879 ms | 1% (4) | 46.0% (100) | identical bytes to NVENC |
+| NVDEC + scale_cuda + NVENC | 856 ms | 1.4% (3) | 46.9% (100) | byte-identical, CPU cores 10.5→1.0 |
+| NVDEC + libx264 | 2148 ms | 2.9% (14) | 0 | x264-bound, no wall gain |
+| Decode only CPU vs NVDEC | 353 vs 555 ms | — | — | NVDEC slower for short clips |
+| VidCraft `render_project` 135 f, hw off vs auto | 4.83/4.85 s vs 4.40/4.15 s | peak 17–18% | avg 8.5% (peak 100) | ~14% faster; only final assembly switched to NVENC; output 2.31→4.16 MB because cq mapping was uncalibrated |
+
+Fixes/decisions:
+
+- NVENC CRF mapping calibrated to `cq = crf + 5` for H.264 (clamped; HEVC/AV1
+  keep the unverified direct mapping) so `hwaccel=auto` no longer inflates
+  files ~64%; NVENC stays optional and probe-gated. NVENC/QSV/libx265 VUI tag
+  propagation was not separately golden-tested (only libx264 software golden).
+- Remotion with Chrome `gl=angle-egl` (direct, GPU raster) rendered Product
+  Launch 42.1 s → **20.5 s** (2.05×) and MotionWebGL 33.6 s → **20.0 s**
+  (1.68×), with GPU SM peak 59–63%; stills ~1.8–1.95 s (browser startup
+  dominates). Remotion `hardwareAcceleration` only helps ~3–5% and forbids
+  CRF (falls back to libx264 or throws).
+- **Not adopted:** GPU device passthrough inside `bwrap`. VidCraft's bwrap
+  deliberately uses `--dev /dev` with no GPU nodes; inside it `angle-egl`
+  becomes Mesa llvmpipe. Binding `/dev/nvidia*` would expose the GPU driver
+  ioctl surface and cross-tenant side channels/VRAM DoS to approved-but-
+  untrusted compositions. Remotion remains sandbox-software by default;
+  `VIDCRAFT_REMOTION_GL`/device binds were not exposed. Native Windows/macOS
+  and GPU rendering remain `NOT_TESTED`/not enabled.
+
+### 8.7 Alternative renderer research (read-only, not installed)
+
+Candidates were evaluated from official docs/projects only: Strobe (macOS/
+Windows only in 0.1.0, near-drop-in Remotion CLI, GPU-resident path; Linux
+absent), HyperFrames (HTML authoring, rewrite, 0.x), FFrames (Rust/Skia, SVG
+workloads, rewrite), Mercury Motion (very early 0.1.0), WebCodecs/Mediabunny
+(`@remotion/web-renderer` still single-queue/CSS-subset, HTML-in-canvas
+Chrome-only), bespoke Skia/WebGPU (months of engineering). Recommendation:
+**do not add any new framework now** (zero candidates for immediate
+integration). If a future experiment is funded, the only two worth isolating
+are (1) Remotion's own web-renderer/WebCodecs spike for short clips only, and
+(2) Strobe after Linux support exists; both must beat the current 0.6 s
+persistent still / 20 s GPU-raster baseline on matched fixtures.
+
+### 8.8 Matched Phase 2 benchmark re-run (same host)
+
+Scripts and flags are identical to section 4; Phase 1 column is the
+`69cfdee` run recorded above. Outputs: `/tmp/opencode/phase2/w9-preview-after.json`,
+`w13-preview-after.json`, `w13-incremental-after.json`, `showcase/report.json`.
+
+| Workload / metric | Phase 1 (`69cfdee`) | Phase 2 | Note |
+|---|---:|---:|---|
+| W9 warm seek P50 / P95 | 0.55 / 0.64 ms | 0.69 / 0.72 ms | run variance; still ~3.5× master 2.43 ms |
+| W9 cold seek P95 | 328.66 ms | 326.71 ms | within variance |
+| W9 sequential / random scrub P95 | 11.13 / 53.55 ms | 13.79 / 42.99 ms | mixed noise |
+| W9 peak RSS | 213.5 MB | 212.1 MB | unchanged |
+| W13 matte_over_footage cold first / warm P50 | 226.23 ms / 0.49 ms | 221.09 ms / 0.74 ms | v2-slice |
+| W13 ass_captions_over_vcm cold first / warm P50 | 2083.82 ms / 1.76 ms | 2101.54 ms / 1.55 ms | v2-vcm-overlay |
+| W13 three_vcm_overlays cold first / warm P50 | 330.74 ms / 3.40 ms | 304.35 ms / 3.63 ms | v2-vcm-overlay |
+| W13 glb_footage_matte_captions cold first / warm P50 | 2470.54 ms / 2.61 ms | 2387.67 ms / 2.05 ms | v2-vcm-overlay |
+| W13 dynamic_motion_xfade cold first / warm P50 | 4351.22 ms / 2.68 ms | 4356.48 ms / 3.90 ms | v1-preview fallback; cold unchanged as expected |
+| Incremental clean baseline (60 s/1440 f/640×360) | 13.791 s | 13.735 s | 18 chunks |
+| Incremental cold | 7.145 s (4/18) | 7.034 s (4/18) | reuse unchanged |
+| Edit 1 single title | 1.505 s (17/18) | 1.507 s (17/18) | 4.56× vs clean |
+| Edit 2 VCM prop | 8.017 s (17/18) | 8.311 s (17/18) | browser variance |
+| Edit 3 footage replace | 1.902 s (16/18) | 1.786 s (16/18) | improved |
+| Edit 4 audio only | 4.850 s (18/18) | 4.870 s (18/18) | stable |
+| Edit 5 transition | 5.707 s (15/17) | 5.554 s (15/17) | improved |
+| Edit 6 global CRF/res | 3.714 s (3/17) | 3.813 s (3/17) | noise |
+| Peak RSS | 95.3 MB | 94.6 MB | unchanged |
+| Remotion showcase total wall (4 cases) | 258.95 s | **224.66 s** | Phase 2 rerun `/tmp/opencode/phase2/showcase/report.json`; warm 1080p stills 1.17–1.40 s vs 2.92–3.67 s; all videos yuv420p/tv/bt709 |
+| Hybrid lower-third first export / prop edit (45 f) | 23.0 s / 10.1 s | 22.25 s / 8.60 s | bundle reused; new cache key |
+
+### 8.9 Remotion worker/Player performance breakdown (Phase 2)
+
+Baseline one-shot warm still (`69cfdee`, 640×360 smoke, bwrap): 2.70–2.95 s
+end-to-end, measured breakdown: fresh-tmpfs fontconfig rebuild ≈1.0 s
+(inside first browser launch), Node startup + eager webpack/bundler/esbuild
+imports ≈0.39 s, two browser launches ≈0.45–0.65 s, two page loads ≈0.55–0.85
+s, Python duplicate probes + polling ≈0.15 s, screenshot/seek ≈0.17–0.22 s.
+
+Stage 1 (one-shot path, still active for media/frames/player): lazy
+`@remotion/bundler`/`esbuild` imports, one browser shared by
+`selectComposition` + `renderStill` (`puppeteerInstance`), persistent
+fontconfig cache bind-mounted inside bwrap, one `probe_remotion` per request.
+Measured 640×360 warm one-shot still: **1.18–1.28 s** end-to-end (worker
+elapsed 823–906 ms).
+
+Stage 2 (persistent still session): `worker.mjs --serve` reuses one Node
+process, one Chromium browser and the serve URL for the same project + exact
+package hash + sandbox/runtime/browser fingerprint. Measured 640×360 warm
+stills inside bwrap: **575–604 ms** end-to-end (worker 552–608 ms;
+`tests`/smoke frame sequence 11–13), first still after session start 1.29 s,
+still cache hit **7–13 ms** (probe version cache), cold bundle rebuild after
+a runtime change **15.7 s** (bundle 13.8 s). Cancellation kills the bwrap
+process tree and the next still respawns successfully in 0.95 s. Sessions are
+capped at 2, reaped after 60 s idle, isolated per project/package, and fall
+back to the one-shot worker on non-cancellation failure.
+
+Repeated 1080p Product Launch prop edits (frame 60/80, persistent session
+warm): text-only edits 1.19–1.20 s each (3 samples), color-only edits
+1.20–1.28 s each (3 samples), all cache misses because props change; real
+cancellation during an active persistent render returned `CANCELLED` in
+166.5 ms. Cold first render after a runtime change was 14.13 s.
+
+Media `renderMedia` smoke (30 f 640×360): 4.83 s including bundle reuse after
+the Phase 2 changes (previous CLI smoke 7.30 s, different fixture timing/old
+worker), output now `yuv420p / tv / bt709`. Three concurrent bundle requests
+for a fresh hash produced one build + two reuses with no leftover lock/temp
+directories.
+
+Player HTML remains ~0.43–0.67 s to build (run variance) and edits props instantly; Player
+builds now also support allowed image/font/CSS imports within the source
+boundary.
