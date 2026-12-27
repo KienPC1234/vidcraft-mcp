@@ -257,6 +257,10 @@ class CreativeReviewIn(BaseModel):
         default_factory=list,
         max_length=16,
     )
+    # Additive P05 Studio frame pins (optional; legacy review entries omit them).
+    frame: int | None = Field(default=None, ge=0)
+    timestamp_ms: int | None = Field(default=None, ge=0)
+    comment_id: str = Field(default="", max_length=64)
 
     @field_validator("reviewer")
     @classmethod
@@ -767,6 +771,32 @@ def load_creative_reviews(
     return [entry for entry in entries if entry.get("revision") == revision]
 
 
+def _persist_creative_review(
+    settings: Settings,
+    project_id: str,
+    review: CreativeReviewIn,
+    revision: int,
+) -> dict[str, Any]:
+    path = creative_reviews_path(settings, project_id)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    existing = _read_creative_review_entries(path)
+    entry: dict[str, Any] = {
+        "kind": "subjective_creative_review",
+        "revision": int(revision),
+        "created_at": datetime.now(timezone.utc).isoformat(),
+        **review.model_dump(mode="json"),
+    }
+    entries = (existing + [entry])[-_MAX_CREATIVE_REVIEWS:]
+    write_json(path, {"schema_version": 1, "reviews": entries})
+    return {
+        "project_id": project_id,
+        "revision": int(revision),
+        "attached": entry,
+        "creative_reviews": [item for item in entries if item.get("revision") == int(revision)],
+        "total_reviews": len(entries),
+    }
+
+
 def attach_creative_review(
     settings: Settings,
     project_id: str,
@@ -795,22 +825,45 @@ def attach_creative_review(
                 location={"project_id": project_id},
             ) from None
         require_revision(project_id, project.revision, revision)
-        path = creative_reviews_path(settings, project_id)
-        path.parent.mkdir(parents=True, exist_ok=True)
-        existing = _read_creative_review_entries(path)
-        entry: dict[str, Any] = {
-            "kind": "subjective_creative_review",
-            "revision": project.revision,
-            "created_at": datetime.now(timezone.utc).isoformat(),
-            **review.model_dump(mode="json"),
-        }
-        entries = (existing + [entry])[-_MAX_CREATIVE_REVIEWS:]
-        write_json(path, {"schema_version": 1, "reviews": entries})
+        return _persist_creative_review(settings, project_id, review, project.revision)
 
-    return {
-        "project_id": project_id,
-        "revision": project.revision,
-        "attached": entry,
-        "creative_reviews": [item for item in entries if item.get("revision") == project.revision],
-        "total_reviews": len(entries),
-    }
+
+def attach_revision_comment(
+    settings: Settings,
+    project_id: str,
+    target_revision: int,
+    raw_review: dict[str, Any],
+) -> dict[str, Any]:
+    """Persist a Studio frame comment pinned to an existing revision.
+
+    Current revision goes through the same storage/validation as
+    ``attach_creative_review``; historical revisions are accepted when a
+    snapshot exists so before/after review notes never get lost.
+    """
+    from vidcraft.storage.store import _snapshot_source, list_revisions
+
+    validate_project_id(project_id)
+    try:
+        review = CreativeReviewIn.model_validate(raw_review)
+    except ValidationError as exc:
+        raise err(
+            "SCHEMA",
+            f"Invalid creative_review: {exc.errors(include_url=False)[:3]}",
+            location={"project_id": project_id},
+        ) from None
+    with project_lock(settings, project_id):
+        try:
+            project = load_project(settings, project_id)
+        except FileNotFoundError:
+            raise err(
+                "NOT_FOUND",
+                "Project does not exist in this workspace",
+                location={"project_id": project_id},
+            ) from None
+        rev = int(target_revision)
+        if rev != project.revision:
+            known = set(list_revisions(settings, project_id))
+            if rev not in known or _snapshot_source(settings, project_id, rev) is None:
+                raise err("NOT_FOUND", f"Revision {rev} not found",
+                          location={"project_id": project_id, "revision": rev})
+        return _persist_creative_review(settings, project_id, review, rev)

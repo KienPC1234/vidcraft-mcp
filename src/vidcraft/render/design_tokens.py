@@ -13,6 +13,7 @@ face was used so callers can audit Vietnamese/combining-mark coverage.
 from __future__ import annotations
 
 import re
+from functools import lru_cache
 from pathlib import Path
 from typing import Any, Literal
 
@@ -118,13 +119,59 @@ class TextStyle(BaseModel):
         return cleaned
 
 
+#: Ordered Vietnamese-capable fallback chain used when a template/brand kit
+#: does not specify an explicit stack. DejaVu Sans ships on minimal Linux;
+#: Noto Sans / Be Vietnam Pro cover fuller Vietnamese typography on hosts
+#: where the user installed them. Pure lookup — never downloads a font.
+VIETNAMESE_FONT_FALLBACK_CHAIN: tuple[str, ...] = (
+    "DejaVu Sans",
+    "Noto Sans",
+    "Be Vietnam Pro",
+    "Liberation Sans",
+    "Arial",
+)
+_VIETNAMESE_FONT_FAMILIES = frozenset({
+    "dejavu sans", "noto sans", "noto serif", "be vietnam pro",
+    "liberation sans", "arial", "tahoma", "segoe ui", "roboto",
+})
+
+#: Aspect-ratio canvas defaults used by the P04 template previewer/compiler.
+ASPECT_CANVAS_PRESETS: dict[str, dict[str, int]] = {
+    "9:16": {"width": 1080, "height": 1920,
+             "safe_top": 150, "safe_bottom": 350,
+             "safe_left": 60, "safe_right": 60},
+    "16:9": {"width": 1920, "height": 1080,
+             "safe_top": 60, "safe_bottom": 80,
+             "safe_left": 60, "safe_right": 60},
+    "1:1": {"width": 1080, "height": 1080,
+            "safe_top": 80, "safe_bottom": 120,
+            "safe_left": 60, "safe_right": 60},
+}
+
+
+class BrandOverlay(BaseModel):
+    """Logo or watermark overlay wiring resolved by templates."""
+
+    asset_id: str = Field(default="", max_length=128)
+    position: Literal["top_left", "top_right", "bottom_left",
+                      "bottom_right", "center"] = "top_right"
+    width_ratio: float = Field(default=0.12, ge=0.02, le=0.5)
+    opacity: float = Field(default=1.0, ge=0.1, le=1.0)
+    margin_px: int = Field(default=32, ge=0, le=512)
+    start_frame: int = Field(default=0, ge=0)
+    duration_frames: int = Field(default=0, ge=0)  # 0 = full timeline
+
+
 class BrandKit(BaseModel):
-    """Named palette + type ramp reused across thumbnails and overlays."""
+    """Named palette + type ramp reused across thumbnails and templates/overlays."""
 
     name: str = Field(min_length=1, max_length=80)
     colors: dict[str, Color] = Field(default_factory=dict)
+    fonts: list[str] = Field(default_factory=list, max_length=8)
     text_styles: dict[str, TextStyle] = Field(default_factory=dict)
     spacing_px: int = Field(default=24, ge=0, le=256)
+    logo: BrandOverlay | None = None
+    watermark: BrandOverlay | None = None
 
     @field_validator("colors")
     @classmethod
@@ -132,6 +179,142 @@ class BrandKit(BaseModel):
         if len(value) > 32:
             raise ValueError("brand palette holds at most 32 colors")
         return value
+
+    @field_validator("fonts")
+    @classmethod
+    def _clean_fonts(cls, value: list[str]) -> list[str]:
+        cleaned = [entry.strip() for entry in value if entry and entry.strip()]
+        if any(any(ord(ch) < 32 for ch in entry) for entry in cleaned):
+            raise ValueError("font family must not contain control characters")
+        return cleaned
+
+
+class FontFallbackResult(BaseModel):
+    """Outcome of validating an ordered Vietnamese font fallback chain."""
+
+    requested_stack: list[str]
+    effective_stack: list[str]
+    resolved_face: str = ""
+    resolved_path: str = ""
+    status: Literal["ready", "fallback", "missing"] = "missing"
+    vietnamese_known: bool = False
+    warnings: list[str] = Field(default_factory=list)
+
+
+def aspect_of_dimensions(width: int, height: int) -> str:
+    """Map a canvas size to the closest supported template aspect."""
+    if width <= 0 or height <= 0:
+        return "16:9"
+    ratio = width / height
+    candidates = {
+        "9:16": 9 / 16,
+        "16:9": 16 / 9,
+        "1:1": 1.0,
+    }
+    return min(candidates, key=lambda name: abs(ratio - candidates[name]))
+
+
+def canvas_spec_for_dimensions(width: int, height: int) -> CanvasSpec:
+    """Build a CanvasSpec with safe margins scaled from the aspect preset."""
+    aspect = aspect_of_dimensions(width, height)
+    preset = ASPECT_CANVAS_PRESETS[aspect]
+    sx = width / float(preset["width"])
+    sy = height / float(preset["height"])
+    return CanvasSpec(
+        width=max(16, min(4096, int(width))),
+        height=max(16, min(4096, int(height))),
+        safe_top=max(0, int(round(preset["safe_top"] * sy))),
+        safe_bottom=max(0, int(round(preset["safe_bottom"] * sy))),
+        safe_left=max(0, int(round(preset["safe_left"] * sx))),
+        safe_right=max(0, int(round(preset["safe_right"] * sx))),
+    )
+
+
+def canvas_spec_for_aspect(aspect: str) -> CanvasSpec:
+    try:
+        preset = ASPECT_CANVAS_PRESETS[aspect]
+    except KeyError:
+        raise _schema(f"unknown aspect {aspect!r}", {"aspect": aspect},
+                      f"use one of {sorted(ASPECT_CANVAS_PRESETS)}") from None
+    return CanvasSpec(
+        width=int(preset["width"]), height=int(preset["height"]),
+        safe_top=int(preset["safe_top"]),
+        safe_bottom=int(preset["safe_bottom"]),
+        safe_left=int(preset["safe_left"]),
+        safe_right=int(preset["safe_right"]),
+    )
+
+
+def validate_vietnamese_font_chain(
+    stack: list[str] | tuple[str, ...] | str | None = None,
+    *,
+    max_faces: int = 8,
+) -> FontFallbackResult:
+    """Validate an ordered font stack and guarantee Vietnamese fallbacks.
+
+    No font is downloaded or installed. The effective chain keeps the user's
+    explicit order, then appends known Vietnamese-capable fallbacks up to
+    ``max_faces`` when none of the explicit entries is known to cover
+    Vietnamese. Resolution is reported honestly (``ready`` / ``fallback`` /
+    ``missing``) so QA can warn instead of silently substituting.
+    """
+    if stack is None:
+        requested: list[str] = list(VIETNAMESE_FONT_FALLBACK_CHAIN)
+    elif isinstance(stack, str):
+        requested = [part.strip() for part in stack.split(",") if part.strip()]
+        if not requested:
+            requested = list(VIETNAMESE_FONT_FALLBACK_CHAIN)
+    else:
+        requested = [str(part).strip() for part in stack if str(part).strip()]
+    if not requested:
+        raise _schema("font_stack needs at least one named face",
+                      {"font_stack": list(stack) if isinstance(stack, (list, tuple)) else stack},
+                      "use DejaVu Sans, Noto Sans, Be Vietnam Pro, or a font file path")
+    if len(requested) > max_faces:
+        raise _schema(f"font_stack holds at most {max_faces} faces",
+                      {"font_stack": requested},
+                      "keep the primary faces and let the default fallback chain append")
+    for face in requested:
+        if len(face) > 80 or any(ord(ch) < 32 for ch in face):
+            raise _schema("font_stack contains an invalid face name",
+                          {"font_stack": requested},
+                          "use printable family names or TTF/OTF paths")
+    known = any(face.lower() in _VIETNAMESE_FONT_FAMILIES for face in requested)
+    effective = list(requested)
+    warnings: list[str] = []
+    if not known:
+        for fallback in VIETNAMESE_FONT_FALLBACK_CHAIN:
+            if fallback.lower() in {face.lower() for face in effective}:
+                continue
+            if len(effective) >= max_faces:
+                break
+            effective.append(fallback)
+        if len(effective) > len(requested):
+            warnings.append(
+                "FONT_VI_FALLBACK: no known Vietnamese-capable family in stack; "
+                f"appended {effective[len(requested):]}"
+            )
+    path, face = resolve_font_stack(effective)
+    if path is None:
+        warnings.append(
+            f"FONT_MISSING: none of {effective} resolved on this host; "
+            "renderer will substitute or warn"
+        )
+        return FontFallbackResult(
+            requested_stack=requested, effective_stack=effective,
+            status="missing", vietnamese_known=known, warnings=warnings,
+        )
+    status: Literal["ready", "fallback", "missing"] = "ready"
+    if face.lower() != effective[0].lower():
+        status = "fallback"
+        warnings.append(
+            f"FONT_FALLBACK: {effective[0]!r} not found; using {face!r}"
+        )
+    return FontFallbackResult(
+        requested_stack=requested, effective_stack=effective,
+        resolved_face=face, resolved_path=str(path),
+        status=status, vietnamese_known=known, warnings=warnings,
+    )
 
 
 class CanvasSpec(BaseModel):
@@ -181,6 +364,23 @@ def canvas_spec(width: int, height: int, preset: str = "") -> CanvasSpec:
     return CanvasSpec(width=width, height=height)
 
 
+@lru_cache(maxsize=16)
+def _system_font_index(roots: tuple[str, ...]) -> dict[str, str]:
+    index: dict[str, str] = {}
+    for search in roots:
+        root = Path(search)
+        if not root.is_dir():
+            continue
+        try:
+            candidates = list(root.rglob("*.ttf")) + list(root.rglob("*.otf"))
+        except OSError:
+            continue
+        for match in sorted(candidates):
+            key = match.stem.lower().replace(" ", "")
+            index.setdefault(key, str(match))
+    return index
+
+
 def resolve_font(face: str) -> Path | None:
     """Resolve a font family name or file path to a TTF/OTF file, if any.
 
@@ -194,7 +394,14 @@ def resolve_font(face: str) -> Path | None:
     if not lowered:
         return None
     lowered_nospace = lowered.replace(" ", "")
-    for search in system_font_dirs():
+    roots = tuple(str(p) for p in system_font_dirs())
+    found = _system_font_index(roots).get(lowered_nospace)
+    if found:
+        p = Path(found)
+        if p.is_file():
+            return p
+    # Legacy fallback for dynamically changing font dirs (e.g. new user installs).
+    for search in roots:
         root = Path(search)
         if not root.is_dir():
             continue

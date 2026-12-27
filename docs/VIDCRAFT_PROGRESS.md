@@ -2,11 +2,10 @@
 
 ## Program Overview
 
-- **Current development baseline**: `feat/wave13-production` (`164bba5`, fast-forward descendant of `master` `a4fd26c`, working branch `feat/creator-experience-p00`)
-- **Git commit**: `164bba5` (plus uncommitted P00 working tree changes on `feat/creator-experience-p00`)
-- **Active phase**: `P04` (next; `P03` Simple MCP complete)
-- **Completed phases**: `P00`, `P00.1`, `P01`, `P02`, `P03`
-- **Remaining phases**: `P04`, `P05`, `P06`, `P07`, `P08`, `P09`, `P10`, `P11`, `P12`
+- **Current development baseline**: `feat/creator-p04-p05` (descendant of `feat/creator-experience-p00` / `feat/wave13-production` `164bba5`)
+- **Active phase**: `P06` (next; `P04` templates/brand kit and `P05` Studio complete)
+- **Completed phases**: `P00`, `P00.1`, `P01`, `P02`, `P03`, `P04`, `P05`
+- **Remaining phases**: `P06`, `P07`, `P08`, `P09`, `P10`, `P11`, `P12`
 - **Current blockers**: None on Linux; native Windows Wave 13 CI, macOS, and natural human Vietnamese speech evaluation remain external environment dependencies for `P11`.
 
 ## Phase Status Summary
@@ -18,8 +17,8 @@
 | `P01` | Product Presentation and First Impression | `DONE` | `P00.1` |
 | `P02` | Installation and Onboarding | `DONE` | `P00` |
 | `P03` | Simple MCP and Agent Orchestration | `DONE` | `P00` |
-| `P04` | Template Engine, Captions, and Brand Kit | `TODO` | `P03` |
-| `P05` | VidCraft Studio Web UI | `TODO` | `P03` |
+| `P04` | Template Engine, Captions, and Brand Kit | `DONE` | `P03` |
+| `P05` | VidCraft Studio Web UI | `DONE` | `P03` |
 | `P06` | Text-Based Editing and Intelligent Cleanup | `TODO` | `P03`, `P04` |
 | `P07` | Podcast to Shorts and Auto Reframe | `TODO` | `P05`, `P06` |
 | `P08` | Creative Automation | `TODO` | `P04`, `P05` |
@@ -256,3 +255,105 @@
   - `docs/SIMPLE_MCP.md`, `docs/MCP_MODES.md`, `docs/AGENT_WORKFLOWS.md`, `docs/engineering/P03_SIMPLE_MCP_REPORT.md`, `README.md`, `docs/CREATOR_GUIDE.md`, `docs/DEVELOPER_GUIDE.md`, `docs/MCP_WORKFLOW.md`, `docs/PROMPTS.md`, `docs/TROUBLESHOOTING.md`, `docs/CAPABILITIES.md`, `docs/README.md`, `docs/VIDCRAFT_PLAN.md`, `docs/VIDCRAFT_PROGRESS.md`, `docs/engineering/CREATOR_FEATURE_INVENTORY.md`, `docs/engineering/CREATOR_BASELINE_AUDIT.md`
 - **Next recommended tasks**:
   - Proceed to `P04` (Template Engine, Captions, and Brand Kit).
+
+
+---
+
+## Phase P04: Template Engine, Captions, and Brand Kit
+
+- **Phase ID**: `P04`
+- **Name**: Template Engine, Captions, and Brand Kit
+- **Status**: `DONE`
+- **Dependencies**: `P03`
+- **Existing implementation**:
+  - `src/vidcraft/render/design_tokens.py` (`BrandKit`, `TextStyle`, `Color`, `CanvasSpec`), `src/vidcraft/render/subtitle_ass.py`, `src/vidcraft/domain/models.py`, `src/vidcraft/domain/operations.py`, `src/vidcraft/timeline/handlers/*`, `src/vidcraft/resources/formats.yaml`.
+- **Requirements implemented in P04**:
+  - Versioned Pydantic `TemplateSpec` (`schema_version="1.0"`), registry, bounded `TemplateParam` validation, parameter overrides, aspect/capability compatibility checks with declarative fallback, and 10 built-in templates: Talking Head Pro, Viral Shorts, Podcast Clips, Vietnamese Karaoke, Clean Tutorial, Product Showcase, Cinematic Travel, Faceless Story, News Explainer, Corporate Minimal (`src/vidcraft/templates/`).
+  - Declarative template compilation to standard tagged `timeline_patch` ops (`add_track`, `add_text`, `insert_clip`, `set_transform`, `motion_add`, `set_loudness`, `set_ducking`, `set_template_meta`) with `template_instance_id`/`template_role` on clips/tracks and deterministic clip ids; re-application/switch removes prior template-tagged layers so zero duplicate tracks/clips remain.
+  - Additive `Project`/manifest template metadata (`template_id`, `template_version`, `template_instance_id`, `template_aspect`, `template_params`, nested `template`), legacy projects/manifests load untouched; `set_template_meta` op records provenance atomically.
+  - Brand Kit persistence in manifest + timeline using `render.design_tokens.BrandKit` extended additively with `fonts`, `logo`, `watermark` overlay wiring (`BrandOverlay`); legacy string `brand_kit` entries still load. Logo/watermark assets compile to overlay tracks with placement/scale/opacity wiring.
+  - Vietnamese font fallback chain validation (`validate_vietnamese_font_chain`: DejaVu Sans / Noto Sans / Be Vietnam Pro / Liberation Sans / Arial, no downloads) with honest ready/fallback/missing status warnings.
+  - Safe-zone caption wrapping (`fit_caption_to_safe_zone`/`wrap_caption_text`) using `CanvasSpec` safe boxes, Pillow font metrics when resolvable, grapheme-cluster split fallback, no dropped diacritics, 8 ASS caption presets, and inline per-clip `text_style` palette/font rendering in `write_ass`.
+  - Deterministic offline Pillow template preview renderer (`render_template_preview`) used by template preview APIs.
+  - Canonical YAML loading through `resources.load_yaml_resource` (`src/vidcraft/resources/` source of truth); `presets/*.yaml` remains a byte-identical compatibility mirror for the existing parity test.
+  - Additive wiring in Simple Mode (`video_project` actions `template_list`, `template_inspect`, `template_preview`, `apply_template`, `brand_kit_get`, `brand_kit_set`) and Full Mode `project_maintain` (`template_list`, `template_inspect`, `template_preview`, `template_apply`, `brand_kit_get`, `brand_kit_set`) preserving 42-tool Full / 10-tool Simple contracts and <=20 KB Simple schema.
+- **P04 Acceptance Checklist**:
+  - [x] Deduplicate YAML resource loading (`src/vidcraft/resources/` canonical).
+  - [x] Implement versioned `TemplateSpec` schema, registry, compatibility check, and override validator.
+  - [x] Implement Brand Kit persistence (colors, fonts, logo/watermark) and Vietnamese font fallback.
+  - [x] Implement safe-zone caption wrapping and diacritic preservation checks.
+  - [x] Implement all 10 templates with metadata, example inputs, preview output, and fallback behavior.
+  - [x] Wire template application into Simple Mode and `timeline_patch` cleanly with idempotent re-application.
+  - [x] Render checks pass for all 10 templates across 9:16, 16:9, 1:1 with Vietnamese captions and brand logo.
+  - [x] E2E create -> apply -> override -> switch template -> PNG frame -> MP4 export verified offline.
+- **Files created / changed**:
+  - `src/vidcraft/templates/__init__.py`, `schema.py`, `registry.py`, `builtin.py`, `compiler.py`, `preview.py`, `service.py`
+  - `src/vidcraft/app/brand_kit.py`, `src/vidcraft/app/projects.py`
+  - `src/vidcraft/render/design_tokens.py`, `src/vidcraft/render/subtitle_ass.py`
+  - `src/vidcraft/domain/models.py`, `src/vidcraft/domain/operations.py`
+  - `src/vidcraft/timeline/handlers/clips.py`, `text.py`, `structure.py`, `coordinator.py`
+  - `src/vidcraft/storage/store.py`, `src/vidcraft/resources/__init__.py`, `src/vidcraft/effects/registry.py`
+  - `src/vidcraft/mcp/contracts.py`, `src/vidcraft/mcp/tools/project.py`, `src/vidcraft/mcp/simple_tools.py`, `src/vidcraft/mcp/server.py`
+  - `tests/test_p04_templates.py`
+- **Tests added**:
+  - `tests/test_p04_templates.py` (11 tests: schema/registry metadata, override validation, aspect/capability fallback, legacy brand-kit/manifest compatibility, Vietnamese font chain, safe-zone diacritics across aspects, ASS presets/text style, idempotent re-apply/switch, all 10 templates x 3 aspects render with Vietnamese captions + brand logo, E2E export, canonical loader + Simple/Full wiring).
+- **Test commands & results** (Linux, offline):
+  - `PYTHONPATH=src uv run --no-sync ruff check src tests`: passed.
+  - `PYTHONPATH=src uv run --no-sync mypy src`: passed (`218` source files, `0` issues).
+  - Required verification pytest command (P04 + P05 + P00.1 + P03 + golden + ASS + audio captions): `40 passed`.
+  - `PYTHONPATH=src uv run --no-sync pytest tests/test_expansion_skills.py tests/test_p01_presentation_and_demo.py::test_p01_documentation_internal_links_valid -q`: `14 passed`.
+- **Known limitations**:
+  - Template font chain reports missing/fallback honestly; actual glyph substitution is still performed by libass/fontconfig at render time.
+  - Static brand-overlay opacity <1.0 is not supported by the overlay transform; compilation emits a warning instead of faking it.
+  - `presets/*.yaml` compatibility mirrors remain on disk (byte-identical) because `test_p00_1_stabilization.py` locks their parity; production loading is canonical through `src/vidcraft/resources/`.
+  - Verified on Linux x86_64; Windows/macOS remain P11 scope.
+- **Rollback procedure**:
+  - Remove `src/vidcraft/templates/` and the additive template/brand-kit branches; existing timelines/projects without `template_id`/`brand_kit` load untouched because all model/manifest fields are optional defaults.
+- **Next recommended tasks**:
+  - Proceed to `P06` (Text-Based Editing and Intelligent Cleanup).
+
+---
+
+## Phase P05: VidCraft Studio Web UI
+
+- **Phase ID**: `P05`
+- **Name**: VidCraft Studio Web UI
+- **Status**: `DONE`
+- **Dependencies**: `P03`
+- **Existing implementation**:
+  - `src/vidcraft/preview/transport.py`, `src/vidcraft/preview/service.py`, `src/vidcraft/storage/jobs.py`, `src/vidcraft/app/director_revision.py`, `src/vidcraft/cli.py`.
+- **Requirements implemented in P05**:
+  - Opt-in `src/vidcraft/studio/` package: loopback-only (`127.0.0.1`) `StudioServer` with per-start bearer token (constant-time compare; header `X-VidCraft-Token` / `Authorization: Bearer` / query token for browser media), strict query parsing, typed JSON error envelopes, rate-free bounded body/stream caps.
+  - Routes: `/health`, static `/` + `/assets/*` allowlist, `/api/projects`, `/api/project`, `/api/timeline`, `/api/frame`, `/api/media/stream` (HTTP Range 206/416), `/api/waveform` (offline FFmpeg peak JSON), `/api/jobs` + `/api/jobs/{id}` + cancel, `/api/render/preview`, `/api/revisions`, `/api/revisions/diff`, `/api/comments`, `/api/approval`, `/api/export/profiles`, `/api/export`.
+  - Strict path confinement to project workspace/static allowlist with traversal/symlink denial and security headers/CSP.
+  - Self-contained dark-theme static HTML/CSS/JS UI (`index.html`, `styles.css`, `app.js`, no Node runtime): HTML5 player with play/pause/seek/frame step + PNG frame fallback, read-only multi-layer timeline with playhead/clip selection, waveform canvas, asset browser, live render jobs/progress/cancel, revision history/list + before/after comparison toggle/diff, frame-pinned comment form/list with jump-to-frame, approval + export profile picker/buttons, keyboard shortcuts, loading/empty/error states, responsive layout and accessible controls.
+  - Frame comments persisted per revision through `app.director_revision` review storage (`meta/creative_reviews.json`) with additive optional `frame`, `timestamp_ms`, `comment_id` fields on `CreativeReviewIn`; readable by existing MCP `director` review tools and Simple Mode `video_status` (`creative_reviews` included).
+  - Approval persisted per project/revision in `meta/studio_state.json`; export requires current-revision approval and reuses existing render jobs/profile delivery overrides.
+  - CLI `vidcraft studio` entrypoint; zero import of `vidcraft.studio` from `vidcraft.mcp.*` and MCP/CLI import isolation verified by AST + fresh-subprocess checks.
+- **P05 Acceptance Checklist**:
+  - [x] Build loopback Studio API routes with strict `127.0.0.1` + token security.
+  - [x] Build dark-theme minimalist Studio frontend with video player, frame stepping, timeline, keyboard shortcuts, responsive & accessible controls.
+  - [x] Wire frame-pinned comments so MCP tools (`director` / `video_status`) read creator feedback directly.
+  - [x] Implement before/after revision comparison view and export profile selector.
+  - [x] Ensure `vidcraft.mcp.server` has zero dependency on Studio when Studio is off.
+  - [x] Unit/integration tests: auth/token rejection, path traversal denial, stream range requests, job progress/cancel, comment round-trip to review storage, approval/export.
+  - [x] Playwright Chromium browser test ran and passed offline on Linux (player controls/frame step, comment creation pinned to frame, comparison toggle, live render progress bar, approval -> export enabled).
+- **Files created / changed**:
+  - `src/vidcraft/studio/__init__.py`, `server.py`, `media.py`, `state.py`
+  - `src/vidcraft/studio/static/index.html`, `styles.css`, `app.js`
+  - `src/vidcraft/app/director_revision.py`, `src/vidcraft/storage/jobs.py`, `src/vidcraft/storage/store.py`, `src/vidcraft/cli.py`, `src/vidcraft/mcp/simple_tools.py`
+  - `tests/test_p05_studio.py`, `docs/STUDIO.md`, `docs/README.md`, `skills/vidcraft/SKILL.md`
+- **Tests added**:
+  - `tests/test_p05_studio.py` (9 tests: loopback/auth/traversal, projects/timeline/frame/range/waveform, job progress/cancel, comments round-trip + MCP director + historical revision, revisions/history/diff + frontend contract, approval/export profiles/export/preview job, MCP zero-import isolation, CLI entrypoint, Playwright browser UI smoke).
+- **Test commands & results** (Linux, offline):
+  - `PYTHONPATH=src uv run --no-sync ruff check src tests`: passed.
+  - `PYTHONPATH=src uv run --no-sync mypy src`: passed (`218` source files, `0` issues).
+  - Required verification pytest command: `40 passed` (includes `9 passed` in `tests/test_p05_studio.py`, with Playwright test executed, not skipped).
+- **Known limitations**:
+  - Studio direct source streaming only serves assets inside the portable project folder (copy mode); link-mode sources outside the project are represented by rendered preview/export artifacts.
+  - Studio is strictly review/comment/approve/export (no direct timeline mutation UI, by design).
+  - Browser verification used the offline managed Chromium available in this Linux environment; Windows/macOS browser verification remains P11 scope.
+- **Rollback procedure**:
+  - Disable/remove the `studio` CLI command and `src/vidcraft/studio/` package; MCP server, timelines, and existing CLI editing are unchanged because Studio is opt-in and isolated.
+- **Next recommended tasks**:
+  - Proceed to `P06` (Text-Based Editing and Intelligent Cleanup); P07/P08 can now consume P04 templates and P05 Studio/comments.

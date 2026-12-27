@@ -67,7 +67,11 @@ def handle_add_track(ctx: OpCtx, op) -> None:
                     location={"track_id": tid})
     except KeyError:
         pass
-    nxt.tracks.append(Track(id=tid, type=ttype))  # type: ignore[arg-type]
+    nxt.tracks.append(Track(  # type: ignore[arg-type]
+        id=tid, type=ttype,
+        template_instance_id=str(op_get(op, "template_instance_id", "") or ""),
+        template_role=str(op_get(op, "template_role", "") or ""),
+    ))
     ctx.touched.append(tid)
 
 
@@ -311,3 +315,25 @@ def handle_set_vcm_module(ctx: OpCtx, op) -> None:
     vcm.module_hash = module_hash
     vcm.entrypoint = entrypoint
     ctx.touched.append(c.id)
+
+
+def handle_set_template_meta(ctx: OpCtx, op) -> None:
+    """Project-level template provenance and brand-kit tokens (additive, P04)."""
+    nxt = ctx.nxt
+    tid = str(op_get(op, "template_id", "") or "")
+    if tid:
+        nxt.template_id = tid
+        nxt.template_version = str(op_get(op, "template_version", "") or "")
+        inst = str(op_get(op, "template_instance_id", "") or "")
+        if inst:
+            nxt.template_instance_id = inst
+        nxt.template_aspect = str(op_get(op, "template_aspect", "") or "")
+        params = op_get(op, "template_params", {})
+        nxt.template_params = dict(params) if isinstance(params, dict) else {}
+    brand_kit = op_get(op, "brand_kit", None)
+    if brand_kit is not None:
+        if not isinstance(brand_kit, dict):
+            raise E.err("SCHEMA", "brand_kit must be an object",
+                        location={"op": "set_template_meta"})
+        nxt.brand_kit = dict(brand_kit)
+    ctx.touched.append("template_meta")

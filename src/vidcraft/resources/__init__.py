@@ -152,3 +152,22 @@ def _packaged(name: str) -> Path | None:
         return cand
     cwd = Path.cwd() / "presets" / name
     return cwd if cwd.exists() else None
+
+
+def load_yaml_resource(name: str, *, many: bool = False):
+    """Canonical YAML resource loader (``src/vidcraft/resources/`` is source of truth).
+
+    ``presets/*.yaml`` remains only as a byte-identical compatibility mirror
+    checked by tests; production code loads through this function so an
+    installed wheel and an editable checkout read the same packaged bytes.
+    """
+    import yaml
+
+    path = packaged_yaml(name)
+    if path is None or not path.is_file():
+        return [] if many else {}
+    text = path.read_text(encoding="utf-8")
+    if many:
+        return [doc for doc in yaml.safe_load_all(text) if doc]
+    docs = list(yaml.safe_load_all(text))
+    return docs[0] if docs else {}

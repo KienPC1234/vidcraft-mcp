@@ -25,6 +25,7 @@ class ProjectCreateIn(BaseModel):
     name: str = "Untitled"
     profile: str = "short_vertical"
     media_mode: str = "copy"  # copy = portable self-contained | link = keep footage in place
+    brand_kit: dict | None = None  # optional P04 BrandKit tokens
 
 
 
@@ -36,8 +37,8 @@ class TranscriptCueIn(BaseModel):
 
 
 class MaintainIn(BaseModel):
-    project_id: str
-    action: str = "relink"  # relink|package|cleanup|health|retarget|export_images|collage|transcript_attach|font_attach
+    project_id: str = ""
+    action: str = "relink"  # relink|package|cleanup|health|retarget|export_images|collage|transcript_attach|font_attach|template_list|template_inspect|template_preview|template_apply|brand_kit_get|brand_kit_set
     dest: str = ""  # package destination zip / export_images out dir / retarget profile / transcript .srt/.txt path
     search_roots: list[str] = []  # extra relink search folders
     asset_ids: list[str] = []  # export_images selection (empty = all images)
@@ -51,7 +52,13 @@ class MaintainIn(BaseModel):
     family: str = ""  # font_attach: family name declared for font asset_ids
     profile: str = Field(default="", description="Target profile for retarget; dest is a legacy alias")
     base_revision: int | None = Field(default=None, ge=1, description="Revision guard for retarget and package")
-    dry_run: bool = Field(default=False, description="Preview the canvas change for retarget")
+    dry_run: bool = Field(default=False, description="Preview the canvas change for retarget or template_apply")
+    template_id: str = Field(default="", description="P04 template id or display name")
+    template_params: dict = Field(default_factory=dict, description="Template parameter overrides")
+    aspect: str = Field(default="", description="Template aspect: 9:16 | 16:9 | 1:1")
+    instance_id: str = Field(default="default", description="Template layer namespace for idempotent re-apply")
+    brand_kit: dict | None = Field(default=None, description="BrandKit object (colors/fonts/logo/watermark)")
+    captions: list[dict] | None = Field(default=None, max_length=100, description="Optional timed caption cues for template_apply")
 
 
 

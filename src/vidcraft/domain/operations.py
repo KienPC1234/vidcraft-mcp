@@ -25,6 +25,8 @@ class InsertClip(BaseModel):
     style_id: str = ""
     snap_frames: int = 0  # >0: snap at_frame to nearest edge/marker within tolerance
     enabled: bool = True  # False stages the clip without rendering it
+    template_instance_id: str = ""
+    template_role: str = ""
     # (disabled clips are exempt from overlap; multicam_group manages flags)
 
 
@@ -101,6 +103,10 @@ class AddText(BaseModel):
     duration_frames: int = 60
     style_id: str = "caption.punchy_vi"
     lang: LanguageTag = DEFAULT_LANG
+    font_family: str = ""
+    text_style: dict = Field(default_factory=dict)
+    template_instance_id: str = ""
+    template_role: str = ""
 
 
 class ReplaceClip(BaseModel):
@@ -186,6 +192,8 @@ class AddTrack(BaseModel):
     op: Literal["add_track"] = "add_track"
     track_id: str
     type: str  # video | overlay | audio | text | adjustment
+    template_instance_id: str = ""
+    template_role: str = ""
 
 
 class RemoveTrack(BaseModel):
@@ -520,6 +528,17 @@ class SetCaptionFont(BaseModel):
     family: str = ""  # empty = clear to stack default
 
 
+class SetTemplateMeta(BaseModel):
+    """Record applied template provenance/params and/or brand-kit tokens on the project."""
+    op: Literal["set_template_meta"] = "set_template_meta"
+    template_id: str = ""
+    template_version: str = ""
+    template_instance_id: str = ""
+    template_aspect: str = ""
+    template_params: dict = Field(default_factory=dict)
+    brand_kit: dict | None = None
+
+
 class SetClipMatte(BaseModel):
     """Attach an alpha or luma track matte to an overlay clip."""
     op: Literal["set_clip_matte"] = "set_clip_matte"
@@ -540,7 +559,8 @@ Op = Annotated[
     InsertClip | RemoveClip | SplitAt | TrimClip | MoveClip | SetGain | SetEffect | RemoveEffect | SetTransition | AddText
     | ReplaceClip | DuplicateClip | AddMarker | SetSpeed | SetFade | SetTransform | SetLock | ImageAdjust | ImportSrt
     | RippleDelete | RemoveSilence | Slip | Slide | Roll | SetEq | SetDucking | SetLoudness | MotionAdd | MotionClear | AddTrack | SetChannels | CaptionWords | JCut | MountSequence | MulticamGroup | MulticamCut | MaskTrackAdd | MaskTrackClear | SetCaptionFont | SetAudioSpace | SetAudioClean | SetSpeedCurve | SetLayout
-    | AddVcmClip | SetVcmProps | SetVcmBinding | SetVcmModule | RemoveTrack | MoveTrack | SetTrackMute | SetClipMatte | ClearClipMatte,
+    | AddVcmClip | SetVcmProps | SetVcmBinding | SetVcmModule | RemoveTrack | MoveTrack | SetTrackMute | SetClipMatte | ClearClipMatte
+    | SetTemplateMeta,
     Field(discriminator="op"),
 ]
 

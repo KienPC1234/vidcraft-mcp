@@ -5,13 +5,11 @@ import unicodedata
 import uuid
 from pathlib import Path
 
-import yaml
-
 from vidcraft import __version__
 from vidcraft.app.assets import _resolve_asset, get_assets_manifest
 from vidcraft.domain.errors import err
 from vidcraft.domain.models import Canvas, Project, Timebase, Track
-from vidcraft.resources import packaged_yaml
+from vidcraft.resources import load_yaml_resource, packaged_yaml
 from vidcraft.settings import Settings
 from vidcraft.storage import registry
 from vidcraft.storage.store import load_project, read_manifest, save_revision, write_manifest
@@ -34,10 +32,8 @@ PRESETS = _formats_path()
 
 
 def _formats() -> dict:
-    if PRESETS is not None and PRESETS.exists():
-        with PRESETS.open(encoding="utf-8") as f:
-            return yaml.safe_load(f) or {}
-    return {}
+    data = load_yaml_resource("formats.yaml")
+    return data if isinstance(data, dict) else {}
 
 
 def slugify(name: str) -> str:
@@ -50,7 +46,8 @@ def slugify(name: str) -> str:
 
 def create_project(s: Settings, name: str, profile: str = "short_vertical",
                    policy_id: str = "personal_noncommercial",
-                   media_mode: str = "copy", brand_kit: str = "") -> Project:
+                   media_mode: str = "copy",
+                   brand_kit: str | dict = "") -> Project:
     fmts = _formats()
     if profile not in fmts:
         raise err("SCHEMA", f"Unknown profile {profile}", location={"profile": profile},
@@ -79,13 +76,21 @@ def create_project(s: Settings, name: str, profile: str = "short_vertical",
         f"machine with VIDCraft installed; open reads `.vidcraft/project.json`.\n",
         encoding="utf-8",
     )
+    manifest_brand: object = brand_kit
+    if isinstance(brand_kit, dict) or (isinstance(brand_kit, str) and brand_kit.strip().startswith("{")):
+        from vidcraft.app.brand_kit import normalize_brand_kit
+
+        kit = normalize_brand_kit(brand_kit)
+        if kit is not None:
+            manifest_brand = kit.model_dump(mode="json")
+            p.brand_kit = dict(manifest_brand)
     write_manifest(s, pid, {
         "name": name, "profile_id": profile, "media_mode": media_mode,
         "canvas": {"width": p.canvas.width, "height": p.canvas.height},
         "timebase": {"fps_num": p.timebase.fps_num, "fps_den": p.timebase.fps_den},
         "timeline": ".vidcraft/timeline.json",
         "asset_manifest": ".vidcraft/assets.json",
-        "current_revision": 1, "brand_kit": brand_kit,
+        "current_revision": 1, "brand_kit": manifest_brand,
         "vidcraft_version": __version__,
     })
     save_revision(s, p)
@@ -114,7 +119,10 @@ def open_project(s: Settings, project_id: str) -> dict:
             "tracks": [{"id": t.id, "type": t.type, "locked": t.locked,
                         "muted": t.muted} for t in p.tracks],
             "assets": len(assets), "missing": missing,
-            "media_mode": m.get("media_mode", "copy")}
+            "media_mode": m.get("media_mode", "copy"),
+            "template_id": m.get("template_id", p.template_id),
+            "template_version": m.get("template_version", p.template_version),
+            "brand_kit": m.get("brand_kit", p.brand_kit)}
 
 
 def list_projects(s: Settings) -> list[dict]:

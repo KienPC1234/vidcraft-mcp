@@ -277,12 +277,12 @@ P12 requires P11 completion plus demand evidence
 - **Expected file/module impact**: `src/vidcraft/templates/` (registry, schema, 10 built-in specs), `src/vidcraft/domain/models.py` (optional additive template metadata), `src/vidcraft/render/subtitle_ass.py`, `src/vidcraft/render/design_tokens.py`, `tests/test_p04_templates.py`.
 - **Dependencies**: `P03`.
 - **Implementation checklist**:
-  - [ ] Deduplicate YAML resource loading (`src/vidcraft/resources/` canonical).
-  - [ ] Implement versioned `TemplateSpec` schema, registry, compatibility check, and override validator.
-  - [ ] Implement Brand Kit persistence (colors, fonts, logo/watermark) and Vietnamese font fallback.
-  - [ ] Implement safe-zone caption wrapping and diacritic preservation checks.
-  - [ ] Implement all 10 templates with metadata, example inputs, preview output, and fallback behavior.
-  - [ ] Wire template application into `Simple Mode` (`video_style` / `video_create`) and `timeline_patch` cleanly with idempotent re-application.
+  - [x] Deduplicate YAML resource loading (`src/vidcraft/resources/` canonical).
+  - [x] Implement versioned `TemplateSpec` schema, registry, compatibility check, and override validator.
+  - [x] Implement Brand Kit persistence (colors, fonts, logo/watermark) and Vietnamese font fallback.
+  - [x] Implement safe-zone caption wrapping and diacritic preservation checks.
+  - [x] Implement all 10 templates with metadata, example inputs, preview output, and fallback behavior.
+  - [x] Wire template application into `Simple Mode` (`video_style` / `video_create`) and `timeline_patch` cleanly with idempotent re-application.
 - **Unit tests**: Template schema validation, idempotent re-apply without duplicate tracks/clips, Vietnamese diacritic + safe-zone bounding tests, compatibility fallback checks.
 - **Integration tests**: Render all 10 templates across supported aspect ratios (`9:16`, `16:9`, `1:1`) with Vietnamese captions and brand logo.
 - **End-to-end tests**: Create project -> apply template -> override params -> re-apply different template -> inspect PNG frame -> export MP4.
@@ -312,11 +312,11 @@ P12 requires P11 completion plus demand evidence
 - **Expected file/module impact**: `src/vidcraft/studio/` (server routes + static frontend assets), `src/vidcraft/preview/transport.py`, `src/vidcraft/app/director_revision.py`, `src/vidcraft/cli.py`, `tests/test_p05_studio.py`.
 - **Dependencies**: `P03`.
 - **Implementation checklist**:
-  - [ ] Build loopback Studio API routes (projects, timeline summary, preview stream, waveforms, jobs/cancel, revisions/diff, comments, approve/export) with strict `127.0.0.1` + token security.
-  - [ ] Build dark-theme minimalist Studio frontend (video player priority, frame stepping, timeline view, keyboard shortcuts, responsive & accessible controls).
-  - [ ] Wire frame-pinned comments so MCP tools (`director` / `video_status`) read creator feedback directly.
-  - [ ] Implement before/after revision comparison view and export profile selector.
-  - [ ] Ensure `vidcraft.mcp.server` has zero dependency on Studio when Studio is off.
+  - [x] Build loopback Studio API routes (projects, timeline summary, preview stream, waveforms, jobs/cancel, revisions/diff, comments, approve/export) with strict `127.0.0.1` + token security.
+  - [x] Build dark-theme minimalist Studio frontend (video player priority, frame stepping, timeline view, keyboard shortcuts, responsive & accessible controls).
+  - [x] Wire frame-pinned comments so MCP tools (`director` / `video_status`) read creator feedback directly.
+  - [x] Implement before/after revision comparison view and export profile selector.
+  - [x] Ensure `vidcraft.mcp.server` has zero dependency on Studio when Studio is off.
 - **Unit tests**: Studio API auth/token rejection, path traversal denial, comment persistence schema, zero-import isolation from MCP core.
 - **Integration tests**: Loopback HTTP tests for stream range requests, job progress/cancel, and comment round-trip to agent review tools.
 - **End-to-end tests**: Managed Playwright browser tests verifying video playback controls, frame stepping, comment creation pinned to revision/frame, before/after toggle, and live render progress bar.

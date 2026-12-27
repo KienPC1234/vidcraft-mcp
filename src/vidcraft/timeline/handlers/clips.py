@@ -91,6 +91,8 @@ def handle_insert_clip(ctx: OpCtx, op) -> None:
         duration_frames=int(dur),
         text=op_get(op, "text", "") or "",
         style_id=op_get(op, "style_id", "") or "",
+        template_instance_id=str(op_get(op, "template_instance_id", "") or ""),
+        template_role=str(op_get(op, "template_role", "") or ""),
         enabled=bool(op_get(op, "enabled", True)),
     )
     track.clips.append(clip)

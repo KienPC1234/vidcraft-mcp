@@ -9,6 +9,7 @@
 | Check core vs optional capabilities | [Capabilities Matrix](CAPABILITIES.md) and [Current status](STATUS.md) |
 | Resolve setup, path, or render errors | [Troubleshooting](TROUBLESHOOTING.md) |
 | Edit, preview, verify, and deliver through MCP | [MCP Modes](MCP_MODES.md), [Simple MCP](SIMPLE_MCP.md), [Agent Workflows](AGENT_WORKFLOWS.md), and [Full MCP Workflow](MCP_WORKFLOW.md) |
+| Review drafts in the local browser Studio | [Studio Web UI](STUDIO.md) |
 | Install or choose an agent skill | [Skill guide](SKILLS.md) |
 | Understand architecture, contracts, and internals | [Developer Guide](DEVELOPER_GUIDE.md) and [Current architecture](architecture/README.md) |
 | Run checks or change the project | [Contributing](../CONTRIBUTING.md) and [repository rules](../AGENTS.md) |
@@ -21,6 +22,7 @@
 - [VCM media slots](VCM_MEDIA_SLOTS.md)
 - [Speech cleanup](AUDIO_CLEAN.md) and [optional local ML backends](GPU_SETUP.md)
 - [Error envelopes](ERROR_CODES.md) and [performance measurements](BENCHMARKS.md)
+- [VidCraft Studio Web UI](STUDIO.md): local loopback review player, timeline, frame comments, approval, export profiles
 - [Commit policy](COMMIT_POLICY.md)
 
 ## Ownership and evidence

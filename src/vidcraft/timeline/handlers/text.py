@@ -32,6 +32,10 @@ def handle_add_text(ctx: OpCtx, op) -> None:
         text=text,
         lang=op_get(op, "lang", DEFAULT_LANG),
         style_id=op_get(op, "style_id", ""),
+        font_family=str(op_get(op, "font_family", "") or ""),
+        text_style=dict(op_get(op, "text_style", {}) or {}),
+        template_instance_id=str(op_get(op, "template_instance_id", "") or ""),
+        template_role=str(op_get(op, "template_role", "") or ""),
     )
     track.clips.append(clip)
     ctx.touched.append(clip.id)

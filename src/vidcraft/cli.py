@@ -1110,6 +1110,45 @@ def preview_serve(port: int) -> None:
         service.close()
 
 
+@main.command("studio")
+@click.option("--port", default=0, type=int,
+              help="Loopback port (0 = ephemeral)")
+@click.option("--project", default="", help="Optional project id to open in the UI")
+@click.option("--no-open", is_flag=True, help="Do not open the default browser")
+def studio_cmd(port: int, project: str, no_open: bool) -> None:
+    """Launch the local VidCraft Studio review UI on 127.0.0.1.
+
+    Opt-in browser UI for preview playback, timeline review, frame comments,
+    approval, and export. Prints the URL and a per-start bearer token; the MCP
+    server never imports or starts Studio automatically. Ctrl+C stops it.
+    """
+    import time as _time
+    import webbrowser
+
+    from vidcraft.studio.server import StudioServer
+
+    server = StudioServer(SETTINGS, port=int(port)).start()
+    target = f"{server.url}/?token={server.token}"
+    if project:
+        target += f"&project_id={project}"
+    click.echo(f"studio url:    {target}")
+    click.echo(f"auth header:   X-VidCraft-Token: {server.token}")
+    click.echo("routes:        /api/projects /api/project /api/timeline /api/frame /api/media/stream /api/waveform /api/jobs /api/revisions /api/comments /api/approval /api/export/profiles")
+    click.echo("Ctrl+C to stop.")
+    if not no_open:
+        try:
+            webbrowser.open(target)
+        except Exception:  # noqa: BLE001 — headless environments keep running
+            pass
+    try:
+        while True:
+            _time.sleep(1.0)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        server.stop()
+
+
 @main.command("mcp")
 @click.option("--mode", default=None, help="MCP tool exposure mode: simple or full (overrides VIDCRAFT_MCP_MODE)")
 def mcp_cmd(mode: str | None) -> None:

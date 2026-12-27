@@ -89,6 +89,26 @@ def sync_manifest_revision(s: Settings, project: Project, extra: dict[str, Any] 
             "asset_manifest": ".vidcraft/assets.json",
             "current_revision": project.revision,
         })
+        # Additive P04 metadata: only written when present so legacy
+        # manifests with e.g. a string ``brand_kit`` remain untouched.
+        for key in ("template_id", "template_version", "template_instance_id",
+                    "template_aspect"):
+            val = getattr(project, key, "")
+            if val:
+                m[key] = val
+        tparams = getattr(project, "template_params", None) or {}
+        if tparams:
+            m["template_params"] = dict(tparams)
+        if getattr(project, "template_id", ""):
+            m["template"] = {
+                "id": project.template_id,
+                "version": project.template_version,
+                "instance_id": project.template_instance_id,
+                "aspect": project.template_aspect,
+            }
+        bkit = getattr(project, "brand_kit", None) or {}
+        if bkit:
+            m["brand_kit"] = dict(bkit)
         if extra:
             m.update(extra)
         write_manifest(s, project.project_id, m)
@@ -182,6 +202,32 @@ def _snapshot_source(s: Settings, project_id: str, revision: int) -> Path | None
         if cand.exists():
             return cand
     return None
+
+
+def load_revision_snapshot(s: Settings, project_id: str, revision: int) -> Project:
+    """Load one immutable revision snapshot (or current timeline when matching).
+
+    Read-only helper used by Studio history/diff/frame comparison.
+    """
+    from vidcraft.domain.errors import err
+    from vidcraft.storage.project_id import validate_project_id
+
+    validate_project_id(project_id)
+    current = load_project(s, project_id)
+    if int(revision) == int(current.revision):
+        return current
+    snap = _snapshot_source(s, project_id, int(revision))
+    if snap is None:
+        raise err("NOT_FOUND", f"Revision {revision} snapshot not found",
+                  location={"project_id": project_id, "revision": int(revision)},
+                  suggestions=[{"action": "list revisions"}])
+    try:
+        proj = Project.model_validate(json.loads(snap.read_text(encoding="utf-8")))
+    except Exception as exc:  # noqa: BLE001
+        raise err("MEDIA", f"Revision {revision} snapshot is unreadable",
+                  location={"project_id": project_id, "revision": int(revision)}) from exc
+    proj.project_id = project_id
+    return proj
 
 
 def branch_project(s: Settings, project_id: str, name: str,

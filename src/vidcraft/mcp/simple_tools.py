@@ -524,6 +524,15 @@ class SimpleToolsService:
         }
         if missing:
             summary["missing_assets"] = list(missing)
+        if project.template_id:
+            summary["template"] = {
+                "id": project.template_id,
+                "version": project.template_version,
+                "instance_id": project.template_instance_id,
+                "aspect": project.template_aspect,
+            }
+        if project.brand_kit:
+            summary["brand_kit_name"] = str(project.brand_kit.get("name") or "")
         if detail == "detailed":
             summary["clip_ids"] = [
                 {
@@ -543,7 +552,11 @@ class SimpleToolsService:
     def video_project(
         self,
         *,
-        action: Literal["create", "open", "list", "inspect", "close_session"] = "open",
+        action: Literal[
+            "create", "open", "list", "inspect", "close_session",
+            "template_list", "template_inspect", "template_preview",
+            "apply_template", "brand_kit_get", "brand_kit_set",
+        ] = "open",
         project_id: str = "",
         session_id: str = "",
         name: str = "Untitled",
@@ -551,12 +564,171 @@ class SimpleToolsService:
         media_mode: Literal["copy", "link"] = "copy",
         media_paths: list[str] | None = None,
         detail: Literal["summary", "normal", "detailed"] = "normal",
+        template_id: str = "",
+        template_params: dict[str, Any] | None = None,
+        aspect: str = "",
+        instance_id: str = "default",
+        brand_kit: dict[str, Any] | None = None,
+        captions: list[SimpleCaptionCue] | None = None,
+        base_revision: Annotated[int | None, Field(ge=1)] = None,
+        request_id: str = "",
     ) -> dict[str, Any]:
         from vidcraft.app.assets import ingest_local
         from vidcraft.app.projects import create_project, list_profiles, list_projects, open_project
 
         s = self._get_settings()
         try:
+            if action == "template_list":
+                from vidcraft.templates.service import list_templates
+
+                catalog = list_templates()
+                templates = [
+                    {
+                        "id": t["id"], "name": t["name"], "version": t["version"],
+                        "supported_aspects": t["supported_aspects"],
+                        "required_capabilities": t["required_capabilities"],
+                        "fallback": t["fallback"],
+                        "description": t["description"],
+                    }
+                    for t in catalog["templates"]
+                ]
+                return _compact_ok(
+                    summary=f"{len(templates)} template(s) available",
+                    data={"templates": templates, "caption_presets": catalog["caption_presets"]},
+                    next_actions=["video_project"],
+                )
+
+            if action == "template_inspect":
+                from vidcraft.templates.service import template_details
+
+                if not template_id:
+                    return _compact_error(err("SCHEMA", "template_inspect requires template_id").payload)
+                tpl_detail = template_details(
+                    template_id, aspect=aspect or None,
+                    overrides=template_params or {},
+                )
+                return _compact_ok(
+                    summary=f"{tpl_detail['name']} v{tpl_detail['version']}",
+                    data=tpl_detail,
+                )
+
+            if action == "template_preview":
+                import base64
+
+                from vidcraft.app.brand_kit import load_brand_kit
+                from vidcraft.templates.service import preview_template
+
+                if not template_id:
+                    return _compact_error(err("SCHEMA", "template_preview requires template_id").payload)
+                preview_kit = brand_kit
+                if preview_kit is None and project_id:
+                    loaded_preview = load_brand_kit(s, project_id)
+                    preview_kit = loaded_preview.model_dump(mode="json") if loaded_preview else None
+                cue_dicts = [
+                    c.model_dump(exclude_none=True) if hasattr(c, "model_dump") else c
+                    for c in (captions or [])
+                ]
+                png, meta = preview_template(
+                    template_id, aspect=aspect or "9:16",
+                    overrides=template_params or {}, brand_kit=preview_kit,
+                    captions=cue_dicts or None,
+                )
+                meta["png_base64"] = base64.b64encode(png).decode("ascii")
+                return _compact_ok(
+                    summary=f"Template preview {meta['template_name']} ({meta['aspect']})",
+                    data=meta,
+                )
+
+            if action == "brand_kit_get":
+                from vidcraft.app.brand_kit import load_brand_kit
+
+                _s, st, p = self._resolve_target(session_id=session_id, project_id=project_id)
+                fetched_kit = load_brand_kit(s, p.project_id, project=p)
+                return _compact_ok(
+                    session_id=st.session_id if st else "",
+                    project_id=p.project_id,
+                    revision=p.revision,
+                    summary=f"Brand kit {'present' if fetched_kit else 'not set'}",
+                    data={"brand_kit": fetched_kit.model_dump(mode="json") if fetched_kit else None},
+                )
+
+            if action == "brand_kit_set":
+                from vidcraft.app.brand_kit import load_brand_kit, set_brand_kit
+
+                _s, st, p = self._resolve_target(session_id=session_id, project_id=project_id)
+                if brand_kit is None:
+                    return _compact_error(
+                        err("SCHEMA", "brand_kit_set requires brand_kit").payload,
+                        session_id=st.session_id if st else "",
+                        project_id=p.project_id,
+                    )
+                expected = base_revision if base_revision is not None else (
+                    st.last_revision if st else p.revision
+                )
+                res = set_brand_kit(
+                    s, p.project_id, brand_kit, base_revision=expected,
+                    request_id=request_id,
+                )
+                new_rev = int(res["revision"])
+                self.sessions.update_revision(
+                    st.session_id if st else "", p.project_id, new_rev,
+                    parent_revision=p.revision, summary="Update brand kit",
+                )
+                saved_kit = load_brand_kit(s, p.project_id)
+                return _compact_ok(
+                    session_id=st.session_id if st else "",
+                    project_id=p.project_id,
+                    revision=new_rev,
+                    summary="Brand kit saved",
+                    data={"brand_kit": saved_kit.model_dump(mode="json") if saved_kit else None},
+                    next_actions=["video_project", "video_edit"],
+                )
+
+            if action == "apply_template":
+                from vidcraft.templates.service import apply_template
+
+                if not template_id:
+                    return _compact_error(err("SCHEMA", "apply_template requires template_id").payload)
+                _s, st, p = self._resolve_target(session_id=session_id, project_id=project_id)
+                expected = base_revision if base_revision is not None else (
+                    st.last_revision if st else p.revision
+                )
+                cue_dicts = [
+                    c.model_dump(exclude_none=True) if hasattr(c, "model_dump") else c
+                    for c in (captions or [])
+                ]
+                res = apply_template(
+                    s, self._get_trust_store(), p.project_id, template_id,
+                    base_revision=expected, overrides=template_params or {},
+                    aspect=aspect or None, instance_id=instance_id or "default",
+                    brand_kit=brand_kit, captions=cue_dicts or None,
+                    request_id=request_id,
+                )
+                new_rev = int(res["revision"])
+                self.sessions.update_revision(
+                    st.session_id if st else "", p.project_id, new_rev,
+                    parent_revision=p.revision,
+                    summary=f"Apply template {res['template_id']} v{res['template_version']}",
+                )
+                return _compact_ok(
+                    session_id=st.session_id if st else "",
+                    project_id=p.project_id,
+                    revision=new_rev,
+                    summary=f"Applied {res['template_name']} v{res['template_version']} ({res['aspect']})",
+                    data={
+                        "template_id": res["template_id"],
+                        "template_version": res["template_version"],
+                        "instance_id": res["instance_id"],
+                        "aspect": res["aspect"],
+                        "effective_params": res["effective_params"],
+                        "compatibility": res["compatibility"],
+                        "manifest": res["manifest"],
+                        "op_count": res["op_count"],
+                    },
+                    warnings=res.get("warnings"),
+                    next_actions=["video_preview", "video_export"],
+                )
+
             if action == "list":
                 projects = list_projects(s)
                 if detail == "summary":
@@ -1724,6 +1896,7 @@ class SimpleToolsService:
             rev: int | None = None
             sid = ""
             pid = project_id
+            current_project: Project | None = None
 
             if session_id:
                 st = self.sessions.get_session(session_id)
@@ -1732,6 +1905,7 @@ class SimpleToolsService:
                 if project_id and project_id != pid:
                     raise err("POLICY", f"Session {session_id!r} belongs to {pid!r}, not {project_id!r}")
                 p = load_edit_revision(s, pid)
+                current_project = p
                 rev = p.revision
                 data["project"] = self._project_summary(p, detail=detail)
                 data["session"] = {
@@ -1742,10 +1916,18 @@ class SimpleToolsService:
                 }
             elif pid:
                 p = load_edit_revision(s, pid)
+                current_project = p
                 rev = p.revision
                 data["project"] = self._project_summary(p, detail=detail)
             else:
                 data["active_sessions"] = self.sessions.list_sessions()
+            if current_project is not None:
+                from vidcraft.app.director_revision import load_creative_reviews
+
+                data["creative_reviews"] = load_creative_reviews(
+                    s, current_project.project_id,
+                    revision=current_project.revision,
+                )[-20:]
 
             if job_id:
                 if not pid:
@@ -1837,7 +2019,11 @@ def register_simple_tools(
 
     @server.tool()
     def video_project(
-        action: Literal["create", "open", "list", "inspect", "close_session"] = "open",
+        action: Literal[
+            "create", "open", "list", "inspect", "close_session",
+            "template_list", "template_inspect", "template_preview",
+            "apply_template", "brand_kit_get", "brand_kit_set",
+        ] = "open",
         project_id: str = "",
         session_id: str = "",
         name: str = "Untitled",
@@ -1845,12 +2031,24 @@ def register_simple_tools(
         media_mode: Literal["copy", "link"] = "copy",
         media_paths: list[str] | None = None,
         detail: Literal["summary", "normal", "detailed"] = "normal",
+        template_id: str = "",
+        template_params: dict[str, Any] | None = None,
+        aspect: str = "",
+        instance_id: str = "default",
+        brand_kit: dict[str, Any] | None = None,
+        captions: list[SimpleCaptionCue] | None = None,
+        base_revision: Annotated[int | None, Field(ge=1)] = None,
+        request_id: str = "",
     ) -> dict:
-        """Create, open, list, or inspect projects and manage editing sessions."""
+        """Create/open/list/inspect projects, manage sessions, or apply P04 templates and brand kits."""
         return svc.video_project(
             action=action, project_id=project_id, session_id=session_id,
             name=name, profile=profile, media_mode=media_mode,
             media_paths=media_paths, detail=detail,
+            template_id=template_id, template_params=template_params,
+            aspect=aspect, instance_id=instance_id, brand_kit=brand_kit,
+            captions=captions, base_revision=base_revision,
+            request_id=request_id,
         )
 
     @server.tool()

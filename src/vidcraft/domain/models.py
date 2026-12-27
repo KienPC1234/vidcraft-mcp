@@ -108,6 +108,12 @@ class Clip(BaseModel):
     style_id: str = ""
     font_family: str = ""  # per-clip caption face; "" = project/global stack
     words: list = Field(default_factory=list)  # [{text,start_ms,end_ms}] karaoke, clip-relative
+    # Additive P04 template provenance (legacy clips default empty).
+    template_instance_id: str = ""
+    template_role: str = ""
+    # Optional per-clip caption styling overrides set by templates
+    # ({fill, outline, outline_px, size_px, font_stack, position, ...}).
+    text_style: dict = Field(default_factory=dict)
     enabled: bool = True
 
     @model_validator(mode="after")
@@ -131,6 +137,9 @@ class Track(BaseModel):
     clips: list[Clip] = Field(default_factory=list)
     muted: bool = False
     locked: bool = False
+    # Additive P04 template provenance (legacy tracks default empty).
+    template_instance_id: str = ""
+    template_role: str = ""
 
 
 class Project(BaseModel):
@@ -151,6 +160,14 @@ class Project(BaseModel):
     # project-level audio policy (P1): duck voice-over-music, loudness target
     audio_duck: dict = Field(default_factory=dict)  # {voice_track, music_tracks[], threshold_db, ratio, attack_ms, release_ms}
     audio_loudness: dict = Field(default_factory=dict)  # {target_lufs, true_peak}
+    # Additive P04 template + brand-kit metadata. Legacy projects load with
+    # every field empty; the optional manifest mirrors these values.
+    template_id: str = ""
+    template_version: str = ""
+    template_instance_id: str = ""
+    template_aspect: str = ""
+    template_params: dict = Field(default_factory=dict)
+    brand_kit: dict = Field(default_factory=dict)
 
     @field_validator("markers")
     @classmethod

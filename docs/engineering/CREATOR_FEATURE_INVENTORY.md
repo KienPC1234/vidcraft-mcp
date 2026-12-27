@@ -16,8 +16,8 @@ Notice the five-column verification legend used in the summary table: `Impl` (co
 | P01 Presentation & Demo | Existing | Existing | Existing | Existing | Verified (Linux) | `EXISTING` |
 | P02 Setup & Onboarding | Existing | Existing | Existing | Existing | Verified (Linux) | `EXISTING` |
 | P03 Simple MCP & Agent UX | Partial | Existing (42-tool) | Existing | Partial | Verified (42-tool stdio) | `PARTIAL` |
-| P04 Templates, Captions & Brand Kit | Partial | Partial | Partial | Missing | Verified (ASS/tokens only) | `PARTIAL` |
-| P05 Studio Web UI | Partial (HTTP PNG) | Partial (`preview-serve`) | Partial | Missing | Missing | `PARTIAL` / `MISSING` |
+| P04 Templates, Captions & Brand Kit | Existing | Existing (`test_p04_templates.py`) | Existing (`STUDIO.md`/progress) | Existing | Verified (Linux) | `EXISTING` |
+| P05 Studio Web UI | Existing (`studio/`) | Existing (`test_p05_studio.py` + Playwright) | Existing (`STUDIO.md`) | Existing | Verified (Linux) | `EXISTING` |
 | P06 Text-Based Editing | Partial | Partial | Partial | Missing | Partial | `PARTIAL` |
 | P07 Podcast to Shorts & Reframe | Partial | Partial | Partial | Missing | Missing | `PARTIAL` |
 | P08 Creative Automation | Partial | Partial | Partial | Missing | Partial | `PARTIAL` |
@@ -139,8 +139,8 @@ Notice the five-column verification legend used in the summary table: `Impl` (co
 | **Feature ID** | `P04-01` |
 | **Name** | Versioned Template Schema, Registry & 10 Creator Templates |
 | **Related phase** | `P04` |
-| **Current status** | `MISSING` |
-| **Existing modules** | `src/vidcraft/render/design_tokens.py`, `src/vidcraft/render/layouts.py`, `src/vidcraft/resources/formats.yaml`, `src/vidcraft/codevideo/primitives.py` |
+| **Current status** | `EXISTING` (P04) |
+| **Existing modules** | `src/vidcraft/templates/`, `src/vidcraft/render/design_tokens.py`, `src/vidcraft/render/layouts.py`, `src/vidcraft/resources/formats.yaml`, `src/vidcraft/codevideo/primitives.py` |
 | **Existing MCP tools** | `project_create` (canvas profile only), `thumbnail` (template specs for stills only) |
 | **Existing CLI commands** | None |
 | **Existing tests** | `tests/test_expansion_design_tokens.py`, `tests/test_expansion_templates.py` (thumbnail templates only) |
@@ -155,8 +155,8 @@ Notice the five-column verification legend used in the summary table: `Impl` (co
 | **Feature ID** | `P04-02` |
 | **Name** | Vietnamese Captions, Font Fallback, Safe Zones & Brand Kit |
 | **Related phase** | `P04` |
-| **Current status** | `PARTIAL` |
-| **Existing modules** | `src/vidcraft/render/subtitle_ass.py`, `src/vidcraft/render/design_tokens.py` (`BrandKit`), `src/vidcraft/app/assets.py` (`register_font_family`), `src/vidcraft/resources/formats.yaml` |
+| **Current status** | `EXISTING` (P04) |
+| **Existing modules** | `src/vidcraft/templates/`, `src/vidcraft/render/subtitle_ass.py`, `src/vidcraft/render/design_tokens.py` (`BrandKit`), `src/vidcraft/app/assets.py` (`register_font_family`), `src/vidcraft/resources/formats.yaml` |
 | **Existing MCP tools** | `timeline_patch` (`add_text`, `import_srt`, `caption_words`, `set_caption_font`), `project_maintain` (`font_attach`) |
 | **Existing CLI commands** | `vidcraft font-attach` |
 | **Existing tests** | `tests/test_ass_unicode.py`, `tests/test_audio_captions.py`, `tests/test_wave12_narration_animation.py` |
@@ -173,7 +173,7 @@ Notice the five-column verification legend used in the summary table: `Impl` (co
 | **Feature ID** | `P05-01` |
 | **Name** | Local Browser Review Studio (Player, Timeline, Comments, Approval) |
 | **Related phase** | `P05` |
-| **Current status** | `PARTIAL` (transport only) / `MISSING` (Web UI) |
+| **Current status** | `EXISTING` (P05 Studio) |
 | **Existing modules** | `src/vidcraft/preview/transport.py`, `src/vidcraft/preview/service.py`, `src/vidcraft/app/director_revision.py` (`CreativeReviewIn`), `src/vidcraft/media/proxy.py` (waveforms) |
 | **Existing MCP tools** | `preview`, `director` (`attach_creative_review`), `job_get`, `job_cancel` |
 | **Existing CLI commands** | `vidcraft preview-serve` |

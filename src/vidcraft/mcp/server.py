@@ -148,7 +148,10 @@ def project_maintain(inp: MaintainIn) -> dict:
     retarget (same-fps profile switch, with base_revision and dry_run),
     export_images (standalone photo export),
     collage, transcript_attach (user-supplied transcript, never ML),
-    font_attach (declare a family name for ingested font assets)."""
+    font_attach (declare a family name for ingested font assets),
+    template_list/template_inspect/template_preview/template_apply
+    (versioned P04 templates with overrides and idempotent re-apply), and
+    brand_kit_get/brand_kit_set (persistent colors/fonts/logo/watermark)."""
     return _t_project.project_maintain_impl(SETTINGS, inp)
 
 

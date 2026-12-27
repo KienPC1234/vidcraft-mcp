@@ -61,6 +61,7 @@ from .structure import (
     handle_set_lock,
     handle_set_track_mute,
     handle_set_vcm_binding,
+    handle_set_template_meta,
     handle_set_vcm_module,
     handle_set_vcm_props,
 )
@@ -191,6 +192,8 @@ def apply_ops(project: Project, ops: list) -> tuple[Project, dict]:
                 handle_set_caption_font(ctx, op)
             elif kind == "jcut":
                 handle_jcut(ctx, op)
+            elif kind == "set_template_meta":
+                handle_set_template_meta(ctx, op)
             else:
                 raise E.err("UNSUPPORTED", f"Unknown op {kind}", location={})
 

@@ -12,7 +12,7 @@ from pathlib import Path
 import yaml
 from pydantic import BaseModel, Field
 
-from vidcraft.resources import packaged_yaml
+from vidcraft.resources import load_yaml_resource, packaged_yaml
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 DEFAULT_CATALOG = REPO_ROOT / "presets" / "effects.yaml"
@@ -52,16 +52,17 @@ def _catalog_path() -> Path:
 
 @lru_cache(maxsize=1)
 def load_catalog(path: str | Path | None = None) -> dict[str, EffectDef]:
-    p = Path(path) if path else _catalog_path()
-    if not p.exists():
-        return {}
+    if path is not None:
+        p = Path(path)
+        if not p.exists():
+            return {}
+        docs = [doc for doc in yaml.safe_load_all(p.read_text(encoding="utf-8")) if doc]
+    else:
+        docs = load_yaml_resource("effects.yaml", many=True)
     out: dict[str, EffectDef] = {}
-    with p.open(encoding="utf-8") as f:
-        for doc in yaml.safe_load_all(f):
-            if not doc:
-                continue
-            ef = EffectDef.model_validate(doc)
-            out[ef.id] = ef
+    for doc in docs:
+        ef = EffectDef.model_validate(doc)
+        out[ef.id] = ef
     return out
 
 

@@ -458,6 +458,18 @@ class _Manager:
         ev = self._cancel.get(job_id)
         return bool(ev is not None and ev.is_set())
 
+    def list(self, s: Settings, project_id: str, *,
+             limit: int = 50) -> list[dict[str, Any]]:
+        with self._cond:
+            self._ensure_loaded(s, project_id)
+            rows = [
+                rec for rec in self._jobs.values()
+                if rec.get("project_id") == project_id
+            ]
+            rows.sort(key=lambda rec: float(rec.get("created_at") or 0.0),
+                      reverse=True)
+            return [self._snapshot(rec) for rec in rows[:max(1, int(limit))]]
+
 
 _MANAGER = _Manager()
 
@@ -489,6 +501,10 @@ def wait_job(s: Settings, project_id: str, job_id: str, *,
 
 def cancel_job(s: Settings, project_id: str, job_id: str) -> dict:
     return _MANAGER.cancel(s, project_id, job_id)
+
+
+def list_jobs(s: Settings, project_id: str, *, limit: int = 50) -> list[dict]:
+    return _MANAGER.list(s, project_id, limit=limit)
 
 
 def add_listener(fn: Callable[[str, str, dict[str, Any]], None]) -> None:

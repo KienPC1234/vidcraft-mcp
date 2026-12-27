@@ -1,0 +1,200 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <title>VidCraft Studio</title>
+  <link rel="stylesheet" href="/assets/styles.css">
+</head>
+<body>
+  <a class="skip-link" href="#timeline">Skip to timeline</a>
+  <header class="app-header">
+    <div class="brand">
+      <span class="brand-mark" aria-hidden="true">VC</span>
+      <div>
+        <h1>VidCraft Studio</h1>
+        <p class="subtitle">Local review, frame comments, approval &amp; export</p>
+      </div>
+    </div>
+    <div class="project-picker">
+      <label for="project-select" class="sr-only">Project</label>
+      <select id="project-select" aria-label="Select project"></select>
+      <button id="refresh-btn" type="button" class="btn secondary" aria-label="Refresh project data">Refresh</button>
+    </div>
+  </header>
+
+  <div id="auth-panel" class="auth-panel" hidden>
+    <form id="token-form" class="card compact">
+      <label for="token-input">Studio access token</label>
+      <div class="row">
+        <input id="token-input" type="password" autocomplete="off" placeholder="Paste token from `vidcraft studio`" required>
+        <button type="submit" class="btn primary">Open Studio</button>
+      </div>
+      <p class="hint">The token stays in memory for this tab and is sent as <code>X-VidCraft-Token</code>.</p>
+    </form>
+  </div>
+
+  <div id="loading-bar" class="loading-bar" role="status" aria-live="polite" hidden>
+    <span class="spinner" aria-hidden="true"></span><span id="loading-text">Loading…</span>
+  </div>
+  <div id="error-banner" class="error-banner" role="alert" hidden>
+    <span id="error-text"></span>
+    <button id="error-dismiss" type="button" class="btn small secondary" aria-label="Dismiss error">Dismiss</button>
+  </div>
+  <div id="status-line" class="status-line" role="status" aria-live="polite"></div>
+
+  <main id="studio-app" class="studio-grid" aria-busy="true">
+    <aside class="sidebar left" aria-label="Projects, assets and revisions">
+      <section class="panel" aria-labelledby="projects-heading">
+        <h2 id="projects-heading">Projects</h2>
+        <div id="project-list" class="list empty-state">Choose a project above.</div>
+      </section>
+      <section class="panel" aria-labelledby="assets-heading">
+        <h2 id="assets-heading">Assets</h2>
+        <ul id="asset-list" class="list" aria-label="Project assets"></ul>
+        <p id="assets-empty" class="empty-state">No assets ingested yet.</p>
+      </section>
+      <section class="panel" aria-labelledby="revisions-heading">
+        <h2 id="revisions-heading">Revisions</h2>
+        <ul id="revision-list" class="list" aria-label="Revisions"></ul>
+        <p id="revisions-empty" class="empty-state">No revisions yet.</p>
+        <div class="compare-controls">
+          <label class="checkbox-label">
+            <input id="compare-toggle" type="checkbox">
+            Compare revisions
+          </label>
+          <div class="row two">
+            <label>Before <select id="compare-from" aria-label="Before revision"></select></label>
+            <label>After <select id="compare-to" aria-label="After revision"></select></label>
+          </div>
+          <p id="revision-diff" class="hint" aria-live="polite"></p>
+        </div>
+      </section>
+    </aside>
+
+    <section class="center-column" aria-label="Preview and timeline">
+      <section class="panel player-panel" aria-labelledby="player-heading">
+        <div class="panel-head">
+          <h2 id="player-heading">Preview</h2>
+          <span id="revision-badge" class="badge">rev —</span>
+        </div>
+        <div class="player-stage">
+          <video id="player" class="player-media" playsinline preload="metadata" aria-label="Preview video player"></video>
+          <img id="frame-image" class="player-media" alt="Rendered preview frame" hidden>
+          <div id="player-empty" class="empty-state overlay">Render a preview or pick a project to start reviewing.</div>
+          <div id="compare-strip" class="compare-strip" hidden>
+            <figure>
+              <img id="compare-before-img" alt="Before revision frame">
+              <figcaption id="compare-before-label">Before</figcaption>
+            </figure>
+            <figure>
+              <img id="compare-after-img" alt="After revision frame">
+              <figcaption id="compare-after-label">After</figcaption>
+            </figure>
+          </div>
+        </div>
+        <div class="player-controls" role="group" aria-label="Video playback controls">
+          <button id="play-pause-btn" type="button" class="btn icon" aria-label="Play">▶</button>
+          <button id="prev-frame-btn" type="button" class="btn icon" aria-label="Previous frame">⏮</button>
+          <button id="next-frame-btn" type="button" class="btn icon" aria-label="Next frame">⏭</button>
+          <label class="sr-only" for="seek-slider">Seek frame</label>
+          <input id="seek-slider" type="range" min="0" max="1" value="0" step="1" aria-label="Seek timeline frame">
+          <span id="time-readout" class="time-readout" aria-live="off">00:00.00 / 00:00.00</span>
+          <span id="frame-readout" class="badge subtle">frame 0</span>
+        </div>
+      </section>
+
+      <section class="panel waveform-panel" aria-labelledby="waveform-heading">
+        <div class="panel-head">
+          <h2 id="waveform-heading">Waveform</h2>
+          <span id="waveform-state" class="hint">No audio peaks yet.</span>
+        </div>
+        <canvas id="waveform" width="900" height="96" aria-label="Audio waveform peaks" role="img"></canvas>
+      </section>
+
+      <section class="panel timeline-panel" id="timeline" aria-labelledby="timeline-heading" tabindex="-1">
+        <div class="panel-head">
+          <h2 id="timeline-heading">Timeline <span class="hint">(read-only)</span></h2>
+          <span id="timeline-meta" class="hint"></span>
+        </div>
+        <div id="timeline-ruler" class="timeline-ruler" aria-hidden="true"></div>
+        <div id="timeline-tracks" class="timeline-tracks" role="list" aria-label="Timeline tracks and clips"></div>
+        <p id="timeline-empty" class="empty-state">No clips on this timeline.</p>
+        <div id="clip-detail" class="clip-detail" aria-live="polite"></div>
+      </section>
+    </section>
+
+    <aside class="sidebar right" aria-label="Review, jobs and export">
+      <section class="panel jobs-panel" aria-labelledby="jobs-heading">
+        <div class="panel-head">
+          <h2 id="jobs-heading">Render jobs</h2>
+          <button id="render-preview-btn" type="button" class="btn small primary">Render preview</button>
+        </div>
+        <div id="jobs-list" class="list" role="list"></div>
+        <p id="jobs-empty" class="empty-state">No render jobs yet.</p>
+      </section>
+
+      <section class="panel comments-panel" aria-labelledby="comments-heading">
+        <h2 id="comments-heading">Frame comments</h2>
+        <form id="comment-form" class="stack" novalidate>
+          <div class="row two">
+            <label>Author
+              <input id="comment-author" type="text" value="Studio Reviewer" maxlength="128">
+            </label>
+            <label>Verdict
+              <select id="comment-verdict">
+                <option value="comment">Comment</option>
+                <option value="revise">Needs revision</option>
+                <option value="approved">Approved</option>
+              </select>
+            </label>
+          </div>
+          <p class="hint" id="comment-frame-hint">Pinned to frame 0</p>
+          <label for="comment-text">Comment for the AI agent</label>
+          <textarea id="comment-text" rows="3" maxlength="2000" required placeholder="What should change at this exact frame?"></textarea>
+          <button type="submit" class="btn primary">Add frame comment</button>
+        </form>
+        <ul id="comment-list" class="list" aria-label="Revision comments"></ul>
+        <p id="comments-empty" class="empty-state">No comments on this revision yet.</p>
+      </section>
+
+      <section class="panel approval-panel" aria-labelledby="approval-heading">
+        <h2 id="approval-heading">Approval &amp; export</h2>
+        <p id="approval-status" class="approval-status" aria-live="polite">Not approved</p>
+        <div class="row two">
+          <button id="approve-btn" type="button" class="btn primary">Approve revision</button>
+          <button id="changes-btn" type="button" class="btn secondary">Request changes</button>
+        </div>
+        <label for="export-profile">Export profile</label>
+        <select id="export-profile" aria-label="Export profile"></select>
+        <label class="checkbox-label">
+          <input id="export-subtitles" type="checkbox"> Burn subtitles
+        </label>
+        <label class="checkbox-label">
+          <input id="export-strict" type="checkbox" checked> Strict QA preflight
+        </label>
+        <button id="export-btn" type="button" class="btn primary" disabled>Export MP4</button>
+        <p id="export-status" class="hint" aria-live="polite"></p>
+      </section>
+
+      <section class="panel shortcuts-panel" aria-labelledby="shortcuts-heading">
+        <h2 id="shortcuts-heading">Keyboard shortcuts</h2>
+        <dl class="shortcuts">
+          <dt><kbd>Space</kbd> / <kbd>K</kbd></dt><dd>Play / pause</dd>
+          <dt><kbd>←</kbd> / <kbd>→</kbd></dt><dd>Previous / next frame</dd>
+          <dt><kbd>Shift</kbd> + <kbd>←</kbd>/<kbd>→</kbd></dt><dd>Jump 10 frames</dd>
+          <dt><kbd>Home</kbd> / <kbd>End</kbd></dt><dd>Start / end</dd>
+          <dt><kbd>C</kbd></dt><dd>Focus comment box</dd>
+          <dt><kbd>R</kbd></dt><dd>Refresh project</dd>
+        </dl>
+      </section>
+    </aside>
+  </main>
+
+  <footer class="app-footer">
+    <span>VidCraft Studio runs locally on 127.0.0.1 with token authentication. Nothing leaves this machine.</span>
+  </footer>
+  <script src="/assets/app.js"></script>
+</body>
+</html>

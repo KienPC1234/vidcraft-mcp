@@ -14,6 +14,8 @@ description: Local-first AI video editing with VidCraft MCP. Route creator reque
    - Add or update Unicode/Vietnamese captions with `video_caption` (keeps existing words synced; never invents ML word timing).
    - Inspect frames before final export using `video_preview(kind="frame")` (fastest) or `video_preview(kind="video")`, then run `video_export` (enforces strict QA preflight, commercial rights checks, and post-export verification).
    - Undo the session's last revision safely with `video_history(action="undo")`, track background renders with `video_status`, and stop queued/running jobs cleanly with `video_cancel`.
+   - Discover and apply P04 creator templates with `video_project(action="template_list")` / `video_project(action="apply_template")`; save reusable brand colors, fonts, logo and watermark tokens once with `video_project(action="brand_kit_set")`. Re-applying a template replaces its tagged layers idempotently without duplicate tracks.
+   - For human review, mention the opt-in local browser Studio: `vidcraft studio` (loopback-only, token-authenticated). Frame comments and approvals written there are returned by `director` reviews and `video_status`.
 3. Recovery:
    - On `CONFLICT`, reload current state with `video_history(action="list")` or `video_project(action="open")` and re-propose edits — never silently rebase.
    - On expired/restarted session (`NOT_FOUND`), reopen the project via `video_project(action="open")` with `project_id`; timeline and assets on disk remain preserved.
