@@ -240,7 +240,8 @@ the project folder). Paths containing `node_modules`, virtual environments,
 `__pycache__`, `.git`, `.env*`, credentials/keys and model-weight suffixes are
 never bundled; external directories are never copied. Project-relative source
 files travel with the project archive (subject to those exclusions) regardless
-of the 128 MiB cap, which bounds external source inclusion only. Archive
+of the 128 MiB cap, which bounds external source inclusion only; sha256 is
+verified when a fingerprint was recorded (`fingerprint=true`, default). Archive
 validation rejects unsafe/Windows-reserved member names, archives with more
 than 20,000 entries or more than 2 GiB uncompressed.
 

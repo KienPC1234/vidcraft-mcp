@@ -1408,7 +1408,10 @@ def revert_asset(
         current_rev = int(info.get("asset_revision") or 1)
         target = None
         if asset_revision is None:
-            target = history[-1]
+            target = next(
+                (h for h in reversed(history)
+                 if isinstance(h, dict) and _rev_int(h.get("asset_revision")) is not None),
+                None)
         else:
             wanted = _rev_int(asset_revision)
             if wanted is not None:

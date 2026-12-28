@@ -1,6 +1,7 @@
 """Phase 5A finalization hardening: rollback, repair, derivatives, packaging."""
 from __future__ import annotations
 
+import io
 import os
 import random
 import shutil
@@ -20,6 +21,7 @@ from vidcraft.app.interop import (
     safe_archive_segment,
 )
 from vidcraft.app.maintain import (
+    _safe_zip_member_name,
     cleanup_project,
     package_project,
     validate_package,
@@ -376,3 +378,60 @@ def test_cleanup_removes_leftover_revision_staging_files(env):
     assert not staging.exists()
     assert kept.exists()
     assert result["removed_files"] >= 1
+
+
+def test_directory_entries_in_archives_are_accepted():
+    import zipfile as _zip
+
+    with _zip.ZipFile(io.BytesIO(), "w") as z:
+        z.writestr("proj/", "")
+        info = z.infolist()[0]
+    safe, problem = _safe_zip_member_name(info)
+    assert (safe, problem) == ("proj", None)
+    nested = _zip.ZipInfo("proj/sub/")
+    assert _safe_zip_member_name(nested) == ("proj/sub", None)
+    for bad in ("proj//", "/", "a//b/"):
+        assert _safe_zip_member_name(_zip.ZipInfo(bad))[1] is not None
+
+
+def test_variant_symlink_parent_and_non_normalized_path_rejected(env):
+    s, pid, tmp = env
+    root = s.project_dir(pid)
+    outside = tmp / "outside_variants"
+    outside.mkdir()
+    (outside / "v.mp4").write_bytes(b"v")
+    try:
+        os.symlink(str(outside), str(root / "exports_link"))
+    except (OSError, NotImplementedError):
+        pytest.skip("symlink creation not available on this platform")
+    # Symlinked parent directory: rglob never visits the leaf; must still fail.
+    update_manifest_section(s, pid, "variants", "v1", {"file": "exports_link/v.mp4"})
+    with pytest.raises(DomainError) as exc:
+        package_project(s, pid, str(tmp / "out1.zip"))
+    assert exc.value.payload["code"] == "MEDIA"
+    assert not (tmp / "out1.zip").exists()
+    # Normalized comparison catches "./exports/link.mp4" too.
+    exports = root / "exports"
+    exports.mkdir(parents=True, exist_ok=True)
+    (exports / "real.mp4").write_bytes(b"v")
+    os.symlink("real.mp4", exports / "link.mp4")
+    update_manifest_section(s, pid, "variants", "v1", {"file": "./exports/link.mp4"})
+    with pytest.raises(DomainError) as exc2:
+        package_project(s, pid, str(tmp / "out2.zip"))
+    assert exc2.value.payload["code"] == "MEDIA"
+    assert not (tmp / "out2.zip").exists()
+
+
+def test_default_revert_skips_malformed_trailing_history(env):
+    s, pid, tmp = env
+    aid = ingest_local(s, pid, _image(tmp / "v1.png"), mode="copy")["asset_id"]
+    replace_asset(s, pid, aid, str(_image(tmp / "v2.png", color=(7, 7, 7))))
+    manifest = get_assets_manifest(s, pid)
+    manifest[aid]["asset_history"].append("trailing-garbage")
+    manifest[aid]["asset_history"].append({"asset_revision": "nan"})
+    from vidcraft.app.assets import save_assets_manifest
+
+    save_assets_manifest(s, pid, manifest)
+    back = revert_asset(s, pid, aid)
+    assert back["restored_from"] == 1
+    assert back["compatible"] is True

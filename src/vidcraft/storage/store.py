@@ -403,7 +403,8 @@ def _revert_project_locked(s: Settings, project_id: str, revision: int,
         except Exception as exc:  # noqa: BLE001
             raise err("MEDIA", "Current asset manifest is unreadable",
                       location={"project_id": project_id}) from exc
-        if not isinstance(assets, dict):
+        if not isinstance(assets, dict) or not all(
+                isinstance(v, dict) for v in assets.values()):
             raise err("MEDIA", "Current asset manifest is unreadable",
                       location={"project_id": project_id})
         # Paths, provider rights, new ingests and attachments belong to the
