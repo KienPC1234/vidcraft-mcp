@@ -539,7 +539,9 @@ def _ingest_image_sequence(
             "asset_id": aid, "path": str(dest), "rel": f"source/{aid}",
             "kind": "video", "sha256": digest, "origin": "local_sequence",
             "media_mode": "copy", "source_path": str(directory),
-            "size": dest.stat().st_size, "status": "ready", "ready": True,
+            "size": dest.stat().st_size,
+            "file_mtime_ns": int(dest.stat().st_mtime_ns),
+            "status": "ready", "ready": True,
             **probed,
             "source_sequence": {
                 k: info[k] for k in (
@@ -720,6 +722,7 @@ def ingest_local(s: Settings, project_id: str, src: Path,
         "asset_id": aid, "path": record_path, "rel": rel, "kind": kind,
         "sha256": digest, "origin": f"local_{mode}", "media_mode": mode,
         "source_path": str(rp.resolve()), "size": dest.stat().st_size,
+        "file_mtime_ns": int(dest.stat().st_mtime_ns),
         "status": asset_status, "ready": asset_ready,
     }
     if verified is not None:

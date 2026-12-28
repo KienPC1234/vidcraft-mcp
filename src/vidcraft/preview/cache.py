@@ -212,8 +212,16 @@ class PreviewFrameCache:
             raise ValueError("refusing to cache an empty preview PNG")
         if width is not None and height is not None and int(width) > 0 and int(height) > 0:
             # Internal callers (evaluator) already decoded/encoded the PNG and
-            # know its dimensions; skip the second decode in the cache hot path.
+            # know its dimensions; skip the full second decode in the cache hot
+            # path, but still validate the PNG signature + IHDR dimensions.
             width, height = int(width), int(height)
+            if (len(png_bytes) < 24 or png_bytes[:8] != b"\x89PNG\r\n\x1a\n"
+                    or png_bytes[12:16] != b"IHDR"):
+                raise ValueError("preview cache only accepts PNG payloads")
+            hdr_w = int.from_bytes(png_bytes[16:20], "big")
+            hdr_h = int.from_bytes(png_bytes[20:24], "big")
+            if (hdr_w, hdr_h) != (width, height):
+                raise ValueError("PNG header dimensions do not match supplied width/height")
         else:
             with Image.open(io.BytesIO(png_bytes)) as im:
                 if im.format != "PNG":
@@ -402,7 +410,18 @@ class PreviewFrameCache:
                 png.unlink(missing_ok=True)
             except OSError:
                 pass
-        total = sum(int(raw["entry"].get("bytes", 0)) for _, raw in metas)
+        # Quota accounting uses actual PNG file sizes (same measure as the
+        # quick scan), not self-reported sidecar bytes, so a forged/mismatched
+        # sidecar cannot hide disk usage or trigger repeated no-op evictions.
+        total = 0
+        for path, raw in metas:
+            key = path.stem
+            try:
+                actual = self.png_path(key).stat().st_size
+            except OSError:
+                actual = int(raw["entry"].get("bytes", 0))
+            raw["_actual_bytes"] = actual
+            total += actual
         over = total > self._max_bytes or len(metas) > self._max_entries
         if not over:
             return
@@ -416,7 +435,7 @@ class PreviewFrameCache:
                          or len(metas) > self._max_entries):
             path, raw = metas.pop(0)
             key = path.stem
-            size = int(raw["entry"].get("bytes", 0))
+            size = int(raw.get("_actual_bytes", raw["entry"].get("bytes", 0)))
             dropped = self._mem.pop(key, None)
             if dropped is not None:
                 self._mem_bytes = max(0, self._mem_bytes - len(dropped[1]))

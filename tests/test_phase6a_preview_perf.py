@@ -240,3 +240,90 @@ def test_incremental_verify_keeps_probe_cache_key_stable(tmp_path, monkeypatch):
     assert verify_cached_artifact(s, artifact, meta_path, **kwargs) is True
     # Second verification reuses the probe cache (same stable mtime/ctime/size).
     assert calls["n"] == first_calls
+
+
+def test_cache_dims_fast_path_validates_png_header(tmp_path):
+    cache = PreviewFrameCache(None, root=tmp_path / "frames")  # type: ignore[arg-type]
+    good = _png_bytes()
+    with pytest.raises(ValueError):
+        cache.put("bad", b"NOT A PNG" * 8, project_id="p", revision=1,
+                  frame_index=0, quality="standard", render_backend="v2-slice",
+                  content_signature="sig", width=64, height=36)
+    with pytest.raises(ValueError):
+        cache.put("wrongdims", good, project_id="p", revision=1, frame_index=0,
+                  quality="standard", render_backend="v2-slice",
+                  content_signature="sig", width=32, height=36)
+    cache.put("ok", good, project_id="p", revision=1, frame_index=0,
+              quality="standard", render_backend="v2-slice",
+              content_signature="sig", width=64, height=36)
+    assert cache.png_path("ok").is_file()
+
+
+def test_vfr_manifest_metadata_trust_requires_matching_stat(tmp_path, monkeypatch):
+    from fractions import Fraction
+
+    from vidcraft.media import probe as probe_mod
+    from vidcraft.media import pts as pts_mod
+    from vidcraft.render.plan_to_slice import SliceSource, _attach_vfr_table
+    from vidcraft.settings import Settings
+
+    s = Settings(data_dir=tmp_path / "ws", allowed_roots=(tmp_path.resolve(),))
+    video = tmp_path / "src.mp4"
+    video.write_bytes(b"fake-video-bytes")
+    st = video.stat()
+    source = SliceSource(kind="video", duration_frames=30,
+                         params={"path": str(video), "src_in": 0})
+    calls = {"probe": 0, "pts": 0}
+
+    def fake_probe(settings, path, timeout=30):
+        calls["probe"] += 1
+        return {"vfr_suspect": False}
+
+    class _Table:
+        times = [Fraction(0), Fraction(1, 30), Fraction(2, 30)]
+
+    def fake_pts(settings, path):
+        calls["pts"] += 1
+        return _Table()
+
+    monkeypatch.setattr(probe_mod, "probe", fake_probe)
+    monkeypatch.setattr(pts_mod, "scan_frame_pts_cached", fake_pts)
+    # Matching ingest stat + recorded False: no probe needed.
+    fresh = {"vfr_suspect": False, "file_mtime_ns": st.st_mtime_ns,
+             "size": st.st_size}
+    out = _attach_vfr_table(source, "n1", s, asset_id="a1", infos={"a1": fresh})
+    assert out.vfr_pts is None and calls["probe"] == 0
+    # Legacy manifest without file_mtime_ns falls back to probing.
+    legacy = {"vfr_suspect": False, "size": st.st_size}
+    _attach_vfr_table(source, "n2", s, asset_id="a1", infos={"a1": legacy})
+    assert calls["probe"] == 1
+    # Out-of-band replacement (mtime/size mismatch) probes and honours the live
+    # VFR flag -> exact PTS table attached, never average-mapped.
+    stale = {"vfr_suspect": False, "file_mtime_ns": st.st_mtime_ns - 1,
+             "size": st.st_size}
+    monkeypatch.setattr(probe_mod, "probe", lambda *a, **k: {"vfr_suspect": True})
+    out2 = _attach_vfr_table(source, "n3", s, asset_id="a1", infos={"a1": stale})
+    assert calls["pts"] == 1 and out2.vfr_pts is not None and len(out2.vfr_pts) == 3
+    # Recorded True with matching stat uses the exact PTS scan directly.
+    truth = {"vfr_suspect": True, "file_mtime_ns": st.st_mtime_ns,
+             "size": st.st_size}
+    out3 = _attach_vfr_table(source, "n4", s, asset_id="a1", infos={"a1": truth})
+    assert calls["pts"] == 2 and out3.vfr_pts is not None
+
+
+def test_windows_style_memo_and_image_cache_can_be_disabled(tmp_path, monkeypatch):
+    from vidcraft.preview import evaluator
+    from vidcraft.render import plan_to_slice
+
+    assert evaluator._REF_VERIFY_MEMO_ENABLED is True
+    assert plan_to_slice._NATIVE_IMAGE_CACHE_ENABLED is True
+    # Disabled caches still decode/return copies correctly.
+    plan_to_slice._NATIVE_IMAGE_CACHE_ENABLED = False
+    try:
+        path = tmp_path / "img.png"
+        Image.new("RGBA", (8, 8), (1, 2, 3, 255)).save(path)
+        a = plan_to_slice._decode_native_image(path)
+        b = plan_to_slice._decode_native_image(path)
+        assert a is not b and a.size == (8, 8)
+    finally:
+        plan_to_slice._NATIVE_IMAGE_CACHE_ENABLED = True

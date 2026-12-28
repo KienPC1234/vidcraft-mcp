@@ -46,7 +46,9 @@ per-effect proof).
 """
 from __future__ import annotations
 
-import functools
+import os
+import threading
+from collections import OrderedDict
 
 import math
 from fractions import Fraction
@@ -106,18 +108,50 @@ def _unsup(feature: str, message: str, **location: Any) -> Any:
                                     "subset covers this feature"}])
 
 
-@functools.lru_cache(maxsize=32)
+#: Decoded still cache is bounded by both entries and pixel bytes (64 MiB),
+#: and disabled on Windows where st_ctime is creation time rather than a
+#: change timestamp (same-size rewrite + restored mtime would look unchanged).
+_NATIVE_IMAGE_CACHE: OrderedDict[tuple[str, int, int, int],
+                                 tuple[Image.Image, int]] = OrderedDict()
+_NATIVE_IMAGE_LOCK = threading.Lock()
+_NATIVE_IMAGE_MAX_ENTRIES = 32
+_NATIVE_IMAGE_MAX_BYTES = 64 * 1024 * 1024
+_NATIVE_IMAGE_CACHE_ENABLED = os.name != "nt"
+
+
 def _decode_native_image_cached(path: str, mtime_ns: int, ctime_ns: int,
                                 size: int) -> Image.Image:
+    key = (path, mtime_ns, ctime_ns, size)
+    if not _NATIVE_IMAGE_CACHE_ENABLED:
+        with Image.open(path) as handle:
+            return handle.convert("RGBA")
+    with _NATIVE_IMAGE_LOCK:
+        hit = _NATIVE_IMAGE_CACHE.get(key)
+        if hit is not None:
+            _NATIVE_IMAGE_CACHE.move_to_end(key)
+            return hit[0]
     with Image.open(path) as handle:
-        return handle.convert("RGBA")
+        image = handle.convert("RGBA")
+    nbytes = int(image.width) * int(image.height) * 4
+    if nbytes <= _NATIVE_IMAGE_MAX_BYTES:
+        with _NATIVE_IMAGE_LOCK:
+            _NATIVE_IMAGE_CACHE[key] = (image, nbytes)
+            _NATIVE_IMAGE_CACHE.move_to_end(key)
+            total = sum(v[1] for v in _NATIVE_IMAGE_CACHE.values())
+            while (_NATIVE_IMAGE_CACHE and
+                   (len(_NATIVE_IMAGE_CACHE) > _NATIVE_IMAGE_MAX_ENTRIES
+                    or total > _NATIVE_IMAGE_MAX_BYTES)):
+                _, (_img, dropped) = _NATIVE_IMAGE_CACHE.popitem(last=False)
+                total -= dropped
+    return image
 
 
 def _decode_native_image(path: str | Path) -> Image.Image:
     """Decode an overlay/matte still with a stat-keyed bounded cache.
 
     The returned image is a copy so callers may composite/transform freely;
-    any file change (mtime/ctime/size) is a cache miss.
+    any file change (mtime/ctime/size) is a cache miss. Windows skips the
+    cache because st_ctime there is creation time, not a change timestamp.
     """
     target = Path(path)
     try:
@@ -181,9 +215,23 @@ def _attach_vfr_table(source: SliceSource, node_id: str,
     from vidcraft.media import pts as _pts
 
     manifest_info = (infos or {}).get(asset_id) if asset_id else None
+    suspect: bool | None = None
     if isinstance(manifest_info, dict) and "vfr_suspect" in manifest_info:
-        suspect = bool(manifest_info.get("vfr_suspect"))
-    else:
+        # Trust recorded VFR metadata only when the live file still matches
+        # the ingest record (size + recorded stat mtime). Older manifests
+        # without file_mtime_ns, or out-of-band replacements, re-probe so a
+        # VFR source can never be silently average-mapped.
+        recorded_mtime = manifest_info.get("file_mtime_ns")
+        recorded_size = manifest_info.get("size")
+        if recorded_mtime is not None and recorded_size is not None:
+            try:
+                st = Path(path).stat()
+                if (st.st_mtime_ns == int(recorded_mtime)
+                        and st.st_size == int(recorded_size)):
+                    suspect = bool(manifest_info.get("vfr_suspect"))
+            except (OSError, TypeError, ValueError):
+                suspect = None
+    if suspect is None:
         try:
             info = _probe.probe(settings, Path(path))
         except Exception:  # noqa: BLE001 - unprobeable falls back (v1 guard)

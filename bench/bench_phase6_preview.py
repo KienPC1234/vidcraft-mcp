@@ -16,11 +16,11 @@ import io
 import json
 import platform
 import random
-import resource
 import shutil
 import statistics
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -43,6 +43,14 @@ def _run(cmd: list[str], timeout: int = 180) -> None:
     proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
     if proc.returncode != 0:
         raise RuntimeError(proc.stderr[-800:])
+
+
+def _peak_rss_mb() -> float:
+    try:
+        import resource
+    except ImportError:  # Windows
+        return 0.0
+    return round(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024.0, 1)
 
 
 def _ms(values: list[float]) -> dict[str, float]:
@@ -94,9 +102,17 @@ def main() -> int:
     ap.add_argument("--out", default="/tmp/phase6-preview-bench.json")
     args = ap.parse_args()
     stamp = time.strftime("%Y%m%d-%H%M%S")
-    work = Path(args.work) if args.work else Path(f"/tmp/vidcraft-phase6-bench-{stamp}")
-    shutil.rmtree(work, ignore_errors=True)
+    work = (Path(args.work) if args.work
+            else Path(tempfile.gettempdir()) / f"vidcraft-phase6-bench-{stamp}")
+    work = work.expanduser().resolve()
+    marker = work / ".phase6-bench"
+    if work.exists():
+        if not marker.is_file():
+            raise SystemExit(f"refusing to clear {work}: not a Phase 6 benchmark directory "
+                             "(missing .phase6-bench marker)")
+        shutil.rmtree(work)
     work.mkdir(parents=True)
+    marker.write_text("phase6 bench workspace\n", encoding="utf-8")
     s = Settings(data_dir=work / "ws", allowed_roots=(work.resolve(),))
     server.SETTINGS = s
     from vidcraft.preview.service import reset_services
@@ -148,8 +164,7 @@ def main() -> int:
     random_ms = [preview(rng.randrange(0, 720))[0] for _ in range(8)]
     report = {
         "host": {"platform": platform.platform(), "python": sys.version.split()[0],
-                 "cpu_count": __import__("os").cpu_count(),
-                 "peak_rss_mb": round(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024.0, 1)},
+                 "cpu_count": __import__("os").cpu_count(), "peak_rss_mb": _peak_rss_mb()},
         "project": {"canvas": [1920, 1080], "fps": 30, "frames": 720,
                     "clips": 3, "overlays": 1, "captions": 4,
                     "backend": first.get("render_backend")},

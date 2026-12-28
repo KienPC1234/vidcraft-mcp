@@ -118,6 +118,10 @@ _SPEC_MAX_VFR_STAMPS = 2_000_000
 _REF_VERIFY_MEMO: OrderedDict[tuple[Any, ...], dict[str, Any]] = OrderedDict()
 _REF_VERIFY_LOCK = threading.Lock()
 _REF_VERIFY_MAX = 64
+#: On Windows st_ctime is creation time (not a change timestamp), so a
+#: same-size in-place rewrite with a restored mtime could look unchanged;
+#: keep the always-rehash/probe path there (POSIX ctime advances on writes).
+_REF_VERIFY_MEMO_ENABLED = os.name != "nt"
 
 
 def _spec_cache_worthy(spec: VideoSliceSpec) -> bool:
@@ -315,11 +319,12 @@ def _ref_usable(settings: Settings, path: Path, sidecar: Path,
             hashlib.sha256(json.dumps(meta, sort_keys=True, default=str)
                            .encode("utf-8")).hexdigest(),
         )
-        with _REF_VERIFY_LOCK:
-            cached = _REF_VERIFY_MEMO.get(memo_key)
-            if cached is not None:
-                _REF_VERIFY_MEMO.move_to_end(memo_key)
-                return cached
+        if _REF_VERIFY_MEMO_ENABLED:
+            with _REF_VERIFY_LOCK:
+                cached = _REF_VERIFY_MEMO.get(memo_key)
+                if cached is not None:
+                    _REF_VERIFY_MEMO.move_to_end(memo_key)
+                    return cached
         try:
             from vidcraft.storage.store import sha256_file
 
@@ -340,11 +345,12 @@ def _ref_usable(settings: Settings, path: Path, sidecar: Path,
         tolerance = (2.0 / fps + 0.1) if fps > 0 else 0.25
         if abs(float(info.get("duration", 0) or 0) - expected) > tolerance:
             return None
-        with _REF_VERIFY_LOCK:
-            _REF_VERIFY_MEMO[memo_key] = meta
-            _REF_VERIFY_MEMO.move_to_end(memo_key)
-            while len(_REF_VERIFY_MEMO) > _REF_VERIFY_MAX:
-                _REF_VERIFY_MEMO.popitem(last=False)
+        if _REF_VERIFY_MEMO_ENABLED:
+            with _REF_VERIFY_LOCK:
+                _REF_VERIFY_MEMO[memo_key] = meta
+                _REF_VERIFY_MEMO.move_to_end(memo_key)
+                while len(_REF_VERIFY_MEMO) > _REF_VERIFY_MAX:
+                    _REF_VERIFY_MEMO.popitem(last=False)
         return meta
     except (TypeError, ValueError, AttributeError, OSError):
         return None

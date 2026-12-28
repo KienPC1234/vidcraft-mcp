@@ -112,8 +112,10 @@ cancelled and the replacement frame completes in 200 ms (after) vs 324 ms
 
 - **V1 cold reference preview** still renders the full project once (S shows
   ~37 s for 43 s of vertical output). This is the documented v1 fallback; no
-  windowed v1 renderer was introduced in Phase 6A. `preview` now defaults
-  `timeout_ms` high enough for cold v1 renders in the Phase 6B usability fix.
+  windowed v1 renderer was introduced in Phase 6A. On this branch the
+  `preview` default timeout is still 30 s; callers previewing long/complex
+  v1-fallback timelines should pass `timeout_ms` (up to 600000). The separate
+  Phase 6B PR raises the default to 120 s after a real workflow hit that limit.
 - **Captioned frames** pay a per-frame FFmpeg/libass subprocess (~140 ms after
   the raw-output change, was ~210 ms). Safe overlay caching was evaluated and
   rejected because libass compositing over transparency differs from burning
