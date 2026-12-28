@@ -366,6 +366,11 @@ def test_query_planner_bounds_variants_and_uses_structured_intent(monkeypatch):
     no_expand = SearchRequest(query="data center", intent=intent,
                               filters={"expand_intent": False})
     assert plan_queries(no_expand) == ["data center"]
+    # Explicit variants survive expand_intent=false; only intent composition is disabled.
+    variants_no_expand = SearchRequest(
+        query="data center", intent=intent,
+        query_variants=["blue server room"], filters={"expand_intent": False})
+    assert plan_queries(variants_no_expand) == ["data center", "blue server room"]
 
 
 def test_multi_search_query_variant_calls_are_bounded(tmp_path, monkeypatch):
@@ -535,3 +540,123 @@ def test_old_cache_entry_without_new_fields_still_loads(tmp_path, monkeypatch):
     assert out["candidates"][0]["provider_asset_id"] == "42"
     assert out["candidates"][0]["reference_only"] is False
     assert out["queries_used"] == ["ocean"]
+
+
+def test_diversity_penalty_reorders_and_unknown_dimensions_are_filtered():
+    from vidcraft.providers.ranking import dedupe_candidates, filter_candidates, rank_candidates
+
+    request = SearchRequest(
+        query="ocean waves", media_type="video",
+        limit=10, filters={"commercial_use": "true"},
+    )
+    candidates = [
+        _candidate("pexels", "1", title="ocean waves", creator="Repeated"),
+        _candidate("pexels", "2", title="ocean waves", creator="Repeated"),
+        _candidate("pexels", "3", title="ocean waves", creator="Other"),
+        _candidate("pexels", "4", title="ocean waves", creator="UnknownDim",
+                   width=0, height=0),
+    ]
+    ranked, _warnings = rank_candidates(request, candidates, diversify=True)
+    ids = [c.provider_asset_id for c in ranked]
+    # Repeated creator's second item is penalized and re-sorted behind "Other".
+    assert ids.index("3") < ids.index("2")
+    penalized = next(c for c in ranked if c.provider_asset_id == "2")
+    assert penalized.ranking_signals["diversity_penalty"] > 0
+    assert any("diversity" in reason for reason in penalized.reasons)
+    penalties = [c.ranking_signals.get("diversity_penalty", 0) for c in ranked]
+    assert max(penalties) == 0.05
+
+    # Invalid boolean filter values fail typed instead of silently disappearing.
+    with pytest.raises(DomainError) as bad_bool:
+        filter_candidates(
+            SearchRequest(query="ocean", media_type="video",
+                          filters={"audio_required": "maybe"}),
+            [_candidate("pexels", "5")], provider="pexels")
+    assert bad_bool.value.payload["code"] == "SCHEMA"
+    request_width = SearchRequest(query="ocean", media_type="video", min_width=100)
+    kept, fw, report, unsupported = filter_candidates(
+        request_width, [_candidate("pexels", "6", width=0, height=1080)],
+        provider="pexels")
+    assert kept == []
+    assert report["dropped"].get("unknown_width") == 1
+    assert report["unknown_metadata"].get("width") == 1
+    assert fw and unsupported == []
+
+    # Dedupe prefers an existing local candidate over an external duplicate even
+    # when the external candidate appears first/higher.
+    external = _candidate("pexels", "9", page_url="https://example.test/shared")
+    local = _candidate("local_library", "proj:1", page_url="https://example.test/shared")
+    deduped, suppressed = dedupe_candidates([external, local], prefer_local=True)
+    assert suppressed == 1
+    assert [c.provider for c in deduped] == ["local_library"]
+
+
+def test_mcp_inspect_does_not_trust_unknown_provider_eligibility_and_local_browse(tmp_path, monkeypatch):
+    settings = _settings(tmp_path)
+    monkeypatch.setattr(service, "_secrets_store", lambda secrets=None: FakeSecrets({}))
+    project = create_project(settings, "Browse", profile="short_vertical")
+    pid = project.project_id
+    img = tmp_path / "browse.png"
+    Image.new("RGB", (320, 180), (5, 6, 7)).save(img)
+    ingest_local(settings, pid, img, mode="copy")
+    # Empty query is allowed for local_library browse.
+    browsed = asset_provider_impl(settings, AssetProviderIn(
+        action="search", provider="local_library", project_id=pid,
+        query="", media_type="image", filters={"verify_files": True}))
+    assert browsed["ok"] is True
+    assert browsed["data"]["candidates"]
+    # Caller-supplied unknown-provider candidate cannot claim eligibility.
+    inspected = asset_provider_impl(settings, AssetProviderIn(
+        action="inspect",
+        candidate={"provider": "made_up", "provider_asset_id": "x",
+                   "acquisition_eligible": True, "license_status": "ALLOWED"}))
+    assert inspected["ok"] is True
+    assert inspected["data"]["acquisition"]["eligible"] is False
+    rejected = asset_provider_impl(settings, AssetProviderIn(
+        action="search", query="x" * 513, media_type="video"))
+    assert rejected["ok"] is False and rejected["error"]["code"] == "SCHEMA"
+
+
+def test_acquire_falls_back_to_next_variant_when_first_exceeds_byte_cap(tmp_path, monkeypatch):
+    import io
+    from vidcraft.providers import nasa
+    from vidcraft.providers.contracts import AcquireRequest, provider_policy_error
+
+    settings = _settings(tmp_path)
+    monkeypatch.setattr(service, "_secrets_store", lambda secrets=None: FakeSecrets({}))
+    project = create_project(settings, "Variant Fallback", profile="short_vertical")
+    pid = project.project_id
+    png = io.BytesIO()
+    Image.new("RGB", (64, 64), (9, 9, 9)).save(png, format="PNG")
+    body = png.getvalue()
+    candidate = _candidate(
+        "nasa", "PIA-VAR", title="Variant test", media_type="image",
+        creator="NASA/JPL", creator_field="", license_status="ALLOWED",
+        license_id="Public Domain/CC0", license_url="https://www.nasa.gov/",
+        attribution_required=True, attribution_text="NASA/JPL test",
+        page_url="https://images.nasa.gov/details/PIA-VAR",
+        download_options=[
+            {"url": "https://images-assets.nasa.gov/image/PIA-VAR/PIA-VAR~orig.png",
+             "width": 0, "height": 0, "mime": "image/png", "size_bytes": 0,
+             "variant": "orig"},
+            {"url": "https://images-assets.nasa.gov/image/PIA-VAR/PIA-VAR~thumb.png",
+             "width": 0, "height": 0, "mime": "image/png", "size_bytes": 0,
+             "variant": "thumb"},
+        ],
+    )
+    monkeypatch.setattr(nasa, "resolve", lambda s, aid, key: candidate)
+    calls: list[str] = []
+
+    def fake_fetch(url, **kwargs):
+        calls.append(url)
+        if url.endswith("~orig.png"):
+            raise provider_policy_error("Response exceeds max_bytes=50000")
+        return 200, {"content-type": "image/png"}, body, url
+
+    monkeypatch.setattr(service, "safe_fetch", fake_fetch)
+    # Avoid needing a real NASA adapter registration override: the registry already has nasa.
+    record = service.acquire(settings, AcquireRequest(
+        project_id=pid, provider="nasa", provider_asset_id="PIA-VAR",
+        intended_use="personal_noncommercial", allow_review_required=True))
+    assert record.provider == "nasa" and record.bytes == len(body)
+    assert len(calls) == 2 and calls[1].endswith("~thumb.png")

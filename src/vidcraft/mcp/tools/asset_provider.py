@@ -89,7 +89,24 @@ def asset_provider_impl(settings, inp) -> dict:
                     "Use either provider (single source) or providers (multi-source), not both",
                     location={"provider": inp.provider, "providers": list(inp.providers or [])},
                 ))
-            if not request.query and not request.query_variants and not request.intent and not request.asset_role and request.media_type != "font":
+            if len(request.query) > 512:
+                return fail(err("SCHEMA", "query must be at most 512 characters",
+                                location={"query": "too long"}))
+            if len(request.query_variants) > 3:
+                return fail(err("SCHEMA", "at most 3 query_variants are allowed",
+                                location={"query_variants": len(request.query_variants)}))
+            if any(len(v) > 512 for v in request.query_variants):
+                return fail(err("SCHEMA", "each query variant must be at most 512 characters",
+                                location={"query_variants": "too long"}))
+            browse = {"local_library", "nasa"}
+            selected_for_browse = (
+                {request.provider.strip().lower()} if request.provider.strip()
+                else {p.strip().lower() for p in request.providers}
+            )
+            can_browse = bool(selected_for_browse) and selected_for_browse <= browse
+            if (not request.query and not request.query_variants and not request.intent
+                    and not request.asset_role and request.media_type != "font"
+                    and not can_browse):
                 return fail(err("SCHEMA", "query is required for search",
                                 location={"query": ""}))
             if request.providers:
@@ -137,7 +154,13 @@ def asset_provider_impl(settings, inp) -> dict:
             capabilities = _capability_map(_svc).get(provider, {})
             reference_only = bool(candidate.get("reference_only")) or bool(
                 capabilities.get("capabilities", {}).get("reference_only"))
-            eligible = bool(candidate.get("acquisition_eligible")) and not reference_only
+            provider_acquirable = bool(
+                capabilities.get("capabilities", {}).get("acquire"))
+            eligible = (
+                provider_acquirable
+                and bool(candidate.get("acquisition_eligible"))
+                and not reference_only
+            )
             data = {
                 "candidate": candidate,
                 "capabilities": capabilities,

@@ -337,6 +337,19 @@ def _base_report(provider: str, count: int) -> dict[str, Any]:
     }
 
 
+def _local_report(provider: str, res: SearchResult) -> dict[str, Any]:
+    report = _base_report(provider, len(res.candidates))
+    raw = res.filter_report if isinstance(res.filter_report, dict) else {}
+    if raw:
+        report["filters_applied"] = list(raw.get("applied") or raw.get("filters_applied") or [])
+        report["dropped"] = dict(raw.get("dropped") or {})
+        report["unknown_metadata"] = dict(
+            raw.get("unknown") or raw.get("unknown_metadata") or {})
+        if raw.get("ignored_filters"):
+            report["ignored_filters"] = list(raw.get("ignored_filters") or [])
+    return report
+
+
 def _search_one(
     settings: Settings,
     request: SearchRequest,
@@ -349,8 +362,7 @@ def _search_one(
     key = _get_key(store, provider)
     if spec.local_catalog:
         res = spec.adapter.search(settings, request, key)
-        report = _base_report(provider, len(res.candidates))
-        return res, report
+        return res, _local_report(provider, res)
     if spec.reference_only:
         queries = provider_queries(request, provider) or [request.query]
         merged: list[AssetCandidate] = []
@@ -483,7 +495,7 @@ def _search_one(
 
     if single and not result.rate_limit.get("limited"):
         try:
-            cache.put(ckey, result.model_dump())
+            cache.put(ckey, _sanitize(result.model_dump()))
         except (OSError, TypeError, ValueError):
             pass
     report["kept"] = len(result.candidates)
@@ -563,11 +575,12 @@ def multi_search(
                 message=f"{name} does not support {request.media_type} search",
             ))
             continue
-        if spec.requires_project and not request.project_id:
+        scope = str(filters.get("scope") or "project").strip().lower()
+        if spec.requires_project and not request.project_id and scope != "workspace":
             providers_failed.append(name)
             diagnostics.append(ProviderDiagnostic(
                 provider=name, code="SCHEMA",
-                message=f"{name} search requires project_id",
+                message=f"{name} search requires project_id (or filters.scope=workspace)",
                 details={"field": "project_id"},
             ))
             continue
@@ -626,10 +639,14 @@ def multi_search(
                         recoverable=bool(exc.payload.get("recoverable", True)),
                         details=dict(exc.payload.get("details") or {}),
                     )
-                except Exception:  # noqa: BLE001 — isolate provider failures
+                except Exception as exc:  # noqa: BLE001 — isolate provider failures
+                    detail = scrub_secrets(str(exc))[:160].strip()
                     errors_by_provider[name] = ProviderDiagnostic(
                         provider=name, code="PROVIDER_UNAVAILABLE",
-                        message=f"{name} search failed",
+                        message=(
+                            f"{name} search failed ({type(exc).__name__}): {detail}"
+                            if detail else f"{name} search failed ({type(exc).__name__})"
+                        ),
                     )
     finally:
         if executor is not None:
@@ -695,7 +712,7 @@ def multi_search(
     ranked_regular, rank_warnings = rank_candidates(
         request.model_copy(update={"limit": rank_limit}), regular, diversify=True)
     warnings.extend(rank_warnings)
-    deduped_regular, suppressed_regular = dedupe_candidates(ranked_regular)
+    deduped_regular, suppressed_regular = dedupe_candidates(ranked_regular, prefer_local=True)
     deduped_regular = deduped_regular[:request.limit]
     deduped_reference, suppressed_reference = dedupe_candidates(reference)
     deduped_reference = deduped_reference[:request.limit]
@@ -1324,14 +1341,44 @@ def acquire(
             location={"project_id": request.project_id},
         )
 
-    option = _choose_option(options, int(request.preferred_width or 0), max_bytes)
-    status, headers, body, _final_url = safe_fetch(
-        str(option.get("url") or ""),
-        allowed_hosts=PROVIDERS[provider].adapter.DOWNLOAD_HOSTS,
-        headers={"Accept": "*/*"},
-        max_bytes=max_bytes,
-        timeout=60,
-    )
+    chosen = _choose_option(options, int(request.preferred_width or 0), max_bytes)
+    ordered_options = [chosen] + [o for o in options if o is not chosen]
+    option = chosen
+    status = 0
+    headers: dict[str, str] = {}
+    body = b""
+    last_oversize: DomainError | None = None
+    for attempt in ordered_options[:4]:
+        try:
+            status, headers, body, _final_url = safe_fetch(
+                str(attempt.get("url") or ""),
+                allowed_hosts=PROVIDERS[provider].adapter.DOWNLOAD_HOSTS,
+                headers={"Accept": "*/*"},
+                max_bytes=max_bytes,
+                timeout=60,
+            )
+        except DomainError as exc:
+            message = str(exc.payload.get("message") or "")
+            if (
+                exc.payload.get("code") == "POLICY"
+                and "exceeds max_bytes" in message.lower()
+                and attempt is not ordered_options[:4][-1]
+            ):
+                last_oversize = exc
+                continue
+            raise
+        if status == 200 and len(body) > max_bytes:
+            last_oversize = provider_policy_error(
+                f"Downloaded payload exceeds max_bytes={max_bytes}",
+                details={"max_bytes": max_bytes, "bytes": len(body)},
+            )
+            if attempt is not ordered_options[:4][-1]:
+                continue
+        option = attempt
+        break
+    else:
+        if last_oversize is not None:
+            raise last_oversize
     if status == 429:
         raise provider_policy_error(
             "Provider download rate limit reached",

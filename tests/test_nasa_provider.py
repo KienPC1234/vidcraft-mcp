@@ -922,3 +922,20 @@ def test_service_acquire_nasa_review_policy_and_manifest(tmp_path, monkeypatch):
         urllib.parse.urlsplit(url).hostname == "images-assets.nasa.gov"
         for url in download_calls
     )
+
+
+@pytest.mark.parametrize(
+    "description",
+    [
+        "This image is not public domain.",
+        "Not CC0; contact the rights holder.",
+        "No public domain status has been confirmed.",
+        "Public domain not confirmed for this item.",
+    ],
+)
+def test_rights_negated_public_domain_terms_stay_review_required(tmp_path, monkeypatch, description):
+    candidate = _search_one(tmp_path, monkeypatch, description=description)
+    assert candidate.license_status == "REVIEW_REQUIRED"
+    decision = service.approve(candidate)
+    assert decision["approved"] is False
+    assert decision["reason"] == "review_required"

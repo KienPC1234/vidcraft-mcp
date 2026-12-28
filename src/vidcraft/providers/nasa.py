@@ -54,6 +54,12 @@ _PD_RE = re.compile(
     r"\bpublic\s+domain\b|\bcc0\b|\bcc-0\b|\bcreative\s+commons\s+zero\b",
     re.IGNORECASE,
 )
+_PD_NEGATION_RE = re.compile(
+    r"\b(?:not|no|never|isn't|is\s+not|non)[-\s]+"
+    r"(?:public\s+domain|cc-?0|creative\s+commons\s+zero)\b"
+    r"|\b(?:public\s+domain|cc-?0)[-\s]+(?:not|no|never)\b",
+    re.IGNORECASE,
+)
 _THIRD_PARTY_MARKERS = (
     "all rights reserved",
     "©",
@@ -167,7 +173,7 @@ def _rights(data: dict[str, Any]) -> tuple[str, str]:
         return "DENIED", "CC restricted"
     if any(marker in blob for marker in _THIRD_PARTY_MARKERS):
         return "REVIEW_REQUIRED", "NASA-THIRD-PARTY-REVIEW"
-    if _PD_RE.search(blob):
+    if _PD_RE.search(blob) and not _PD_NEGATION_RE.search(blob):
         return "ALLOWED", "Public Domain/CC0 (NASA metadata)"
     return "REVIEW_REQUIRED", LICENSE_ID
 
@@ -207,7 +213,7 @@ def _source_metadata(
         "secondary_creator": _text(data.get("secondary_creator"), 200),
         "location": _text(data.get("location"), 200),
         "rights_note": "Review NASA media guidelines; third-party content may be present",
-        "matched_query": str(matched_query or ""),
+        "matched_query": _text(matched_query, 200),
     }
 
 

@@ -26,8 +26,8 @@ carry display text when provided.
 | `QUOTA_EXCEEDED` | Provider API quota is exhausted; wait for reset, reduce calls or use another provider. |
 | `RATE_LIMITED` | Honor `retry_after_sec` and retry later; partial multi-provider results remain usable. |
 | `REFERENCE_ONLY` | Reference-only content (YouTube) cannot be downloaded or acquired; ingest an authorized local file instead. |
-| `UNSUPPORTED_FILTER` | Remove or adjust the unsupported discovery filter reported in `unsupported_filters`. |
-| `NO_MATCHES` | Broaden the query or filters, or try another eligible provider. |
+| `UNSUPPORTED_FILTER` | Diagnostic/warning code: remove or adjust the unsupported discovery filter reported in `unsupported_filters`/`warnings` (not currently raised as a top-level error envelope). |
+| `NO_MATCHES` | Diagnostic/warning code: broaden the query or filters, or try another eligible provider (reported in multi-search warnings when all providers succeed with no results). |
 | `INTERRUPTED` | Check for a completed artifact before resubmitting the job. |
 | `HEADLESS_NO_DISPLAY` | Open local Settings on a desktop session or use the corresponding CLI workflow. |
 | `INTERNAL` | Use the correlation ID where present to locate sanitized server diagnostics. |

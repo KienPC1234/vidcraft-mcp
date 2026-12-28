@@ -48,10 +48,14 @@ def _candidate_from_hit(hit: dict[str, Any]) -> AssetCandidate:
         "timestamps_available": bool(hit.get("timestamps_available", False)),
         "available": hit.get("available"),
         "source_rel": hit.get("source_rel", ""),
+        "tags": list(hit.get("tags") or []),
     }
     warnings: list[str] = []
     if hit.get("available") is False:
         warnings.append("asset file is offline or outside approved roots")
+    raw_license_status = str(hit.get("license_status") or "UNKNOWN")
+    if raw_license_status not in ("ALLOWED", "REVIEW_REQUIRED", "DENIED", "UNKNOWN"):
+        raw_license_status = "UNKNOWN"
     return AssetCandidate(
         provider=PROVIDER,
         provider_asset_id=f"{project_id}:{asset_id}",
@@ -67,7 +71,7 @@ def _candidate_from_hit(hit: dict[str, Any]) -> AssetCandidate:
         duration_sec=float(hit.get("duration_sec") or 0.0),
         license_id=str(hit.get("license_id") or ""),
         license_url=str(hit.get("license_url") or ""),
-        license_status=str(hit.get("license_status") or "UNKNOWN"),  # type: ignore[arg-type]
+        license_status=raw_license_status,  # type: ignore[arg-type]
         attribution_required=bool(hit.get("attribution_required") or False),
         attribution_text=str(hit.get("attribution_text") or ""),
         source_metadata=source_meta,
@@ -110,6 +114,12 @@ def search(settings: Settings, request: SearchRequest, key: str) -> SearchResult
     queries = provider_queries(request, PROVIDER)
     limit = max(1, min(int(request.limit), MAX_RESULTS))
     page = max(1, int(request.page))
+    if page > 1:
+        raise provider_schema_error(
+            "local_library does not support page > 1; refine query/filters or raise limit",
+            provider=PROVIDER,
+            location={"page": page},
+        )
     result = local_search.search(
         settings,
         project_id,
@@ -122,11 +132,12 @@ def search(settings: Settings, request: SearchRequest, key: str) -> SearchResult
     hits = list(result.get("hits", []))
     page_hits = hits[(page - 1) * limit: page * limit]
     candidates = [_candidate_from_hit(hit) for hit in page_hits]
-    warnings = [
+    warnings = list(result.get("warnings") or [])
+    warnings.extend(
         f"{d.get('code')}: {d.get('message')}"
         for d in result.get("diagnostics", [])
-        if d.get("stage") == "semantic"
-    ]
+        if str(d.get("stage") or "").startswith("semantic")
+    )
     if not candidates and result.get("returned", 0) == 0:
         warnings.append("No local assets matched the query and filters.")
     source_meta_queries = list(result.get("queries_used") or [])
@@ -139,10 +150,12 @@ def search(settings: Settings, request: SearchRequest, key: str) -> SearchResult
         total_results=int(result.get("returned") or len(hits)),
         rate_limit={"limited": False, "local": True},
         cached=False,
-        warnings=warnings,
+        warnings=list(dict.fromkeys(warnings)),
         reference_only=False,
         queries_used=source_meta_queries,
         diagnostics=list(result.get("diagnostics") or []),
+        filter_report=dict(result.get("filter_report") or {}),
+        unsupported_filters=list(result.get("unsupported_filters") or []),
     )
 
 
@@ -196,7 +209,12 @@ def resolve(settings: Settings, provider_asset_id: str, key: str) -> AssetCandid
         "has_audio": info.get("has_audio"),
         "license_id": str(prov.get("license_id") or ""),
         "license_url": str(prov.get("license_url") or ""),
-        "license_status": str(prov.get("license_status") or "UNKNOWN"),
+        "license_status": (
+            str(prov.get("license_status") or "UNKNOWN")
+            if str(prov.get("license_status") or "UNKNOWN")
+            in ("ALLOWED", "REVIEW_REQUIRED", "DENIED", "UNKNOWN")
+            else "UNKNOWN"
+        ),
         "attribution_required": bool(prov.get("attribution_required") or False),
         "attribution_text": str(prov.get("attribution_text") or ""),
         "page_url": str(prov.get("page_url") or ""),
@@ -205,6 +223,7 @@ def resolve(settings: Settings, provider_asset_id: str, key: str) -> AssetCandid
         "score": 1.0,
         "reason": "resolved local project asset",
         "source_rel": str(info.get("rel") or ""),
+        "tags": list(info.get("tags") or sm.get("tags") or []) if isinstance(info.get("tags") or sm.get("tags"), list) else [],
         "available": None,
     }
     return _candidate_from_hit(hit)

@@ -20,7 +20,7 @@ from collections import OrderedDict
 from fractions import Fraction
 from typing import Any
 
-from vidcraft.domain.errors import DomainError
+from vidcraft.domain.errors import DomainError, err
 from vidcraft.media.transcripts import _load_transcript
 from vidcraft.settings import Settings, is_path_allowed
 
@@ -285,6 +285,27 @@ def _aspect(value: Any) -> float:
     return a / b if a > 0 and b > 0 else 0.0
 
 
+def _filter_bool(filters: dict[str, Any], key: str) -> bool | None:
+    if key not in filters or filters.get(key) is None:
+        return None
+    value = filters.get(key)
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        lowered = value.strip().lower()
+        if lowered in ("true", "1", "yes", "on"):
+            return True
+        if lowered in ("false", "0", "no", "off"):
+            return False
+    if isinstance(value, int) and not isinstance(value, bool):
+        return bool(value)
+    raise err(
+        "SCHEMA",
+        f"local search filter {key!r} must be a boolean",
+        location={"filters": {key: value}},
+    )
+
+
 def _doc_passes_filters(
     doc: dict[str, Any],
     media_type: str,
@@ -336,12 +357,15 @@ def _doc_passes_filters(
             return False, "min_duration"
         if max_d > 0 and doc["duration_sec"] > max_d:
             return False, "max_duration"
-    if filters.get("audio_required") is True:
+    if _filter_bool(filters, "audio_required") is True:
         if doc["has_audio"] is None:
             return False, "unknown_audio"
         if doc["has_audio"] is False:
             return False, "audio_required"
-    rights_only = filters.get("commercial_use") is True or filters.get("verified_rights_only") is True
+    rights_only = (
+        _filter_bool(filters, "commercial_use") is True
+        or _filter_bool(filters, "verified_rights_only") is True
+    )
     if rights_only:
         from vidcraft.providers.contracts import restricted_cc_license
 
@@ -349,7 +373,11 @@ def _doc_passes_filters(
             f"{doc['license_id']} {doc['license_url']}"
         ):
             return False, "rights"
-    if filters.get("include_review_required") is False and doc["license_status"] == "REVIEW_REQUIRED":
+    license_statuses = filters.get("license_statuses")
+    if isinstance(license_statuses, (list, tuple, set)) and license_statuses:
+        if doc["license_status"] not in {str(s) for s in license_statuses}:
+            return False, "license_status"
+    if _filter_bool(filters, "include_review_required") is False and doc["license_status"] == "REVIEW_REQUIRED":
         return False, "review_required"
     wanted_tags = filters.get("tags")
     if isinstance(wanted_tags, str):
@@ -595,6 +623,14 @@ def search(
     from vidcraft.storage.store import load_project
 
     filters = dict(filters or {})
+    for bool_key in ("commercial_use", "verified_rights_only", "audio_required",
+                     "include_review_required", "verify_files"):
+        _filter_bool(filters, bool_key)
+    from vidcraft.providers.ranking import SUPPORTED_FILTER_KEYS
+
+    unsupported_filters = sorted(
+        str(key) for key in filters if str(key) not in SUPPORTED_FILTER_KEYS
+    )
     scope = str(filters.get("scope") or "project").strip().lower()
     if scope not in ("project", "workspace"):
         raise err("SCHEMA", "local search scope must be project|workspace",
@@ -622,7 +658,8 @@ def search(
     offline_checked = 0
     offline_missing = 0
     semantic_attempted = False
-    verify_files = filters.get("verify_files", True) is not False
+    verify_files_value = _filter_bool(filters, "verify_files")
+    verify_files = True if verify_files_value is None else verify_files_value
     drop_counts: dict[str, int] = {}
     unknown_counts: dict[str, int] = {}
     for key in ("min_width", "min_height", "orientation", "aspect_ratio",
@@ -630,8 +667,12 @@ def search(
                 "max_duration_sec", "audio_required", "tags"):
         if key in filters and filters.get(key) not in (None, "", False, 0, 0.0):
             filter_report["applied"].append(key)
-    if filters.get("commercial_use") is True or filters.get("verified_rights_only") is True:
+    if _filter_bool(filters, "commercial_use") is True or _filter_bool(filters, "verified_rights_only") is True:
         filter_report["applied"].append("commercial_use")
+    if "include_review_required" in filters:
+        filter_report["applied"].append("include_review_required")
+    if isinstance(filters.get("license_statuses"), (list, tuple, set)) and filters.get("license_statuses"):
+        filter_report["applied"].append("license_statuses")
 
     for pid in project_ids:
         with _INDEX_LOCK:
@@ -700,6 +741,7 @@ def search(
                 "has_audio": doc["has_audio"],
                 "fps_num": fps_num,
                 "fps_den": fps_den,
+                "tags": list(doc["tags"]),
                 "license_id": doc["license_id"],
                 "license_url": doc["license_url"],
                 "license_status": doc["license_status"],
@@ -733,6 +775,14 @@ def search(
         semantic_attempted = True
         target_pid = project_id if project_id and scope == "project" else (
             project_ids[0] if project_ids else "")
+        if scope == "workspace":
+            diagnostics.append({
+                "stage": "semantic",
+                "code": "PARTIAL",
+                "message": "Semantic local search evaluates the primary project only "
+                           "under workspace scope; metadata/transcript search covers all projects.",
+                "recoverable": True,
+            })
         if target_pid and primary_query:
             sem_hits = _semantic_hits(settings, target_pid, primary_query, limit, diagnostics)
             if sem_hits:
@@ -746,8 +796,21 @@ def search(
                     semantic_doc = semantic_docs.get(item["asset_id"])
                     if semantic_doc is None:
                         continue
+                    ok, reason = _doc_passes_filters(semantic_doc, media_type, filters)
+                    if not ok:
+                        if reason.startswith("unknown_"):
+                            unknown_counts[reason] = unknown_counts.get(reason, 0) + 1
+                        else:
+                            drop_counts[reason] = drop_counts.get(reason, 0) + 1
+                        continue
                     start_ms = max(0, _int(item.get("start_ms")))
                     end_ms = max(0, _int(item.get("end_ms")))
+                    duration_ms = int(round(semantic_doc["duration_sec"] * 1000)) if semantic_doc["duration_sec"] > 0 else 0
+                    if duration_ms > 0:
+                        start_ms = min(start_ms, duration_ms)
+                        end_ms = min(max(end_ms, start_ms), duration_ms)
+                    else:
+                        end_ms = max(end_ms, start_ms)
                     hits.append({
                         "project_id": target_pid,
                         "collection": semantic_doc["project_name"],
@@ -763,6 +826,7 @@ def search(
                         "has_audio": semantic_doc["has_audio"],
                         "fps_num": fps_num,
                         "fps_den": fps_den,
+                        "tags": list(semantic_doc["tags"]),
                         "license_id": semantic_doc["license_id"],
                         "license_url": semantic_doc["license_url"],
                         "license_status": semantic_doc["license_status"],
@@ -844,12 +908,18 @@ def search(
         "media_type": media_type,
         "filters": filters,
         "filter_report": filter_report,
+        "unsupported_filters": unsupported_filters,
+        "warnings": [
+            f"Ignored unsupported local filter(s): {', '.join(unsupported_filters)}"
+        ] if unsupported_filters else [],
         "diagnostics": diagnostics,
         "capabilities": {
             "metadata_search": True,
             "semantic_requested": semantic_attempted,
             "semantic_available": semantic_attempted and not any(
-                d.get("stage", "").startswith("semantic") for d in diagnostics),
+                d.get("stage", "").startswith("semantic")
+                and d.get("code") in ("NEEDS_EXTRA", "NEEDS_MODEL", "MEDIA", "INTERNAL")
+                for d in diagnostics),
         },
         "index": {
             "strategy": "existing_project_manifests_plus_in_memory_cache",

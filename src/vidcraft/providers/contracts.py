@@ -117,6 +117,7 @@ class SearchResult(BaseModel):
     unsupported_filters: list[str] = Field(default_factory=list)
     next_page_token: str = ""
     diagnostics: list[dict[str, Any]] = Field(default_factory=list)
+    filter_report: dict[str, Any] = Field(default_factory=dict)
 
 
 class ProviderCapability(BaseModel):

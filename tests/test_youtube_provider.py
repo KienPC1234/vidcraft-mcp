@@ -873,3 +873,28 @@ def test_resolve_uses_same_error_mapping(
         youtube.resolve(settings, RESOLVE_ID, KEY)
     assert exc.value.payload["code"] == "PROVIDER_NOT_CONFIGURED"
     assert KEY not in str(exc.value.payload)
+
+
+def test_http_400_key_invalid_maps_to_not_configured(
+    monkeypatch: pytest.MonkeyPatch, settings: Settings
+) -> None:
+    _install_fetcher(
+        monkeypatch,
+        search=(
+            400,
+            {},
+            {
+                "error": {
+                    "status": "INVALID_ARGUMENT",
+                    "errors": [{"reason": "keyInvalid"}],
+                    "message": f"API key {KEY} not valid",
+                }
+            },
+        ),
+    )
+    with pytest.raises(DomainError) as exc:
+        youtube.search(
+            settings, SearchRequest(query="ocean", media_type="video"), KEY
+        )
+    assert exc.value.payload["code"] == "PROVIDER_NOT_CONFIGURED"
+    assert KEY not in str(exc.value.payload)

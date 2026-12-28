@@ -235,7 +235,23 @@ def _status_error(
     if api_status:
         details["api_status"] = _token(api_status, secret=key)
 
-    if status in (401, 403):
+    if status in (400, 401, 403):
+        if status == 400 and reason_l in ("keyinvalid", "iprefererblocked",
+                                          "accessnotconfigured", "servicedisabled"):
+            return provider_not_configured(
+                "YouTube API key is invalid or the YouTube Data API is not available",
+                provider=PROVIDER,
+                details=details,
+                suggestions=[
+                    {"hint": "Configure a valid YouTube Data API v3 key in the local Settings GUI."}
+                ],
+            )
+        if status == 400:
+            return provider_unavailable(
+                f"YouTube rejected the {action} request (HTTP 400)",
+                provider=PROVIDER,
+                details=details,
+            )
         if status == 403 and reason_l in _QUOTA_REASONS:
             return provider_quota_exceeded(
                 f"YouTube API quota exceeded during {action}",

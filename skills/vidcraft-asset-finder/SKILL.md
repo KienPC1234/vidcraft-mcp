@@ -17,8 +17,9 @@ workflow prepares project-ready assets; it does not compile the timeline.
    Choose only providers that fit the brief; check whether required API keys
    are configured. Never ask for or print API keys.
 3. Search eligible sources:
-   - Local project footage: `asset_provider(action="search", provider="local_library", project_id=...)`
-     (or Simple Mode `video_analyze(action="search", search_mode="local")`).
+   - Local project footage: `asset_provider(action="search", provider="local_library", project_id=..., query="...")`
+     (or Simple Mode `video_analyze(action="search", search_mode="local")`);
+     empty query is allowed for local/NASA browse.
      Start lightweight (metadata/transcript); enable `filters.semantic=true`
      only when the existing local model is configured and useful.
    - One source: `asset_provider(action="search", provider=..., query=...)`.
@@ -26,8 +27,9 @@ workflow prepares project-ready assets; it does not compile the timeline.
      `diagnostics` for unconfigured, timed-out or rate-limited providers and
      keep usable results.
    - YouTube is reference-only: use `provider="youtube"` only for reference
-     discovery and keep its `reference_candidates` separate; never attempt to
-     download, clip or acquire it.
+     discovery. Single-provider YouTube search returns reference-only
+     `candidates`; multi-provider search places them in `reference_candidates`.
+     Never attempt to download, clip or acquire it.
 4. Generate useful queries, not query floods. Keep the original query; add at
    most a few agent-provided variants or a structured `intent`; respect
    provider-specific search restrictions. Use Vietnamese or other languages

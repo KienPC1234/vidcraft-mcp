@@ -275,6 +275,32 @@ def test_local_semantic_is_optional_and_degrades_cleanly(tmp_path, monkeypatch):
     assert result["capabilities"]["semantic_requested"] is True
     assert result["capabilities"]["semantic_available"] is False
 
+    # Semantic hits obey the same hard filters/rights policy as lightweight hits.
+    filtered_sem = local_search.search(
+        settings, pid, "city", media_type="image",
+        filters={"semantic": True, "commercial_use": True})
+    assert [h for h in filtered_sem["hits"] if h["match_type"] == "semantic"] == []
+    assert not filtered_sem["hits"]
+    assert filtered_sem["filter_report"]["dropped"].get("rights", 0) >= 1
+    wrong_media = local_search.search(
+        settings, pid, "city", media_type="video", filters={"semantic": True})
+    assert wrong_media["hits"] == []
+    assert wrong_media["filter_report"]["dropped"].get("media_type", 0) >= 1
+    # Boolean filter strings are normalized explicitly; invalid types are SCHEMA.
+    coerced = local_search.search(
+        settings, pid, "city", media_type="image", filters={"verify_files": "false"})
+    assert coerced["hits"] and coerced["hits"][0]["available"] is None
+    with pytest.raises(DomainError) as bad_bool:
+        local_search.search(
+            settings, pid, "city", media_type="image",
+            filters={"commercial_use": "maybe"})
+    assert bad_bool.value.payload["code"] == "SCHEMA"
+    # Unsupported local filter is reported explicitly.
+    unsupported = local_search.search(
+        settings, pid, "city", media_type="image", filters={"bogus_local": 1})
+    assert unsupported["unsupported_filters"] == ["bogus_local"]
+    assert unsupported["warnings"]
+
     # When both semantic backends are unavailable, lightweight metadata still works.
     monkeypatch.setattr(
         semantic, "search",

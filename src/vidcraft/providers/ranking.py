@@ -11,7 +11,12 @@ import re
 import urllib.parse
 from typing import Any
 
-from vidcraft.providers.contracts import AssetCandidate, SearchRequest, restricted_cc_license
+from vidcraft.providers.contracts import (
+    AssetCandidate,
+    SearchRequest,
+    provider_schema_error,
+    restricted_cc_license,
+)
 
 _TOKEN_RE = re.compile(r"[^\W_]+", re.UNICODE)
 
@@ -160,6 +165,26 @@ def _candidate_tags(candidate: AssetCandidate) -> list[str]:
     return [t.casefold() for t in str(raw or "").split(",") if t.strip()]
 
 
+def _filter_bool(filters: dict[str, Any], key: str) -> bool | None:
+    if key not in filters or filters.get(key) is None:
+        return None
+    value = filters.get(key)
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        lowered = value.strip().lower()
+        if lowered in ("true", "1", "yes", "on"):
+            return True
+        if lowered in ("false", "0", "no", "off"):
+            return False
+    if isinstance(value, int) and not isinstance(value, bool):
+        return bool(value)
+    raise provider_schema_error(
+        f"Discovery filter {key!r} must be a boolean",
+        details={"filter": key},
+    )
+
+
 def filter_candidates(
     request: SearchRequest,
     candidates: list[AssetCandidate],
@@ -199,12 +224,12 @@ def filter_candidates(
     max_d = min(max_d_vals) if max_d_vals else 0.0
     min_fps = _float(filters.get("min_frame_rate"))
     max_fps = _float(filters.get("max_frame_rate"))
-    audio_required = filters.get("audio_required") is True
+    audio_required = _filter_bool(filters, "audio_required") is True
     rights_only = (
-        filters.get("commercial_use") is True
-        or filters.get("verified_rights_only") is True
+        _filter_bool(filters, "commercial_use") is True
+        or _filter_bool(filters, "verified_rights_only") is True
     )
-    include_review = filters.get("include_review_required")
+    include_review = _filter_bool(filters, "include_review_required")
     license_statuses = filters.get("license_statuses")
     if isinstance(license_statuses, (list, tuple, set)):
         license_statuses = {str(s) for s in license_statuses}
@@ -278,13 +303,17 @@ def filter_candidates(
         if min_w > 0:
             if original.width <= 0:
                 missing("width")
-            elif original.width < min_w:
+                drop("unknown_width")
+                continue
+            if original.width < min_w:
                 drop("min_width")
                 continue
         if min_h > 0:
             if original.height <= 0:
                 missing("height")
-            elif original.height < min_h:
+                drop("unknown_height")
+                continue
+            if original.height < min_h:
                 drop("min_height")
                 continue
         constrained_duration = min_d > 0 or max_d > 0
@@ -384,16 +413,22 @@ def rank_candidates(
     wanted_orientation = orientation_request(request.orientation)
     scored: list[tuple[float, AssetCandidate]] = []
     dropped_duration = 0
+    dropped_width = 0
+    dropped_height = 0
 
     for candidate in candidates:
-        if request.min_width > 0 and candidate.width > 0 and candidate.width < request.min_width:
-            continue
-        if (
-            request.min_height > 0
-            and candidate.height > 0
-            and candidate.height < request.min_height
-        ):
-            continue
+        if request.min_width > 0:
+            if candidate.width <= 0:
+                dropped_width += 1
+                continue
+            if candidate.width < request.min_width:
+                continue
+        if request.min_height > 0:
+            if candidate.height <= 0:
+                dropped_height += 1
+                continue
+            if candidate.height < request.min_height:
+                continue
 
         constrained_duration = request.min_duration_sec > 0 or request.max_duration_sec > 0
         if constrained_duration:
@@ -445,6 +480,7 @@ def rank_candidates(
             else 0.0
         )
         license_score = license_component(str(candidate.license_status))
+        local_score = 1.0 if candidate.provider == "local_library" else 0.0
 
         score = (
             3.0 * overlap
@@ -453,6 +489,7 @@ def rank_candidates(
             + 1.0 * duration_score
             + 1.0 * media_score
             + 0.5 * license_score
+            + (0.35 * local_score if diversify else 0.0)
         )
         signals = {
             "token_overlap": round(overlap, 6),
@@ -461,6 +498,7 @@ def rank_candidates(
             "duration": round(duration_score, 6),
             "media_type": round(media_score, 6),
             "license": round(license_score, 6),
+            "local_preference": round(local_score, 6),
             "score": round(score, 6),
         }
         reasons: list[str] = []
@@ -476,6 +514,8 @@ def rank_candidates(
             reasons.append(f"matches requested media type ({candidate.media_type})")
         if candidate.license_status == "ALLOWED":
             reasons.append("license status ALLOWED (still subject to acquisition policy)")
+        if diversify and local_score == 1.0:
+            reasons.append("existing local project asset preferred")
         cand_warnings: list[str] = []
         if wanted_orientation and (candidate.width <= 0 or candidate.height <= 0):
             cand_warnings.append("orientation metadata unknown")
@@ -513,6 +553,13 @@ def rank_candidates(
                     "diversity adjustment for repeated provider/creator"
                 ]
             adjusted.append((score, candidate.model_copy(update=div_updates)))
+        adjusted.sort(
+            key=lambda item: (
+                -item[0],
+                item[1].provider,
+                item[1].provider_asset_id,
+            )
+        )
         scored = adjusted
     else:
         scored.sort(key=lambda item: (-item[0], item[1].provider_asset_id))
@@ -533,6 +580,11 @@ def rank_candidates(
         rank_warnings.append(
             f"Excluded {dropped_duration} candidate(s) with unknown duration "
             "because a duration range was requested."
+        )
+    if dropped_width or dropped_height:
+        rank_warnings.append(
+            f"Excluded {dropped_width + dropped_height} candidate(s) with unknown "
+            "dimensions because minimum width/height was requested."
         )
     return ranked, rank_warnings
 
@@ -580,35 +632,49 @@ def _pinned_hash(candidate: AssetCandidate) -> str:
 
 def dedupe_candidates(
     candidates: list[AssetCandidate],
+    *,
+    prefer_local: bool = False,
 ) -> tuple[list[AssetCandidate], int]:
     """Deterministic duplicate suppression using stable provider identities.
 
     Uses provider+asset id, canonical source page URL and verified SHA-256
     pins only.  No file is downloaded and visually similar assets with
-    different provenance are never merged.
+    different provenance are never merged.  With ``prefer_local`` an existing
+    local project asset replaces an external duplicate while keeping the same
+    ranking slot.
     """
     kept: list[AssetCandidate] = []
-    seen_ids: set[tuple[str, str]] = set()
-    seen_urls: set[str] = set()
-    seen_hashes: set[str] = set()
+    index_by_key: dict[tuple[str, Any], int] = {}
     suppressed = 0
     for candidate in candidates:
-        id_key = (candidate.provider, candidate.provider_asset_id)
+        keys: list[tuple[str, Any]] = [
+            ("id", (candidate.provider, candidate.provider_asset_id)),
+        ]
         url_key = _url_identity(candidate.page_url)
-        hash_key = _pinned_hash(candidate)
-        if (
-            id_key in seen_ids
-            or (url_key and url_key in seen_urls)
-            or (hash_key and hash_key in seen_hashes)
-        ):
-            suppressed += 1
-            continue
-        seen_ids.add(id_key)
         if url_key:
-            seen_urls.add(url_key)
+            keys.append(("url", url_key))
+        hash_key = _pinned_hash(candidate)
         if hash_key:
-            seen_hashes.add(hash_key)
-        kept.append(candidate)
+            keys.append(("hash", hash_key))
+        existing_idx = next(
+            (index_by_key[key] for key in keys if key in index_by_key), None
+        )
+        if existing_idx is None:
+            idx = len(kept)
+            kept.append(candidate)
+            for key in keys:
+                index_by_key.setdefault(key, idx)
+            continue
+        existing = kept[existing_idx]
+        if (
+            prefer_local
+            and candidate.provider == "local_library"
+            and existing.provider != "local_library"
+        ):
+            kept[existing_idx] = candidate
+            for key in keys:
+                index_by_key.setdefault(key, existing_idx)
+        suppressed += 1
     return kept, suppressed
 
 
