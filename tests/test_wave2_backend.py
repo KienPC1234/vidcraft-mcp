@@ -830,25 +830,21 @@ def test_bed_combinations_render_bounded(tmp_path):
     assert problems == [], problems
 
 
-def test_edge_fade_for_limiter_only_on_ff9_without_fades():
-    from vidcraft.render.ffmpeg_backend import _edge_fade_for_limiter as _edge
+def test_aac_twoloop_coder_only_on_ff9():
+    from vidcraft.render.ffmpeg_backend import _aac_audio_opts, _aac_coder_args
 
-    # Older ffmpeg: never touch the graph (byte-identical legacy output).
-    assert _edge(0.0, 0.0, 2.0, 8) is None
-    assert _edge(0.0, 0.0, 2.0, 0) is None
-    assert _edge(0.0, 0.0, 2.0, 7) is None
-    # User fades present: production fades already rescue 9.1, don't stack.
-    assert _edge(0.1, 0.0, 2.0, 9) is None
-    assert _edge(0.0, 0.1, 2.0, 9) is None
-    # Tiny clip: a 50 ms fade would eat the whole clip; skip (no hang
-    # observed on sub-20 ms beds; assembly -t still bounds the render).
-    assert _edge(0.0, 0.0, 0.01, 9) is None
-    # Plain delayed bed on ffmpeg 9: 50 ms edges, out starts at dur - d.
-    d, out_st = _edge(0.0, 0.0, 2.0, 9)
-    assert abs(d - 0.05) < 1e-9 and abs(out_st - 1.95) < 1e-9
-    d2, out2 = _edge(0.0, 0.0, 9.1, 10)  # future majors keep the workaround
-    assert abs(d2 - 0.05) < 1e-9
-    _ = out2
+    # Older/future ffmpeg keep their native AAC defaults.
+    for major in (0, 7, 8, 10):
+        assert _aac_coder_args(major) == []
+        assert _aac_audio_opts({"acodec": "aac"}, major) == {"acodec": "aac"}
+    # ffmpeg 9.1's new nmr coder can spin on near-silent onsets (#25580);
+    # twoloop is the pre-9.1 default.
+    assert _aac_coder_args(9) == ["-aac_coder", "twoloop"]
+    assert _aac_audio_opts({"acodec": "aac", "b:a": "192k"}, 9) == {
+        "acodec": "aac", "b:a": "192k", "aac_coder": "twoloop"}
+    # PCM / explicit coder choices are untouched.
+    assert _aac_audio_opts({"acodec": "pcm_s16le"}, 9) == {"acodec": "pcm_s16le"}
+    assert _aac_audio_opts({"acodec": "aac", "aac_coder": "nmr"}, 9)["aac_coder"] == "nmr"
 
 
 @needs_ffmpeg

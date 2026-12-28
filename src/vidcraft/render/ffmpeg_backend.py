@@ -1553,6 +1553,7 @@ def render_project(s: Settings, project: Project, assets: dict[str, Path], out: 
         out_opts = {"vcodec": "libx264", "crf": crf, "preset": preset,
                     "pix_fmt": pix_fmt, "movflags": "+faststart"}
         audio_opts = {"acodec": "aac", "b:a": "192k", "ar": "48000"}
+    audio_opts = _aac_audio_opts(audio_opts, _ffmpeg_major(s))
     segments = compiler.video_segments(plan)
     if not segments or all(n.kind == "gap" for n in segments):
         raise RuntimeError("No video clips to render")
@@ -2783,15 +2784,6 @@ def _mix_audio_bed(s: Settings, plan, assets: dict[str, Path],
                                  base_shift_sec=_ashift(a.start_frame))
         fi = int(a.params.get("fade_in_frames", 0) or 0) / fps
         fo = int(a.params.get("fade_out_frames", 0) or 0) / fps
-        # ffmpeg>=9 alimiter workaround (see _edge_fade_for_limiter): a
-        # delayed bed with no fades spins forever on 9.1. The 50 ms edges
-        # sit before the timeline delay like user fades and are far inside
-        # every RMS/onset/duration tolerance; older ffmpeg is untouched.
-        edge = _edge_fade_for_limiter(
-            fi, fo, a.duration_frames / fps, _ffmpeg_major(s))
-        if edge is not None:
-            au = au.filter("afade", t="in", st=0, d=f"{edge[0]:.3f}")
-            au = au.filter("afade", t="out", st=f"{edge[1]:.3f}", d=f"{edge[0]:.3f}")
         if fi > 0:
             au = au.filter("afade", t="in", st=0, d=f"{fi:.3f}")
         if fo > 0:
@@ -2901,10 +2893,6 @@ def db_to_gain(db: float) -> float:
     return 10.0 ** (db / 20.0)
 
 
-#: Edge-fade length for the ffmpeg>=9 alimiter workaround below (50 ms).
-#: Verified on ffmpeg 9.1: 5 ms and 10 ms still hang, 50 ms renders.
-_FF9_EDGE_FADE_SEC = 0.05
-
 _FFMPEG_MAJOR_CACHE: dict[str, int] = {}
 
 
@@ -2931,24 +2919,23 @@ def _ffmpeg_major(s: Settings) -> int:
     return _FFMPEG_MAJOR_CACHE[key]
 
 
-def _edge_fade_for_limiter(fi_sec: float, fo_sec: float, clip_dur_sec: float,
-                           ffmpeg_major: int) -> tuple[float, float] | None:
-    """50 ms edge fades working around an ffmpeg>=9 alimiter hang.
+def _aac_coder_args(ffmpeg_major: int) -> list[str]:
+    """FFmpeg 9.x native-AAC coder override for raw argv callers.
 
-    Reproduced on ffmpeg 9.1 (BtbN static + gyan Windows CI build): a
-    delayed plain audio bed (``adelay`` + ``alimiter`` + ``apad``/``atrim``,
-    no fades) spins forever at 100% CPU with ``Non-monotonic DTS`` at the
-    aac encoder, while ffmpeg 8 completes the identical graph in seconds.
-    A genuine gain ramp anywhere before ``alimiter`` avoids it (verified:
-    5 ms and 10 ms still hang, 50 ms renders; clips that already carry
-    fades or gain envelopes never hung). Returns ``(d, out_start)`` for
-    ``afade in st=0 d`` + ``afade out st=out_start d``, or None when no
-    workaround is needed (older ffmpeg, user fades present, tiny clip).
+    FFmpeg 9.1 changed the native AAC default coder from ``twoloop`` to the
+    new ``nmr`` coder, which can spin forever on near-silent onsets (upstream
+    #25580, fixed after 9.1). ``twoloop`` is the pre-9.1 default and encodes
+    the same content reliably. Older/future majors keep their defaults.
     """
-    if ffmpeg_major < 9 or clip_dur_sec <= 0.02 or fi_sec > 0 or fo_sec > 0:
-        return None
-    d = min(_FF9_EDGE_FADE_SEC, clip_dur_sec / 4)
-    return (d, max(0.0, clip_dur_sec - d))
+    return ["-aac_coder", "twoloop"] if ffmpeg_major == 9 else []
+
+
+def _aac_audio_opts(audio_opts: dict[str, Any], ffmpeg_major: int) -> dict[str, Any]:
+    """Apply the FFmpeg 9.x AAC coder workaround to ffmpeg-python options."""
+    opts = dict(audio_opts)
+    if str(opts.get("acodec", "aac")) == "aac" and ffmpeg_major == 9:
+        opts.setdefault("aac_coder", "twoloop")
+    return opts
 
 
 def _canonical(obj: Any) -> str:
@@ -3191,7 +3178,7 @@ def compose_slot(s: Settings, base: Path, slot_source: Path, matte: Path,
         cmd += ["-frames:v", "1"]
     else:
         cmd += ["-map", "0:a?", "-c:v", "libx264", "-pix_fmt", "yuv420p",
-                "-c:a", "aac", "-shortest"]
+                "-c:a", "aac", *_aac_coder_args(_ffmpeg_major(s)), "-shortest"]
         if duration_sec is not None:
             cmd += ["-t", f"{float(duration_sec):.3f}"]
     cmd += [str(out)]

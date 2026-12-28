@@ -300,6 +300,7 @@ def _check_vcm(project: Project, seq: dict | None, blocks: list[str],
     """
     store = trust_store if trust_store is not None else TrustStore()
     probe = None
+    remotion_probe: dict[str, Any] | None = None
     seen: set[tuple[str, str]] = set()
 
     def _vcm_block(clip, track_id: str, label: str) -> str | None:
@@ -307,13 +308,33 @@ def _check_vcm(project: Project, seq: dict | None, blocks: list[str],
         from vidcraft.render.model_slots import uses_model_slots
         from vidcraft.settings import Settings
 
-        nonlocal probe
+        nonlocal probe, remotion_probe
         ref = clip.vcm
         head = f"{label} on {track_id} ({ref.module_id}#{ref.entrypoint})"
         if not store.is_trusted(ref.module_hash):
             return (f"VCM_UNTRUSTED: {head} — module hash "
                     f"{ref.module_hash} is not approved in the trust store; "
                     "hybrid overlay rendering only executes trusted packages")
+        if str(getattr(ref, "backend", "vcm")) == "remotion":
+            if ref.bindings:
+                ports = ", ".join(sorted(ref.bindings))
+                return (f"UNSUPPORTED: {head} uses media bindings ({ports}); "
+                        "the Remotion adapter does not bind project assets")
+            ignored = _vcm_ignored_features(clip)
+            if ignored:
+                return (f"UNSUPPORTED: {head} sets {', '.join(ignored)}; the "
+                        "Remotion timeline path pre-renders the module as an "
+                        "overlay movie and does not apply these clip features, "
+                        "so the result would be wrong rather than slower")
+            if remotion_probe is None:
+                from vidcraft.remotion.probe import probe_remotion
+
+                remotion_probe = probe_remotion()
+            if not remotion_probe.get("configured"):
+                reason = str(remotion_probe.get("reason", "not configured"))
+                return (f"NEEDS_EXTRA: {head} needs the optional Remotion runtime: "
+                        f"{reason}")
+            return None
         if isinstance(settings, Settings):
             from vidcraft.render.codevideo_render import (
                 has_local_vcm_module,

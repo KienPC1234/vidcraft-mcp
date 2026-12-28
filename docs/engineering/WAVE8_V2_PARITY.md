@@ -15,7 +15,7 @@ delivery path.
 
 | Stage | Subset key | Mapping |
 |---|---|---|
-| Audio duck | `audio-duck-constant` | `AudioDuckPolicy`: threshold `round(10^(db/20),4)`, ratio/attack/release as v1 passes them; bus mixes → `sidechaincompress` → `amix` → `alimiter` 0.9, same ffmpeg>=9 50 ms edge-fade guard as v1 |
+| Audio duck | `audio-duck-constant` | `AudioDuckPolicy`: threshold `round(10^(db/20),4)`, ratio/attack/release as v1 passes them; bus mixes → `sidechaincompress` → `amix` → `alimiter` 0.9, same ffmpeg 9.x `twoloop` AAC coder workaround as v1 |
 | Loudness single | `audio-loudness-single` | `AudioLoudnessPolicy`: `loudnorm` `LRA=11` after the limiter |
 | Loudness two-pass | `audio-loudness-two-pass` | measured bed first (`scan_loudness`), then linear gain; falls back to single-pass on measurement failure (the v1 rule) |
 | Captions | `caption-static` | `SliceCaption`: full-plan static text through the v1 ASS writer + libass `ass` burn |

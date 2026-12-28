@@ -23,10 +23,13 @@ def make_thumb(s: Settings, src: Path, dst: Path) -> bool:
 
 def make_proxy(s: Settings, src: Path, dst: Path, height: int = 720) -> bool:
     dst.parent.mkdir(parents=True, exist_ok=True)
+    from vidcraft.render.ffmpeg_backend import _aac_coder_args, _ffmpeg_major
+
     ok, _ = _run([
         s.ffmpeg, "-y", "-v", "error", "-i", str(src),
-        "-vf", f"scale=-2:{height}", "-c:a", "aac", "-movflags", "+faststart",
-        str(dst),
+        "-vf", f"scale=-2:{height}", "-c:a", "aac",
+        *_aac_coder_args(_ffmpeg_major(s)),
+        "-movflags", "+faststart", str(dst),
     ], timeout=300)
     return ok
 

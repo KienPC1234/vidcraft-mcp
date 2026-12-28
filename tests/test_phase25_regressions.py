@@ -75,6 +75,52 @@ def test_font_family_matching_is_exact(monkeypatch) -> None:
     assert findings and findings[0].startswith("FONT_CLIP_UNRESOLVED")
 
 
+def test_ffmpeg9_aac_coder_workaround() -> None:
+    assert ffmpeg_backend._aac_coder_args(8) == []
+    assert ffmpeg_backend._aac_coder_args(9) == ["-aac_coder", "twoloop"]
+    assert ffmpeg_backend._aac_audio_opts({"acodec": "aac"}, 9)["aac_coder"] == "twoloop"
+    assert ffmpeg_backend._aac_audio_opts({"acodec": "aac"}, 8) == {"acodec": "aac"}
+
+
+def test_remotion_preflight_does_not_require_vcm_chromium(monkeypatch) -> None:
+    from vidcraft.domain.models import VcmRef
+
+    clip = Clip(
+        id="r1", asset_id="", track_id="O1", start_frame=0,
+        duration_frames=30,
+        vcm=VcmRef(module_id="org.example.remotion", module_hash="a" * 64,
+                   entrypoint="scene", backend="remotion"),
+    )
+    project = Project(
+        project_id="phase25_remotion",
+        timebase=Timebase(fps_num=30, fps_den=1),
+        canvas=Canvas(width=320, height=180),
+        tracks=[Track(id="O1", type="overlay", clips=[clip])],
+    )
+
+    class _Trust:
+        def is_trusted(self, hash_: str) -> bool:
+            return True
+
+    monkeypatch.setattr(qa, "probe_render",
+                        lambda: {"configured": False, "reason": "no vcm browser"})
+    monkeypatch.setattr("vidcraft.remotion.probe.probe_remotion",
+                        lambda **_: {"configured": True, "reason": "ready"})
+
+    blocks: list[str] = []
+    warns: list[str] = []
+    qa._check_vcm(project, None, blocks, warns, settings=None,
+                  trust_store=_Trust(), asset_paths={}, asset_meta={})
+    assert blocks == []
+
+    monkeypatch.setattr("vidcraft.remotion.probe.probe_remotion",
+                        lambda **_: {"configured": False, "reason": "missing node"})
+    qa._check_vcm(project, None, blocks, warns, settings=None,
+                  trust_store=_Trust(), asset_paths={}, asset_meta={})
+    assert blocks and blocks[0].startswith("NEEDS_EXTRA:") and "Remotion runtime" in blocks[0]
+    assert "managed Chromium" not in blocks[0]
+
+
 def test_ffmpeg_timeout_kills_process_tree(monkeypatch) -> None:
     calls = []
     original = ffmpeg_backend.kill_process_tree

@@ -69,8 +69,8 @@ Parity matrix (v1 ``compiler`` + ``ffmpeg_backend`` vs this slice)
   voice+music beds (``AudioDuckPolicy``): the exact v1 chain
   (``sidechaincompress`` with ``threshold=round(10^(db/20),4)``,
   ``ratio``/``attack``/``release`` mirrored, ``amix`` normalize=0, then
-  ``alimiter`` limit=0.9) with the same ffmpeg>=9 50 ms edge-fade guard
-  v1 applies. Needs >=1 voice and >=1 music bed; ducking under a folded
+  ``alimiter`` limit=0.9). AAC muxing applies the ffmpeg 9.x ``twoloop``
+  coder workaround shared with v1. Needs >=1 voice and >=1 music bed; ducking under a folded
   transition stays v1 (clock semantics unmodeled).
 * ``audio-loudness-single`` / ``audio-loudness-two-pass`` — v1 master bus
   (``AudioLoudnessPolicy``: ``loudnorm`` with ``LRA=11`` after the limiter;
@@ -1945,16 +1945,14 @@ def _mux_audio_bed(s: Settings, silent: Path, spec: VideoSliceSpec,
     ffmpeg passes with timeouts (no MCP blocking concern inside the
     slice: every call already carries a timeout).
     """
+    from vidcraft.render import ffmpeg_backend
+
     audible = [clip for clip in spec.audio if not clip.muted]
     if not audible:
         return None
     duck = spec.duck
     loud = spec.loudness
     fps = spec.fps_num / max(spec.fps_den, 1)
-    # ffmpeg>=9 alimiter workaround (v1 parity): delayed beds with no
-    # fades hang the limiter, so the policy paths (which always limit)
-    # carry the same 50 ms edges v1 adds. Plain beds keep legacy bytes.
-    major = _ffmpeg_major(s) if (duck is not None or loud is not None) else 0
     tagged: list[tuple[SliceAudio, Path]] = []
     for i, clip in enumerate(audible):
         if cancel is not None and cancel():
@@ -1979,10 +1977,6 @@ def _mux_audio_bed(s: Settings, silent: Path, spec: VideoSliceSpec,
             # Per-clip static gain before the timeline delay (v1 applies its
             # gain stage in the same position: after EQ/space, before delay).
             chain.append(f"volume={_db_to_gain(clip.gain_db):.6f}")
-        if major >= 9 and dur_sec > 0.02:
-            edge = min(0.05, dur_sec / 4)
-            chain.append(f"afade=t=in:st=0:d={edge:.3f}")
-            chain.append(f"afade=t=out:st={dur_sec - edge:.3f}:d={edge:.3f}")
         if chain:
             extract += ["-af", ",".join(chain)]
         extract += ["-ar", "48000", "-ac", "2", "-c:a", "pcm_s16le", str(bed)]
@@ -2045,6 +2039,7 @@ def _mux_audio_bed(s: Settings, silent: Path, spec: VideoSliceSpec,
     _run([s.ffmpeg_bin, "-y", "-v", "error", "-i", str(silent),
           "-i", str(mixed),
           "-c:v", "copy", "-c:a", "aac", "-b:a", "128k",
+          *ffmpeg_backend._aac_coder_args(_ffmpeg_major(s)),
           "-movflags", "+faststart", "-t", f"{out_dur:.3f}", str(muxed)])
     return muxed
 

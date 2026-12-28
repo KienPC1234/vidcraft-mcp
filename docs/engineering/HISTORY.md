@@ -10,9 +10,11 @@ This page indexes past checkpoints. For supported behavior, see
   replace with bounded retry, package path canonicalization, sandbox fallback
   to uid 65534, STT `main.CPL` trap, audio bed `apad`/`atrim`, portable VFR
   `select` expression.
-- ffmpeg 9.1 joint-render stall root-caused (`adelay` + `alimiter` +
-  mux; "aac: Queue input is backward in time") and fixed with version-gated
-  50 ms edge micro-fades; ffmpeg 8 output byte-identical.
+- ffmpeg 9.1 joint-render stall mitigated with version-gated 50 ms edge
+  micro-fades. Phase 2.5 later found the real cause: ffmpeg 9.1 changed the
+  native AAC default coder to `nmr`, which can spin forever on near-silent
+  onsets (upstream #25580). The edge fades are replaced by `-aac_coder
+  twoloop` on ffmpeg 9.x.
 - Evidence: `tests/test_wave1_*`, `test_vcm_build`, `test_vcm_package`,
   `test_sandbox`, `test_audio_bed`, `test_vfr_e2e`.
 
