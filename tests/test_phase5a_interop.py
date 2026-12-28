@@ -728,6 +728,187 @@ def test_reopen_after_replace_and_missing_source(env):
     assert get_assets_manifest(s2, pid)[aid]["sha256"] == meta["sha256"]
 
 
+def test_package_sanitizes_in_project_secrets_and_source_accounting(env):
+    s, pid, tmp = env
+    root = s.project_dir(pid)
+    aid = ingest_local(s, pid, _image(tmp / "acc.png"), mode="copy")["asset_id"]
+    source = root / "sources" / "art.sculta"
+    source.parent.mkdir(parents=True, exist_ok=True)
+    source.write_text("units(\"mm\")\npart = box(8, 8, 2)\n", encoding="utf-8")
+    link_external_source(s, pid, aid, source_reference="sources/art.sculta",
+                         application="sculta")
+    # Project-local credentials/dependencies must never enter the archive.
+    (root / ".env").write_text("SECRET_TOKEN=abc", encoding="utf-8")
+    (root / "sources" / "credentials.json").write_text("{}", encoding="utf-8")
+    (root / "node_modules").mkdir()
+    (root / "node_modules" / "pkg.js").write_text("x", encoding="utf-8")
+    (root / ".hg").mkdir()
+    (root / ".hg" / "store").write_text("x", encoding="utf-8")
+    pkg = package_project(s, pid, str(root / "sanitized.zip"))
+    with zipfile.ZipFile(pkg["package"]) as z:
+        names = set(z.namelist())
+    assert ".env" not in names
+    assert "sources/credentials.json" not in names
+    assert not any("node_modules" in n or ".hg/" in n for n in names)
+    handoff_sources = pkg["handoff"]["projects"][pid]["external_sources"]
+    assert handoff_sources[aid]["included"] is True
+    assert handoff_sources[aid]["archive_path"] == "sources/art.sculta"
+    assert pkg["included_sources"][0]["archive_path"] == "sources/art.sculta"
+    # A project-local source changed after link must fail packaging, not ship stale bytes.
+    source.write_text("units(\"mm\")\npart = box(9, 9, 2)\n", encoding="utf-8")
+    _expect_error(lambda: package_project(s, pid, str(root / "stale.zip")),
+                  "MEDIA")
+    # Relink refreshes the baseline; package succeeds and validates.
+    link_external_source(s, pid, aid, source_reference="sources/art.sculta",
+                         application="sculta")
+    pkg2 = package_project(s, pid, str(root / "fresh.zip"), include_sources=True)
+    assert pkg2["package_validation"]["valid"] is True
+
+
+def test_package_rejects_unsafe_asset_id_archive_segment(env):
+    s, pid, tmp = env
+    aid = ingest_local(s, pid, _image(tmp / "unsafe.png"), mode="copy")["asset_id"]
+    external = tmp / "wf.json"
+    external.write_text("{}", encoding="utf-8")
+    link_external_source(s, pid, aid, source_reference=str(external),
+                         application="other", source_kind="workflow")
+    manifest = get_assets_manifest(s, pid)
+    manifest["../../evil"] = manifest.pop(aid)
+    save_assets_manifest(s, pid, manifest)
+    _expect_error(lambda: package_project(
+        s, pid, str(s.project_dir(pid) / "unsafe.zip"), include_sources=True),
+        "POLICY")
+
+
+def test_relink_refreshes_mtime_and_corrupt_old_artifact_replacement(env, monkeypatch):
+    s, pid, tmp = env
+    meta = ingest_local(s, pid, _image(tmp / "old.png"), mode="copy")
+    aid = meta["asset_id"]
+    source = tmp / "source.bin"
+    source.write_bytes(b"SOURCE-DATA")
+    link_external_source(s, pid, aid, source_reference=str(source),
+                         application="other")
+    mtime = source.stat().st_mtime_ns
+    import os
+
+    os.utime(source, ns=(mtime + 5_000_000_000, mtime + 5_000_000_000))
+    refreshed = link_external_source(s, pid, aid, source_reference=str(source),
+                                     application="other")
+    assert refreshed["changed"] is True
+    assert refreshed["external_source"]["source_mtime_ns"] == source.stat().st_mtime_ns
+    # Corrupt the current artifact: replacement must still repair it from record data.
+    (s.project_dir(pid) / meta["rel"]).write_bytes(b"corrupt-bytes")
+    rep = replace_asset(s, pid, aid, str(_image(tmp / "fixed.png", color=(9, 99, 9))))
+    assert rep["compatible"] is True
+    assert rep["technical"]["old_artifact_readable"] is False
+    assert get_assets_manifest(s, pid)[aid]["asset_revision"] == 2
+    assert rep["revision"] == 2
+
+
+@pytest.mark.skipif(not HAS_FFMPEG, reason="FFmpeg required for media fixtures")
+def test_replace_drops_sequence_provenance_and_rolls_back_derivatives(env, monkeypatch):
+    s, pid, tmp = env
+    seqdir = tmp / "seq"
+    seqdir.mkdir()
+    for i in (1, 2):
+        _image(seqdir / f"frame_{i:04d}.png", (160, 90), (i * 80, 30, 20), mode="RGBA")
+    seq = ingest_local(s, pid, seqdir, sequence_fps="30/1", sequence_start_frame=1,
+                       mode="copy")
+    aid = seq["asset_id"]
+    replacement = _video(tmp / "other.mp4", duration=1, size="160x90", fps=30, color="blue")
+    rep = replace_asset(s, pid, aid, str(replacement), allow_review_required=True)
+    info = get_assets_manifest(s, pid)[aid]
+    assert "source_sequence" not in info
+    assert info["origin"] != "local_sequence"
+    assert info["source_path"] == str(replacement.resolve())
+    assert rep["asset_revision"] == 2
+    # Simulate a persistence failure on another asset: manifest + derived files roll back.
+    aid2 = ingest_local(s, pid, _image(tmp / "rb1.png", (160, 90), (200, 20, 20)),
+                        mode="copy")["asset_id"]
+    thumb2 = s.project_dir(pid) / "renders" / "thumbs" / f"{aid2}.jpg"
+    old_thumb2 = thumb2.read_bytes() if thumb2.exists() else b""
+    old_manifest = get_assets_manifest(s, pid)
+    old_rev = load_project(s, pid).revision
+
+    def boom(*args, **kwargs):
+        raise RuntimeError("simulated snapshot failure")
+
+    monkeypatch.setattr("vidcraft.app.interop.save_revision", boom)
+    with pytest.raises(RuntimeError):
+        replace_asset(s, pid, aid2, str(_image(tmp / "rb2.png", (160, 90), (20, 20, 200))))
+    assert get_assets_manifest(s, pid) == old_manifest
+    assert load_project(s, pid).revision == old_rev
+    assert (thumb2.read_bytes() if thumb2.exists() else b"") == old_thumb2
+    assert not list((s.project_dir(pid) / "source" / "revisions" / aid2).glob("*")) \
+        if (s.project_dir(pid) / "source" / "revisions" / aid2).exists() else True
+
+
+def test_malformed_manifest_rel_reports_diagnostics_instead_of_crashing(env):
+    s, pid, tmp = env
+    aid = ingest_local(s, pid, _image(tmp / "badrel.png"), mode="copy")["asset_id"]
+    manifest = get_assets_manifest(s, pid)
+    manifest[aid]["rel"] = "../escape.png"
+    save_assets_manifest(s, pid, manifest)
+    status = external_source_status(s, pid, asset_ids=[aid])
+    assert status["items"][0]["status"] == "UNLINKED"
+    assert status["items"][0]["artifact_playable"] is False
+    assert status["items"][0]["diagnostics"][0]["code"] == "ARTIFACT_PATH_INVALID"
+    comp = asset_compatibility(s, pid, asset_id=aid)
+    assert comp["source"] == "manifest_record"
+    assert comp["artifact_status"] == "UNLINKED"
+
+
+def test_overlay_window_is_end_exclusive_and_alpha_linked(env, monkeypatch):
+    if not HAS_FFMPEG:
+        pytest.skip("FFmpeg required")
+    s, pid, tmp = env
+    base_id = ingest_local(s, pid, _image(tmp / "base.png", (320, 180), (20, 60, 180)),
+                           mode="copy")["asset_id"]
+    ov_path = tmp / "ov_opaque.png"
+    Image.new("RGBA", (320, 180), (255, 140, 20, 255)).save(ov_path)
+    overlay_id = ingest_local(s, pid, ov_path, mode="copy")["asset_id"]
+    _patch(pid, 1, [
+        {"op": "add_track", "track_id": "O1", "type": "overlay"},
+        {"op": "insert_clip", "track_id": "V1", "asset_id": base_id,
+         "at_frame": 0, "duration_frames": 6},
+        {"op": "insert_clip", "track_id": "O1", "asset_id": overlay_id,
+         "at_frame": 2, "duration_frames": 2},
+    ])
+    assert get_assets_manifest(s, pid)[overlay_id]["alpha"] is True
+    from vidcraft.codevideo.trust import TrustStore
+    from vidcraft.mcp.tools import render as _r
+    from vidcraft.mcp.tools import timeline as _tl
+
+    trust = TrustStore(tmp / "trust.json")
+    ex = _r.render_export_impl(s, trust, pid, crf=28, preset="ultrafast")
+    assert ex.get("ok"), ex
+    job_id = ex["data"]["job_id"]
+    deadline = __import__("time").time() + 120
+    rec = None
+    while __import__("time").time() < deadline:
+        rec = _tl.job_get_impl(s, pid, job_id)
+        if rec["data"]["job"]["status"] in ("completed", "failed", "cancelled"):
+            break
+        __import__("time").sleep(0.1)
+    assert rec and rec["data"]["job"]["status"] == "completed", rec
+    out = Path(rec["data"]["job"]["artifacts"]["export"])
+    import cv2
+
+    cap = cv2.VideoCapture(str(out))
+    counts: list[int] = []
+    while True:
+        ok, frame = cap.read()
+        if not ok:
+            break
+        counts.append(int(((frame[:, :, 2] > 180) & (frame[:, :, 1] > 90) &
+                           (frame[:, :, 0] < 80)).sum()))
+    cap.release()
+    assert len(counts) == 6
+    assert counts[2] > 100 and counts[3] > 100
+    assert counts[4] == 0
+    assert counts[0] == 0 and counts[1] == 0
+
+
 def test_compare_technical_reports_differences():
     old = {"kind": "video", "width": 1920, "height": 1080, "duration": 2.0,
            "fps_num": 30, "fps_den": 1, "nb_frames_int": 60, "has_alpha": False,

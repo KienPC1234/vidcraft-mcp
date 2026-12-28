@@ -109,12 +109,19 @@ def scan_image_sequence(
     seen_numbers: dict[int, str] = {}
     duplicates: list[dict[str, Any]] = []
     for p in sorted(root.iterdir(), key=lambda x: x.name):
-        if p.is_dir() or p.suffix.lower() != ext:
+        if p.suffix.lower() != ext:
             continue
-        if p.is_symlink() or not p.resolve().is_relative_to(root):
+        if p.is_symlink():
             raise err("POLICY", f"Sequence frame must not be a symlink: {p.name}",
                       location={"path": str(p)},
                       suggestions=[{"hint": "copy real frame files into the sequence directory"}])
+        if not p.is_file():
+            raise err("MEDIA", f"Sequence frame is not a regular file: {p.name}",
+                      location={"path": str(p)},
+                      details={"reason": "SEQUENCE_FRAME_NOT_REGULAR"})
+        if not p.resolve().is_relative_to(root):
+            raise err("POLICY", f"Sequence frame escapes the sequence directory: {p.name}",
+                      location={"path": str(p)})
         stem = p.stem
         match = _TRAILING_DIGITS.match(stem)
         if not match:
@@ -138,6 +145,11 @@ def scan_image_sequence(
                   location={"path": str(directory)},
                   details={"reason": "SEQUENCE_PREFIX_MISMATCH",
                            "prefixes": sorted(prefixes)[:10]})
+    if any("%" in prefix for prefix in prefixes):
+        raise err("MEDIA", "Sequence filename prefix must not contain '%'",
+                  location={"path": str(directory)},
+                  details={"reason": "SEQUENCE_PREFIX_INVALID",
+                           "prefixes": sorted(prefixes)[:10]})
     if duplicates:
         raise err("MEDIA", "Sequence contains duplicate frame numbers",
                   location={"path": str(directory)},
@@ -158,14 +170,32 @@ def scan_image_sequence(
                   location={"path": str(directory)},
                   details={"reason": "SEQUENCE_START_FRAME_MISMATCH",
                            "start_frame": start, "first_frame": first})
-    missing = sorted(set(range(start, last + 1)) - set(numbers))
-    if missing:
-        raise err("MEDIA", f"Image sequence is missing {len(missing)} frame(s)",
+    span = last - start + 1
+    if span > int(max_frames):
+        raise err("POLICY",
+                  f"Image sequence frame span exceeds max_frames ({span} > {max_frames})",
+                  location={"path": str(directory)},
+                  details={"reason": "SEQUENCE_FRAME_SPAN_TOO_LARGE",
+                           "start_frame": start, "end_frame": last, "span": span,
+                           "frame_count": len(entries), "max_frames": int(max_frames)})
+    missing: list[int] = []
+    missing_count = 0
+    prev = start - 1
+    for number in numbers:
+        if number > prev + 1:
+            gap = number - prev - 1
+            missing_count += gap
+            if len(missing) < 100:
+                take = min(gap, 100 - len(missing))
+                missing.extend(range(prev + 1, prev + 1 + take))
+        prev = number
+    if missing_count:
+        raise err("MEDIA", f"Image sequence is missing {missing_count} frame(s)",
                   location={"path": str(directory)},
                   details={"reason": "SEQUENCE_MISSING_FRAMES",
                            "start_frame": start, "end_frame": last,
-                           "missing_frames": missing[:100],
-                           "missing_count": len(missing)},
+                           "missing_frames": missing,
+                           "missing_count": missing_count},
                   suggestions=[{"hint": "fix the source export or render a contiguous sequence; "
                                        "missing frames are never duplicated automatically"}])
     prefix = entries[0][3]
@@ -181,8 +211,8 @@ def scan_image_sequence(
 
     width = height = 0
     modes: set[str] = set()
-    has_alpha = False
-    mixed_alpha = False
+    seen_alpha = False
+    seen_opaque = False
     total_bytes = 0
     for idx, (number, _digits, p, _prefix, _name) in enumerate(entries):
         _check_cancelled(is_cancelled)
@@ -214,12 +244,12 @@ def scan_image_sequence(
                                "frame": number})
         modes.add(mode)
         if alpha:
-            has_alpha = True
-        elif has_alpha:
-            mixed_alpha = True
+            seen_alpha = True
+        else:
+            seen_opaque = True
         total_bytes += p.stat().st_size
-    if not has_alpha and modes & {"RGBA", "LA"}:
-        has_alpha = True
+    has_alpha = seen_alpha
+    mixed_alpha = seen_alpha and seen_opaque
     pattern = f"{prefix}%0{padding}d{ext}" if padding > 1 else f"{prefix}%d{ext}"
     return {
         "directory": str(root),

@@ -274,7 +274,12 @@ def package_project(s: Settings, project_id: str, dest: str = "", *,
     ``include_sources`` optionally bundles referenced external source files
     (never external directories, dependencies, credentials or model weights).
     """
-    from vidcraft.app.interop import packaging_source_entry
+    from vidcraft.app.interop import (
+        package_path_exclusion,
+        packaging_source_entry,
+        safe_archive_filename,
+        safe_archive_segment,
+    )
     root = s.project_dir(project_id)
     if root.resolve() != s.data_dir.resolve() / project_id:
         raise err("POLICY", "Project folder resolves outside its workspace location",
@@ -322,8 +327,6 @@ def package_project(s: Settings, project_id: str, dest: str = "", *,
             if plan is not None:
                 plans[aid] = plan
         source_plans[pid] = plans
-    excluded_dirs = {"cache", "_segments", "proxies", "node_modules",
-                     ".venv", "venv", "__pycache__", ".git"}
     with NamedTemporaryFile(dir=out.parent, prefix=f".{out.stem}-",
                             suffix=".tmp", delete=False) as handle:
         staging = Path(handle.name)
@@ -345,6 +348,14 @@ def package_project(s: Settings, project_id: str, dest: str = "", *,
                     if not is_link and source.is_file() and source.resolve().is_relative_to(folder):
                         source_records.setdefault(source.resolve(), []).append(entry)
                 handoff["projects"][pid] = {"revision": item.revision, "assets": assets}
+                linked_by_path: dict[Path, list[tuple[str, dict[str, Any]]]] = {}
+                for aid, plan in source_plans[pid].items():
+                    if plan.get("in_project_folder") and plan.get("resolved_path"):
+                        try:
+                            key = Path(str(plan["resolved_path"])).resolve()
+                        except OSError:
+                            continue
+                        linked_by_path.setdefault(key, []).append((aid, plan))
                 for p in sorted(folder.rglob("*")):
                     rel = p.relative_to(folder)
                     if p.is_symlink() or not p.resolve().is_relative_to(folder):
@@ -352,44 +363,60 @@ def package_project(s: Settings, project_id: str, dest: str = "", *,
                         continue
                     if not p.is_file() or p == out or p == staging or rel.as_posix() == "vidcraft-handoff.json":
                         continue
-                    if excluded_dirs.intersection(rel.parts):
+                    exclusion = package_path_exclusion(rel)
+                    if exclusion == "cache":
+                        skipped_cache += 1
+                        continue
+                    if exclusion == "excluded":
                         skipped_excluded += 1
                         continue
                     if p.suffix == ".tmp":
                         skipped_cache += 1
                         continue
                     arc = (prefix / rel).as_posix()
-                    records = source_records.get(p)
-                    if records:
+                    p_res = p.resolve()
+                    records = source_records.get(p_res)
+                    linked = linked_by_path.get(p_res, [])
+                    if records or linked:
                         digest = sha256()
                         with z.open(arc, "w", force_zip64=True) as entry_fp, p.open("rb") as source_fp:
                             for chunk in iter(lambda: source_fp.read(1024 * 1024), b""):
                                 digest.update(chunk)
                                 entry_fp.write(chunk)
-                        for entry in records:
-                            if entry["sha256"] and entry["sha256"] != digest.hexdigest():
+                        actual = digest.hexdigest()
+                        for entry in records or []:
+                            if entry["sha256"] and entry["sha256"] != actual:
                                 raise err("MEDIA", "Original changed since ingest",
                                           location={"project_id": pid, "filename": p.name})
-                            entry.update(sha256=digest.hexdigest(), archive_path=arc)
+                            entry.update(sha256=actual, archive_path=arc)
+                        for linked_aid, plan in linked:
+                            expected = str(plan.get("source_sha256") or "")
+                            if expected and actual != expected:
+                                raise err("MEDIA", "External source changed since it was linked",
+                                          location={"project_id": pid, "asset_id": linked_aid,
+                                                    "filename": p.name})
+                            plan["_archived_arc"] = arc
                     else:
                         z.write(p, arc)
                 handoff_sources: dict[str, dict[str, Any]] = {}
                 for aid, plan in sorted(source_plans[pid].items()):
                     out_plan = {k: v for k, v in plan.items()
-                                if k not in ("_path", "resolved_path")}
-                    if plan.get("in_project_folder") and plan.get("resolved_path"):
-                        sp = Path(str(plan["resolved_path"]))
-                        try:
-                            src_rel = sp.relative_to(folder)
-                            out_plan["archive_path"] = (prefix / src_rel).as_posix()
+                                if k not in ("_path", "resolved_path", "_archived_arc")}
+                    if plan.get("in_project_folder"):
+                        archived_arc = plan.get("_archived_arc")
+                        if archived_arc:
                             out_plan["included"] = True
-                        except ValueError:
+                            out_plan["archive_path"] = str(archived_arc)
+                            out_plan["reason"] = ""
+                        else:
                             out_plan["included"] = False
                             out_plan["archive_path"] = None
-                            out_plan["reason"] = "source_outside_project_folder"
+                            out_plan["reason"] = out_plan.get("reason") or "source_not_in_archive"
                     elif plan.get("included") and isinstance(plan.get("_path"), Path):
                         sp = plan["_path"]
-                        arc = (prefix / "sources" / aid / sp.name).as_posix()
+                        safe_aid = safe_archive_segment(aid)
+                        safe_name = safe_archive_filename(sp.name)
+                        arc = (prefix / "sources" / safe_aid / safe_name).as_posix()
                         expected = str(plan.get("source_sha256") or "")
                         digest = sha256()
                         with z.open(arc, "w", force_zip64=True) as entry_fp, sp.open("rb") as source_fp:
@@ -401,6 +428,7 @@ def package_project(s: Settings, project_id: str, dest: str = "", *,
                                       location={"project_id": pid, "asset_id": aid,
                                                 "filename": sp.name})
                         out_plan["archive_path"] = arc
+                        out_plan["included"] = True
                     handoff_sources[aid] = out_plan
                     source_plans[pid][aid] = out_plan
                 if handoff_sources:
@@ -863,9 +891,63 @@ def validate_package(package_path: str | Path) -> dict[str, Any]:
                             "project_id": pid, "asset_id": aid,
                             "archive_path": arc_name, "message": str(exc)[:200],
                         })
+                sources_checked = 0
+                external_sources = (project_meta.get("external_sources")
+                                    if isinstance(project_meta, dict) else None)
+                if isinstance(external_sources, dict):
+                    for aid, srec in sorted(external_sources.items()):
+                        sources_checked += 1
+                        if not isinstance(srec, dict):
+                            errors.append({"code": "EXTERNAL_SOURCE_ENTRY_INVALID",
+                                           "project_id": pid, "asset_id": aid})
+                            continue
+                        included = bool(srec.get("included"))
+                        arc = srec.get("archive_path")
+                        expected = str(srec.get("source_sha256") or "")
+                        if not included:
+                            if arc:
+                                errors.append({
+                                    "code": "EXTERNAL_SOURCE_ARCHIVE_UNEXPECTED",
+                                    "project_id": pid, "asset_id": aid,
+                                    "archive_path": str(arc),
+                                    "message": "source is marked not included but has an archive path",
+                                })
+                            continue
+                        if not arc:
+                            errors.append({"code": "EXTERNAL_SOURCE_ARCHIVE_MISSING",
+                                           "project_id": pid, "asset_id": aid})
+                            continue
+                        arc_name = str(arc)
+                        if arc_name not in names:
+                            errors.append({"code": "EXTERNAL_SOURCE_ARCHIVE_ENTRY_MISSING",
+                                           "project_id": pid, "asset_id": aid,
+                                           "archive_path": arc_name})
+                            continue
+                        try:
+                            digest = sha256()
+                            with archive.open(arc_name, "r") as handle:
+                                for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+                                    digest.update(chunk)
+                            actual = digest.hexdigest()
+                            if expected and actual != expected.removeprefix("sha256:").lower():
+                                errors.append({
+                                    "code": "EXTERNAL_SOURCE_HASH_MISMATCH",
+                                    "project_id": pid, "asset_id": aid,
+                                    "archive_path": arc_name,
+                                    "expected": expected, "actual": actual,
+                                })
+                        except Exception as exc:  # noqa: BLE001
+                            errors.append({"code": "EXTERNAL_SOURCE_UNREADABLE",
+                                           "project_id": pid, "asset_id": aid,
+                                           "archive_path": arc_name,
+                                           "message": str(exc)[:200]})
+                elif external_sources is not None:
+                    errors.append({"code": "HANDOFF_EXTERNAL_SOURCES_INVALID",
+                                   "project_id": pid})
                 projects_report[pid] = {
                     "revision": project_meta.get("revision") if isinstance(project_meta, dict) else None,
                     "assets_checked": assets_checked,
+                    "sources_checked": sources_checked,
                     "valid": len(errors) == p_errors_before,
                     "manifest_member": manifest_name,
                     "timeline_member": timeline_name,

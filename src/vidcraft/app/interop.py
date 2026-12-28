@@ -10,6 +10,7 @@ from __future__ import annotations
 import copy
 import re
 import shutil
+import uuid
 from fractions import Fraction
 from pathlib import Path
 from typing import Any
@@ -29,6 +30,7 @@ from vidcraft.media.compat import (
     technical_report,
     technical_verdict,
 )
+from vidcraft.platforms import replace_file
 from vidcraft.settings import Settings, is_path_allowed
 from vidcraft.storage.atomic import copy_file, write_bytes
 from vidcraft.storage.locks import project_lock
@@ -59,7 +61,89 @@ _SOURCE_IGNORED_NAMES = frozenset({
 })
 _SOURCE_IGNORED_SUFFIXES = frozenset({".pem", ".key", ".p12", ".pfx", ".safetensors",
                                       ".ckpt", ".pt", ".pth", ".onnx"})
+PACKAGE_CACHE_DIRS = frozenset({"cache", "_segments", "proxies"})
+PACKAGE_EXCLUDED_DIRS = PACKAGE_CACHE_DIRS | frozenset({
+    "node_modules", ".venv", "venv", "__pycache__", ".git", ".hg", ".svn",
+})
 MAX_PACKAGE_SOURCE_BYTES = 128 * 1024 * 1024
+_SAFE_ARCHIVE_SEGMENT = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
+
+
+def package_path_exclusion(path: Path) -> str:
+    """Classify a path against shared packaging exclusions.
+
+    Returns ``"cache"`` (rebuildable cache), ``"excluded"`` (dependency/VCS/
+    secret path) or ``""`` (allowed to be archived).
+    """
+    parts = [part.casefold() for part in path.parts]
+    if any(part in PACKAGE_CACHE_DIRS for part in parts):
+        return "cache"
+    if any(part in PACKAGE_EXCLUDED_DIRS for part in parts):
+        return "excluded"
+    name = path.name.casefold()
+    if name in {n.casefold() for n in _SOURCE_IGNORED_NAMES} or name.startswith(".env"):
+        return "excluded"
+    if path.suffix.lower() in _SOURCE_IGNORED_SUFFIXES:
+        return "excluded"
+    return ""
+
+
+def safe_archive_segment(value: str) -> str:
+    raw = str(value or "")
+    if not _SAFE_ARCHIVE_SEGMENT.match(raw) or raw in (".", ".."):
+        raise err("POLICY", f"Unsafe identifier for package archive path: {value!r}",
+                  location={"asset_id": value},
+                  suggestions=[{"hint": "re-ingest the asset with a normal manifest id"}])
+    return raw
+
+
+def safe_archive_filename(value: str) -> str:
+    raw = re.sub(r"[^A-Za-z0-9._-]+", "_", str(value or "")).strip("._") or "source.bin"
+    return raw[:128]
+
+
+def path_has_symlink(raw: Path, base: Path | None) -> bool:
+    """True when the raw reference (before resolve) traverses a symlink."""
+    if raw.is_symlink():
+        return True
+    if base is not None:
+        cur = base
+        for part in raw.parts:
+            if part in ("", "."):
+                continue
+            if part == "..":
+                cur = cur.parent
+            else:
+                cur = cur / part
+            if cur.is_symlink():
+                return True
+        return False
+    cur = Path(raw.anchor or "/")
+    for part in raw.parts:
+        if part in ("", ".", raw.anchor):
+            continue
+        cur = cur / part
+        if cur.is_symlink():
+            return True
+    return False
+
+
+def _reference_is_symlink(s: Settings, project_id: str, text: str) -> bool:
+    try:
+        raw = Path(text).expanduser()
+    except Exception:  # noqa: BLE001
+        return False
+    if not raw.is_absolute():
+        return path_has_symlink(raw, s.project_dir(project_id).resolve())
+    for root in s.allowed_roots:
+        try:
+            rp = Path(root).resolve()
+            rel = raw.relative_to(rp)
+        except (ValueError, OSError):
+            continue
+        if path_has_symlink(rel, rp):
+            return True
+    return raw.is_symlink()
 
 
 def _validate_token(value: str, field: str) -> str:
@@ -99,6 +183,10 @@ def _resolve_source_reference(
     except Exception:  # noqa: BLE001
         raise err("POLICY", f"source_reference is not a valid path: {raw!r}",
                   location={"source_reference": raw}) from None
+    if _reference_is_symlink(s, project_id, text):
+        raise err("POLICY", "source_reference must not be or traverse a symlink",
+                  location={"source_reference": raw},
+                  suggestions=[{"hint": "reference the real source file path"}])
     project_root = s.project_dir(project_id).resolve()
     if not candidate.is_absolute():
         try:
@@ -149,6 +237,10 @@ def _locate_source(s: Settings, project_id: str, reference: str) -> tuple[str, P
         return "RELINK_REQUIRED", None, {
             "code": "SOURCE_REFERENCE_INVALID", "severity": "warn",
             "message": "Stored source_reference is not a valid path"}
+    if _reference_is_symlink(s, project_id, text):
+        return "RELINK_REQUIRED", None, {
+            "code": "SOURCE_SYMLINK_REFUSED", "severity": "warn",
+            "message": "External source reference is or traverses a symlink; relink the real file"}
     project_root = s.project_dir(project_id).resolve()
     if not candidate.is_absolute():
         try:
@@ -347,9 +439,19 @@ def _source_status_entry(
 ) -> dict[str, Any]:
     rec = info.get("external_source")
     if not isinstance(rec, dict):
+        try:
+            playable = _resolve_asset(s, project_id, info).is_file()
+        except DomainError as exc:
+            playable = False
+            return {
+                "asset_id": asset_id, "status": "UNLINKED",
+                "artifact_playable": False,
+                "diagnostics": [{"code": "ARTIFACT_PATH_INVALID", "severity": "error",
+                                 "message": exc.payload.get("message", "invalid asset path")}],
+            }
         return {
             "asset_id": asset_id, "status": "UNLINKED",
-            "artifact_playable": _resolve_asset(s, project_id, info).is_file(),
+            "artifact_playable": playable,
             "diagnostics": [],
         }
     artifact, a_diag = _artifact_state(s, project_id, asset_id, info,
@@ -447,6 +549,7 @@ def link_external_source(
                 new_rev = source_revision
             rec = dict(prev)
             rec["source_revision"] = new_rev
+            rec["source_mtime_ns"] = stat.st_mtime_ns
             changed = rec != prev
         else:
             new_rev = (source_revision if source_revision is not None
@@ -937,9 +1040,15 @@ def replace_asset(
             candidate_kind = _classify_extension(ext, candidate_path)
         except DomainError:
             candidate_kind = "unsupported"
-        old_path = _resolve_asset(s, project_id, info)
-        old_report = (technical_report(s, old_path, old_kind)
-                      if old_path.is_file() else report_from_record(info))
+        old_report = report_from_record(info)
+        old_readable = False
+        try:
+            old_path = _resolve_asset(s, project_id, info)
+            if old_path.is_file():
+                old_report = technical_report(s, old_path, old_kind)
+                old_readable = True
+        except Exception:  # noqa: BLE001 — corrupt old artifact must not block replacement
+            pass
         if candidate_kind != old_kind:
             diffs = compare_technical(old_report, {"kind": candidate_kind})
             compat = _evaluate_replacement(project, info, old_report,
@@ -967,8 +1076,15 @@ def replace_asset(
                       location={"asset_id": asset_id},
                       details={"reason": compat["conflicts"][0]["code"],
                                "conflicts": compat["conflicts"], "report": report})
+        digest_before = sha256_file(candidate_path)
         meta, new_report = _candidate_meta(s, candidate_path, old_kind)
-        digest = sha256_file(candidate_path)
+        digest_after = sha256_file(candidate_path)
+        if digest_before != digest_after:
+            raise err("CONFLICT",
+                      "Replacement file changed between hashing and validation",
+                      location={"asset_id": asset_id, "path": str(candidate_path)},
+                      details={"reason": "REPLACEMENT_CHANGED_DURING_VALIDATION"})
+        digest = digest_after
         usages = _usage_index(project, asset_id)
         clip_count = len({u["clip_id"] for u in usages})
         old_rev = int(info.get("asset_revision") or 1)
@@ -1018,7 +1134,8 @@ def replace_asset(
             "asset_revision": new_rev,
             "usages": usages,
             "clips_preserved": clip_count,
-            "technical": {"old": old_report, "candidate": new_report,
+            "technical": {"old": old_report, "old_artifact_readable": old_readable,
+                          "candidate": new_report,
                           "differences": diffs["differences"]},
             "compatibility": compat,
             "cache_invalidation": {
@@ -1052,12 +1169,16 @@ def replace_asset(
             rel = f"source/revisions/{asset_id}/r{new_rev}_{digest[:8]}{ext}"
             dest = root / rel
             dest.parent.mkdir(parents=True, exist_ok=True)
-            copy_file(candidate_path, dest)
+            staging = dest.parent / f".staging_{new_rev}_{uuid.uuid4().hex[:8]}{ext}"
+            try:
+                copy_file(candidate_path, staging)
+                if sha256_file(staging) != digest:
+                    raise err("CONFLICT", "Replacement changed while it was being copied",
+                              location={"asset_id": asset_id, "path": str(candidate_path)})
+                replace_file(staging, dest)
+            finally:
+                staging.unlink(missing_ok=True)
             new_copy = dest
-            if sha256_file(dest) != digest:
-                dest.unlink(missing_ok=True)
-                raise err("CONFLICT", "Replacement changed while it was being copied",
-                          location={"asset_id": asset_id, "path": str(candidate_path)})
             new_path, new_rel = str(dest), rel
             new_size = dest.stat().st_size
         else:
@@ -1068,14 +1189,19 @@ def replace_asset(
             new_size = candidate_path.stat().st_size
         new_info: dict[str, Any] = {k: copy.deepcopy(v) for k, v in info.items()
                                    if k not in TECHNICAL_KEYS}
-        for gone in ("waves", "probe_error", "probe_error_code", "capability"):
+        for gone in ("waves", "probe_error", "probe_error_code", "capability",
+                     "source_sequence"):
             new_info.pop(gone, None)
+        if str(new_info.get("origin") or "") == "local_sequence":
+            new_info["origin"] = ("local_copy" if info.get("media_mode") == "copy"
+                                  else "local_link")
         new_info.update(meta)
         new_info.update({
             "asset_id": asset_id,
             "kind": old_kind,
             "path": new_path,
             "rel": new_rel,
+            "source_path": str(candidate_path),
             "sha256": digest,
             "size": new_size,
             "status": "ready",
@@ -1083,10 +1209,10 @@ def replace_asset(
             "asset_revision": new_rev,
             "asset_history": history + [snapshot],
         })
-        derived = _regenerate_derivatives(s, project_id, asset_id, new_info,
-                                          Path(new_path))
         _replace_with_snapshot(s, project_id, asset_id, manifest, project,
                                new_info, new_copy=new_copy)
+        derived = _regenerate_derivatives(s, project_id, asset_id, new_info,
+                                          Path(new_path))
         report["revision"] = project.revision
         report["asset_revision"] = new_rev
         report["cache_invalidation"]["derived_touched"] = derived
@@ -1188,7 +1314,7 @@ def revert_asset(
         if dry_run:
             return report
         new_info: dict[str, Any] = copy.deepcopy(restored)
-        for keep in ("asset_id", "origin", "media_mode", "provenance",
+        for keep in ("asset_id", "media_mode", "provenance",
                      "external_source", "edit_stack", "edit_stack_version"):
             if keep in info:
                 new_info[keep] = copy.deepcopy(info[keep])
@@ -1199,8 +1325,8 @@ def revert_asset(
         new_info["status"] = "ready"
         new_info["ready"] = True
         new_info.pop("waves", None)
-        derived = _regenerate_derivatives(s, project_id, asset_id, new_info, restored_path)
         _replace_with_snapshot(s, project_id, asset_id, manifest, project, new_info)
+        derived = _regenerate_derivatives(s, project_id, asset_id, new_info, restored_path)
         report["revision"] = project.revision
         report["cache_invalidation"]["derived_touched"] = derived
         return report
@@ -1232,22 +1358,19 @@ def packaging_source_entry(
         entry["reason"] = state.lower()
         return entry
     entry["resolved_path"] = str(path)
+    project_root = s.project_dir(project_id).resolve()
+    in_project = project_root in path.resolve().parents
+    exclusion = package_path_exclusion(path)
+    if exclusion:
+        entry["reason"] = ("ignored_dependency_or_secret_path" if exclusion == "excluded"
+                           else "project_cache_file")
+        return entry
+    if in_project:
+        entry["in_project_folder"] = True
+        entry["included"] = True  # confirmed against actual archive walk
+        return entry
     if not include_sources:
         entry["reason"] = "source_inclusion_not_requested"
-        return entry
-    if path.is_symlink():
-        entry["reason"] = "symlink_source_refused"
-        return entry
-    if any(part in _SOURCE_IGNORED_NAMES for part in path.parts):
-        entry["reason"] = "ignored_dependency_or_secret_path"
-        return entry
-    if path.name.startswith(".env") or path.suffix.lower() in _SOURCE_IGNORED_SUFFIXES:
-        entry["reason"] = "ignored_dependency_or_secret_path"
-        return entry
-    project_root = s.project_dir(project_id).resolve()
-    if project_root in path.resolve().parents:
-        entry["in_project_folder"] = True
-        entry["included"] = True
         return entry
     try:
         size = path.stat().st_size
@@ -1305,14 +1428,21 @@ def asset_compatibility(
                   location={"asset_id": asset_id, "replacement_path": replacement_path})
     info = manifest[asset_id]
     kind = str(info.get("kind") or "")
-    path = _resolve_asset(s, project_id, info)
     entry = _source_status_entry(s, project_id, asset_id, info, verify_hash=verify_hash)
-    if path.is_file():
-        report = technical_report(s, path, kind)
-        source = "file_probe"
-    else:
-        report = report_from_record(info)
-        source = "manifest_record"
+    report = report_from_record(info)
+    source = "manifest_record"
+    path: Path | None = None
+    try:
+        path = _resolve_asset(s, project_id, info)
+    except DomainError:
+        path = None
+    if path is not None and path.is_file():
+        try:
+            report = technical_report(s, path, kind)
+            source = "file_probe"
+        except DomainError:
+            report = report_from_record(info)
+            source = "manifest_record"
     return {
         "schema_version": REPORT_SCHEMA_VERSION,
         "project_id": project_id,

@@ -2236,7 +2236,11 @@ def _apply_overlays_to_stream(
         if full_frame_vcm:
             en = f"between(n,{loc_start_frame},{loc_end_frame - 1})"
         else:
-            en = f"between(t,{start:.3f},{end:.3f})"
+            # Frame-exact, end-exclusive window (seconds rounding used to miss
+            # the first frame / include the boundary frame at non-integer fps).
+            start_f = int(round(start * fps))
+            end_f = int(round(end * fps))
+            en = f"between(n,{start_f},{end_f - 1})"
         if blend == "normal":
             if alpha:
                 v = ffmpeg.overlay(v, pip, x=ox, y=oy, enable=en, format="auto")

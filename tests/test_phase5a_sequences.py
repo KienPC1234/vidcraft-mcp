@@ -168,6 +168,46 @@ def test_sequence_max_frames_and_start_param_validation(tmp_path):
         "POLICY")
 
 
+def test_sparse_frame_span_is_bounded_without_materializing_ranges(tmp_path):
+    s = _settings(tmp_path)
+    directory = tmp_path / "sparse"
+    directory.mkdir()
+    Image.new("RGBA", (160, 90), (1, 2, 3, 4)).save(directory / "frame_0000.png")
+    Image.new("RGBA", (160, 90), (5, 6, 7, 8)).save(directory / "frame_9999999999.png")
+    err = _expect_error(
+        lambda: scan_image_sequence(s, directory, fps="24", start_frame=0),
+        "POLICY", "SEQUENCE_FRAME_SPAN_TOO_LARGE")
+    assert err.payload["details"]["span"] == 10_000_000_000
+
+
+def test_percent_prefix_rejected_and_mixed_alpha_order_independent(tmp_path):
+    s = _settings(tmp_path)
+    pct = tmp_path / "pct"
+    pct.mkdir()
+    for i in (1, 2):
+        Image.new("RGB", (64, 64), (1, 2, 3)).save(pct / f"shot%20_{i:04d}.png")
+    _expect_error(lambda: scan_image_sequence(s, pct, fps="24", start_frame=1),
+                  "MEDIA", "SEQUENCE_PREFIX_INVALID")
+    mixed = tmp_path / "mixed_alpha"
+    mixed.mkdir()
+    Image.new("RGB", (64, 64), (1, 2, 3)).save(mixed / "f_0001.png")
+    Image.new("RGBA", (64, 64), (1, 2, 3, 100)).save(mixed / "f_0002.png")
+    info = scan_image_sequence(s, mixed, fps="24", start_frame=1)
+    assert info["has_alpha"] is True and info["mixed_alpha"] is True
+
+
+def test_non_regular_frame_is_rejected(tmp_path):
+    s = _settings(tmp_path)
+    directory = _frames(tmp_path / "fifo_seq", 2)
+    fifo = directory / "frame_0003.png"
+    try:
+        fifo.mkfifo()
+    except (AttributeError, OSError):
+        pytest.skip("FIFO creation unavailable")
+    _expect_error(lambda: scan_image_sequence(s, directory, fps="24", start_frame=1),
+                  "MEDIA", "SEQUENCE_FRAME_NOT_REGULAR")
+
+
 def test_scan_cancellation_is_observable(tmp_path):
     s = _settings(tmp_path)
     directory = _frames(tmp_path / "seq", 6)
