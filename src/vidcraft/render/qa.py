@@ -873,8 +873,9 @@ def _delivery_checks(actual: dict, expected: dict) -> tuple[list[dict], list[str
         if expected.get(tag):
             exp_tag = str(expected[tag]).strip().lower()
             act_tag = str(actual.get(tag, "")).strip().lower()
-            add(tag, exp_tag, act_tag, act_tag == exp_tag,
-                unverified=not act_tag)
+            # Required color metadata missing from the probe is a mismatch,
+            # not an "unverified" warning: HD SDR delivery must declare it.
+            add(tag, exp_tag, act_tag, act_tag == exp_tag)
     acodec = expected.get("audio_codec", expected.get("acodec"))
     if acodec:
         exp = str(acodec).strip().lower()
@@ -922,10 +923,11 @@ def post_export(s, path, profile: str = "final", expected: dict | None = None) -
     Skips gracefully when the file is too long for in-RAM audio analysis.
 
     expected (optional) verifies the delivery against the request via ffprobe:
-    vcodec/codec, width, height, fps, pix_fmt, bit_depth, audio_codec/acodec,
+    vcodec/codec, width, height, fps, pix_fmt, bit_depth, color_range,
+    color_space, color_primaries, color_transfer, audio_codec/acodec,
     channels, sample_rate, audio_bitrate (kbps), duration_sec/duration (+
-    duration_tolerance). Mismatches block; missing/unprobeable files block
-    with a reason instead of raising."""
+    duration_tolerance). Mismatches (including missing required color tags)
+    block; missing/unprobeable files block with a reason instead of raising."""
     from vidcraft.media import audio_dsp as _dsp
     from vidcraft.render import frames as _frames
     from vidcraft.render import scan as _scan

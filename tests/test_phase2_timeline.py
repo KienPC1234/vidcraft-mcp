@@ -146,3 +146,61 @@ def test_dry_run_and_commit_share_idempotency_semantics(tmp_path):
             {"op": "add_marker", "frame": 4, "label": "other", "lang": "en"},
         ], base_revision=latest.revision, request_id="idem-1")
     assert exc.value.payload["code"] == "IDEMPOTENCY_CONFLICT"
+
+
+def test_legacy_typed_commit_ops_idempotency_journal_replays(tmp_path):
+    """Pre-Phase-2 commit_ops hashed validated typed ops; old ids still replay."""
+    from pydantic import TypeAdapter
+
+    from vidcraft.domain.operations import Op
+    from vidcraft.storage import idempotency as idem
+
+    s = _settings(tmp_path)
+    project = create_project(s, "legacy-idem", "youtube_landscape")
+    ops = [{"op": "add_marker", "frame": 5, "label": "legacy", "lang": "en"}]
+    # A committed record written by the old engine (typed hash).
+    typed = TypeAdapter(list[Op]).validate_python(ops)
+    legacy_hash = idem.canonical_ops_hash(typed)
+    assert legacy_hash != idem.canonical_ops_hash(ops)
+    idem.record(s, project.project_id, "old-request", legacy_hash,
+                project.revision, {"new_revision": project.revision + 1, "impact": {}})
+    replay = commit_ops(s, project.project_id, ops, request_id="old-request")
+    assert replay["ok"] is True
+    assert replay["data"].get("idempotent_replay") is True
+    assert load_project(s, project.project_id).revision == project.revision
+    # Different ops under the same id still conflict.
+    with pytest.raises(DomainError) as exc:
+        commit_ops(s, project.project_id, [
+            {"op": "add_marker", "frame": 9, "label": "other", "lang": "en"},
+        ], request_id="old-request")
+    assert exc.value.payload["code"] == "IDEMPOTENCY_CONFLICT"
+
+
+def test_legacy_typed_pending_journal_recovered_before_publish(tmp_path):
+    from pydantic import TypeAdapter
+
+    from vidcraft.domain.operations import Op
+    from vidcraft.storage import idempotency as idem
+
+    s = _settings(tmp_path)
+    project = create_project(s, "legacy-pending", "youtube_landscape")
+    ops = [{"op": "add_marker", "frame": 5, "label": "legacy", "lang": "en"}]
+    typed = TypeAdapter(list[Op]).validate_python(ops)
+    legacy_hash = idem.canonical_ops_hash(typed)
+    idem.record_pending(s, project.project_id, "old-pending", legacy_hash,
+                        project.revision,
+                        {"new_revision": project.revision + 1, "impact": {}})
+    result = commit_ops(s, project.project_id, ops, request_id="old-pending")
+    assert result["revision"] == project.revision + 1
+    assert result["data"].get("idempotent_replay") is not True
+    assert load_project(s, project.project_id).revision == project.revision + 1
+
+
+def test_commit_ops_forwards_explicit_trust_store(tmp_path):
+    s = _settings(tmp_path)
+    project = create_project(s, "explicit-trust", "youtube_landscape")
+    trust = TrustStore(tmp_path / "custom-trust.json")
+    ops = [{"op": "add_marker", "frame": 5, "label": "ok", "lang": "en"}]
+    result = commit_ops(s, project.project_id, ops, request_id="trust-ok",
+                        trust_store=trust)
+    assert result["ok"] is True and result["revision"] == project.revision + 1

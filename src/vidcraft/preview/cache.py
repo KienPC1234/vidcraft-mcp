@@ -230,7 +230,7 @@ class PreviewFrameCache:
                 })
                 self._remember(key, png_bytes, entry)
                 self._evict()
-        return entry
+        return entry.model_copy(deep=True)
 
     @staticmethod
     def _atomic_write_bytes(final: Path, data: bytes) -> None:
@@ -256,6 +256,10 @@ class PreviewFrameCache:
         previous = self._mem.pop(key, None)
         if previous is not None:
             self._mem_bytes = max(0, self._mem_bytes - len(previous[1]))
+        if len(png) > self._memory_bytes:
+            # A single entry larger than the whole budget is never retained:
+            # the byte cap is a hard limit, not a one-entry exception.
+            return
         self._mem[key] = (entry, png)
         self._mem_bytes += len(png)
         self._mem.move_to_end(key)

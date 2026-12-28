@@ -170,3 +170,53 @@ def test_hd_incremental_delivery_tags_and_include_audio_false(tmp_path):
     assert video["color_space"] == "bt709"
     assert video["color_transfer"] == "bt709"
     assert video["color_primaries"] == "bt709"
+
+
+def test_hd_delivery_color_reaches_qa_and_missing_tags_block(tmp_path):
+    from vidcraft.render import qa
+
+    s = Settings(data_dir=tmp_path / "ws", allowed_roots=(tmp_path.resolve(),))
+    project = create_project(s, "hd-qa-color", "youtube_landscape")
+    fixture = (Path(__file__).resolve().parent / "fixtures" / "golden"
+               / "gradient_bars_320x180.png")
+    local_fixture = tmp_path / "bars.png"
+    local_fixture.write_bytes(fixture.read_bytes())
+    aid = ingest_local(s, project.project_id, local_fixture)["asset_id"]
+    project = load_project(s, project.project_id)
+    project.canvas.width, project.canvas.height = 1280, 720
+    save_revision(s, project)
+    nxt, _ = apply_ops(project, [
+        {"op": "insert_clip", "track_id": "V1", "asset_id": aid,
+         "duration_frames": 2},
+    ])
+    nxt.revision = project.revision + 1
+    save_revision(s, nxt)
+    out = tmp_path / "hd-qa.mp4"
+    record: dict = {}
+    ffmpeg_backend.render_project(
+        s, nxt, asset_paths(s, project.project_id), out,
+        crf=26, preset="ultrafast", include_audio=False, record=record)
+    expected = {
+        "vcodec": "h264", "width": 1280, "height": 720,
+        "fps": "30/1", "duration_sec": nxt.duration_frames() / 30,
+        "duration_tolerance": 0.25, "pix_fmt": "yuv420p",
+        **(record.get("delivery_color") or {}),
+    }
+    assert expected["color_space"] == "bt709"
+    report = qa.post_export(s, out, "final", expected=expected)
+    assert report["ok"] is True, report
+    by_name = {c["name"]: c for c in report["checks"]}
+    assert by_name["color_range"]["ok"] is True
+    assert by_name["color_range"]["actual"] == "tv"
+    for tag in ("color_space", "color_primaries", "color_transfer"):
+        assert by_name[tag]["ok"] is True
+        assert by_name[tag]["actual"] == "bt709"
+    checks, blocks, _warns = qa._delivery_checks(
+        {"vcodec": "h264", "width": 1280, "height": 720, "fps": "24/1",
+         "pix_fmt": "yuv420p", "bit_depth": 8, "duration": 1.0,
+         "color_range": "", "color_space": "", "color_primaries": "",
+         "color_transfer": "", "acodec": "", "channels": 0,
+         "sample_rate": 0, "audio_bitrate": None},
+        {"color_range": "tv", "color_space": "bt709",
+         "color_primaries": "bt709", "color_transfer": "bt709"})
+    assert len(blocks) == 4, (checks, blocks)

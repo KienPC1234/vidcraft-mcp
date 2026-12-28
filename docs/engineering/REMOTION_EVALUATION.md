@@ -457,3 +457,72 @@ directories.
 Player HTML remains ~0.43–0.67 s to build (run variance) and edits props instantly; Player
 builds now also support allowed image/font/CSS imports within the source
 boundary.
+
+### 8.10 Finalization review and fixes (2026-12-28)
+
+Four independent read-only reviews (timeline/idempotency, cache/concurrency,
+Remotion isolation/worker, rendering/color) found one confirmed P1 per scope
+in two areas and no P0 blockers. Fixed before PR handoff:
+
+- **Legacy `commit_ops` idempotency journals:** pre-Phase-2 records hashed
+  validated typed ops (with defaults) while the shared engine hashes raw ops.
+  Replay now accepts the legacy typed digest too, so old `request_id`s and
+  pending journals keep working (`tests/test_phase2_timeline.py`).
+- **`commit_ops` trust store + rollback order:** `commit_ops` accepts an
+  explicit `trust_store`, and manifest/timeline rollback now completes before
+  the pending journal and staged backup are cleared, so a crash mid-rollback
+  leaves recovery state intact.
+- **Delivery color QA was dead in production:** the backend now records the
+  exact HD SDR color tags it applied (`delivery_color`), `queue_render`
+  forwards them into `post_export` expectations, and missing required color
+  tags block instead of warning (`tests/test_phase2_quality.py`).
+- **Remotion worker hardening:** persistent session cap 2 is enforced under
+  concurrency (a busy pool falls back to one-shot instead of opening a third
+  session); `best_effort` fallback keeps the requested mode/key and reports
+  `isolation_requested` accurately while reusing the direct session; typed
+  `REMOTION_*` worker codes (including `REMOTION_COMPOSITION_MISMATCH`) are
+  preserved; malformed worker error payloads yield a typed error instead of
+  `AttributeError`; the bundle marker mtime is refreshed on reuse so a bundle
+  in continuous use is not age-GC'd; preview hex-color schema detection is
+  fixed.
+- **Cache robustness:** corrupt incremental chunks are now purged by
+  releasing only the job's own shared lease (no self-block), malformed
+  nested `adapter` metadata and malformed V1 reference sidecars are misses
+  instead of crashes, `put()` returns a copy, and a single PNG larger than
+  the whole memory budget is not retained.
+
+Remaining P2 items accepted and not fixed in this finalization (documented,
+none affect default FFmpeg/VCM delivery): POSIX-only chunk leases (Windows
+falls back to previous unguarded behaviour; lock acquisition failure still
+fails open), Windows rename-retry helper not applied to every new atomic
+publish, TrustStore write path can overwrite a corrupt store with empty state
+(fail-closed for execution, data-loss risk), restored-source cache is not
+re-hashed per still, NVENC/QSV/libx265 VUI propagation not golden-tested,
+safe-margin resource-missing fallbacks still differ, some persistent worker
+edge cases (process-group kill after leader exit, 6-minute bundle-lock
+heartbeat, unused `run_worker_in_tempdir` helper), and V1 long-form preview
+still renders full reference before the first frame.
+
+### 8.11 Manual Windows integration workflow (2026-12-28)
+
+The `workflow_dispatch` run of `.github/workflows/ci.yml` on `dbd04c8`
+executed `tests/core` (pass) plus all four Windows integration shards. It
+surfaced 16 Windows-only failures not covered by the default Linux integration
+matrix. Ten had targeted portability fixes: path-colon temp dirs in template
+tests, POSIX-only `/proc` helpers in soak/trace benchmarks, `fc-list`/`bwrap`
+host assumptions in two tests, Windows sharing-violation cleanup for VieNeu
+request WAVs and concurrent resource extraction, Win32 fake K32 RSS
+precedence, POSIX-only browser-pool default-sandbox assumption, and an
+fc-list-dependent isolation assertion.
+
+Six pre-existing Windows integration failures remain and are not caused by
+Phase 2 changes (their paths are untouched on this branch): three tests assume
+`fc-list` exists for strict caption-font verification (`tests/test_creator_p00_baseline.py`,
+`tests/test_wave12_director_qa_loop.py`, `tests/test_wave13_review_evidence.py`),
+so Windows reports `FONT_UNVERIFIED` instead of `FONT_CLIP_UNRESOLVED` and
+strict QA blocks; three VCM background-export tests time out at 90 s on the
+Windows runner (`tests/test_wave12_narration_animation.py`,
+`tests/test_wave5_hybrid_export.py`), while direct VCM prepare/export passes.
+Windows integration therefore remains **not green**; default push/PR CI
+(Linux integration) is the gating suite. Native Windows Remotion isolation is
+still `NOT_TESTED`.

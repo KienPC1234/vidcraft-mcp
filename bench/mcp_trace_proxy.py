@@ -107,6 +107,15 @@ def _read_pid_rss_kb(pid: int) -> tuple[int, int]:
 
 def _sample_tree_rss_mb(root_pid: int) -> tuple[float, float]:
     """Return (root_rss_mb, tree_rss_mb) for root_pid and descendants."""
+    if sys.platform == "win32":
+        # /proc is Linux-only; use the Win32 working-set probe for the root.
+        try:
+            from vidcraft.platforms.windows import process_rss_mb
+
+            rss_mb = float(process_rss_mb(root_pid) or 0.0)
+        except Exception:  # noqa: BLE001 - tracing must never fail a call
+            rss_mb = 0.0
+        return round(rss_mb, 2), round(rss_mb, 2)
     root_rss_kb, root_hwm_kb = _read_pid_rss_kb(root_pid)
     tree_rss_kb = 0
     for pid in _descendant_pids(root_pid):

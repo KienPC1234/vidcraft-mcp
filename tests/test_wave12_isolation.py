@@ -226,7 +226,14 @@ def test_isolation_capabilities_separates_layers() -> None:
     }
     assert caps["driver_isolation"] == "host_process_scrubbed_env"
     assert "outside" in caps["driver_isolation_detail"].lower()
-    assert "bwrap" in caps["driver_isolation_detail"].lower()
+    # bwrap is Linux-specific; verify the Linux contract explicitly regardless
+    # of the host running the suite.
+    linux_caps = isolation_capabilities("linux")
+    assert "bwrap" in linux_caps["driver_isolation_detail"].lower()
+    if sys.platform.startswith("linux"):
+        assert "bwrap" in caps["driver_isolation_detail"].lower()
+    else:
+        assert "managed chromium" in caps["driver_isolation_detail"].lower()
 
 
 def test_cgroup_scope_and_make_launcher_argv(

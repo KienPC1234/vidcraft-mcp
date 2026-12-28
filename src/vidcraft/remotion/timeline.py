@@ -63,10 +63,14 @@ def _cached_movie(s: Settings, key: str, filename: str,
         if not expected_sha or _sha256_file(movie) != expected_sha:
             # Same-size corruption/tampering is a miss, never a stale hit.
             return None
-        if require_bwrap and str((meta.get("adapter") or {}).get("sandbox", "")) != "bwrap":
+        adapter_meta = meta.get("adapter")
+        cached_sandbox = (
+            adapter_meta.get("sandbox", "") if isinstance(adapter_meta, dict) else ""
+        )
+        if require_bwrap and str(cached_sandbox) != "bwrap":
             return None
         return movie
-    except (OSError, ValueError):
+    except (OSError, ValueError, TypeError, AttributeError):
         return None
 
 
@@ -151,10 +155,12 @@ def prepare_remotion_clip_asset(
         if cached is not None:
             cached_adapter: dict[str, Any] = {}
             try:
-                cached_adapter = json.loads(
+                loaded_meta = json.loads(
                     (_cache_dir(s, key) / "meta.json").read_text(encoding="utf-8")
-                ).get("adapter") or {}
-            except (OSError, ValueError):
+                )
+                if isinstance(loaded_meta, dict) and isinstance(loaded_meta.get("adapter"), dict):
+                    cached_adapter = loaded_meta["adapter"]
+            except (OSError, ValueError, TypeError, AttributeError):
                 pass
             return {
                 "path": cached, "key": key, "alpha": alpha, "rendered": False,

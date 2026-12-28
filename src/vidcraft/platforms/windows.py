@@ -291,14 +291,19 @@ def process_rss_mb(
         return None
     try:
         counters = PROCESS_MEMORY_COUNTERS(cb=ctypes.sizeof(PROCESS_MEMORY_COUNTERS))
-        get_mem = getattr(_configure_psapi(psapi), "GetProcessMemoryInfo", None) if psapi is not None else None
-        if get_mem is None and sys.platform == "win32":
+        # Prefer the supplied kernel32's K32 export (also what unit fakes
+        # provide); fall back to psapi only when K32 is unavailable.
+        get_mem = getattr(kernel32, "K32GetProcessMemoryInfo", None)
+        if not callable(get_mem):
+            get_mem = (
+                getattr(_configure_psapi(psapi), "GetProcessMemoryInfo", None)
+                if psapi is not None else None
+            )
+        if not callable(get_mem) and sys.platform == "win32":
             try:
                 get_mem = getattr(_load_psapi(), "GetProcessMemoryInfo", None)
             except OSError:
                 get_mem = None
-        if get_mem is None:
-            get_mem = getattr(kernel32, "K32GetProcessMemoryInfo", None)
         if not callable(get_mem):
             return None
         ok = get_mem(int(proc_handle), ctypes.byref(counters), ctypes.sizeof(counters))

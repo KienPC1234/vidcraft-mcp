@@ -426,7 +426,9 @@ def test_p04_all_ten_templates_render_across_aspects_with_vi_and_logo(tmp_path: 
                                width_ratio=0.08),
     )
     for aspect in ("9:16", "16:9", "1:1"):
-        p, ids, trust = _project_with_base(s, tmp_path / aspect, aspect=aspect)
+        # Aspect names contain ':' which is invalid in Windows paths.
+        p, ids, trust = _project_with_base(
+            s, tmp_path / aspect.replace(":", "x"), aspect=aspect)
         brand = brand.model_copy(update={
             "logo": brand.logo.model_copy(update={"asset_id": ids["logo"]["asset_id"]}) if brand.logo else None,
             "watermark": brand.watermark.model_copy(update={"asset_id": ids["logo"]["asset_id"]}) if brand.watermark else None,

@@ -1811,6 +1811,15 @@ def render_project(s: Settings, project: Project, assets: dict[str, Path], out: 
     if hdr is None:
         out_opts["color_range"] = "tv"
     if sdr_hd:
+        if record is not None:
+            # Carry the exact applied color plan to delivery QA so the
+            # post-export probe verifies what the renderer actually stamped.
+            record["delivery_color"] = {
+                "color_range": "tv",
+                "color_space": "bt709",
+                "color_primaries": "bt709",
+                "color_transfer": "bt709",
+            }
         # HD SDR delivery uses the standard BT.709 tags so players and
         # downstream validators do not guess the matrix from resolution.
         out_opts.setdefault("colorspace", "bt709")

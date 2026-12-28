@@ -225,7 +225,12 @@ the basis of a future optional Studio panel.
   trusted request; typed validation errors propagate. A worker-reported error
   resets the cached browser so a dead browser cannot poison later stills.
   An active request is never reaped by the idle sweep (its session lock is
-  held).
+  held). When all cached sessions are busy the cap is kept and the caller
+  falls back to a one-shot worker. A `best_effort` bwrap failure retries
+  direct under the same requested mode/key (`isolation_requested` stays
+  `best_effort`, `sandbox` reports `direct`). Worker error codes starting
+  with `REMOTION_` (e.g. `REMOTION_COMPOSITION_MISMATCH`) are preserved in
+  the Python error envelope, with the original code also in `details`.
 - **Source/import boundary:** relative imports in source TSX that resolve
   outside the approved source tree are rejected during bundling (webpack and
   esbuild boundary plugins); `@vidcraft/remotion-components` and the pinned
@@ -247,7 +252,8 @@ the basis of a future optional Studio panel.
   hash plus runtime hash and published under a cache lock (temp build, then a
   rename swap with a brief old-path rename window; the live directory is never
   deleted before the replacement exists); old temp/bundle directories are
-  garbage collected by age. Still PNG and movie cache entries store and verify
+  garbage collected by age, and the marker mtime is refreshed whenever a
+  bundle is reused so an actively used bundle is not collected. Still PNG and movie cache entries store and verify
   a SHA-256 digest (same-size corruption is a miss, never reused); the still
   metadata is published atomically. Packages are re-verified from the
   immutable archive copy before each execution. The shared restored-source
@@ -262,7 +268,9 @@ the basis of a future optional Studio panel.
   earlier full-range `yuvj420p / pc / bt470bg`. HD SDR delivery assembly and
   incremental chunk encodes write the same BT.709 VUI tags (with explicit
   BT.709 matrix conversion in the scale filter); QA probes expose the color
-  fields and can verify them when a delivery profile requests them.
+  fields and verify them when a delivery profile requests them; the
+  backend passes its applied HD SDR color tags to `post_export`, and missing
+  required color tags block the export.
 - **Not implemented / not claimed:** browser-side `@remotion/web-renderer`
   (WebCodecs/Mediabunny) is evaluated from official docs only and not shipped;
   GPU/WebGL rasterization and NVENC experiments are documented separately and

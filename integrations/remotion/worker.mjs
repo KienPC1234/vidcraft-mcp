@@ -305,6 +305,10 @@ const ensureBundle = async (request) => {
   const key = bundleKey(expectedHash);
   const bundleDir = path.join(bundleRoot, key);
   if (await markerMatches(bundleDir, expectedHash)) {
+    // Refresh the marker mtime so GC treats a bundle that keeps serving
+    // stills as recently used instead of deleting it after seven days.
+    await fsp.utimes(path.join(bundleDir, BUNDLE_MARKER), new Date(), new Date())
+      .catch(() => undefined);
     return {serveUrl: bundleDir, bundleDir, reused: true};
   }
 
@@ -316,6 +320,8 @@ const ensureBundle = async (request) => {
   let tempDir = '';
   try {
     if (await markerMatches(bundleDir, expectedHash)) {
+      await fsp.utimes(path.join(bundleDir, BUNDLE_MARKER), new Date(), new Date())
+        .catch(() => undefined);
       return {serveUrl: bundleDir, bundleDir, reused: true};
     }
     const tempDirName = `.build-${process.pid}-${randomUUID()}`;

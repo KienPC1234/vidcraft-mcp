@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import hashlib
 import tempfile
+import time
 from importlib import resources
 from pathlib import Path
 
@@ -63,18 +64,27 @@ def _extract_to_cache(ref: object, name: str) -> Path | None:
         return None
     digest = hashlib.sha256(data).hexdigest()[:16]
     target = _cache_dir() / f"{digest}-{name}"
-    try:
-        target.parent.mkdir(parents=True, exist_ok=True)
-        # Never write through a pre-existing symlink planted in the cache
-        # path (the directory name is derived from a public content hash).
-        if target.parent.is_symlink() or target.is_symlink():
-            return None
-        if target.is_file() and target.read_bytes() == data:
-            return target
-        write_bytes(target, data, durable=False)
-    except OSError:
-        return None
-    return target
+    # Concurrent extractors (threads/processes) may race to publish the same
+    # content-addressed target. On Windows a reader opening the target while
+    # another thread replaces it can transiently fail with a sharing error;
+    # retry and accept the final file once its bytes match.
+    for attempt in range(20):
+        try:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            # Never write through a pre-existing symlink planted in the cache
+            # path (the directory name is derived from a public content hash).
+            if target.parent.is_symlink() or target.is_symlink():
+                return None
+            if target.is_file() and target.read_bytes() == data:
+                return target
+            write_bytes(target, data, durable=False)
+            if target.is_file() and target.read_bytes() == data:
+                return target
+        except OSError:
+            if attempt == 19:
+                return None
+            time.sleep(min(0.005 * (attempt + 1), 0.1))
+    return None
 
 
 def packaged_yaml(name: str) -> Path | None:

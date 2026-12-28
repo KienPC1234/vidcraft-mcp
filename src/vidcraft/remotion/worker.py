@@ -332,11 +332,12 @@ def run_worker(
                     location={"backend": "remotion"},
                 ) from None
             if not isinstance(payload, dict) or not payload.get("ok"):
-                error = payload.get("error") if isinstance(payload, dict) else {}
-                code = str((error or {}).get("code", "REMOTION_RENDER_FAILED"))
-                message = _sanitize_detail(str((error or {}).get("message", "Remotion worker failed")), 500)
-                safe_codes = {"SCHEMA": "SCHEMA", "POLICY": "POLICY", "NEEDS_EXTRA": "NEEDS_EXTRA"}
-                mapped = safe_codes.get(code, "REMOTION_RENDER_FAILED")
+                error = payload.get("error") if isinstance(payload, dict) else None
+                if not isinstance(error, dict):
+                    error = {}
+                code = str(error.get("code", "REMOTION_RENDER_FAILED"))
+                message = _sanitize_detail(str(error.get("message", "Remotion worker failed")), 500)
+                mapped = code if code in _SAFE_WORKER_CODES else "REMOTION_RENDER_FAILED"
                 raise err(
                     mapped,
                     f"Remotion worker failed ({code}): {message}",
@@ -395,6 +396,13 @@ _SESSION_LOCK = _threading.Lock()
 _SESSIONS: dict[str, "_PersistentSession"] = {}
 _SESSION_IDLE_SEC = 60.0
 _SESSION_MAX = 2
+_SAFE_WORKER_CODES = frozenset({
+    "SCHEMA", "POLICY", "NEEDS_EXTRA",
+    "REMOTION_BUNDLE_FAILED", "REMOTION_COMPOSITION_FAILED",
+    "REMOTION_COMPOSITION_MISMATCH", "REMOTION_FRAME_COUNT",
+    "REMOTION_FRAMES_FAILED", "REMOTION_MEDIA_FAILED",
+    "REMOTION_PREVIEW_BUILD_FAILED", "REMOTION_STILL_FAILED",
+})
 
 
 class _PersistentSession:
@@ -561,11 +569,12 @@ class _PersistentSession:
                     self.close()
                     raise RuntimeError(detail)
                 if not payload.get("ok"):
-                    error = payload.get("error") if isinstance(payload, dict) else {}
-                    code = str((error or {}).get("code", "REMOTION_RENDER_FAILED"))
-                    message = _sanitize_detail(str((error or {}).get("message", "Remotion worker failed")), 500)
-                    safe_codes = {"SCHEMA": "SCHEMA", "POLICY": "POLICY", "NEEDS_EXTRA": "NEEDS_EXTRA"}
-                    mapped = safe_codes.get(code, "REMOTION_RENDER_FAILED")
+                    error = payload.get("error") if isinstance(payload, dict) else None
+                    if not isinstance(error, dict):
+                        error = {}
+                    code = str(error.get("code", "REMOTION_RENDER_FAILED"))
+                    message = _sanitize_detail(str(error.get("message", "Remotion worker failed")), 500)
+                    mapped = code if code in _SAFE_WORKER_CODES else "REMOTION_RENDER_FAILED"
                     raise err(
                         mapped, f"Remotion worker failed ({code}): {message}",
                         location={"backend": "remotion"},
@@ -670,6 +679,7 @@ def run_worker_still_persistent(
             details={"helper": "bwrap", "mode": mode},
         )
     full_key = f"{session_key}|{mode}|{info.get('runtime_fingerprint', '')}|{info.get('browser_version', '')}"
+    force_direct = False
     base_env = scrubbed_env()
     base_env.update({"NO_COLOR": "1", "FORCE_COLOR": "0", "CI": "1"})
     base_env.pop("NODE_PATH", None)
@@ -690,7 +700,7 @@ def run_worker_still_persistent(
             env=env, fontconfig_dir=fontconfig_dir, requested_mode=mode,
         )
 
-    def _get_session() -> _PersistentSession:
+    def _get_session() -> _PersistentSession | None:
         stale: list[tuple[_PersistentSession, bool]] = []
         with _SESSION_LOCK:
             now = time.monotonic()
@@ -723,9 +733,14 @@ def run_worker_still_persistent(
                     assert victim_key is not None
                     _SESSIONS.pop(victim_key, None)
                     stale.append((victim, True))
-                use_bwrap = mode != "off" and bwrap_available
-                session = _new_session(use_bwrap)
-                _SESSIONS[full_key] = session
+                if len(_SESSIONS) >= _SESSION_MAX:
+                    # All cached sessions are busy: respect the hard cap and
+                    # let the caller fall back to a one-shot worker.
+                    session = None
+                else:
+                    use_bwrap = (not force_direct) and mode != "off" and bwrap_available
+                    session = _new_session(use_bwrap)
+                    _SESSIONS[full_key] = session
         for old, locked in stale:
             try:
                 old.close()
@@ -745,6 +760,8 @@ def run_worker_still_persistent(
     last_error = ""
     for attempt in range(2):
         session = _get_session()
+        if session is None:
+            break
         try:
             return session.request(request, timeout=float(timeout), cancel=cancel)
         except DomainError:
@@ -765,11 +782,14 @@ def run_worker_still_persistent(
                         location={"backend": "remotion"},
                         details={"helper": "bwrap", "mode": mode},
                     )
-                # best_effort: persist a direct session on the retry.
-                mode = "off"
-                full_key = f"{session_key}|{mode}|{info.get('runtime_fingerprint', '')}|{info.get('browser_version', '')}"
+                # best_effort: retry direct under the requested mode/key so
+                # isolation_requested stays accurate and the direct session is
+                # reused without re-probing bwrap every call.
+                force_direct = True
                 continue
             if attempt == 0 and not use_bwrap:
+                # Retry once on a direct path failure (e.g. a crashed worker);
+                # the stale session was already removed above.
                 continue
             break
     # Last resort: the one-shot sandboxed worker (same trust/package inputs).

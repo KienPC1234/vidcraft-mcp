@@ -278,47 +278,51 @@ def _ref_usable(settings: Settings, path: Path, sidecar: Path,
         meta = json.loads(sidecar.read_text(encoding="utf-8"))
     except Exception:  # noqa: BLE001
         return None
-    if meta.get("version") != V1_REFERENCE_VERSION \
-            or meta.get("signature") != signature:
-        return None
-    if require_isolated:
-        iso = ((meta.get("codevideo") or {}).get("isolation") or {})
-        if not isinstance(iso, dict) or not bool(iso.get("enforced", iso.get("isolated", False))):
-            return None
-    if not path.is_file() or path.stat().st_size <= 0:
+    if not isinstance(meta, dict):
         return None
     try:
+        if meta.get("version") != V1_REFERENCE_VERSION \
+                or meta.get("signature") != signature:
+            return None
+        if require_isolated:
+            codevideo = meta.get("codevideo")
+            iso = codevideo.get("isolation") if isinstance(codevideo, dict) else None
+            if not isinstance(iso, dict) or not bool(
+                    iso.get("enforced", iso.get("isolated", False))):
+                return None
+        if not path.is_file() or path.stat().st_size <= 0:
+            return None
         stat = path.stat()
-    except OSError:
-        return None
-    if "bytes" in meta and int(meta["bytes"]) != stat.st_size:
-        return None
-    if "mtime_ns" in meta and int(meta["mtime_ns"]) != stat.st_mtime_ns:
-        return None
-    expected_sha = str(meta.get("sha256", ""))
-    if not expected_sha:
-        return None
-    try:
-        from vidcraft.storage.store import sha256_file
-
-        if sha256_file(path) != expected_sha:
+        if "bytes" in meta and int(meta["bytes"]) != stat.st_size:
             return None
-    except OSError:
+        if "mtime_ns" in meta and int(meta["mtime_ns"]) != stat.st_mtime_ns:
+            return None
+        expected_sha = str(meta.get("sha256", ""))
+        if not expected_sha:
+            return None
+        try:
+            from vidcraft.storage.store import sha256_file
+
+            if sha256_file(path) != expected_sha:
+                return None
+        except OSError:
+            return None
+        try:
+            info = _video_probe(settings, path)
+        except Exception:  # noqa: BLE001
+            return None
+        if int(info.get("width", 0)) != int(meta.get("width", -1)) \
+                or int(info.get("height", 0)) != int(meta.get("height", -1)):
+            return None
+        expected = float(meta.get("duration_sec", 0) or 0)
+        fps = int(meta.get("fps_num", 0) or 0) / max(
+            int(meta.get("fps_den", 1) or 1), 1)
+        tolerance = (2.0 / fps + 0.1) if fps > 0 else 0.25
+        if abs(float(info.get("duration", 0) or 0) - expected) > tolerance:
+            return None
+        return meta
+    except (TypeError, ValueError, AttributeError, OSError):
         return None
-    try:
-        info = _video_probe(settings, path)
-    except Exception:  # noqa: BLE001
-        return None
-    if int(info.get("width", 0)) != int(meta.get("width", -1)) \
-            or int(info.get("height", 0)) != int(meta.get("height", -1)):
-        return None
-    expected = float(meta.get("duration_sec", 0) or 0)
-    fps = int(meta.get("fps_num", 0) or 0) / max(
-        int(meta.get("fps_den", 1) or 1), 1)
-    tolerance = (2.0 / fps + 0.1) if fps > 0 else 0.25
-    if abs(float(info.get("duration", 0) or 0) - expected) > tolerance:
-        return None
-    return meta
 
 
 def _collect_vcm_hashes(

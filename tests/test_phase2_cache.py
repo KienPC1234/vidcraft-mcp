@@ -274,3 +274,87 @@ def test_preview_signature_detects_unmanifested_asset_replacement(tmp_path):
     src.write_bytes(_png((200, 10, 10)))
     assert frame_dependency_signature(nxt, meta, 0, assets=assets) != sig_before
     assert reference_preview_signature(nxt, assets, meta) != ref_before
+
+
+def test_preview_memory_byte_cap_is_hard_and_put_returns_copy(tmp_path):
+    cache = _cache(tmp_path, memory_entries=8, memory_bytes=100)
+    noisy = Image.frombytes("RGB", (64, 64), os.urandom(64 * 64 * 3))
+    buf = io.BytesIO()
+    noisy.save(buf, format="PNG")
+    png = buf.getvalue()
+    assert len(png) > 100
+    cache.put("huge", png, project_id="p", revision=1, frame_index=0,
+              quality="full", render_backend="v2-slice", content_signature="sig")
+    assert cache._mem_bytes == 0
+
+    normal = _cache(tmp_path / "normal")
+    entry = normal.put("copy", _png(), project_id="p", revision=1, frame_index=0,
+                       quality="full", render_backend="v2-slice", content_signature="sig")
+    entry.width = 999
+    got = normal.get("copy")
+    assert got is not None and got.width == 64
+
+
+def test_malformed_remotion_adapter_metadata_is_a_miss(tmp_path):
+    import hashlib
+    import json
+
+    from vidcraft.remotion.timeline import _cache_dir, _cached_movie
+
+    class _S:
+        shared_cache_dir = tmp_path / "cache"
+
+    key = "b" * 64
+    directory = _cache_dir(_S(), key)  # type: ignore[arg-type]
+    directory.mkdir(parents=True)
+    movie = directory / "clip.mp4"
+    movie.write_bytes(b"valid-movie-bytes")
+    meta = {
+        "key": key, "bytes": movie.stat().st_size,
+        "sha256": hashlib.sha256(movie.read_bytes()).hexdigest(),
+        "adapter": "not-a-dict",
+    }
+    (directory / "meta.json").write_text(json.dumps(meta), encoding="utf-8")
+    assert _cached_movie(_S(), key, "clip.mp4", require_bwrap=True) is None  # type: ignore[arg-type]
+
+
+def test_v1_reference_sidecar_malformed_shapes_are_misses(tmp_path):
+    import json
+
+    from vidcraft.preview.evaluator import V1_REFERENCE_VERSION, _ref_usable
+    from vidcraft.settings import Settings
+
+    s = Settings(data_dir=tmp_path / "ws", allowed_roots=(tmp_path.resolve(),))
+    video = tmp_path / "ref.mp4"
+    video.write_bytes(b"not-a-video")
+    sidecar = tmp_path / "ref.mp4.json"
+    sidecar.write_text("[]", encoding="utf-8")
+    assert _ref_usable(s, video, sidecar, "sig") is None
+    sidecar.write_text(json.dumps({
+        "version": V1_REFERENCE_VERSION, "signature": "sig",
+        "bytes": "abc", "sha256": "x", "width": 1, "height": 1,
+    }), encoding="utf-8")
+    assert _ref_usable(s, video, sidecar, "sig") is None
+    sidecar.write_text(json.dumps({
+        "version": V1_REFERENCE_VERSION, "signature": "sig",
+        "codevideo": "not-a-dict",
+    }), encoding="utf-8")
+    assert _ref_usable(s, video, sidecar, "sig", require_isolated=True) is None
+
+
+@pytest.mark.skipif(os.name != "posix", reason="advisory leases are POSIX-only")
+def test_chunk_lease_release_allows_corrupt_purge(tmp_path):
+    from vidcraft.render.incremental import _ChunkLeases, _purge_artifact
+
+    artifact = tmp_path / "chunk.mp4"
+    meta = tmp_path / "chunk.mp4.meta.json"
+    artifact.write_bytes(b"corrupt")
+    meta.write_text("{}", encoding="utf-8")
+    leases = _ChunkLeases()
+    leases.acquire(artifact)
+    # Self-held shared lease blocks the exclusive purge (expected).
+    assert _purge_artifact(artifact, meta) is False
+    leases.release_artifact(artifact)
+    assert _purge_artifact(artifact, meta) is True
+    assert not artifact.exists() and not meta.exists()
+    leases.release()

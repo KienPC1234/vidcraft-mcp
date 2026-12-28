@@ -82,18 +82,39 @@ def _restore_staged_manifest(settings: Settings, project_id: str, request_id: st
         pass
 
 
+def _legacy_typed_ops_hash(ops: list[Any]) -> str | None:
+    """Hash pre-Phase-2 ``commit_ops`` journals used (validated typed ops).
+
+    Old records hashed ``TypeAdapter(list[Op]).validate_python(ops)`` which
+    includes model defaults, while the shared engine hashes raw input ops.
+    Accept the legacy digest on replay so existing request_ids keep working.
+    """
+    try:
+        from pydantic import TypeAdapter
+
+        from vidcraft.domain.operations import Op
+
+        typed = TypeAdapter(list[Op]).validate_python(ops)
+        return _idem.canonical_ops_hash(typed)
+    except Exception:  # noqa: BLE001 - unvalidatable input has no legacy record
+        return None
+
+
 def _idempotent_replay(
     settings: Settings,
     project_id: str,
     request_id: str,
     ops_hash: str,
     next_actions: list[str],
+    *,
+    legacy_hashes: tuple[str, ...] = (),
 ) -> dict[str, Any] | None:
     """Return a replay envelope when ``request_id`` was already committed."""
     prior = _idem.lookup(settings, project_id, request_id)
     if prior is None:
         return None
-    if prior.get("ops_hash") != ops_hash:
+    accepted = {ops_hash, *legacy_hashes}
+    if prior.get("ops_hash") not in accepted:
         raise err(
             "IDEMPOTENCY_CONFLICT",
             "request_id already used with different ops",
@@ -190,7 +211,14 @@ def execute_timeline_transaction(
         ops_hash = ""
         if request_id and not dry_run:
             ops_hash = _idem.canonical_ops_hash(ops)
-            replay = _idempotent_replay(settings, project_id, request_id, ops_hash, actions)
+            legacy_hashes: list[str] = []
+            legacy = _legacy_typed_ops_hash(ops)
+            if legacy is not None and legacy != ops_hash:
+                legacy_hashes.append(legacy)
+            replay = _idempotent_replay(
+                settings, project_id, request_id, ops_hash, actions,
+                legacy_hashes=tuple(legacy_hashes),
+            )
             if replay is not None:
                 return replay
 
@@ -308,9 +336,9 @@ def execute_timeline_transaction(
             nxt.revision = project.revision + 1
             _store.save_revision(settings, nxt)
         except Exception:
-            if request_id and not dry_run:
-                _idem.clear_staging(settings, project_id, request_id)
-                _idem.discard_journal(settings, project_id, request_id)
+            # Roll back manifest + timeline BEFORE clearing the pending journal
+            # and staged backup: a crash mid-rollback must leave the recovery
+            # record intact for the next attempt.
             try:
                 if manifest_had_file or manifest_backup:
                     save_assets_manifest(settings, project_id, manifest_backup)
@@ -334,6 +362,9 @@ def execute_timeline_transaction(
                             live_timeline.write_bytes(timeline_backup)
                         except OSError:
                             pass
+            if request_id and not dry_run:
+                _idem.clear_staging(settings, project_id, request_id)
+                _idem.discard_journal(settings, project_id, request_id)
             raise
         if manifest_touched:
             impact["asset_stacks_updated"] = manifest_touched
@@ -376,6 +407,7 @@ def commit_ops(
     request_id: str = "",
     dry_run: bool = False,
     next_actions: list[str] | None = None,
+    trust_store: Any = None,
 ) -> dict[str, Any]:
     """Apply typed timeline ops atomically with standard transaction semantics.
 
@@ -385,6 +417,7 @@ def commit_ops(
     return execute_timeline_transaction(
         settings, project_id, ops, base_revision=base_revision,
         request_id=request_id, dry_run=dry_run, next_actions=next_actions,
+        trust_store=trust_store,
     )
 
 

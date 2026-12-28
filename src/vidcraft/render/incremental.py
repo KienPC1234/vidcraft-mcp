@@ -195,7 +195,10 @@ def _try_flock(path: Path, *, shared: bool) -> Any | None:
     """Non-blocking POSIX advisory lock; ``None`` on other platforms."""
     if os.name != "posix":
         return None
-    import fcntl
+    try:
+        import fcntl
+    except ImportError:  # pragma: no cover - POSIX without fcntl
+        return None
 
     try:
         handle = open(path, "a+b")
@@ -236,10 +239,22 @@ class _ChunkLeases:
     def __init__(self) -> None:
         self._handles: list[Any] = []
 
+    def _find(self, artifact: Path) -> int:
+        name = str(_lock_path(artifact))
+        for idx, handle in enumerate(self._handles):
+            if getattr(handle, "name", "") == name:
+                return idx
+        return -1
+
     def acquire(self, artifact: Path) -> None:
-        if any(getattr(h, "name", "") == str(_lock_path(artifact)) for h in self._handles):
+        if self._find(artifact) >= 0:
             return
         self._handles.append(_try_flock(_lock_path(artifact), shared=True))
+
+    def release_artifact(self, artifact: Path) -> None:
+        idx = self._find(artifact)
+        if idx >= 0:
+            _release_flock(self._handles.pop(idx))
 
     def release(self) -> None:
         for handle in self._handles:
@@ -291,23 +306,28 @@ def verify_cached_artifact(
     expect_width: int | None = None,
     expect_height: int | None = None,
     expect_duration: float | None = None,
+    purge_on_miss: bool = True,
 ) -> bool:
     """Verify artifact metadata, SHA-256 digest, and ffprobe structure before reuse."""
+    def _drop() -> None:
+        if purge_on_miss:
+            _purge_artifact(path, meta_path)
+
     try:
         if not path.is_file() or not meta_path.is_file():
-            _purge_artifact(path, meta_path)
+            _drop()
             return False
         meta = json.loads(meta_path.read_text(encoding="utf-8"))
         if meta.get("key") != expected_key or meta.get("version") != expected_version:
-            _purge_artifact(path, meta_path)
+            _drop()
             return False
         st = path.stat()
         if st.st_size <= 0 or int(meta.get("bytes", -1)) != int(st.st_size):
-            _purge_artifact(path, meta_path)
+            _drop()
             return False
         actual_sha = sha256_file_cached(path, {})
         if str(meta.get("sha256", "")) != actual_sha:
-            _purge_artifact(path, meta_path)
+            _drop()
             return False
 
         from vidcraft.media import probe as _probe
@@ -315,28 +335,28 @@ def verify_cached_artifact(
         info = _probe.probe(s, path)
         dur = float(info.get("duration", 0) or 0)
         if dur <= 0:
-            _purge_artifact(path, meta_path)
+            _drop()
             return False
         if expect_frames is not None:
             nb = str(info.get("nb_frames", "") or "")
             if nb.isdigit() and int(nb) != int(expect_frames):
-                _purge_artifact(path, meta_path)
+                _drop()
                 return False
             exp_dur = expect_frames / max(fps, 1e-9)
             tol = max(0.05, 2.0 / max(fps, 1e-9))
             if abs(dur - exp_dur) > tol:
-                _purge_artifact(path, meta_path)
+                _drop()
                 return False
         if expect_width is not None and int(info.get("width", 0) or 0) != int(expect_width):
-            _purge_artifact(path, meta_path)
+            _drop()
             return False
         if expect_height is not None and int(info.get("height", 0) or 0) != int(expect_height):
-            _purge_artifact(path, meta_path)
+            _drop()
             return False
         if expect_duration is not None and expect_duration > 0:
             tol = max(0.08, min(0.25, 0.02 * float(expect_duration)))
             if abs(dur - float(expect_duration)) > tol:
-                _purge_artifact(path, meta_path)
+                _drop()
                 return False
         try:
             os.utime(path, None)
@@ -345,7 +365,7 @@ def verify_cached_artifact(
             pass
         return True
     except Exception:  # noqa: BLE001 — any corrupt/unprobable cache entry is purged
-        _purge_artifact(path, meta_path)
+        _drop()
         return False
 
 
@@ -896,6 +916,9 @@ def try_render_incremental(
                 raise Cancelled("cancel requested during incremental chunk loop")
             assert chunk.cache_path is not None
             meta_path = chunk.cache_path.with_name(chunk.cache_path.name + ".meta.json")
+            # We hold our own shared lease, so verification must not try to
+            # take the exclusive lease itself (it would self-block). On a
+            # miss release only this chunk's lease, purge, then re-take it.
             if verify_cached_artifact(
                 s,
                 chunk.cache_path,
@@ -906,11 +929,15 @@ def try_render_incremental(
                 expect_frames=chunk.duration_frames,
                 expect_width=out_w,
                 expect_height=out_h,
+                purge_on_miss=False,
             ):
                 chunk.reused = True
                 reused_chunks += 1
                 reused_ranges.append([chunk.start_frame, chunk.end_frame])
                 continue
+            leases.release_artifact(chunk.cache_path)
+            _purge_artifact(chunk.cache_path, meta_path)
+            leases.acquire(chunk.cache_path)
 
             if progress is not None:
                 try:
@@ -1054,11 +1081,15 @@ def try_render_incremental(
                 expected_version=AUDIO_BED_VERSION,
                 fps=fps,
                 expect_duration=out_dur,
+                purge_on_miss=False,
             ):
                 audio_cache_path = candidate_audio
                 audio_reused = True
                 protected_paths.add(candidate_audio)
             else:
+                leases.release_artifact(candidate_audio)
+                _purge_artifact(candidate_audio, audio_meta)
+                leases.acquire(candidate_audio)
                 mixed = ffmpeg_backend._mix_audio_bed(
                     s, plan, assets, fps, out_dur,
                     duck=duck_cfg,

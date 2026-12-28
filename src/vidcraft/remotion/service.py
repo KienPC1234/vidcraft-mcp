@@ -437,7 +437,11 @@ def render_remotion_still(
                     meta = json.loads(meta_path.read_text(encoding="utf-8"))
                     if not isinstance(meta, dict):
                         raise ValueError("cache metadata must be an object")
-                    cached_sandbox = str((meta.get("adapter") or {}).get("sandbox", ""))
+                    adapter_meta = meta.get("adapter")
+                    cached_sandbox = (
+                        str(adapter_meta.get("sandbox", ""))
+                        if isinstance(adapter_meta, dict) else ""
+                    )
                     expected_sha = str(meta.get("png_sha256", ""))
                     if (meta.get("key") == cache_key and meta.get("frame") == frame
                             and meta.get("bytes") == cached.stat().st_size
@@ -450,7 +454,7 @@ def render_remotion_still(
                             "cache_hit": True,
                             "render_ms": round((time.perf_counter() - started) * 1000, 2),
                         }
-                except (OSError, ValueError):
+                except (OSError, ValueError, TypeError, AttributeError):
                     pass
             work_out = work / "frame.png"
             request = {

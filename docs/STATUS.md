@@ -39,7 +39,8 @@ Phase 2 work (Linux x86_64 verification; details and evidence in
   (`tests/fixtures/golden/gradient_bars_320x180.png`). Safe margins have one
   authoritative source (`resources/formats.yaml`) shared by
   `design_tokens`, `creative_qa` and aspect presets (`square_social` bottom
-  fixed to 120 px, sides 60 px).
+  fixed to 120 px, sides 60 px). Export delivery QA receives the backend's
+  applied HD SDR color tags and fails on missing required tags.
 - **Remotion performance:** one browser per request, lazy bundler/esbuild
   imports, persistent fontconfig cache inside `bwrap`, and a bounded
   persistent per-project still worker (`worker.mjs --serve`, capped 2
@@ -49,7 +50,10 @@ Phase 2 work (Linux x86_64 verification; details and evidence in
   cold bundle rebuild after runtime changes. The Phase 2 showcase rerun took
   **224.66 s** (Phase 1: 258.95 s); hybrid prop-edit export 8.6 s (was 10.1 s).
   All standalone/timeline showcase videos probe as `yuv420p / tv / bt709`.
-  Native Windows/macOS remain `NOT_TESTED`.
+  Native Windows/macOS Remotion remain `NOT_TESTED`; the manual Windows
+  integration workflow still has six pre-existing failures (fc-list font
+  verification and VCM background-export timeouts) documented in
+  `docs/engineering/REMOTION_EVALUATION.md` §8.11.
 - **GPU / hardware acceleration (measured, not enabled by default):** on the
   RTX 4070 SUPER host, NVENC encode is 2.07× faster than libx264 in isolation
   and `hwaccel=auto` makes VidCraft's 135 f export ~14% faster (only the final
