@@ -194,16 +194,33 @@ def save_revision(s: Settings, project: Project) -> Path:
     dot.mkdir(parents=True, exist_ok=True)
     payload = project.model_dump_json(indent=2)
     snap = dot / f"timeline.v{project.revision}.json"
-    _guard_orphan_snapshot(snap, payload)
     live = assets_manifest_path(s, project.project_id)
     asset_snapshot = assets_snapshot_path(s, project.project_id, project.revision)
-    if live.exists():
-        _atomic_copy(live, asset_snapshot)
-    else:
-        write_json(asset_snapshot, {})
-    _atomic_write_text(snap, payload)
     cur = dot / "timeline.json"
-    _atomic_write_text(cur, payload)
+    prev_snap = snap.read_bytes() if snap.exists() else None
+    prev_asset_snap = asset_snapshot.read_bytes() if asset_snapshot.exists() else None
+    try:
+        _guard_orphan_snapshot(snap, payload)
+        if live.exists():
+            _atomic_copy(live, asset_snapshot)
+        else:
+            write_json(asset_snapshot, {})
+        _atomic_write_text(snap, payload)
+        _atomic_write_text(cur, payload)
+    except BaseException:
+        # A failed commit must not leave revision-pinned snapshots that look
+        # committed (list_revisions/revert would otherwise see a phantom N).
+        from vidcraft.storage.atomic import write_bytes as _atomic_write_bytes
+
+        for path, previous in ((snap, prev_snap), (asset_snapshot, prev_asset_snap)):
+            try:
+                if previous is None:
+                    path.unlink(missing_ok=True)
+                else:
+                    _atomic_write_bytes(path, previous)
+            except OSError:
+                pass
+        raise
     sync_manifest_revision(s, project)
     return cur
 
@@ -357,7 +374,11 @@ def _revert_project_locked(s: Settings, project_id: str, revision: int,
     if snap is None:
         raise err("NOT_FOUND", f"Revision {revision} not found",
                    location={"project_id": project_id, "revision": revision})
-    restored = Project.model_validate(json.loads(snap.read_text(encoding="utf-8")))
+    try:
+        restored = Project.model_validate(json.loads(snap.read_text(encoding="utf-8")))
+    except Exception as exc:  # noqa: BLE001 — corrupt historical snapshot
+        raise err("MEDIA", f"Revision {revision} timeline snapshot is unreadable",
+                  location={"project_id": project_id, "revision": revision}) from exc
     restored.project_id = project_id
     new_revision = cur_proj.revision + 1
     restored.revision = new_revision
@@ -368,9 +389,24 @@ def _revert_project_locked(s: Settings, project_id: str, revision: int,
     live = dot_dir(s, project_id) / "assets.json"
     backup = live.read_bytes() if live.exists() else None
     if manifest_snap.exists():
-        previous = json.loads(manifest_snap.read_text(encoding="utf-8"))
+        try:
+            previous = json.loads(manifest_snap.read_text(encoding="utf-8"))
+            if not isinstance(previous, dict) or not all(
+                    isinstance(v, dict) for v in previous.values()):
+                raise ValueError("expected an object of asset records")
+        except Exception as exc:  # noqa: BLE001 — corrupt asset snapshot
+            raise err("MEDIA", f"Revision {revision} asset snapshot is unreadable",
+                      location={"project_id": project_id, "revision": revision}) from exc
         source = assets_manifest_path(s, project_id)
-        assets = json.loads(source.read_text(encoding="utf-8")) if source.exists() else {}
+        try:
+            assets = json.loads(source.read_text(encoding="utf-8")) if source.exists() else {}
+        except Exception as exc:  # noqa: BLE001
+            raise err("MEDIA", "Current asset manifest is unreadable",
+                      location={"project_id": project_id}) from exc
+        if not isinstance(assets, dict) or not all(
+                isinstance(v, dict) for v in assets.values()):
+            raise err("MEDIA", "Current asset manifest is unreadable",
+                      location={"project_id": project_id})
         # Paths, provider rights, new ingests and attachments belong to the
         # current workspace. Only the editable image state follows history.
         edit_fields = ("edit_stack", "edit_stack_version")
@@ -391,7 +427,7 @@ def _revert_project_locked(s: Settings, project_id: str, revision: int,
                           "manifest kept")
     try:
         save_revision(s, restored)
-    except Exception:
+    except BaseException:
         if report["manifest_restored"]:
             if backup is None:
                 live.unlink(missing_ok=True)

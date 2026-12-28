@@ -43,6 +43,13 @@ def project_open_impl(settings, project_id: str) -> dict:
 
 
 def project_maintain_impl(settings, inp) -> dict:
+    from vidcraft.app.interop import (
+        asset_compatibility,
+        external_source_status,
+        link_external_source,
+        replace_asset,
+        revert_asset,
+    )
     from vidcraft.app.service import (
         cleanup_project,
         collage_grids,
@@ -53,6 +60,7 @@ def project_maintain_impl(settings, inp) -> dict:
         relink_project,
         retarget_project,
     )
+    from vidcraft.storage.store import load_project
 
     try:
         template_actions = {
@@ -62,14 +70,67 @@ def project_maintain_impl(settings, inp) -> dict:
         if inp.action in template_actions:
             data, rev, warnings, next_actions = _project_template_payload(settings, inp)
             return ok(data, rev, warnings=warnings, next_actions=next_actions)
-        if inp.dry_run and inp.action != "retarget":
-            return fail_code("SCHEMA", "dry_run applies only to retarget")
-        if inp.base_revision is not None and inp.action not in ("retarget", "package"):
-            return fail_code("SCHEMA", "base_revision applies to retarget and package")
+        if inp.dry_run and inp.action not in ("retarget", "replace_asset", "revert_asset"):
+            return fail_code("SCHEMA", "dry_run applies to retarget, replace_asset and revert_asset")
+        if inp.base_revision is not None and inp.action not in (
+                "retarget", "package", "replace_asset", "revert_asset"):
+            return fail_code("SCHEMA",
+                "base_revision applies to retarget, package, replace_asset and revert_asset")
         if inp.action == "relink":
             return ok(relink_project(settings, inp.project_id, inp.search_roots or None))
         if inp.action == "package":
-            report = package_project(settings, inp.project_id, inp.dest, base_revision=inp.base_revision)
+            report = package_project(settings, inp.project_id, inp.dest,
+                                     base_revision=inp.base_revision,
+                                     include_sources=inp.include_sources)
+            return ok(report, report["revision"])
+        if inp.action == "link_source":
+            if not inp.project_id or not inp.asset_id:
+                return fail_code("SCHEMA", "link_source needs project_id and asset_id")
+            if not inp.source_reference or not inp.application:
+                return fail_code("SCHEMA", "link_source needs source_reference and application")
+            report = link_external_source(
+                settings, inp.project_id, inp.asset_id,
+                source_reference=inp.source_reference,
+                application=inp.application,
+                source_kind=inp.source_kind or "external_project",
+                source_revision=inp.source_revision,
+                fingerprint=inp.fingerprint)
+            return ok(report, load_project(settings, inp.project_id).revision)
+        if inp.action == "source_status":
+            if not inp.project_id:
+                return fail_code("SCHEMA", "source_status needs project_id")
+            report = external_source_status(
+                settings, inp.project_id,
+                asset_ids=inp.asset_ids or None,
+                verify_hash=inp.verify_hash)
+            return ok(report, report["revision"])
+        if inp.action == "replace_asset":
+            if not inp.project_id or not inp.asset_id or not inp.replacement_path:
+                return fail_code("SCHEMA",
+                    "replace_asset needs project_id, asset_id and replacement_path")
+            report = replace_asset(
+                settings, inp.project_id, inp.asset_id, inp.replacement_path,
+                dry_run=inp.dry_run, base_revision=inp.base_revision,
+                allow_review_required=inp.allow_review_required)
+            return ok(report, report["revision"])
+        if inp.action == "revert_asset":
+            if not inp.project_id or not inp.asset_id:
+                return fail_code("SCHEMA", "revert_asset needs project_id and asset_id")
+            report = revert_asset(
+                settings, inp.project_id, inp.asset_id,
+                asset_revision=inp.asset_revision, dry_run=inp.dry_run,
+                base_revision=inp.base_revision,
+                allow_review_required=inp.allow_review_required)
+            return ok(report, report["revision"])
+        if inp.action == "compatibility":
+            if not inp.project_id:
+                return fail_code("SCHEMA", "compatibility needs project_id")
+            if not inp.asset_id and not inp.replacement_path:
+                return fail_code("SCHEMA",
+                    "compatibility needs asset_id or replacement_path")
+            report = asset_compatibility(
+                settings, inp.project_id, asset_id=inp.asset_id,
+                replacement_path=inp.replacement_path, verify_hash=inp.verify_hash)
             return ok(report, report["revision"])
         if inp.action == "cleanup":
             return ok(cleanup_project(settings, inp.project_id))
@@ -117,7 +178,7 @@ def project_maintain_impl(settings, inp) -> dict:
             return ok(_assets.register_font_family(settings, inp.project_id,
                                                      inp.asset_ids, inp.family))
         return fail_code("SCHEMA",
-            "unknown action (relink|package|cleanup|health|retarget|export_images|collage|transcript_attach|font_attach|template_list|template_inspect|template_preview|template_apply|brand_kit_get|brand_kit_set)",
+            "unknown action (relink|package|cleanup|health|retarget|export_images|collage|transcript_attach|font_attach|template_list|template_inspect|template_preview|template_apply|brand_kit_get|brand_kit_set|link_source|source_status|replace_asset|revert_asset|compatibility)",
             suggestions=[{"action": "pass a valid project_maintain action"}])
     except Exception as e:  # noqa: BLE001
         return fail(e)
@@ -218,6 +279,8 @@ def asset_ingest_impl(settings, inp) -> dict:
             Path(inp.path).expanduser(),
             mode=inp.mode,
             strict_probe=True,
+            sequence_fps=inp.fps,
+            sequence_start_frame=inp.start_frame,
         )
         next_acts = ["project_maintain"] if meta.get("kind") == "font" else ["timeline_patch"]
         return ok({"asset": meta}, load_project(settings, inp.project_id).revision,

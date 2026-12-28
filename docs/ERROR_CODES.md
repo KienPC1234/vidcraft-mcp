@@ -32,4 +32,28 @@ carry display text when provided.
 | `HEADLESS_NO_DISPLAY` | Open local Settings on a desktop session or use the corresponding CLI workflow. |
 | `INTERNAL` | Use the correlation ID where present to locate sanitized server diagnostics. |
 
-[Editing and delivery workflow](MCP_WORKFLOW.md)
+## Interoperability detail codes
+
+`project_maintain(action="replace_asset")` and image-sequence ingest return the
+normal envelope code plus a detail `reason` (or `conflicts[].code`) so agents
+can branch without parsing prose. These are not top-level envelope codes.
+
+| Detail code | Recovery |
+|---|---|
+| `SEQUENCE_MISSING_FRAMES` | Fix the export or render a contiguous sequence; frames are never padded |
+| `SEQUENCE_DUPLICATE_FRAMES` | Remove duplicate frame numbers before retrying |
+| `SEQUENCE_PADDING_MISMATCH` / `SEQUENCE_PREFIX_MISMATCH` / `SEQUENCE_MIXED_EXTENSIONS` | Export one consistently named sequence |
+| `SEQUENCE_INCONSISTENT_DIMENSIONS` | Re-export all frames at the same dimensions |
+| `SEQUENCE_FRAME_NAME` / `SEQUENCE_FRAME_UNREADABLE` | Rename frames with trailing numbers and validate the files |
+| `SEQUENCE_ENCODE_FAILED` | Check FFmpeg availability and frame integrity |
+| `ASSET_KIND_MISMATCH` | Replace only with media of the same asset kind |
+| `ASSET_TOO_SHORT` / `ASSET_DURATION_UNVERIFIED` | Export a longer replacement or explicitly trim/retime clips |
+| `FPS_MISMATCH` | Keep the source frame rate or retime clips before replacing |
+| `ALPHA_REQUIRED_FOR_MATTE` | Export with alpha when the asset drives a matte |
+| `AUDIO_REQUIRED_FOR_CLIP` | Export with audio while audio-track clips use this video asset |
+| `REVIEW_REQUIRED` | Review warnings, then retry with `allow_review_required=true` |
+| `ASSET_REVISION_FILE_MISSING` / `ASSET_REVISION_HASH_MISMATCH` | Restore the stored revision file or use another revision |
+| `SOURCE_MISSING` / `SOURCE_CHANGED` / `SOURCE_OUTSIDE_ROOTS` / `RELINK_REQUIRED` | Relink the source with `link_source`; rendered media remains usable |
+
+[Editing and delivery workflow](MCP_WORKFLOW.md) ·
+[Interoperability guide](INTEROPERABILITY.md)

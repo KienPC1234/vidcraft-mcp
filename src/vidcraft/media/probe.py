@@ -53,6 +53,27 @@ def _rate_pair(text: object) -> tuple[int, int]:
     return (n, d)
 
 
+def _has_alpha_pix_fmt(pix_fmt: str) -> bool:
+    """Pixel formats that carry an alpha channel (never guessed from codec)."""
+    f = (pix_fmt or "").strip().lower()
+    if not f:
+        return False
+    return (
+        f.startswith(("yuva", "rgba", "bgra", "argb", "abgr", "ya8", "ya16",
+                      "gbrap", "ayuv", "pal8_"))
+        or f in {"rgba64be", "rgba64le", "bgra64be", "bgra64le",
+                 "gbrap16be", "gbrap16le", "gbrapf32be", "gbrapf32le"}
+    )
+
+
+def _int_or_zero(value: object) -> int:
+    try:
+        parsed = int(str(value))
+        return parsed if parsed >= 0 else 0
+    except (TypeError, ValueError):
+        return 0
+
+
 def probe(s: Settings, path: Path, timeout: int = 30) -> dict:
     cache_key: tuple[Any, ...] | None = None
     try:
@@ -135,6 +156,14 @@ def probe(s: Settings, path: Path, timeout: int = 30) -> dict:
         fps_num > 0 and r_num > 0
         and (fps_num * r_den != r_num * fps_den)
     )
+    pix_fmt = str(video.get("pix_fmt") or "").lower()
+    rotation = 0
+    for side in video.get("side_data_list", []) or []:
+        if isinstance(side, dict) and side.get("rotation") is not None:
+            rotation = _int_or_zero(side.get("rotation"))
+            break
+    if not rotation:
+        rotation = _int_or_zero((video.get("tags") or {}).get("rotate"))
     result = {
         "duration": float(fmt.get("duration") or video.get("duration") or 0),
         "width": int(video.get("width") or 0),
@@ -146,6 +175,7 @@ def probe(s: Settings, path: Path, timeout: int = 30) -> dict:
         "vfr_suspect": vfr_suspect,
         "time_base": str(video.get("time_base", "") or ""),
         "nb_frames": str(video.get("nb_frames", "") or ""),
+        "nb_frames_int": _int_or_zero(video.get("nb_frames")),
         "has_video": bool(video),
         "has_audio": bool(audio),
         "vcodec": video.get("codec_name", ""),
@@ -156,6 +186,26 @@ def probe(s: Settings, path: Path, timeout: int = 30) -> dict:
         "color_transfer": str(video.get("color_transfer", "unknown") or "unknown").lower(),
         "color_primaries": str(video.get("color_primaries", "unknown") or "unknown").lower(),
         "color_space": str(video.get("color_space", "unknown") or "unknown").lower(),
+        "color_range": str(video.get("color_range", "unknown") or "unknown").lower(),
+        "pix_fmt": pix_fmt,
+        "has_alpha": _has_alpha_pix_fmt(pix_fmt),
+        "alpha": _has_alpha_pix_fmt(pix_fmt),
+        "chroma_location": str(video.get("chroma_location", "") or "").lower(),
+        "sample_aspect_ratio": str(video.get("sample_aspect_ratio", "") or ""),
+        "rotation": rotation,
+        "format_name": str(fmt.get("format_name", "") or ""),
+        "format_long_name": str(fmt.get("format_long_name", "") or ""),
+        "bit_rate": _int_or_zero(fmt.get("bit_rate")),
+        "video_duration": float(video.get("duration") or 0),
+        "audio_duration": float(audio.get("duration") or 0),
+        "audio_codec": str(audio.get("codec_name", "") or ""),
+        "audio_channels": _int_or_zero(audio.get("channels")),
+        "audio_channel_layout": str(audio.get("channel_layout", "") or ""),
+        "audio_sample_rate": _int_or_zero(audio.get("sample_rate")),
+        "audio_sample_fmt": str(audio.get("sample_fmt", "") or ""),
+        "video_streams": sum(1 for x in streams if x.get("codec_type") == "video"),
+        "audio_streams": sum(1 for x in streams if x.get("codec_type") == "audio"),
+        "subtitle_streams": sum(1 for x in streams if x.get("codec_type") == "subtitle"),
         "streams": len(streams),
     }
     if cache_key is not None:

@@ -19,7 +19,15 @@ The examples below use names from the Full Mode MCP server. Clients that show a 
    media, and reference-only videos (YouTube); `inspect` shows capabilities,
    acquisition eligibility and attribution, `approve` applies the license
    policy, and `acquire` downloads only allow-listed provider URLs. Each
-   acquired asset carries provenance. [Asset provider guide](ASSET_PROVIDERS.md)
+   acquired asset carries provenance. [Asset provider guide](ASSET_PROVIDERS.md).
+   For externally generated media (3D/animation/generative/voice), ingest the
+   standard output file; numbered image-sequence directories take explicit
+   `fps` and `start_frame`. Inspect compatibility with
+   `project_maintain(action="compatibility")`, optionally associate an editable
+   source with `project_maintain(action="link_source")`, and update rendered
+   media only after a dry run with
+   `project_maintain(action="replace_asset", dry_run=true, ...)`. See
+   [Interoperability](INTEROPERABILITY.md).
 3. Use `op_inspect` for typed op parameters and `effect_inspect` for effect
    requirements. Author timing in integer frames in the project's rational timebase.
    Give new asset, caption, or Code Video clips a unique `clip_id` when a later
@@ -44,7 +52,9 @@ Check the proposed canvas and commit using the same base revision and
 `dry_run=false`. Retarget requires a profile with the same frame rate.
 Review text placement and crops after changing the canvas. For handoff,
 `project_maintain(action="package")` returns the packaged revision and
-`linked_asset_ids`. A nested handoff bundles the root and mounted project
+`linked_asset_ids`; pass `include_sources=true` only when you want single
+referenced external source files bundled too (dependency trees, credentials
+and external directories are never included). A nested handoff bundles the root and mounted project
 folders for extraction into a workspace. Read `vidcraft-handoff.json`
 for each project's revision, archived source checksums and linked media.
 For one project, extract the ZIP into a folder named for its project ID.

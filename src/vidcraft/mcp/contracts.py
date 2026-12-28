@@ -38,7 +38,7 @@ class TranscriptCueIn(BaseModel):
 
 class MaintainIn(BaseModel):
     project_id: str = ""
-    action: str = "relink"  # relink|package|cleanup|health|retarget|export_images|collage|transcript_attach|font_attach|template_list|template_inspect|template_preview|template_apply|brand_kit_get|brand_kit_set
+    action: str = "relink"  # relink|package|cleanup|health|retarget|export_images|collage|transcript_attach|font_attach|template_list|template_inspect|template_preview|template_apply|brand_kit_get|brand_kit_set|link_source|source_status|replace_asset|revert_asset|compatibility
     dest: str = ""  # package destination zip / export_images out dir / retarget profile / transcript .srt/.txt path
     search_roots: list[str] = []  # extra relink search folders
     asset_ids: list[str] = []  # export_images selection (empty = all images)
@@ -51,14 +51,25 @@ class MaintainIn(BaseModel):
     transcript_cues: list[TranscriptCueIn] | None = Field(default=None, min_length=1, max_length=5000)
     family: str = ""  # font_attach: family name declared for font asset_ids
     profile: str = Field(default="", description="Target profile for retarget; dest is a legacy alias")
-    base_revision: int | None = Field(default=None, ge=1, description="Revision guard for retarget and package")
-    dry_run: bool = Field(default=False, description="Preview the canvas change for retarget or template_apply")
+    base_revision: int | None = Field(default=None, ge=1, description="Revision guard for retarget, package, replace_asset and revert_asset")
+    dry_run: bool = Field(default=False, description="Preview retarget/template_apply canvas changes or replace_asset/revert_asset validation")
     template_id: str = Field(default="", description="P04 template id or display name")
     template_params: dict = Field(default_factory=dict, description="Template parameter overrides")
     aspect: str = Field(default="", description="Template aspect: 9:16 | 16:9 | 1:1")
     instance_id: str = Field(default="default", description="Template layer namespace for idempotent re-apply")
     brand_kit: dict | None = Field(default=None, description="BrandKit object (colors/fonts/logo/watermark)")
     captions: list[dict] | None = Field(default=None, max_length=100, description="Optional timed caption cues for template_apply")
+    asset_id: str = Field(default="", description="Target asset for link_source/replace_asset/revert_asset/compatibility")
+    source_reference: str = Field(default="", description="link_source: editable external source path (data reference, never executed)")
+    source_kind: str = Field(default="external_project", description="link_source: external_project|model_source|image_sequence|audio_script|workflow|design_project|animation_source|other")
+    application: str = Field(default="", description="link_source: external application identifier (e.g. blender, sculta, comfyui, voxcpm)")
+    source_revision: int | None = Field(default=None, ge=0, description="link_source: explicit upstream source revision (omitted increments on relink)")
+    fingerprint: bool = Field(default=True, description="link_source: hash the source file for change detection")
+    replacement_path: str = Field(default="", description="replace_asset/compatibility: candidate artifact inside approved roots")
+    asset_revision: int | None = Field(default=None, ge=1, description="revert_asset: target asset revision (default: previous)")
+    verify_hash: bool = Field(default=False, description="source_status/compatibility: verify file sha256 instead of size/mtime")
+    allow_review_required: bool = Field(default=False, description="replace_asset/revert_asset: explicitly accept reviewed compatibility warnings")
+    include_sources: bool = Field(default=False, description="package: optionally include referenced external source files (not directories)")
 
 
 
@@ -98,9 +109,11 @@ class CodeVideoIn(BaseModel):
 
 class AssetIngestIn(BaseModel):
     project_id: str
-    path: str = Field(description="Local file path inside approved folder")
+    path: str = Field(description="Local file path inside approved folder (or image-sequence directory)")
     mode: str = Field(default="project",
                        description="copy (portable), link (reference), or project (use manifest default)")
+    fps: str = Field(default="", description="Image-sequence directory only: explicit fps ('24' or '30000/1001')")
+    start_frame: int | None = Field(default=None, ge=0, description="Image-sequence directory only: explicit first frame number")
 
 
 

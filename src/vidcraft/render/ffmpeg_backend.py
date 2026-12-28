@@ -178,16 +178,26 @@ _ORIG_RUN_GRAPH = _run_graph
 
 def encode_alpha_png_sequence(s: Settings, frames_dir: Path, pattern: str,
                               fps_num: int, fps_den: int, out: Path,
-                              timeout: int = 600, is_cancelled=None) -> Path:
+                              timeout: int = 600, is_cancelled=None, *,
+                              start_number: int | None = None,
+                              frame_count: int | None = None,
+                              pix_fmt: str = "argb") -> Path:
     """Encode a numbered PNG sequence to a lossless QTRLE alpha movie.
 
     List-only argv (no shell), pinned ``settings.ffmpeg_bin``, ``cwd`` at the
     frame directory so the caller can pass a relative ``pattern``.  QTRLE with
     ``argb`` keeps straight alpha; it is an intermediate, never a deliverable
-    codec claim.
+    codec claim.  ``start_number``/``frame_count`` optionally pin the image2
+    range (external sequence handoff); omitted callers keep old behavior.
     """
     target = Path(out)
     target.parent.mkdir(parents=True, exist_ok=True)
+    start_args: list[str] = []
+    if start_number is not None:
+        start_args = ["-start_number", str(int(start_number))]
+    count_args: list[str] = []
+    if frame_count is not None:
+        count_args = ["-frames:v", str(int(frame_count))]
     _run(
         [
             s.ffmpeg_bin,
@@ -197,12 +207,14 @@ def encode_alpha_png_sequence(s: Settings, frames_dir: Path, pattern: str,
             "error",
             "-framerate",
             f"{int(fps_num)}/{int(fps_den)}",
+            *start_args,
             "-i",
             str(pattern),
+            *count_args,
             "-c:v",
             "qtrle",
             "-pix_fmt",
-            "argb",
+            str(pix_fmt),
             str(target),
         ],
         timeout=timeout,

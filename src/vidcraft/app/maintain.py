@@ -262,15 +262,41 @@ def _search_file(roots: list[Path], filename: str, size: int) -> Path | None:
     return found
 
 
+def _open_regular_nofollow(path: Path):
+    """Open a regular file without following a final-component symlink."""
+    import stat as _stat
+
+    flags = os.O_RDONLY | getattr(os, "O_BINARY", 0)
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    fd = os.open(path, flags)
+    try:
+        if not _stat.S_ISREG(os.fstat(fd).st_mode):
+            raise OSError("not a regular file")
+    except Exception:
+        os.close(fd)
+        raise
+    return os.fdopen(fd, "rb")
+
+
 def package_project(s: Settings, project_id: str, dest: str = "", *,
-                    base_revision: int | None = None) -> dict:
+                    base_revision: int | None = None,
+                    include_sources: bool = False) -> dict:
     """Zip a portable project (excludes rebuildable caches).
 
     An explicit ``dest`` is resolved and must sit inside the approved
     roots (Wave 1 B1) — otherwise ``../evil.zip`` or an absolute path
     outside the workspace would let an agent write an arbitrary zip.
     The default stays ``<workspace>/<id>.zip`` next to the project dir.
+    ``include_sources`` optionally bundles referenced external source files
+    (never external directories, dependencies, credentials or model weights).
     """
+    from vidcraft.app.interop import (
+        package_path_exclusion,
+        packaging_source_entry,
+        safe_archive_filename,
+        safe_archive_segment,
+    )
     root = s.project_dir(project_id)
     if root.resolve() != s.data_dir.resolve() / project_id:
         raise err("POLICY", "Project folder resolves outside its workspace location",
@@ -308,7 +334,17 @@ def package_project(s: Settings, project_id: str, dest: str = "", *,
     handoff: dict[str, Any] = {"root_project_id": project_id,
                                "layout": "workspace" if bundle else "project",
                                "projects": {}}
-    skipped_cache = skipped_links = 0
+    skipped_cache = skipped_links = skipped_excluded = 0
+    archive_names: dict[str, str] = {"vidcraft-handoff.json".casefold(): "vidcraft-handoff.json"}
+    source_plans: dict[str, dict[str, dict[str, Any]]] = {}
+    for pid in sorted(closure):
+        plans: dict[str, dict[str, Any]] = {}
+        for aid, meta in manifests[pid].items():
+            plan = packaging_source_entry(s, pid, meta,
+                                          include_sources=include_sources)
+            if plan is not None:
+                plans[aid] = plan
+        source_plans[pid] = plans
     with NamedTemporaryFile(dir=out.parent, prefix=f".{out.stem}-",
                             suffix=".tmp", delete=False) as handle:
         staging = Path(handle.name)
@@ -330,31 +366,148 @@ def package_project(s: Settings, project_id: str, dest: str = "", *,
                     if not is_link and source.is_file() and source.resolve().is_relative_to(folder):
                         source_records.setdefault(source.resolve(), []).append(entry)
                 handoff["projects"][pid] = {"revision": item.revision, "assets": assets}
+                linked_by_path: dict[Path, list[tuple[str, dict[str, Any]]]] = {}
+                for aid, plan in source_plans[pid].items():
+                    if plan.get("in_project_folder") and plan.get("resolved_path"):
+                        try:
+                            key = Path(str(plan["resolved_path"])).resolve()
+                        except OSError:
+                            continue
+                        linked_by_path.setdefault(key, []).append((aid, plan))
+                project_meta = read_manifest(s, pid) or {}
+                protected_rels: set[str] = set()
+                for section in ("variants", "snapshots"):
+                    entries = project_meta.get(section)
+                    if not isinstance(entries, dict):
+                        continue
+                    for meta in entries.values():
+                        if not isinstance(meta, dict) or not meta.get("file"):
+                            continue
+                        raw = str(meta["file"]).replace("\\", "/")
+                        rel_path = Path(raw)
+                        if rel_path.is_absolute() or ".." in rel_path.parts:
+                            continue
+                        normalized = rel_path.as_posix()
+                        protected_rels.add(normalized)
+                        # A symlinked parent directory is skipped by rglob without
+                        # visiting the leaf, so inspect every component explicitly.
+                        cur = folder
+                        for part in rel_path.parts:
+                            cur = cur / part
+                            if cur.is_symlink():
+                                raise err(
+                                    "MEDIA",
+                                    "Variant/snapshot metadata references a symlink; "
+                                    "package would not be portable",
+                                    location={"project_id": pid, "path": normalized})
                 for p in sorted(folder.rglob("*")):
                     rel = p.relative_to(folder)
+                    if p.is_symlink() and rel.as_posix() in protected_rels:
+                        raise err("MEDIA",
+                                  "Variant/snapshot metadata references a symlink; package would not be portable",
+                                  location={"project_id": pid, "path": rel.as_posix()})
                     if p.is_symlink() or not p.resolve().is_relative_to(folder):
                         skipped_links += 1
                         continue
                     if not p.is_file() or p == out or p == staging or rel.as_posix() == "vidcraft-handoff.json":
                         continue
-                    if {"cache", "_segments", "proxies"}.intersection(rel.parts) or p.suffix == ".tmp":
+                    exclusion = package_path_exclusion(rel)
+                    if exclusion == "cache":
+                        skipped_cache += 1
+                        continue
+                    if exclusion == "excluded":
+                        skipped_excluded += 1
+                        continue
+                    if p.suffix == ".tmp":
                         skipped_cache += 1
                         continue
                     arc = (prefix / rel).as_posix()
-                    records = source_records.get(p)
-                    if records:
+                    if not all(_portable_archive_part(part) for part in arc.split("/")):
+                        raise err("MEDIA",
+                                  "Project path is not portable in a package archive",
+                                  location={"project_id": pid, "path": rel.as_posix()})
+                    folded_arc = arc.casefold()
+                    other_arc = archive_names.get(folded_arc)
+                    if other_arc is not None and other_arc != arc:
+                        raise err("MEDIA",
+                                  "Project paths collide on case-insensitive filesystems",
+                                  location={"project_id": pid, "path": rel.as_posix(),
+                                            "other": other_arc})
+                    archive_names[folded_arc] = arc
+                    p_res = p.resolve()
+                    records = source_records.get(p_res)
+                    linked = linked_by_path.get(p_res, [])
+                    if records or linked:
                         digest = sha256()
-                        with z.open(arc, "w", force_zip64=True) as entry_fp, p.open("rb") as source_fp:
+                        with z.open(arc, "w", force_zip64=True) as entry_fp, \
+                                _open_regular_nofollow(p) as source_fp:
                             for chunk in iter(lambda: source_fp.read(1024 * 1024), b""):
                                 digest.update(chunk)
                                 entry_fp.write(chunk)
-                        for entry in records:
-                            if entry["sha256"] and entry["sha256"] != digest.hexdigest():
+                        actual = digest.hexdigest()
+                        for entry in records or []:
+                            if entry["sha256"] and entry["sha256"] != actual:
                                 raise err("MEDIA", "Original changed since ingest",
                                           location={"project_id": pid, "filename": p.name})
-                            entry.update(sha256=digest.hexdigest(), archive_path=arc)
+                            entry.update(sha256=actual, archive_path=arc)
+                        for linked_aid, plan in linked:
+                            expected = str(plan.get("source_sha256") or "")
+                            if expected and actual != expected:
+                                raise err("MEDIA", "External source changed since it was linked",
+                                          location={"project_id": pid, "asset_id": linked_aid,
+                                                    "filename": p.name})
+                            plan["_archived_arc"] = arc
                     else:
                         z.write(p, arc)
+                handoff_sources: dict[str, dict[str, Any]] = {}
+                for aid, plan in sorted(source_plans[pid].items()):
+                    out_plan = {k: v for k, v in plan.items()
+                                if k not in ("_path", "resolved_path", "_archived_arc")}
+                    if plan.get("in_project_folder"):
+                        archived_arc = plan.get("_archived_arc")
+                        if archived_arc:
+                            out_plan["included"] = True
+                            out_plan["archive_path"] = str(archived_arc)
+                            out_plan["reason"] = ""
+                        else:
+                            out_plan["included"] = False
+                            out_plan["archive_path"] = None
+                            out_plan["reason"] = out_plan.get("reason") or "source_not_in_archive"
+                    elif plan.get("included") and isinstance(plan.get("_path"), Path):
+                        sp = plan["_path"]
+                        safe_aid = safe_archive_segment(aid)
+                        safe_name = safe_archive_filename(sp.name)
+                        arc = (prefix / "sources" / safe_aid / safe_name).as_posix()
+                        if not all(_portable_archive_part(part) for part in arc.split("/")):
+                            raise err("MEDIA",
+                                      "External source archive path is not portable",
+                                      location={"project_id": pid, "asset_id": aid})
+                        folded_arc = arc.casefold()
+                        other_arc = archive_names.get(folded_arc)
+                        if other_arc is not None and other_arc != arc:
+                            raise err("MEDIA",
+                                      "External source archive path collides on "
+                                      "case-insensitive filesystems",
+                                      location={"project_id": pid, "asset_id": aid,
+                                                "other": other_arc})
+                        archive_names[folded_arc] = arc
+                        expected = str(plan.get("source_sha256") or "")
+                        digest = sha256()
+                        with z.open(arc, "w", force_zip64=True) as entry_fp, \
+                                _open_regular_nofollow(sp) as source_fp:
+                            for chunk in iter(lambda: source_fp.read(1024 * 1024), b""):
+                                digest.update(chunk)
+                                entry_fp.write(chunk)
+                        if expected and digest.hexdigest() != expected:
+                            raise err("MEDIA", "External source changed since it was linked",
+                                      location={"project_id": pid, "asset_id": aid,
+                                                "filename": sp.name})
+                        out_plan["archive_path"] = arc
+                        out_plan["included"] = True
+                    handoff_sources[aid] = out_plan
+                    source_plans[pid][aid] = out_plan
+                if handoff_sources:
+                    handoff["projects"][pid]["external_sources"] = handoff_sources
             z.writestr("vidcraft-handoff.json", json.dumps(handoff, ensure_ascii=False, indent=2))
         with ExitStack() as locks:
             for pid in sorted(closure):
@@ -371,6 +524,23 @@ def package_project(s: Settings, project_id: str, dest: str = "", *,
     portable = validate_project_portable(s, project_id)
     package_check = dict(validate_package(out))
     package_check.pop("handoff", None)
+    included_sources = [
+        {"project_id": pid, "asset_id": aid,
+         "archive_path": plan.get("archive_path"),
+         "application": plan.get("application", ""),
+         "source_kind": plan.get("source_kind", "")}
+        for pid, plans in sorted(source_plans.items())
+        for aid, plan in sorted(plans.items())
+        if plan.get("included") and plan.get("archive_path")
+    ]
+    skipped_sources = [
+        {"project_id": pid, "asset_id": aid, "reason": plan.get("reason", ""),
+         "application": plan.get("application", ""),
+         "source_kind": plan.get("source_kind", "")}
+        for pid, plans in sorted(source_plans.items())
+        for aid, plan in sorted(plans.items())
+        if plan and not (plan.get("included") and plan.get("archive_path"))
+    ]
     return {"package": str(out), "bytes": out.stat().st_size,
             "revision": project.revision,
             "linked_asset_ids": [aid for aid, info in manifests[project_id].items()
@@ -378,7 +548,10 @@ def package_project(s: Settings, project_id: str, dest: str = "", *,
             "handoff": handoff,
             "portable_validation": portable,
             "package_validation": package_check,
-            "skipped_links": skipped_links, "skipped_cache_files": skipped_cache}
+            "included_sources": included_sources,
+            "skipped_sources": skipped_sources,
+            "skipped_links": skipped_links, "skipped_cache_files": skipped_cache,
+            "skipped_excluded_files": skipped_excluded}
 
 
 def delivery_report(s: Settings, project_id: str, profile: str = "") -> dict:
@@ -556,31 +729,61 @@ def validate_project_portable(s: Settings, project_id: str) -> dict:
                     "asset_id": aid,
                     "message": "copy-mode asset resolves outside the project folder",
                 })
+    from vidcraft.app.interop import external_source_status
+
+    linked_status = external_source_status(s, project_id)
+    for item in linked_status["items"]:
+        status = str(item.get("status", ""))
+        if status in ("CURRENT", "UNLINKED"):
+            continue
+        warnings.append({
+            "code": f"EXTERNAL_{status}",
+            "asset_id": item["asset_id"],
+            "message": "External source/artifact needs attention; rendered artifacts stay usable when present",
+            "status": status,
+            "diagnostics": item.get("diagnostics", []),
+        })
+    if linked_status["items"]:
+        checks.append({"name": "external_sources_checked", "ok": True,
+                       "linked": len(linked_status["items"])})
+    def _portable_member(rel: str) -> tuple[bool, bool]:
+        """Return (usable, symlinked) for a manifest-referenced relative path."""
+        if not rel or Path(rel).is_absolute():
+            return False, False
+        cur = resolved_root
+        for part in Path(rel).parts:
+            cur = cur / part
+            if cur.is_symlink():
+                return False, True
+        return cur.is_file() and cur.resolve().is_relative_to(resolved_root), False
+
     raw_variants = manifest.get("variants")
     variants: dict[str, Any] = raw_variants if isinstance(raw_variants, dict) else {}
     for name, meta in sorted(variants.items()):
         rel = str(meta.get("file") or "") if isinstance(meta, dict) else ""
-        ok = bool(rel) and (resolved_root / rel).resolve().is_relative_to(resolved_root) \
-            and (resolved_root / rel).is_file()
+        ok, symlinked = _portable_member(rel)
         checks.append({"name": f"variant:{name}", "ok": ok})
         if not ok:
             errors.append({
-                "code": "VARIANT_MISSING",
+                "code": "VARIANT_SYMLINK_NOT_PORTABLE" if symlinked else "VARIANT_MISSING",
                 "variant": name,
-                "message": f"variant metadata for {name!r} points at a missing/invalid file",
+                "message": (f"variant {name!r} targets a symlink that is not packaged portably"
+                            if symlinked else
+                            f"variant metadata for {name!r} points at a missing/invalid file"),
             })
     raw_snapshots = manifest.get("snapshots")
     snapshots: dict[str, Any] = raw_snapshots if isinstance(raw_snapshots, dict) else {}
     for name, meta in sorted(snapshots.items()):
         rel = str(meta.get("file") or "") if isinstance(meta, dict) else ""
-        ok = bool(rel) and (resolved_root / rel).resolve().is_relative_to(resolved_root) \
-            and (resolved_root / rel).is_file()
+        ok, symlinked = _portable_member(rel)
         checks.append({"name": f"snapshot:{name}", "ok": ok})
         if not ok:
             errors.append({
-                "code": "SNAPSHOT_MISSING",
+                "code": "SNAPSHOT_SYMLINK_NOT_PORTABLE" if symlinked else "SNAPSHOT_MISSING",
                 "snapshot": name,
-                "message": f"snapshot metadata for {name!r} points at a missing/invalid file",
+                "message": (f"snapshot {name!r} targets a symlink that is not packaged portably"
+                            if symlinked else
+                            f"snapshot metadata for {name!r} points at a missing/invalid file"),
             })
     if resolved_root.exists():
         for p in resolved_root.rglob("*"):
@@ -604,17 +807,45 @@ def validate_project_portable(s: Settings, project_id: str) -> dict:
     }
 
 
+_WINDOWS_RESERVED_STEMS = frozenset({
+    "CON", "PRN", "AUX", "NUL",
+    *(f"COM{i}" for i in range(1, 10)),
+    *(f"LPT{i}" for i in range(1, 10)),
+})
+MAX_PACKAGE_MEMBERS = 20_000
+MAX_PACKAGE_UNCOMPRESSED_BYTES = 2 * 1024 ** 3
+
+
+_WINDOWS_INVALID_CHARS = frozenset('<>:"|?*')
+
+
+def _portable_archive_part(part: str) -> bool:
+    if part in ("", ".", "..") or part.endswith((".", " ")):
+        return False
+    if any(ch in _WINDOWS_INVALID_CHARS or ord(ch) < 32 for ch in part):
+        return False
+    stem = part.split(".")[0].upper()
+    return stem not in _WINDOWS_RESERVED_STEMS
+
+
 def _safe_zip_member_name(info: zipfile.ZipInfo) -> tuple[str | None, str | None]:
-    name = info.filename
-    if not name or name.startswith("/") or "\\" in name:
+    raw_name = info.filename
+    if not raw_name or raw_name.startswith("/") or "\\" in raw_name:
         return None, "unsafe_archive_path"
+    name = raw_name
+    is_dir = raw_name.endswith("/")
+    if is_dir:
+        # Directory entries are normal in archives produced by zip(1)/OS tools.
+        name = raw_name[:-1]
+        if not name or name.endswith("/"):
+            return None, "unsafe_archive_path"
     mode = (info.external_attr >> 16) & 0o170000
     if mode == 0o120000:
         return None, "symlink_in_archive"
     parts = name.split("/")
     if any(part in ("", ".", "..") for part in parts[:-1]):
         return None, "archive_path_traversal"
-    if parts[-1] in (".", "..") or ":" in parts[0]:
+    if parts[-1] in (".", "..") or not all(_portable_archive_part(part) for part in parts):
         return None, "unsafe_archive_path"
     return name, None
 
@@ -646,11 +877,38 @@ def validate_package(package_path: str | Path) -> dict[str, Any]:
     try:
         with zipfile.ZipFile(path, "r") as archive:
             infos = archive.infolist()
+            cap_failed = False
+            if len(infos) > MAX_PACKAGE_MEMBERS:
+                errors.append({"code": "PACKAGE_TOO_MANY_ENTRIES",
+                               "entries": len(infos), "limit": MAX_PACKAGE_MEMBERS})
+                cap_failed = True
+            total_uncompressed = sum(max(0, int(info.file_size)) for info in infos)
+            if total_uncompressed > MAX_PACKAGE_UNCOMPRESSED_BYTES:
+                errors.append({"code": "PACKAGE_TOO_LARGE",
+                               "bytes": total_uncompressed,
+                               "limit": MAX_PACKAGE_UNCOMPRESSED_BYTES})
+                cap_failed = True
+            if cap_failed:
+                # Never decompress/CRC or hash members of an oversized archive.
+                return {
+                    "schema_version": REPORT_SCHEMA_VERSION,
+                    "package": str(path),
+                    "valid": False,
+                    "status": "invalid",
+                    "layout": "",
+                    "root_project_id": "",
+                    "project_ids": [],
+                    "projects": {},
+                    "errors": errors,
+                    "warnings": warnings,
+                    "handoff": handoff,
+                }
             bad = archive.testzip()
             if bad is not None:
                 errors.append({"code": "ZIP_CORRUPT", "member": bad,
                                "message": "ZIP CRC check failed"})
             names: dict[str, zipfile.ZipInfo] = {}
+            folded_names: dict[str, str] = {}
             for info in infos:
                 safe_name, problem = _safe_zip_member_name(info)
                 if problem is not None:
@@ -661,6 +919,13 @@ def validate_package(package_path: str | Path) -> dict[str, Any]:
                 if safe_name in names:
                     errors.append({"code": "DUPLICATE_ARCHIVE_ENTRY",
                                    "member": safe_name})
+                folded = safe_name.casefold()
+                other = folded_names.get(folded)
+                if other is not None and other != safe_name:
+                    errors.append({"code": "ARCHIVE_CASE_COLLISION",
+                                   "member": safe_name, "other": other})
+                else:
+                    folded_names[folded] = safe_name
                 names[safe_name] = info
             if "vidcraft-handoff.json" not in names:
                 errors.append({"code": "HANDOFF_MANIFEST_MISSING",
@@ -776,9 +1041,63 @@ def validate_package(package_path: str | Path) -> dict[str, Any]:
                             "project_id": pid, "asset_id": aid,
                             "archive_path": arc_name, "message": str(exc)[:200],
                         })
+                sources_checked = 0
+                external_sources = (project_meta.get("external_sources")
+                                    if isinstance(project_meta, dict) else None)
+                if isinstance(external_sources, dict):
+                    for aid, srec in sorted(external_sources.items()):
+                        sources_checked += 1
+                        if not isinstance(srec, dict):
+                            errors.append({"code": "EXTERNAL_SOURCE_ENTRY_INVALID",
+                                           "project_id": pid, "asset_id": aid})
+                            continue
+                        included = bool(srec.get("included"))
+                        arc = srec.get("archive_path")
+                        expected = str(srec.get("source_sha256") or "")
+                        if not included:
+                            if arc:
+                                errors.append({
+                                    "code": "EXTERNAL_SOURCE_ARCHIVE_UNEXPECTED",
+                                    "project_id": pid, "asset_id": aid,
+                                    "archive_path": str(arc),
+                                    "message": "source is marked not included but has an archive path",
+                                })
+                            continue
+                        if not arc:
+                            errors.append({"code": "EXTERNAL_SOURCE_ARCHIVE_MISSING",
+                                           "project_id": pid, "asset_id": aid})
+                            continue
+                        arc_name = str(arc)
+                        if arc_name not in names:
+                            errors.append({"code": "EXTERNAL_SOURCE_ARCHIVE_ENTRY_MISSING",
+                                           "project_id": pid, "asset_id": aid,
+                                           "archive_path": arc_name})
+                            continue
+                        try:
+                            digest = sha256()
+                            with archive.open(arc_name, "r") as handle:
+                                for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+                                    digest.update(chunk)
+                            actual = digest.hexdigest()
+                            if expected and actual != expected.removeprefix("sha256:").lower():
+                                errors.append({
+                                    "code": "EXTERNAL_SOURCE_HASH_MISMATCH",
+                                    "project_id": pid, "asset_id": aid,
+                                    "archive_path": arc_name,
+                                    "expected": expected, "actual": actual,
+                                })
+                        except Exception as exc:  # noqa: BLE001
+                            errors.append({"code": "EXTERNAL_SOURCE_UNREADABLE",
+                                           "project_id": pid, "asset_id": aid,
+                                           "archive_path": arc_name,
+                                           "message": str(exc)[:200]})
+                elif external_sources is not None:
+                    errors.append({"code": "HANDOFF_EXTERNAL_SOURCES_INVALID",
+                                   "project_id": pid})
                 projects_report[pid] = {
                     "revision": project_meta.get("revision") if isinstance(project_meta, dict) else None,
                     "assets_checked": assets_checked,
+                    "sources_checked": sources_checked,
                     "valid": len(errors) == p_errors_before,
                     "manifest_member": manifest_name,
                     "timeline_member": timeline_name,
@@ -842,7 +1161,12 @@ def import_package(s: Settings, package_path: str | Path, *,
         staging = Path(tmp)
         try:
             with zipfile.ZipFile(path, "r") as archive:
-                for info in archive.infolist():
+                members = archive.infolist()
+                if len(members) > MAX_PACKAGE_MEMBERS:
+                    raise err("POLICY", "Archive has too many entries",
+                              location={"package": str(path)})
+                written_bytes = 0
+                for info in members:
                     if info.is_dir():
                         continue
                     safe_name, _problem = _safe_zip_member_name(info)
@@ -862,6 +1186,10 @@ def import_package(s: Settings, package_path: str | Path, *,
                     dest.parent.mkdir(parents=True, exist_ok=True)
                     with archive.open(info, "r") as src, dest.open("wb") as out:
                         for chunk in iter(lambda: src.read(1024 * 1024), b""):
+                            written_bytes += len(chunk)
+                            if written_bytes > MAX_PACKAGE_UNCOMPRESSED_BYTES:
+                                raise err("POLICY", "Archive expands beyond the import size limit",
+                                          location={"package": str(path)})
                             out.write(chunk)
             moved: list[Path] = []
             try:
@@ -922,6 +1250,25 @@ def cleanup_project(s: Settings, project_id: str) -> dict:
                     removed += 1
                 except OSError:
                     continue
+    # leftover atomic staging files from interrupted replace_asset writes
+    revisions = root / "source" / "revisions"
+    if revisions.is_dir():
+        for p in revisions.rglob(".staging_*"):
+            try:
+                if p.is_file():
+                    freed += p.stat().st_size
+                    p.unlink()
+                    removed += 1
+            except OSError:
+                continue
+        for p in revisions.rglob(".*.tmp"):
+            try:
+                if p.is_file():
+                    freed += p.stat().st_size
+                    p.unlink()
+                    removed += 1
+            except OSError:
+                continue
     # old-revision previews/storyboards (keep current revision)
     try:
         cur = load_project(s, project_id).revision
@@ -1081,9 +1428,12 @@ def project_health(s: Settings, project_id: str) -> dict:
     has_export = any((root / "exports").glob("*.mp4")) if (root / "exports").exists() else False
     from vidcraft.storage.store import list_revisions
 
+    from vidcraft.app.interop import external_source_status
+
     missing_report = missing_media_report(s, project_id, manifest=manifest)
     delivery = delivery_report(s, project_id)
     portable = validate_project_portable(s, project_id)
+    external_sources = external_source_status(s, project_id)
     return {"project_id": project_id, "revision": p.revision,
             "issues": issues, "issue_count": len(issues),
             "status": "ok" if not issues else "issues",
@@ -1093,6 +1443,7 @@ def project_health(s: Settings, project_id: str) -> dict:
             "missing_media_report": missing_report,
             "delivery": delivery,
             "portable_validation": portable,
+            "external_sources": external_sources,
             "codevideo": codevideo}
 
 
