@@ -31,8 +31,10 @@ below recorded in [architecture/README.md](architecture/README.md).
   review-token and preflight semantics unchanged.
 - **Verification:** real Remotion timeline flow (build → trust → timeline →
   preflight → export → reopen → prop edit → re-export, pixel/ffprobe checks)
-  passes opt-in via `VIDCRAFT_REMOTION_E2E=1` (~23 s); Windows integration
-  result tracked on the Phase 3 branch CI. All matched 640×360 performance
+  passes opt-in via `VIDCRAFT_REMOTION_E2E=1` (~23 s); GitHub Actions on
+  `d95699d` are green for push `52225010813`, PR `52225031731` and manual
+  Windows integration `52225038846` (Linux/Windows core + integration shards
+  0–3). All matched 640×360 performance
   checks stayed within run noise (<5%), except Remotion warm cache-hit still
   **11.7→14.7 ms** (+3 ms absolute) for the package/source verification step.
 - **Policy:** FFmpeg stays the delivery default; browser-html VCM is
