@@ -329,6 +329,7 @@ def test_windows_style_memo_and_image_cache_can_be_disabled(tmp_path, monkeypatc
     assert evaluator._REF_VERIFY_MEMO_ENABLED == (os.name != "nt")
     assert plan_to_slice._NATIVE_IMAGE_CACHE_ENABLED == (os.name != "nt")
     # Disabled caches still decode/return copies correctly.
+    original = plan_to_slice._NATIVE_IMAGE_CACHE_ENABLED
     plan_to_slice._NATIVE_IMAGE_CACHE_ENABLED = False
     try:
         path = tmp_path / "img.png"
@@ -337,7 +338,7 @@ def test_windows_style_memo_and_image_cache_can_be_disabled(tmp_path, monkeypatc
         b = plan_to_slice._decode_native_image(path)
         assert a is not b and a.size == (8, 8)
     finally:
-        plan_to_slice._NATIVE_IMAGE_CACHE_ENABLED = True
+        plan_to_slice._NATIVE_IMAGE_CACHE_ENABLED = original
 
 
 def test_frame_signature_tracks_effective_duration_but_not_audio_mute():
