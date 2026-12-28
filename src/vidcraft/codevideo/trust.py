@@ -25,7 +25,7 @@ from pathlib import Path
 from typing import Any
 
 from vidcraft.config.manager import user_config_dir
-from vidcraft.domain.errors import err
+from vidcraft.domain.errors import DomainError, err
 from vidcraft.storage.locks import file_lock
 
 TRUST_VERSION = 1
@@ -73,6 +73,25 @@ def _default_path() -> Path:
     return Path(user_config_dir()) / DEFAULT_TRUST_FILENAME
 
 
+def _corrupt_store_error(reason: str) -> DomainError:
+    """Stable error raised when a write would overwrite a damaged trust file."""
+    return err(
+        "TRUST_STORE_CORRUPT",
+        "The trust store file is corrupt or structurally invalid; refusing to "
+        "overwrite it. Inspect or back up the file, then restore or remove it manually.",
+        location={"store": "trust_store"},
+        details={"reason": reason},
+        suggestions=[
+            {"action": "inspect_and_backup_trust_file",
+             "reason": "The existing file was left untouched for inspection."},
+            {"action": "restore_trust_file_from_backup",
+             "reason": "Replace the damaged file with a known-good trust store."},
+            {"action": "remove_trust_file_to_reset",
+             "reason": "Remove the damaged file manually to start from an empty store."},
+        ],
+    )
+
+
 class TrustStore:
     """JSON-backed hash trust store (atomic writes, 0600 where supported).
 
@@ -87,7 +106,10 @@ class TrustStore:
 
     Corrupt or unreadable files are treated as empty and reported through
     ``status()["warnings"]``. They never silently grant trust and never raise
-    from read-only operations.
+    from read-only operations. Write operations refuse to overwrite a corrupt,
+    unsupported or structurally invalid store (raising ``TRUST_STORE_CORRUPT``)
+    so the original file bytes always remain available for inspection and
+    manual recovery.
     """
 
     def __init__(self, path: str | Path | None = None) -> None:
@@ -95,24 +117,31 @@ class TrustStore:
 
     # ---------- read side ----------
 
-    def _load(self) -> tuple[dict[str, dict], dict[str, dict], list[str]]:
+    def _load_checked(
+        self,
+    ) -> tuple[dict[str, dict], dict[str, dict], list[str], str | None]:
+        """Return state, warnings, and a corruption reason (``None`` if clean)."""
         warnings: list[str] = []
         if not self.path.exists():
-            return {}, {}, warnings
+            return {}, {}, warnings, None
         try:
-            raw = json.loads(self.path.read_text(encoding="utf-8"))
-        except (OSError, UnicodeError, ValueError):
-            return {}, {}, ["trust store could not be read; using empty trust state"]
+            text = self.path.read_text(encoding="utf-8")
+        except (OSError, UnicodeError):
+            return {}, {}, ["trust store could not be read; using empty trust state"], "unreadable"
+        try:
+            raw = json.loads(text)
+        except ValueError:
+            return {}, {}, ["trust store could not be read; using empty trust state"], "invalid_json"
         if not isinstance(raw, dict):
-            return {}, {}, ["trust store has invalid structure; using empty trust state"]
+            return {}, {}, ["trust store has invalid structure; using empty trust state"], "not_an_object"
         if raw.get("version") != TRUST_VERSION:
             return {}, {}, [
                 f"unsupported trust store version; using empty trust state (expected {TRUST_VERSION})"
-            ]
+            ], "unsupported_version"
         raw_records = raw.get("records", {})
         raw_pending = raw.get("pending", {})
         if not isinstance(raw_records, dict) or not isinstance(raw_pending, dict):
-            return {}, {}, ["trust store has invalid structure; using empty trust state"]
+            return {}, {}, ["trust store has invalid structure; using empty trust state"], "invalid_structure"
 
         records: dict[str, dict] = {}
         dropped = 0
@@ -141,6 +170,11 @@ class TrustStore:
             warnings.append(
                 f"trust store ignored {dropped} invalid {noun}; the remaining entries are used"
             )
+            return records, pending, warnings, "invalid_entries"
+        return records, pending, warnings, None
+
+    def _load(self) -> tuple[dict[str, dict], dict[str, dict], list[str]]:
+        records, pending, warnings, _reason = self._load_checked()
         return records, pending, warnings
 
     def is_trusted(self, sha256: str) -> bool:
@@ -219,7 +253,9 @@ class TrustStore:
         canonical = normalize_hash(sha256)
         clean_source = (source or "third_party").strip() or "third_party"
         with file_lock(self.path.with_name(self.path.name + ".lock")):
-            records, pending, _warnings = self._load()
+            records, pending, _warnings, corrupt = self._load_checked()
+            if corrupt is not None:
+                raise _corrupt_store_error(corrupt)
             pending[canonical] = {
                 "package_id": clean_package_id,
                 "requested_at": _utc_now(),
@@ -246,7 +282,9 @@ class TrustStore:
                 location={"field": "level"},
             )
         with file_lock(self.path.with_name(self.path.name + ".lock")):
-            records, pending, _warnings = self._load()
+            records, pending, _warnings, corrupt = self._load_checked()
+            if corrupt is not None:
+                raise _corrupt_store_error(corrupt)
             clean_package_id = (package_id or "").strip()
             if not clean_package_id:
                 clean_package_id = str(pending.get(canonical, {}).get("package_id", "") or "")
@@ -266,7 +304,9 @@ class TrustStore:
         """Remove a record and any pending request. True when something existed."""
         canonical = normalize_hash(sha256)
         with file_lock(self.path.with_name(self.path.name + ".lock")):
-            records, pending, _warnings = self._load()
+            records, pending, _warnings, corrupt = self._load_checked()
+            if corrupt is not None:
+                raise _corrupt_store_error(corrupt)
             removed = canonical in records or canonical in pending
             if removed:
                 records.pop(canonical, None)

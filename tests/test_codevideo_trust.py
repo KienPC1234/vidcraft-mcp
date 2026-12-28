@@ -141,22 +141,139 @@ def test_level_validation_and_status_has_no_path(tmp_path):
     assert "trust.json" not in text
 
 
-def test_corrupt_store_is_empty_with_warning(tmp_path):
+def _assert_corrupt_write_blocked(store: TrustStore, path, expected_reason: str) -> None:
+    before = path.read_bytes()
+    with pytest.raises(DomainError) as exc:
+        store.request("org.example.card", HASH)
+    assert exc.value.payload["code"] == "TRUST_STORE_CORRUPT"
+    assert exc.value.payload["details"]["reason"] == expected_reason
+    assert exc.value.payload["suggestions"]
+    assert str(path.parent) not in json.dumps(exc.value.payload)
+    assert path.read_bytes() == before
+
+    with pytest.raises(DomainError) as exc_approve:
+        store.approve(HASH, level="local")
+    assert exc_approve.value.payload["code"] == "TRUST_STORE_CORRUPT"
+    assert path.read_bytes() == before
+
+    with pytest.raises(DomainError) as exc_revoke:
+        store.revoke(HASH)
+    assert exc_revoke.value.payload["code"] == "TRUST_STORE_CORRUPT"
+    assert path.read_bytes() == before
+
+
+@pytest.mark.parametrize(
+    ("raw", "reason"),
+    [
+        ("{not json", "invalid_json"),
+        ("[]", "not_an_object"),
+        (json.dumps({"version": 2, "records": {}, "pending": {}}), "unsupported_version"),
+        (json.dumps({"version": 1, "records": [], "pending": {}}), "invalid_structure"),
+        (json.dumps({"version": 1, "records": {}, "pending": []}), "invalid_structure"),
+    ],
+)
+def test_corrupt_store_reads_fail_closed_and_writes_leave_file_untouched(
+    tmp_path, raw, reason
+):
     path = tmp_path / "trust.json"
-    path.write_text("{not json", encoding="utf-8")
+    path.write_text(raw, encoding="utf-8")
+    before = path.read_bytes()
 
     store = TrustStore(path)
     status = store.status()
+    assert set(status) == {"version", "records", "pending", "warnings"}
     assert status["records"] == []
     assert status["pending"] == []
     assert status["warnings"]
-    assert str(tmp_path) not in json.dumps(status)
+    status_text = json.dumps(status)
+    assert str(tmp_path) not in status_text
+    assert "trust.json" not in status_text
     assert store.is_trusted(HASH) is False
+    assert store.get(HASH) is None
+    with pytest.raises(DomainError) as exc:
+        store.require_trusted(HASH, package_id="org.example.card")
+    assert exc.value.payload["code"] == "VCM_UNTRUSTED"
 
-    # A valid request heals the file without trusting anything.
+    _assert_corrupt_write_blocked(store, path, reason)
+    assert path.read_bytes() == before
+
+
+def test_invalid_entry_mixed_with_valid_record_blocks_writes_without_data_loss(tmp_path):
+    path = tmp_path / "trust.json"
+    payload = {
+        "version": 1,
+        "records": {
+            f"sha256:{HASH}": {
+                "sha256": f"sha256:{HASH}",
+                "package_id": "org.example.valid",
+                "level": "local",
+                "signer": "",
+                "approved_at": "2026-01-01T00:00:00+00:00",
+            },
+            "not-a-valid-hash": {"package_id": "bad"},
+        },
+        "pending": {},
+    }
+    path.write_text(json.dumps(payload), encoding="utf-8")
+    before = path.read_bytes()
+
+    store = TrustStore(path)
+    status = store.status()
+    assert set(status) == {"version", "records", "pending", "warnings"}
+    assert status["warnings"]
+    assert status["records"][0]["package_id"] == "org.example.valid"
+    # Read/gate behavior is unchanged: valid entries still work, invalid are ignored.
+    assert store.is_trusted(HASH) is True
+    assert str(tmp_path) not in json.dumps(status)
+    assert "trust.json" not in json.dumps(status)
+
+    _assert_corrupt_write_blocked(store, path, "invalid_entries")
+    assert path.read_bytes() == before
+
+
+def test_missing_and_valid_clean_store_still_write_normally(tmp_path):
+    path = tmp_path / "trust.json"
+    store = TrustStore(path)
+    assert not path.exists()
     store.request("org.example.card", HASH)
-    assert store.is_trusted(HASH) is False
-    assert TrustStore(path).status()["pending"][0]["package_id"] == "org.example.card"
+    store.approve(HASH, level="local")
+    assert store.is_trusted(HASH) is True
+    assert path.is_file()
+
+    other = TrustStore(path)
+    other.request("org.example.other", OTHER)
+    assert other.status()["records"][0]["sha256"] == f"sha256:{HASH}"
+    assert other.status()["pending"][0]["sha256"] == f"sha256:{OTHER}"
+    payload = json.loads(path.read_text(encoding="utf-8"))
+    assert payload["version"] == 1
+    assert set(payload["records"]) == {f"sha256:{HASH}"}
+    assert set(payload["pending"]) == {f"sha256:{OTHER}"}
+
+
+def test_mcp_trust_request_on_corrupt_store_returns_error_without_modifying_file(
+    tmp_path, monkeypatch
+):
+    path = tmp_path / "trust.json"
+    path.write_text("{broken", encoding="utf-8")
+    before = path.read_bytes()
+    store = TrustStore(path)
+    monkeypatch.setattr(server, "TRUST_STORE", store)
+
+    result = server.codevideo(server.CodeVideoIn(
+        action="trust_request", hash=f"sha256:{HASH}",
+        package_id="org.example.card",
+    ))
+    assert result["ok"] is False
+    assert result["error"]["code"] == "TRUST_STORE_CORRUPT"
+    assert result["error"]["details"]["reason"] == "invalid_json"
+    assert str(tmp_path) not in json.dumps(result)
+    assert path.read_bytes() == before
+
+    status = server.codevideo(server.CodeVideoIn(action="trust_status"))
+    assert status["ok"] is True
+    assert set(status["data"]) == {"version", "records", "pending", "warnings"}
+    assert status["data"]["warnings"]
+    assert str(tmp_path) not in json.dumps(status)
 
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX permission bits only")
