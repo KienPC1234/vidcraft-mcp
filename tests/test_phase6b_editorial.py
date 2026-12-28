@@ -101,16 +101,32 @@ def test_overlay_scale_motion_previews_without_filter_mode_error(tmp_path, monke
              "asset_id": bg["asset_id"], "at_frame": 0, "duration_frames": 20},
             {"op": "insert_clip", "track_id": "O1", "clip_id": "ov",
              "asset_id": ov["asset_id"], "at_frame": 0, "duration_frames": 20},
+            {"op": "set_transform", "clip_id": "ov",
+             "transform": {"x": 10, "y": 10, "scale": 0.25}},
             {"op": "motion_add", "clip_id": "ov", "property": "scale",
              "keyframes": [{"frame": 0, "value": 0.8}, {"frame": 10, "value": 1.2}]},
         ]))
     assert res["ok"], res
     reset_services()
-    env = server.preview(PreviewIn(project_id=p.project_id, frame=5,
-                                   quality="standard", timeout_ms=60000))
-    assert env["ok"], env
-    assert env["data"]["render_backend"] == "v1-preview"
-    from pathlib import Path
 
-    assert Path(env["data"]["path"]).is_file()
+    def _overlay_width_at(frame: int) -> tuple[int, int]:
+        from pathlib import Path
+
+        import numpy as np
+
+        env = server.preview(PreviewIn(project_id=p.project_id, frame=frame,
+                                       quality="full", timeout_ms=60000))
+        assert env["ok"], env
+        assert env["data"]["render_backend"] == "v1-preview"
+        img = np.asarray(Image.open(Path(env["data"]["path"])).convert("RGB"),
+                         dtype=np.int16)
+        mask = (img[..., 0] > 150) & (img[..., 1] > 120) & (img[..., 2] < 110)
+        ys, xs = np.nonzero(mask)
+        assert xs.size > 0, f"overlay not visible at frame {frame}"
+        return int(xs.max() - xs.min() + 1), int(ys.max() - ys.min() + 1)
+
+    w_start, h_start = _overlay_width_at(1)
+    w_end, h_end = _overlay_width_at(15)
+    assert w_end > w_start * 1.2, (w_start, w_end)
+    assert h_end > h_start * 1.2, (h_start, h_end)
     reset_services()

@@ -2103,7 +2103,13 @@ def _apply_overlays_to_stream(
                          speed=ov_rate, curve=ov_curve,
                          effects=ov.params.get("effects", []) or [])
         if _is_image(osrc):
-            if has_matte:
+            # A still is normally a single frame. Matte alpha merging and any
+            # time-varying motion (scale/opacity/brightness keyframes) need a
+            # frame stream across the clip window, otherwise frame-evaluated
+            # filters (e.g. scale eval=frame) freeze on the first frame.
+            needs_stream = has_matte or any(
+                isinstance(v, list) and len(v) >= 2 for v in (om or {}).values())
+            if needs_stream:
                 pip = (_ov_video_input(Path(osrc), loop=1, t=f"{max(0.04, dur):.3f}")
                        .filter("fps", fps=plan_fps).filter("format", overlay_pix))
             else:
