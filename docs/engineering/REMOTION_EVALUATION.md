@@ -515,18 +515,65 @@ request WAVs and concurrent resource extraction, Win32 fake K32 RSS
 precedence, POSIX-only browser-pool default-sandbox assumption, and an
 fc-list-dependent isolation assertion.
 
-Re-run on `6647843`: `tests/core`, Windows integration shards 1–3, and all
-Linux integration shards are green. Windows shard 0 has 4 remaining
-pre-existing failures not caused by Phase 2 changes (their code paths are
-untouched on this branch): three tests assume `fc-list` exists for strict
-caption-font verification (`tests/test_creator_p00_baseline.py`,
-`tests/test_wave12_director_qa_loop.py`, `tests/test_wave13_review_evidence.py`),
-so Windows reports `FONT_UNVERIFIED` instead of `FONT_CLIP_UNRESOLVED` and
-strict QA blocks (an honest Windows capability limitation); one VCM
-background-export test times out at 90 s on the Windows runner
-(`tests/test_wave12_narration_animation.py`), while direct VCM prepare/export
-and the other VCM export tests pass (the two hybrid-export timeouts from the
-first run passed on the re-run, indicating runner-load variance). Windows
-integration therefore remains **not fully green**; default push/PR CI (Linux
-integration) is the gating suite. Native Windows Remotion isolation is still
-`NOT_TESTED`.
+Controlled comparison on `master` (`6784b45`, run `52208095039`) reproduced
+the same four failures on Windows: three caption-font strict-QA tests and the
+VCM background-export timeout. They were therefore pre-existing, not Phase 2
+regressions, but the earlier "runner-load variance" attribution was wrong.
+
+Phase 2.5 fixes (`87e2e87`, `b8dd908`):
+
+- **Strict font verification without `fc-list`:** `_check_fonts` now falls
+  back to reading installed font families via PIL from `system_font_dirs()`
+  (Windows/macOS), still returning `FONT_UNVERIFIED` when no verifier is
+  available; exact family matching. The three strict caption tests pass on
+  Windows without weakening QA.
+- **FFmpeg 9.1 AAC hang:** the VCM timeout was not a VCM/Chromium stall. The
+  last dumped argv was the audio-bed AAC encode; FFmpeg 9.1 changed the native
+  AAC default coder to `nmr`, which spins forever on near-silent onsets
+  (upstream #25580, fixed after 9.1). `-aac_coder twoloop` (the pre-9.1
+  default) is now applied to AAC output on ffmpeg 9.x, replacing the earlier
+  50 ms edge-fade mitigation that only masked some cases.
+- **Failure cleanup:** FFmpeg timeout/cancel now uses the process-tree kill
+  (so a Chocolatey shim cannot orphan the real encoder), and the narration
+  test cancels its job on timeout so one failure cannot block later shard
+  tests in the single-worker queue.
+
+Final Windows manual run `52215084080` on `b8dd908`: **all green** — Windows
+core, Windows integration shards 0–3, Linux core and Linux shards 0–3, plus
+green push/PR runs `52215084636`/`52215089555`. Native Windows/macOS Remotion
+isolation remains `NOT_TESTED`.
+
+### 8.12 Phase 2.5 architecture and merge-readiness assessment (2026-12-28)
+
+Read-only audit on `b6341a2`/`b8dd908` (no VCM/Remotion implementation was
+removed or migrated):
+
+- **Complexity:** PR #12 is 115 files, +14,158/-1,508; Python production
+  87,135→90,559 lines (+3.9%). Core changes are targeted simplifications
+  (shared transaction engine, single resource source, dead bytecode/deps
+  removed), while Remotion adds ~2.5k Python, ~3.1k JS/TS and a 505 MB
+  operator-installed `node_modules`. ~1,041 lines are production-dead/test-only
+  (`render/scene_runtime.py`, `codevideo/{composition,components,scene_staging}.py`,
+  `render/frame_ports.py`; one helper in `scene_staging` must move first).
+- **Shared infrastructure:** `.vcm` manifest/package/trust/authoring/build,
+  canonical timeline `VcmRef`, transactions, cache keys and preview/signature
+  are shared by browser-html VCM and Remotion and must not be deleted as
+  "VCM". Remotion still lacks project media binding, GLB/3D, waveform-input
+  frame effects, audio, timeline transitions/mattes, cross-platform isolation
+  and in-clip incremental rendering; its license is source-available (free
+  ≤3 people).
+- **Matched performance (640×360, 3 s, 30 fps, software Chromium):** native
+  FFmpeg 0.13–0.28 s full export; VCM 8.4–8.8 s cold (warm still 68–82 ms);
+  Remotion 20.1–24.4 s cold (bundle 12–15 s; warm cache-hit still 11.7 ms,
+  new frame ~0.88 s; warm prop-edit export ~10.5 s vs VCM ~8.3 s). Both browser
+  engines are far slower than native FFmpeg for simple titles; performance is
+  not decisive between them.
+- **Decision inputs:** VCM remains the only engine with the differentiated
+  live features and has published workflows; no external user projects or
+  issues are tracked, so compatibility risk is uncertain rather than zero.
+  Recommendation: keep FFmpeg as the default delivery engine, freeze browser
+  VCM feature growth, remove production-dead code and split the 3,345-line
+  `render/codevideo_render.py`; keep Remotion optional/experimental and
+  frozen behind exact-hash trust with an explicit owner/expiry decision, not
+  as primary. Do not retire browser VCM or promote Remotion without a funded
+  parity/migration plan.

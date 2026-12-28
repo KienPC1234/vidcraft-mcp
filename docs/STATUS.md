@@ -50,10 +50,13 @@ Phase 2 work (Linux x86_64 verification; details and evidence in
   cold bundle rebuild after runtime changes. The Phase 2 showcase rerun took
   **224.66 s** (Phase 1: 258.95 s); hybrid prop-edit export 8.6 s (was 10.1 s).
   All standalone/timeline showcase videos probe as `yuv420p / tv / bt709`.
-  Native Windows/macOS Remotion remain `NOT_TESTED`; the manual Windows
-  integration workflow still has four pre-existing failures on shard 0
-  (fc-list font verification and one VCM background-export timeout) documented
-  in `docs/engineering/REMOTION_EVALUATION.md` §8.11.
+  Native Windows/macOS Remotion remain `NOT_TESTED`. Phase 2.5 (`87e2e87`,
+  `b8dd908`) verified fonts natively without `fc-list`, fixed the FFmpeg 9.1
+  native-AAC `nmr` coder hang with `-aac_coder twoloop` (plus process-tree
+  cleanup and test cancellation), and made the manual Windows integration
+  workflow green on shards 0–3 (`docs/engineering/REMOTION_EVALUATION.md`
+  §8.11); QA now routes Remotion clips to the Remotion probe instead of
+  requiring VCM Chromium.
 - **GPU / hardware acceleration (measured, not enabled by default):** on the
   RTX 4070 SUPER host, NVENC encode is 2.07× faster than libx264 in isolation
   and `hwaccel=auto` makes VidCraft's 135 f export ~14% faster (only the final
@@ -166,8 +169,9 @@ with scrubbed environment and `prlimit` (`os_namespace_sandboxed=false`).
 Windows ships `WindowsJobObject` (with `JOB_OBJECT_LIMIT_JOB_TIME`), `64-bit`
 Win32 memory queries, `restrict_temp_dir_acl()`, and process-tree kill, while
 `AppContainer` remains `NOT_IMPLEMENTED`, `ISOLATION_REQUIRED` fails closed with
-`SANDBOX_UNAVAILABLE`, and native Windows CI has not run on Wave 13 commits.
-macOS remains `NOT_VERIFIED`. See the
+`SANDBOX_UNAVAILABLE`; native Windows integration is verified on the
+nextgen branch (`b8dd908`), while Windows AppContainer/isolation parity
+remains open. macOS remains `NOT_VERIFIED`. See the
 [Wave 13 security review](engineering/WAVE13_SECURITY_REVIEW.md) and
 [Wave 13 release gates](engineering/WAVE13_RELEASE_GATES.md).
 

@@ -24,6 +24,17 @@ inputs, not an automatic implementation queue.
 | 3 Production workflows | Text-based editing/podcast shorts/batch production already exist; harden with real media evaluation instead of adding surface | measured accuracy, human review, failure recovery |
 | 4 Expansion | Additional providers, marketplace/plugin SDK, hosted/uploaded Remotion code | deferred until licensing review and demand evidence |
 
+**Phase 2.5 (2026-12-28) direction:** keep FFmpeg as the delivery default and
+freeze browser-VCM feature growth; keep Remotion optional/experimental and
+frozen behind exact-hash trust with an explicit owner/expiry decision (do not
+promote it to primary). Next cleanup candidates, in order: move
+`scene_staging._safe_background` then delete the five production-dead modules
+(~1,041 lines); split shared package/trust/timeline helpers out of
+`render/codevideo_render.py`; add end-to-end preflight/export coverage for
+Remotion timeline clips; keep the shared `.vcm` package/trust/authoring/cache
+layer engine-agnostic. Evidence and matched 640×360 benchmarks are in
+[REMOTION_EVALUATION.md §8.12](REMOTION_EVALUATION.md).
+
 **Stop expanding:** VCM React-like primitive/component surface (duplicates
 Remotion); new MCP tools for one-off actions (extend existing typed actions);
 second timeline/project/cache/job systems; YAML mirrors; default heavy ML or
