@@ -83,6 +83,12 @@ def asset_provider_impl(settings, inp) -> dict:
                 query_variants=[str(v) for v in (inp.query_variants or [])][:3],
                 intent={str(k): str(v) for k, v in (inp.intent or {}).items()},
             )
+            if request.provider and request.providers:
+                return fail(err(
+                    "SCHEMA",
+                    "Use either provider (single source) or providers (multi-source), not both",
+                    location={"provider": inp.provider, "providers": list(inp.providers or [])},
+                ))
             if not request.query and not request.query_variants and not request.intent and not request.asset_role and request.media_type != "font":
                 return fail(err("SCHEMA", "query is required for search",
                                 location={"query": ""}))

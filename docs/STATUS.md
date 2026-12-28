@@ -33,11 +33,14 @@
   `video_analyze(action="search", search_mode="local")`. New
   `vidcraft-asset-finder` skill and updated provider guide.
 - **Verification:** mocked provider suites are offline; opt-in live smoke tests
-  are separate (`VIDCRAFT_LIVE_ASSET_TESTS=1`). Live NASA metadata smoke was
-  verified manually where network access permitted; YouTube live remaining
-  `NOT_CONFIGURED` unless a key is present. A real search→inspect→approve→
-  acquire→manifest→timeline→preview→QA→export→reopen E2E runs with mocked NASA
-  API/download fixtures. See [Asset providers](ASSET_PROVIDERS.md).
+  are separate (`VIDCRAFT_LIVE_ASSET_TESTS=1`). Live NASA metadata search+resolve
+  was verified manually (YouTube live remains `NOT_CONFIGURED` without a key).
+  A real search→inspect→approve→acquire→manifest→timeline→preview→QA→export→
+  reopen E2E runs with mocked NASA API/download fixtures. Synthetic local
+  metadata benchmark (`verify_files=false`): 100 records cold 5.3 ms / warm
+  1.6 ms; 1,000: 40.8 / 11.0 ms; 10,000: 417 / 115 ms; mocked three-provider
+  bounded search ~54 ms vs 150 ms sequential. See
+  [Asset providers](ASSET_PROVIDERS.md).
 
 
 ## Phase 3 architecture simplification (`refactor/phase3-architecture-simplification`)

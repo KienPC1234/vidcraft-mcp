@@ -342,8 +342,13 @@ def _doc_passes_filters(
         if doc["has_audio"] is False:
             return False, "audio_required"
     rights_only = filters.get("commercial_use") is True or filters.get("verified_rights_only") is True
-    if rights_only and doc["license_status"] != "ALLOWED":
-        return False, "rights"
+    if rights_only:
+        from vidcraft.providers.contracts import restricted_cc_license
+
+        if doc["license_status"] != "ALLOWED" or restricted_cc_license(
+            f"{doc['license_id']} {doc['license_url']}"
+        ):
+            return False, "rights"
     if filters.get("include_review_required") is False and doc["license_status"] == "REVIEW_REQUIRED":
         return False, "review_required"
     wanted_tags = filters.get("tags")

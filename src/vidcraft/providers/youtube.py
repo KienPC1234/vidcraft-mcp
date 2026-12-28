@@ -683,7 +683,7 @@ def resolve(settings: Settings, provider_asset_id: str, key: str) -> AssetCandid
         if not isinstance(item, dict):
             continue
         item_id = str(item.get("id") or "").strip()
-        if item_id == aid or not item_id:
+        if item_id == aid:
             video = item
             break
     if video is None:

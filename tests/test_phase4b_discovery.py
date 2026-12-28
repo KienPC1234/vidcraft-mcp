@@ -172,6 +172,9 @@ def test_multi_provider_ranking_dedupe_explanations_and_filters(tmp_path, monkey
                    license_status="REVIEW_REQUIRED"),
         _candidate("pexels", "3", title="ocean waves unknown fps", creator="Same Creator",
                    source_metadata={"tags": ["ocean"], "has_audio": None}),
+        _candidate("pexels", "4", title="ocean waves stale restricted", creator="Restricted",
+                   license_status="ALLOWED", license_id="CC BY-NC 4.0",
+                   license_url="https://creativecommons.org/licenses/by-nc/4.0/"),
     ]
     pixabay_items = [
         # Same canonical source page as pexels 1 -> cross-provider duplicate.
@@ -241,7 +244,7 @@ def test_multi_provider_ranking_dedupe_explanations_and_filters(tmp_path, monkey
     )
     commercial = service.multi_search(settings, commercial_request, secrets)
     assert all(c["license_status"] == "ALLOWED" for c in commercial["candidates"])
-    assert all(c["provider_asset_id"] != "2" for c in commercial["candidates"])
+    assert all(c["provider_asset_id"] not in ("2", "4") for c in commercial["candidates"])
 
     # Frame-rate filter excludes unknown metadata and reports it.
     fps_request = SearchRequest(
@@ -438,6 +441,11 @@ def test_mcp_asset_provider_actions_capabilities_inspect_attribution_and_errors(
     assert caps["ok"] is True
     assert "filters" in caps["data"] and "multi_provider" in caps["data"]
     assert "local_library" in {p["provider"] for p in caps["data"]["providers"]}
+
+    ambiguity = asset_provider_impl(settings, AssetProviderIn(
+        action="search", provider="local_library", providers=["local_library"],
+        project_id=pid, query="city", media_type="image"))
+    assert ambiguity["ok"] is False and ambiguity["error"]["code"] == "SCHEMA"
 
     local_search = asset_provider_impl(settings, AssetProviderIn(
         action="search", provider="local_library", project_id=pid,

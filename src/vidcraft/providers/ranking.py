@@ -11,7 +11,7 @@ import re
 import urllib.parse
 from typing import Any
 
-from vidcraft.providers.contracts import AssetCandidate, SearchRequest
+from vidcraft.providers.contracts import AssetCandidate, SearchRequest, restricted_cc_license
 
 _TOKEN_RE = re.compile(r"[^\W_]+", re.UNICODE)
 
@@ -263,7 +263,10 @@ def filter_candidates(
             # a commercial/rights filter imply they are licensed media.
             drop("reference_only")
             continue
-        if rights_only and original.license_status != "ALLOWED":
+        if rights_only and (
+            original.license_status != "ALLOWED"
+            or restricted_cc_license(f"{original.license_id} {original.license_url}")
+        ):
             drop("rights")
             continue
         if license_statuses is not None and original.license_status not in license_statuses:

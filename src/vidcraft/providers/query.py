@@ -45,7 +45,7 @@ def plan_queries(request: SearchRequest) -> list[str]:
     if primary:
         raw.append(primary)
     intent_query = compose_intent(request.intent)
-    if intent_query:
+    if intent_query and (not primary or filters.get("expand_intent", True) is not False):
         raw.append(intent_query)
     for variant in request.query_variants or []:
         cleaned = _clean(variant)
@@ -63,12 +63,6 @@ def plan_queries(request: SearchRequest) -> list[str]:
         queries.append(query)
         if len(queries) >= MAX_QUERIES:
             break
-    if len(queries) > 1 and not request.query_variants and not filters.get("expand_intent", True):
-        # Intent composition is an explicit bounded expansion; callers can
-        # disable it while keeping an explicit query unchanged.
-        return queries[:1]
-    if len(queries) > 1 and request.query_variants and filters.get("expand_intent") is False:
-        return queries[:1]
     return queries
 
 
