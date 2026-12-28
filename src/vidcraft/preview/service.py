@@ -92,7 +92,12 @@ class PreviewService:
                       f"preview did not finish within {ctx.timeout_ms} ms; "
                       "retry after the active frame completes",
                       location={"frame": frame_index, "quality": quality},
-                      details={"timeout_ms": ctx.timeout_ms}) from exc
+                      details={"timeout_ms": ctx.timeout_ms},
+                      suggestions=[{
+                          "hint": "cold v1 reference previews on long or complex "
+                                  "timelines can take 30-90 s; retry after the "
+                                  "reference finishes or pass timeout_ms up to "
+                                  "600000"}]) from exc
         except PreviewCancelled as exc:
             raise err("POLICY",
                       f"preview request was superseded: {exc}",

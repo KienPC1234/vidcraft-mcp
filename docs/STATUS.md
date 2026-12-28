@@ -1,6 +1,54 @@
 # Current capabilities and release status
 
-## Phase 5B external tool workflows (`feat/phase5b-external-tool-workflows`, stacked on Phase 5A; draft PR)
+## Phase 6B editorial workflows & production validation
+
+- **Real MCP workflow validation:** creative acceptance projects were executed
+  end-to-end through the real MCP stdio server (no direct project-file edits):
+  vertical short with Vietnamese captions/narration/title animation and three
+  revisions; 5-minute 1080p long-form video with 24 cuts, lower thirds,
+  overlays, narration/music beds and iterative revisions; technical product
+  showcase with the external Sculta CLI (GLB/PNG handoff, linked source,
+  Product Orbit scene, source revision, dry-run/commit replacement, revert and
+  reopen); and a generic narration file-handoff workflow (espeak-ng WAV,
+  longer/shorter replacement handling). Evidence lives outside Git under the
+  Phase 6 evidence folder; synthetic footage and espeak-ng speech are labeled
+  as such.
+- **Confirmed editorial fixes:**
+  - Keyframed overlay `scale` motion (`motion_add property=scale`) failed the
+    v1 FFmpeg graph with “Expressions with frame variables ... not valid in
+    init eval_mode”. The overlay scale filter now uses `eval=frame` when scale
+    keyframes exist; covered by a preview regression test.
+  - `preview` default `timeout_ms` raised from 30 s to 120 s because a cold v1
+    reference preview on a realistic 43 s 1080x1920 timeline needs ~24–64 s;
+    timeout errors now suggest retrying or raising `timeout_ms` (max 600000).
+  - `timeline_get(summary=true)` includes a bounded `text` preview (120 chars,
+    `text_truncated` flag), `style_id` and `lang` for text clips, so caption
+    audits and revisions usually avoid a per-clip `timeline_get(clip_id=...)`
+    call; `clip_id` still returns the complete clip.
+  - Docs/skills now recommend one blocking `job_get(wait_ms=30000)` instead of
+    a poll loop (26 calls / 23,800 bytes → 16 calls / 18,807 bytes with the
+    same harness), and the summary text preview lets the caption revision
+    workflow skip the per-clip fetch (→ 15 calls / 18,040 bytes, -42% calls /
+    -24% payload) at the same ~40 s wall time.
+- **Visual/audio QA:** contact sheets and representative preview frames were
+  inspected for Vietnamese diacritics, wrapping, safe margins, overlays and
+  alpha; `qa_inspect` post-export detected audio clipping when narration used
+  default 0 dB gain, and the acceptance scripts added -4 dB narration gain
+  (all final exports `post_export.ok=true`).
+- **Documentation cleanup:** Phase 5 headings now reflect merged PR #16/#17;
+  MCP workflow/skill guidance updated for blocking job waits and compact text
+  summaries.
+- **Limitations:** VoxCPM2, Blender and ComfyUI are not installed on this host
+  (`NOT_INSTALLED`); the narration workflow is the generic espeak-ng file
+  handoff, not VoxCPM2 output. A 900-frame Product Orbit scene export hit
+  `BROWSER_RENDER_FAILED` at frame 398 in this environment; the acceptance
+  project uses a 300-frame Product Orbit scene followed by the Sculta PNG
+  artifact and exports successfully (VCM remains feature-frozen). Cold v1
+  reference previews on long/complex timelines remain slow (see Phase 6A
+  performance notes; no new v1 renderer was added). No new MCP tools,
+  dependencies, renderers or external adapters were added.
+
+## Phase 5B external tool workflows (merged in PR #17)
 
 - **Tool strategy:** external creative tools remain optional and external;
   this phase adds no new tool integrations, runtime dependencies, installer
@@ -39,7 +87,7 @@
   [Interoperability](INTEROPERABILITY.md). No new skill packages, tools,
   dependencies or plugin/catalog runtime.
 
-## Phase 5A external media handoff (`feat/phase5a-external-media-handoff`; draft PR)
+## Phase 5A external media handoff (merged in PR #16)
 
 - **Shared handoff:** existing `asset_ingest`/`asset_inspect` and project
   asset manifest remain authoritative. Added media compatibility reports

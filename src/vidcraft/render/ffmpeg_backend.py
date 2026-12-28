@@ -2163,7 +2163,14 @@ def _apply_overlays_to_stream(
             pw = _overlay_width(om, start, end, fps,
                                 float(tf.get("scale", 1.0) or 1.0),
                                 base_width=width_base)
-        pip = pip.filter("scale", pw, -1)
+        if len((om or {}).get("scale", []) or []) >= 2:
+            # Keyframed overlay scale uses time-dependent width expressions;
+            # the scale filter defaults to eval=init, where t/n/pos are invalid
+            # (rendering failed with "Expressions with frame variables ... not
+            # valid in init eval_mode"). Evaluate per frame instead.
+            pip = pip.filter("scale", pw, -1, eval="frame")
+        else:
+            pip = pip.filter("scale", pw, -1)
         if alpha:
             pip = pip.filter("format", "rgba")
         if str(tf.get("flip", "none")) in ("h", "hv"):

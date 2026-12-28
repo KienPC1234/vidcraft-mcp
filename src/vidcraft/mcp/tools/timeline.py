@@ -52,6 +52,17 @@ def timeline_get_impl(settings, project_id: str, summary: bool = True, *,
                             "module_hash": c.vcm.module_hash,
                             "entrypoint": c.vcm.entrypoint,
                         }
+                    if t.type == "text" and (c.text or "").strip():
+                        # Bounded inline preview lets agents audit/revise
+                        # captions from one summary call without fetching each
+                        # clip individually; clip_id still returns the full clip.
+                        text = str(c.text or "")
+                        span["text"] = text[:120]
+                        if len(text) > 120:
+                            span["text_truncated"] = True
+                        if c.style_id:
+                            span["style_id"] = c.style_id
+                        span["lang"] = c.lang
                     spans.append(span)
                 next_offset = clip_offset + len(spans)
                 has_more = next_offset < len(t.clips)

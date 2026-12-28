@@ -14,7 +14,8 @@ description: Deliver a complete VIDCraft project from source assets through prev
 2. Dry-run typed edits against the current revision before committing.
    Use `render_storyboard` for coverage and `render_preview` for motion and
    audio. Pass the accepted revision through preview, QA and export. Wait
-   for completed jobs using `job_get` and the returned poll interval.
+   for completed jobs with `job_get(wait_ms=30000)` (blocking, returns on
+   completion; avoids a poll loop and extra response payload).
 3. Run `qa_inspect` before `render_export`. Use strict mode for deliverables
    that require named fallback checks. Confirm the returned artifact and
    delivery QA; include provenance and credits with requested deliverables.

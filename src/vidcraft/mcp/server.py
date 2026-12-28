@@ -247,6 +247,8 @@ def timeline_get(project_id: str, summary: bool = True, track_id: str = "",
                  revision: Annotated[int | None, Field(ge=1)] = None, clip_id: str = "") -> dict:
     """Read canvas, timebase, track state and source/timeline clip ranges.
 
+    Text clips include a bounded ``text`` preview (120 chars), ``style_id``
+    and ``lang`` in the summary; pass clip_id for the complete clip record.
     Pass track_id and its next_clip_offset to page through longer tracks.
     Pass the first page's revision to keep later pages on the same edit.
     Pass clip_id to read one complete clip before changing it.
