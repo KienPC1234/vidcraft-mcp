@@ -257,6 +257,26 @@ Portability expectations:
   moving an absolute external source requires `link_source` again.
 - `revert_asset` works offline from stored revision files.
 
+## Operational limitations
+
+- Replace/revert roll back manifest and revision-pinned snapshots on Python
+  exceptions. A hard process kill precisely between manifest publication and
+  revision publication can leave the live manifest one asset revision ahead of
+  the committed project revision until the next successful commit; the next
+  commit pins a consistent snapshot. This crash window is documented, not
+  silently repaired.
+- Link-mode replacement re-verifies the candidate hash before commit, but the
+  external file remains mutable afterwards; `source_status`/render guards detect
+  later changes (`ARTIFACT_CHANGED`).
+- `revert_asset` restores artifact bytes under the current `edit_stack`,
+  external source association and media mode; it does not resurrect historical
+  source metadata.
+- VCM clip bindings are reported and preserved by replace/revert and count as
+  video consumers for FPS checks, but port-specific VCM slot constraints are
+  not inspected during replacement.
+- `asset_history` grows by one snapshot per replace/revert cycle; there is no
+  automatic pruning policy yet.
+
 ## Verification boundaries
 
 Offline automated tests cover probe/compatibility reports, sequence validation

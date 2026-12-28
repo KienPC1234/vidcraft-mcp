@@ -1,6 +1,6 @@
 # Current capabilities and release status
 
-## Phase 5A external media handoff (`feat/phase5a-external-media-handoff`)
+## Phase 5A external media handoff (`feat/phase5a-external-media-handoff`; draft PR)
 
 - **Shared handoff:** existing `asset_ingest`/`asset_inspect` and project
   asset manifest remain authoritative. Added media compatibility reports
