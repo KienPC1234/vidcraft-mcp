@@ -474,10 +474,79 @@ def _probe_failure_error(
     )
 
 
+def _ingest_image_sequence(
+    s: Settings,
+    project_id: str,
+    directory: Path,
+    *,
+    sequence_fps: str,
+    sequence_start_frame: int | None,
+    is_cancelled=None,
+) -> dict:
+    """Validate a numbered image sequence and ingest a lossless `.mov` copy."""
+    from vidcraft.media.sequence import encode_image_sequence, scan_image_sequence
+
+    if sequence_start_frame is None:
+        raise err("SCHEMA", "Image sequence ingest needs an explicit start_frame",
+                  location={"start_frame": sequence_start_frame},
+                  suggestions=[{"hint": "pass the first frame number, e.g. start_frame=1"}])
+    info = scan_image_sequence(s, directory, fps=sequence_fps,
+                               start_frame=sequence_start_frame,
+                               is_cancelled=is_cancelled)
+    root = s.project_dir(project_id)
+    aid = f"vid_{uuid.uuid4().hex[:8]}.mov"
+    dest = root / "source" / aid
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        encode_image_sequence(s, info, dest, is_cancelled=is_cancelled)
+        try:
+            probed = _validate_av_probe(s, dest, "video")
+        except MediaProbeError as exc:
+            raise _probe_failure_error(dest, "video", exc.code, str(exc)[:300],
+                                       exc.capability) from exc
+        if (int(probed.get("width") or 0), int(probed.get("height") or 0)) != (
+                int(info["width"]), int(info["height"])):
+            raise err("MEDIA", "Encoded sequence dimensions do not match the source frames",
+                      location={"path": str(directory)})
+        if int(probed.get("nb_frames_int") or 0) not in (0, int(info["frame_count"])):
+            raise err("MEDIA", "Encoded sequence frame count does not match the source frames",
+                      location={"path": str(directory)},
+                      details={"expected": info["frame_count"],
+                               "encoded": probed.get("nb_frames_int")})
+        digest = sha256_file(dest)
+        meta: dict = {
+            "asset_id": aid, "path": str(dest), "rel": f"source/{aid}",
+            "kind": "video", "sha256": digest, "origin": "local_sequence",
+            "media_mode": "copy", "source_path": str(directory),
+            "size": dest.stat().st_size, "status": "ready", "ready": True,
+            **probed,
+            "source_sequence": {
+                k: info[k] for k in (
+                    "directory", "prefix", "extension", "padding", "pattern",
+                    "start_frame", "end_frame", "frame_count", "fps_num",
+                    "fps_den", "width", "height", "has_alpha", "mixed_alpha",
+                    "modes", "total_bytes")
+            },
+        }
+        try:
+            make_thumb(s, dest, root / "renders" / "thumbs" / f"{aid}.jpg")
+        except Exception:  # noqa: BLE001, S110 — best effort
+            pass
+        with project_lock(s, project_id):
+            _record_asset(s, project_id, aid, meta)
+        return meta
+    except BaseException:
+        dest.unlink(missing_ok=True)
+        raise
+
+
 def ingest_local(s: Settings, project_id: str, src: Path,
                  mode: str = "copy", *,
                  verified: VerifiedProviderImport | None = None,
-                 strict_probe: bool = False) -> dict:
+                 strict_probe: bool = False,
+                 sequence_fps: str = "",
+                 sequence_start_frame: int | None = None,
+                 is_cancelled=None) -> dict:
     try:
         project = load_project(s, project_id)
     except FileNotFoundError:
@@ -508,8 +577,18 @@ def ingest_local(s: Settings, project_id: str, src: Path,
             location={"path": str(src)},
             suggestions=[{"hint": "copy file vào workspace hoặc set VIDCRAFT_ALLOWED_ROOTS"}],
         )
+    if rp.is_dir():
+        if verified is not None:
+            raise err("MEDIA", "Verified provider imports must be files")
+        return _ingest_image_sequence(
+            s, project_id, rp, sequence_fps=sequence_fps,
+            sequence_start_frame=sequence_start_frame,
+            is_cancelled=is_cancelled)
     if not rp.is_file():
         raise err("NOT_FOUND", f"File not found: {src}", location={"path": str(src)})
+    if sequence_fps or sequence_start_frame is not None:
+        raise err("SCHEMA", "fps/start_frame apply only to image-sequence directories",
+                  location={"path": str(src)})
     file_size = rp.stat().st_size
     if file_size <= 0:
         raise err(
@@ -575,7 +654,13 @@ def ingest_local(s: Settings, project_id: str, src: Path,
                 im.load()
                 if im.width <= 0 or im.height <= 0:
                     raise ValueError("image has zero dimensions")
-                probed_info = {"width": im.width, "height": im.height, "duration": 0}
+                has_alpha = im.mode in ("RGBA", "LA", "PA") or (
+                    im.mode == "P" and "transparency" in im.info)
+                probed_info = {
+                    "width": im.width, "height": im.height, "duration": 0,
+                    "image_format": str(im.format or ""), "image_mode": im.mode,
+                    "pix_fmt": im.mode, "has_alpha": has_alpha,
+                }
         except Exception as exc:  # noqa: BLE001
             probe_error = str(exc)[:300]
             probe_error_code = "IMAGE_UNREADABLE"

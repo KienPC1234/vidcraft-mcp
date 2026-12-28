@@ -263,14 +263,18 @@ def _search_file(roots: list[Path], filename: str, size: int) -> Path | None:
 
 
 def package_project(s: Settings, project_id: str, dest: str = "", *,
-                    base_revision: int | None = None) -> dict:
+                    base_revision: int | None = None,
+                    include_sources: bool = False) -> dict:
     """Zip a portable project (excludes rebuildable caches).
 
     An explicit ``dest`` is resolved and must sit inside the approved
     roots (Wave 1 B1) — otherwise ``../evil.zip`` or an absolute path
     outside the workspace would let an agent write an arbitrary zip.
     The default stays ``<workspace>/<id>.zip`` next to the project dir.
+    ``include_sources`` optionally bundles referenced external source files
+    (never external directories, dependencies, credentials or model weights).
     """
+    from vidcraft.app.interop import packaging_source_entry
     root = s.project_dir(project_id)
     if root.resolve() != s.data_dir.resolve() / project_id:
         raise err("POLICY", "Project folder resolves outside its workspace location",
@@ -308,7 +312,18 @@ def package_project(s: Settings, project_id: str, dest: str = "", *,
     handoff: dict[str, Any] = {"root_project_id": project_id,
                                "layout": "workspace" if bundle else "project",
                                "projects": {}}
-    skipped_cache = skipped_links = 0
+    skipped_cache = skipped_links = skipped_excluded = 0
+    source_plans: dict[str, dict[str, dict[str, Any]]] = {}
+    for pid in sorted(closure):
+        plans: dict[str, dict[str, Any]] = {}
+        for aid, meta in manifests[pid].items():
+            plan = packaging_source_entry(s, pid, meta,
+                                          include_sources=include_sources)
+            if plan is not None:
+                plans[aid] = plan
+        source_plans[pid] = plans
+    excluded_dirs = {"cache", "_segments", "proxies", "node_modules",
+                     ".venv", "venv", "__pycache__", ".git"}
     with NamedTemporaryFile(dir=out.parent, prefix=f".{out.stem}-",
                             suffix=".tmp", delete=False) as handle:
         staging = Path(handle.name)
@@ -337,7 +352,10 @@ def package_project(s: Settings, project_id: str, dest: str = "", *,
                         continue
                     if not p.is_file() or p == out or p == staging or rel.as_posix() == "vidcraft-handoff.json":
                         continue
-                    if {"cache", "_segments", "proxies"}.intersection(rel.parts) or p.suffix == ".tmp":
+                    if excluded_dirs.intersection(rel.parts):
+                        skipped_excluded += 1
+                        continue
+                    if p.suffix == ".tmp":
                         skipped_cache += 1
                         continue
                     arc = (prefix / rel).as_posix()
@@ -355,6 +373,38 @@ def package_project(s: Settings, project_id: str, dest: str = "", *,
                             entry.update(sha256=digest.hexdigest(), archive_path=arc)
                     else:
                         z.write(p, arc)
+                handoff_sources: dict[str, dict[str, Any]] = {}
+                for aid, plan in sorted(source_plans[pid].items()):
+                    out_plan = {k: v for k, v in plan.items()
+                                if k not in ("_path", "resolved_path")}
+                    if plan.get("in_project_folder") and plan.get("resolved_path"):
+                        sp = Path(str(plan["resolved_path"]))
+                        try:
+                            src_rel = sp.relative_to(folder)
+                            out_plan["archive_path"] = (prefix / src_rel).as_posix()
+                            out_plan["included"] = True
+                        except ValueError:
+                            out_plan["included"] = False
+                            out_plan["archive_path"] = None
+                            out_plan["reason"] = "source_outside_project_folder"
+                    elif plan.get("included") and isinstance(plan.get("_path"), Path):
+                        sp = plan["_path"]
+                        arc = (prefix / "sources" / aid / sp.name).as_posix()
+                        expected = str(plan.get("source_sha256") or "")
+                        digest = sha256()
+                        with z.open(arc, "w", force_zip64=True) as entry_fp, sp.open("rb") as source_fp:
+                            for chunk in iter(lambda: source_fp.read(1024 * 1024), b""):
+                                digest.update(chunk)
+                                entry_fp.write(chunk)
+                        if expected and digest.hexdigest() != expected:
+                            raise err("MEDIA", "External source changed since it was linked",
+                                      location={"project_id": pid, "asset_id": aid,
+                                                "filename": sp.name})
+                        out_plan["archive_path"] = arc
+                    handoff_sources[aid] = out_plan
+                    source_plans[pid][aid] = out_plan
+                if handoff_sources:
+                    handoff["projects"][pid]["external_sources"] = handoff_sources
             z.writestr("vidcraft-handoff.json", json.dumps(handoff, ensure_ascii=False, indent=2))
         with ExitStack() as locks:
             for pid in sorted(closure):
@@ -371,6 +421,23 @@ def package_project(s: Settings, project_id: str, dest: str = "", *,
     portable = validate_project_portable(s, project_id)
     package_check = dict(validate_package(out))
     package_check.pop("handoff", None)
+    included_sources = [
+        {"project_id": pid, "asset_id": aid,
+         "archive_path": plan.get("archive_path"),
+         "application": plan.get("application", ""),
+         "source_kind": plan.get("source_kind", "")}
+        for pid, plans in sorted(source_plans.items())
+        for aid, plan in sorted(plans.items())
+        if plan.get("included") and plan.get("archive_path")
+    ]
+    skipped_sources = [
+        {"project_id": pid, "asset_id": aid, "reason": plan.get("reason", ""),
+         "application": plan.get("application", ""),
+         "source_kind": plan.get("source_kind", "")}
+        for pid, plans in sorted(source_plans.items())
+        for aid, plan in sorted(plans.items())
+        if plan and not (plan.get("included") and plan.get("archive_path"))
+    ]
     return {"package": str(out), "bytes": out.stat().st_size,
             "revision": project.revision,
             "linked_asset_ids": [aid for aid, info in manifests[project_id].items()
@@ -378,7 +445,10 @@ def package_project(s: Settings, project_id: str, dest: str = "", *,
             "handoff": handoff,
             "portable_validation": portable,
             "package_validation": package_check,
-            "skipped_links": skipped_links, "skipped_cache_files": skipped_cache}
+            "included_sources": included_sources,
+            "skipped_sources": skipped_sources,
+            "skipped_links": skipped_links, "skipped_cache_files": skipped_cache,
+            "skipped_excluded_files": skipped_excluded}
 
 
 def delivery_report(s: Settings, project_id: str, profile: str = "") -> dict:
@@ -556,6 +626,23 @@ def validate_project_portable(s: Settings, project_id: str) -> dict:
                     "asset_id": aid,
                     "message": "copy-mode asset resolves outside the project folder",
                 })
+    from vidcraft.app.interop import external_source_status
+
+    linked_status = external_source_status(s, project_id)
+    for item in linked_status["items"]:
+        status = str(item.get("status", ""))
+        if status in ("CURRENT", "UNLINKED"):
+            continue
+        warnings.append({
+            "code": f"EXTERNAL_{status}",
+            "asset_id": item["asset_id"],
+            "message": "External source/artifact needs attention; rendered artifacts stay usable when present",
+            "status": status,
+            "diagnostics": item.get("diagnostics", []),
+        })
+    if linked_status["items"]:
+        checks.append({"name": "external_sources_checked", "ok": True,
+                       "linked": len(linked_status["items"])})
     raw_variants = manifest.get("variants")
     variants: dict[str, Any] = raw_variants if isinstance(raw_variants, dict) else {}
     for name, meta in sorted(variants.items()):
@@ -1081,9 +1168,12 @@ def project_health(s: Settings, project_id: str) -> dict:
     has_export = any((root / "exports").glob("*.mp4")) if (root / "exports").exists() else False
     from vidcraft.storage.store import list_revisions
 
+    from vidcraft.app.interop import external_source_status
+
     missing_report = missing_media_report(s, project_id, manifest=manifest)
     delivery = delivery_report(s, project_id)
     portable = validate_project_portable(s, project_id)
+    external_sources = external_source_status(s, project_id)
     return {"project_id": project_id, "revision": p.revision,
             "issues": issues, "issue_count": len(issues),
             "status": "ok" if not issues else "issues",
@@ -1093,6 +1183,7 @@ def project_health(s: Settings, project_id: str) -> dict:
             "missing_media_report": missing_report,
             "delivery": delivery,
             "portable_validation": portable,
+            "external_sources": external_sources,
             "codevideo": codevideo}
 
 

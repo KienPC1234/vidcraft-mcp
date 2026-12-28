@@ -1,5 +1,42 @@
 # Current capabilities and release status
 
+## Phase 5A external media handoff (`feat/phase5a-external-media-handoff`)
+
+- **Shared handoff:** existing `asset_ingest`/`asset_inspect` and project
+  asset manifest remain authoritative. Added media compatibility reports
+  (container/codec, alpha, color range/space/transfer, rational FPS, VFR signal,
+  frame count, audio layout, project aspect/timebase checks) and structured
+  image-sequence ingestion (numbered PNG/JPEG/WebP frames, explicit `fps` and
+  `start_frame`, deterministic ordering, missing/duplicate/dimension validation,
+  alpha-preserving lossless QTRLE `.mov` copy, cancellation cleanup; EXR
+  deferred). See [Interoperability](INTEROPERABILITY.md).
+- **Linked external sources:** additive `external_source` metadata on existing
+  asset records (`source_kind`, `application`, project-relative/absolute
+  `source_reference`, optional sha256 fingerprint, `source_revision`,
+  `artifact_role`). `project_maintain` actions `link_source` and `source_status`
+  report `CURRENT`/`SOURCE_CHANGED`/`SOURCE_MISSING`/`ARTIFACT_CHANGED`/
+  `ARTIFACT_MISSING`/`RELINK_REQUIRED`/`UNLINKED`; sources are data only and
+  never executed. Missing source/app keeps rendered artifacts playable.
+- **Safe artifact replacement:** `replace_asset` validates candidate media,
+  compares technical differences and every clip/matte/VCM usage, supports
+  dry-run and `base_revision`, rejects too-short/unverified/FPS-mismatched/
+  kind-mismatched replacements, requires review opt-in for aspect/alpha/audio/
+  color/VFR changes, preserves timeline placement and edit stacks, stores
+  copy-mode versions under `source/revisions/`, bumps project revision and
+  pins a new asset snapshot, invalidates content-addressed caches and derived
+  thumbs/waves, and supports `revert_asset` as a new asset revision. Original
+  bytes are never overwritten.
+- **Portability/security:** `package` optionally includes single referenced
+  source files (`include_sources=true`, 128 MiB cap, excludes dependency trees,
+  `.env`/credentials/keys/model weights and symlinks); handoff records
+  `external_sources`; missing/changed sources are warnings, not invalid
+  projects. Existing 42 Full / 10 Simple MCP tools are unchanged; all new
+  behavior uses existing tools/actions and no new dependencies.
+- **Verification:** focused offline suites `tests/test_phase5a_interop.py` and
+  `tests/test_phase5a_sequences.py`; see Phase 5 PR checks for full CI and
+  external-tool demonstrations. No new mandatory dependency, second asset
+  database, plugin framework or execution capability.
+
 ## Phase 4A engineering efficiency & CI (`perf/phase4a-ci-test-optimization`)
 
 - **Duration-aware sharding:** `.github/scripts/test_shard.py` uses deterministic

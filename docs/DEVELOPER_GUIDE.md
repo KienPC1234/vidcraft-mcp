@@ -34,6 +34,10 @@ VidCraft separates MCP tool discovery, transactional timeline state, rendering b
 - **Toolchain setup**: Requires `--extra codevideo-render`, `playwright install chromium`, and Node/esbuild/Tailwind CLI for TypeScript/JSX/Tailwind builds.
 - **Optional Remotion adapter (experimental)**: [Remotion guide](REMOTION_OPTIONAL.md), [contracts](../src/vidcraft/remotion/contracts.py), [service](../src/vidcraft/remotion/service.py), [worker](../integrations/remotion/worker.mjs). Compositions are packaged as `.vcm` extensions with retained TSX source and exact-hash trust; the Node runtime is never bundled in the Python wheel.
 
+## External Media Interoperability
+
+- **Handoff, linked sources, replacement and sequences**: [Interoperability guide](INTEROPERABILITY.md) covers universal media handoff, media compatibility reports, external source metadata/status, dry-run-safe artifact replacement and revert, image sequences and optional source packaging. External tools stay outside the runtime; no heavyweight dependency is required.
+
 ## Optional Local AI and Asset Providers
 
 - **Local AI models and GPU**: [GPU and model setup](GPU_SETUP.md) (`vidcraft models fetch`, Faster Whisper STT/alignment, VieNeu Turbo TTS warm worker, OpenCLIP, YOLOv8) and [Speech cleanup](AUDIO_CLEAN.md) (GTCRN ONNX, RNNoise).
@@ -57,6 +61,8 @@ uv run pytest -q                     # full local validation
 ```bash
 # Provider and MCP contracts (offline mocked tests; live tests are opt-in)
 uv run pytest tests/test_wave9_providers.py tests/test_wave10_keyless_providers.py   tests/test_google_fonts_provider.py tests/test_wave9_asset_mcp.py tests/test_model_3d.py -q
+# External media handoff, linked sources, safe replacement and image sequences
+uv run pytest tests/test_phase5a_interop.py tests/test_phase5a_sequences.py -q
 # Rendering/FFmpeg and incremental cache
 uv run pytest tests/test_wave13_incremental_render.py tests/test_wave12_hybrid_compositing.py -q
 # Managed-browser runtime
