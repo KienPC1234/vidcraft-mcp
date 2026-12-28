@@ -24,6 +24,11 @@ Queued `video_preview(kind="video")` and `video_export` responses include
 cancelled job returns a structured error instead of `ok: true`.
 `video_analyze(action="capabilities")` also reports optional `remotion`
 readiness (`configured`, versions, missing prerequisites) without host paths.
+`video_analyze(action="search", search_mode="local")` runs the offline local
+footage finder over project metadata/transcripts (Unicode/Vietnamese aware;
+no AI model required). Optional semantic search reuses existing models when
+configured. External provider discovery/acquisition remains in Full Mode
+`asset_provider`, so the Simple tool count stays at 10.
 
 ## Session & Proposal Lifecycle
 

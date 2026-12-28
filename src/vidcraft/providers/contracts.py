@@ -52,6 +52,13 @@ class SearchRequest(BaseModel):
     page: int = Field(default=1, ge=1)
     intended_use: str = "personal_noncommercial"
     license_policy: dict[str, Any] = Field(default_factory=dict)
+    # Phase 4 additive fields.  Empty/default values preserve the single
+    # provider contract used by existing callers.
+    providers: list[str] = Field(default_factory=list)
+    project_id: str = ""
+    filters: dict[str, Any] = Field(default_factory=dict)
+    query_variants: list[str] = Field(default_factory=list)
+    intent: dict[str, str] = Field(default_factory=dict)
 
 
 class AssetCandidate(BaseModel):
@@ -81,6 +88,18 @@ class AssetCandidate(BaseModel):
     ranking_signals: dict[str, Any] = Field(default_factory=dict)
     cached_at: float = 0
     download_options: list[dict[str, Any]] = Field(default_factory=list)
+    # Phase 4 additive discovery metadata.  Reference-only results can never
+    # be acquired; timed local results use project-compatible frame ranges.
+    reference_only: bool = False
+    start_ms: int = 0
+    end_ms: int = 0
+    start_frame: int = 0
+    end_frame: int = 0
+    match_type: str = ""
+    relevance: float = 0.0
+    reason: str = ""
+    reasons: list[str] = Field(default_factory=list)
+    warnings: list[str] = Field(default_factory=list)
 
 
 class SearchResult(BaseModel):
@@ -93,6 +112,12 @@ class SearchResult(BaseModel):
     rate_limit: dict[str, Any] = Field(default_factory=dict)
     cached: bool = False
     warnings: list[str] = Field(default_factory=list)
+    reference_only: bool = False
+    queries_used: list[str] = Field(default_factory=list)
+    unsupported_filters: list[str] = Field(default_factory=list)
+    next_page_token: str = ""
+    diagnostics: list[dict[str, Any]] = Field(default_factory=list)
+    filter_report: dict[str, Any] = Field(default_factory=dict)
 
 
 class ProviderCapability(BaseModel):
@@ -102,6 +127,46 @@ class ProviderCapability(BaseModel):
     local_catalog: bool
     needs_api_key: bool
     configured: bool
+    category: str = ""
+    capabilities: dict[str, bool] = Field(default_factory=dict)
+    requires_project: bool = False
+
+
+class ProviderDiagnostic(BaseModel):
+    """Secret-free per-provider failure/diagnostic for multi-provider search."""
+
+    provider: str
+    code: str
+    message: str
+    recoverable: bool = True
+    details: dict[str, Any] = Field(default_factory=dict)
+
+
+class MultiSearchResult(BaseModel):
+    """Bounded multi-provider discovery result.
+
+    ``candidates`` contains acquisition-capable / local results; reference-only
+    results stay in ``reference_candidates`` and are never cross-ranked with
+    them.  Provider failures are reported in ``diagnostics`` without failing
+    the whole search.
+    """
+
+    query: str
+    queries_used: list[str] = Field(default_factory=list)
+    providers_requested: list[str] = Field(default_factory=list)
+    providers_succeeded: list[str] = Field(default_factory=list)
+    providers_failed: list[str] = Field(default_factory=list)
+    candidates: list[AssetCandidate] = Field(default_factory=list)
+    reference_candidates: list[AssetCandidate] = Field(default_factory=list)
+    diagnostics: list[ProviderDiagnostic] = Field(default_factory=list)
+    warnings: list[str] = Field(default_factory=list)
+    filters: dict[str, Any] = Field(default_factory=dict)
+    filter_report: list[dict[str, Any]] = Field(default_factory=list)
+    unsupported_filters: list[str] = Field(default_factory=list)
+    duplicates_suppressed: int = 0
+    page: int = 1
+    limit: int = 12
+    cached: bool = False
 
 
 class AcquireRequest(BaseModel):
@@ -203,6 +268,30 @@ def provider_unsupported(message: str, **kw: Any) -> DomainError:
     return _error("UNSUPPORTED", message, **kw)
 
 
+def provider_not_configured(message: str, **kw: Any) -> DomainError:
+    return _error("PROVIDER_NOT_CONFIGURED", message, **kw)
+
+
+def provider_unavailable(message: str, **kw: Any) -> DomainError:
+    return _error("PROVIDER_UNAVAILABLE", message, **kw)
+
+
+def provider_quota_exceeded(message: str, **kw: Any) -> DomainError:
+    return _error("QUOTA_EXCEEDED", message, **kw)
+
+
+def provider_rate_limited(message: str, **kw: Any) -> DomainError:
+    return _error("RATE_LIMITED", message, **kw)
+
+
+def provider_reference_only(message: str, **kw: Any) -> DomainError:
+    return _error("REFERENCE_ONLY", message, **kw)
+
+
+def provider_unsupported_filter(message: str, **kw: Any) -> DomainError:
+    return _error("UNSUPPORTED_FILTER", message, **kw)
+
+
 __all__ = [
     "AcquireRequest",
     "AcquisitionRecord",
@@ -210,13 +299,22 @@ __all__ = [
     "LicensePolicy",
     "LicenseStatus",
     "MediaType",
+    "MultiSearchResult",
+    "ProviderCapability",
+    "ProviderDiagnostic",
     "ProviderError",
     "SearchRequest",
     "SearchResult",
     "provider_media_error",
+    "provider_not_configured",
     "provider_not_found",
     "provider_policy_error",
+    "provider_quota_exceeded",
+    "provider_rate_limited",
+    "provider_reference_only",
     "provider_schema_error",
     "provider_unsupported",
+    "provider_unsupported_filter",
+    "provider_unavailable",
     "rate_limit_from_headers",
 ]

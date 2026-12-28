@@ -47,6 +47,48 @@
   a docs commit inside a code PR still conservatively runs full CI because the
   PR diff contains code.
 
+## Phase 4B asset discovery (`feat/phase4b-intelligent-asset-finder`)
+
+- **Provider capabilities:** existing registry extended additively with
+  category/capability metadata (`search`, `resolve`, `preview`, `acquire`,
+  `reference_only`, `local_search`, `pagination`, `offline`,
+  `requires_project`); existing provider contracts and defaults are preserved.
+- **YouTube reference discovery:** optional keyed official Data API v3
+  provider (`search` + bounded `videos.list` enrichment). Results are
+  reference-only (`reference_only=true`, no download options/thumbnails,
+  `license_status="UNKNOWN"`), never cached/ranked with eligible media, and
+  acquisition returns typed `REFERENCE_ONLY`. No scraping, yt-dlp or downloads.
+- **NASA Image and Video Library:** keyless official API provider with
+  conservative rights (`REVIEW_REQUIRED` by default, third-party notices stay
+  review-required, explicit PD/CC0 can be `ALLOWED`), required attribution,
+  exact `images-assets.nasa.gov` download allowlist and variant `resolve`.
+- **Local footage finder (`local_library`):** searches authorized project
+  assets (optional explicit workspace scope) by filename/title/description/
+  tags/transcript/metadata without AI models, with Unicode/Vietnamese
+  diacritic folding and rational frame timestamps. Optional `filters.semantic`
+  reuses existing local CLIP/MiniLM indexes and degrades with typed diagnostics
+  when models/extras are absent. Existing manifests + bounded in-process cache
+  are the index; stale/missing files are reported.
+- **Multi-provider discovery:** bounded concurrent `providers=[...]` search
+  (max 8, default timeout 20 s, partial failures in `diagnostics`), reference-only
+  separation, deterministic explainable ranking with reasons/warnings and a
+  diversity adjustment, cross-provider deduplication by source URL/verified
+  hash, and explicit filter reporting (`filter_report`, `unsupported_filters`).
+- **MCP/agent surface:** `asset_provider` adds `capabilities`, `inspect` and
+  `attribution` actions plus `providers`/`filters`/`query_variants`/`intent`
+  fields without new tools (Full 42, Simple 10); Simple local search uses
+  `video_analyze(action="search", search_mode="local")`. New
+  `vidcraft-asset-finder` skill and updated provider guide.
+- **Verification:** mocked provider suites are offline; opt-in live smoke tests
+  are separate (`VIDCRAFT_LIVE_ASSET_TESTS=1`). Live NASA metadata search+resolve
+  was verified manually (YouTube live remains `NOT_CONFIGURED` without a key).
+  A real search→inspect→approve→acquire→manifest→timeline→preview→QA→export→
+  reopen E2E runs with mocked NASA API/download fixtures. Synthetic local
+  metadata benchmark (`verify_files=false`): 100 records cold 5.3 ms / warm
+  1.6 ms; 1,000: 40.8 / 11.0 ms; 10,000: 417 / 115 ms; mocked three-provider
+  bounded search ~54 ms vs 150 ms sequential. See
+  [Asset providers](ASSET_PROVIDERS.md).
+
 
 ## Phase 3 architecture simplification (`refactor/phase3-architecture-simplification`)
 

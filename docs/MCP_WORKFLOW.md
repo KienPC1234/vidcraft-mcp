@@ -14,9 +14,12 @@ The examples below use names from the Full Mode MCP server. Clients that show a 
    to page through long tracks. Keep the first response's `revision` on
    subsequent reads. Pass `clip_id` to inspect one full clip and use
    `asset_inspect` with `asset_ids` for its sources.
-2. Use `asset_ingest` for an approved local file. For external media,
-   `asset_provider` offers search, resolution, license decisions, and acquisition.
-   Each acquired asset carries provenance. [Asset provider guide](ASSET_PROVIDERS.md)
+2. Use `asset_ingest` for an approved local file. For discovery, `asset_provider`
+   searches local project assets (`local_library`), multi-provider eligible
+   media, and reference-only videos (YouTube); `inspect` shows capabilities,
+   acquisition eligibility and attribution, `approve` applies the license
+   policy, and `acquire` downloads only allow-listed provider URLs. Each
+   acquired asset carries provenance. [Asset provider guide](ASSET_PROVIDERS.md)
 3. Use `op_inspect` for typed op parameters and `effect_inspect` for effect
    requirements. Author timing in integer frames in the project's rational timebase.
    Give new asset, caption, or Code Video clips a unique `clip_id` when a later

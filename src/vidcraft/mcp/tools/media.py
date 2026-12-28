@@ -151,6 +151,19 @@ def footage_detect_impl(settings, inp) -> dict:
 
 def footage_search_impl(settings, inp) -> dict:
     try:
+        if inp.mode == "local":
+            from vidcraft.media import local_search
+
+            data = local_search.search(
+                settings, inp.project_id, inp.query,
+                media_type=str(getattr(inp, "media_type", "") or ""),
+                filters=dict(getattr(inp, "filters", None) or {}),
+                limit=inp.limit,
+            )
+            return ok(data, warnings=[
+                f"{d.get('code')}: {d.get('message')}"
+                for d in data.get("diagnostics", [])
+            ], next_actions=[])
         if inp.mode == "transcript_semantic":
             from vidcraft.media import transcript_search
             from vidcraft.media.fetch import TEXT_MODEL

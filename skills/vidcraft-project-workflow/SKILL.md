@@ -24,5 +24,10 @@ description: Deliver a complete VIDCraft project from source assets through prev
    `project_maintain(action="package")`. Include the reported
    `linked_asset_ids` when explaining which originals the recipient needs.
 
+When using external or local discovered assets, preserve provenance and use
+`asset_provider(action="attribution")` to collect required credits before
+commercial delivery. Review-required or unknown rights block commercial export
+until explicitly approved; reference-only videos cannot be acquired.
+
 Deliver only completed artifacts. Use `settings_capabilities` to check the
 host when the workflow depends on a browser, model, or encoder.
