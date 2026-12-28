@@ -48,8 +48,42 @@ VidCraft separates MCP tool discovery, transactional timeline state, rendering b
 uv lock --check
 uv run ruff check src tests
 uv run mypy src
-uv run pytest tests/core -q
-uv run pytest -q
+uv run pytest tests/core -q          # fast local validation
+uv run pytest -q                     # full local validation
 ```
 
-- **CI workflow**: [.github/workflows/ci.yml](../.github/workflows/ci.yml) runs core tests on Linux and Windows (Python 3.12) and sharded integration tests on Linux (Python 3.11) with managed Chromium.
+- **Focused commands** (all verified in CI/local docs; run from repo root):
+
+```bash
+# Provider and MCP contracts (offline mocked tests; live tests are opt-in)
+uv run pytest tests/test_wave9_providers.py tests/test_wave10_keyless_providers.py   tests/test_google_fonts_provider.py tests/test_wave9_asset_mcp.py tests/test_model_3d.py -q
+# Rendering/FFmpeg and incremental cache
+uv run pytest tests/test_wave13_incremental_render.py tests/test_wave12_hybrid_compositing.py -q
+# Managed-browser runtime
+uv run pytest tests/test_browser_executor.py -q
+# Optional real Remotion E2E (operator-installed runtime; skipped by default)
+VIDCRAFT_REMOTION_RUNTIME="$PWD/integrations/remotion" VIDCRAFT_REMOTION_E2E=1 \
+  uv run pytest tests/test_remotion_timeline_e2e.py -q
+# Host diagnosis
+uv run vidcraft-doctor
+```
+
+- **CI workflow**: [.github/workflows/ci.yml](../.github/workflows/ci.yml) runs
+  `tests/core` on Linux and Windows (Python 3.12), then duration-balanced
+  integration shards on Linux (Python 3.11) with managed Chromium. `tests/core`
+  is not included in the shard assignment; shard 0 runs a short `tests/core`
+  parity step on Python 3.11 so version compatibility coverage is retained.
+  Docs/skills-only changes skip the heavy matrix after a conservative
+  fail-open classifier (`.github/scripts/change_scope.py`) and run lightweight
+  documentation/skill/release/RFC checks; `ci-ok` always reports the aggregate
+  required result. If change classification fails, heavy jobs run by default.
+  Manual dispatch runs Linux+Windows full integration. Shard assignments are
+  deterministic LPT bin-packing from `.github/test-timings.json`, with uniform
+  fallback when timings are missing/malformed.
+- **Test timing updates**: record a full run
+  `uv run pytest -q --junitxml=junit.xml`, preview assignments with
+  `uv run python .github/scripts/test_shard.py 0 4 --dry-run`, and refresh with
+  `uv run python .github/scripts/collect_test_timings.py --platform linux --input junit.xml --output .github/test-timings.json`
+  (use `--platform windows` from a Windows run; the existing `default_seconds`
+  is preserved unless overridden). New/deleted/renamed modules are handled
+  automatically; stale timing keys are ignored/pruned.

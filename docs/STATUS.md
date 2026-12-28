@@ -1,5 +1,38 @@
 # Current capabilities and release status
 
+## Phase 4A engineering efficiency & CI (`perf/phase4a-ci-test-optimization`)
+
+- **Duration-aware sharding:** `.github/scripts/test_shard.py` uses deterministic
+  LPT bin-packing from `.github/test-timings.json` (Linux timings populated from
+  a full local JUnit run; Windows falls back to Linux/default until refreshed),
+  with safe fallbacks for missing/malformed timings, new/deleted/renamed modules,
+  empty shards and `--dry-run`. `tests/core` is excluded from shard assignment;
+  integration shard 0 runs a short Python 3.11 `tests/core` parity step. Local
+  predicted shard loads: **312.0 / 312.0 / 308.9 / 311.9 s** versus old
+  alphabetical **257.0 / 296.6 / 265.8 / 425.4 s** (imbalance max-vs-mean
+  **36.7% → 0.3%**).
+- **CI optimization:** branch pushes no longer duplicate PR runs (`push` only
+  `master`); PR concurrency cancels stale runs while master/manual runs get
+  unique groups; a conservative fail-open `change_scope.py` classifier skips
+  heavy jobs for docs/skills-only changes while running lightweight
+  documentation/skill/release/RFC checks and always reporting `ci-ok`; Playwright
+  and npm caches, FFmpeg presence check, and job/step timeouts added. Manual
+  Windows dispatch remains.
+- **Test runtime/reliability:** removed a duplicate flagship demo encode in the
+  direct smoke test (full CLI flagship E2E retained); memoized repeated host
+  probes in the P03 setup integration test; bounded long-poll + cancel cleanup
+  in narration/review-evidence export waits; clearer strict-preflight assertion
+  in creator baseline; removed dead `_tiny_wav` helper. No tests skipped or
+  assertions weakened.
+- **Verification:** local monolithic run recorded 1927 passed/13 skipped with 7
+  failures caused by an attempted session-scoped font fixture breaking per-test
+  `allowed_roots`; fixture reverted to function scope and all 7 tests rerun
+  green (effective **1934 passed, 13 skipped, 0 failed**). Sharding/CI routing
+  unit suites: `tests/test_shard_tooling.py` (38) and
+  `tests/core/test_ci_routing.py` (15). Branch CI results (including manual
+  Windows dispatch) are recorded in the Phase 4A PR.
+
+
 ## Phase 3 architecture simplification (`refactor/phase3-architecture-simplification`)
 
 PR #12 merged into `master` at `92b0b99`; Phase 3 continues from that baseline.
