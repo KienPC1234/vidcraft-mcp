@@ -42,8 +42,10 @@
   branch pushes no longer duplicate PR runs. Manual `workflow_dispatch`
   `52238001365` succeeded **12/12 jobs** (Linux + Windows): 509 s wall / 2,750
   aggregate runner-seconds (baseline manual 639 s / 3,209 s), Windows pytest
-  218 / 255 / 338 / 401 s. Change-aware docs/skills-only routing is verified by
-  the docs-only verification commit's PR run (see Phase 4A PR checks).
+  218 / 255 / 338 / 401 s. Change-aware docs/skills-only routing is covered by
+  the classifier/workflow unit tests (including a real git rename/diff test);
+  a docs commit inside a code PR still conservatively runs full CI because the
+  PR diff contains code.
 
 
 ## Phase 3 architecture simplification (`refactor/phase3-architecture-simplification`)
