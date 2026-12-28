@@ -2,7 +2,7 @@
 
 Pure-Python tests run everywhere (no browser, no network, no ffmpeg).
 The single Chromium round-trip is gated on ``probe_render()`` following
-the repo ``skipif`` pattern (cf. test_wave5_scene_runtime.py).
+the repo ``skipif`` pattern.
 
 Tolerances
 ----------
@@ -45,6 +45,27 @@ def _mean_abs_diff(a: bytes, b: bytes) -> float:
 # ---------------------------------------------------------------------------
 # Kinetic typography: pure functions of local frame
 # ---------------------------------------------------------------------------
+
+def test_stage_kinetic_page_rejects_unsafe_background(tmp_path) -> None:
+    spec = mg.KineticTitleSpec(text="Hi", duration_frames=10)
+    with pytest.raises(DomainError) as exc:
+        mg.stage_kinetic_page(
+            tmp_path / "stage", spec,
+            background='red";background:url(javascript:alert(1))',
+        )
+    assert exc.value.payload["code"] == "SCHEMA"
+    assert not (tmp_path / "stage" / "entry.html").exists()
+
+
+def test_stage_kinetic_page_allows_transparent_background(tmp_path) -> None:
+    spec = mg.KineticTitleSpec(text="Hi", duration_frames=10)
+    result = mg.stage_kinetic_page(
+        tmp_path / "stage", spec, background="transparent",
+        width=64, height=48,
+    )
+    html = (tmp_path / "stage" / result["entry"]).read_text(encoding="utf-8")
+    assert "transparent" in html
+
 
 def test_kinetic_frame_zero_is_hidden_origin() -> None:
     spec = mg.KineticTitleSpec(text="Hi", preset="slide_up",

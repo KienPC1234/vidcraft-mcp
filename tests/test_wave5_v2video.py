@@ -249,36 +249,6 @@ def test_vcm_ingest_synthetic_png(tmp_path: Path) -> None:
     assert blue > 100  # VCM pixels land on the composed frame
 
 
-@needs_ffmpeg
-@needs_browser
-def test_vcm_ingest_from_scene_runtime(tmp_path: Path) -> None:
-    from vidcraft.codevideo.composition import Composition, Layer, Scene
-    from vidcraft.render.scene_runtime import (
-        CompositionSession,
-        SceneRenderContext,
-    )
-
-    s = _settings(tmp_path)
-    comp = Composition(
-        id="v2v-demo", width=W, height=H,
-        scenes=[Scene(id="only", duration_frames=10, background="#101828",
-                      layers=[Layer(id="t", kind="component", ref="TitleCard",
-                                    start_frame=0, duration_frames=10,
-                                    params={"headline": "V2 VIDEO",
-                                            "subline": "vcm ingest"})])])
-    with CompositionSession(comp, SceneRenderContext()) as session:
-        assert session.total_frames == 10
-        pngs = {i: session.render_frame(i).frame.png for i in range(10)}
-    spec = _slice(sources=[v2v.SliceSource(
-        kind="color", duration_frames=10, params={"color": "#000000"},
-        vcm_frames=pngs)])
-    out = tmp_path / "vcm_real.mp4"
-    result = v2v.render_slice(spec, out, settings=s)
-    assert result.frame_count == 10
-    info = v2v.probe_streams(s, out)
-    assert abs(info["video_duration"] - 10 / 30) < 0.25
-
-
 # ---------------------------------------------------------------------------
 # audio: passthrough mux, A/V sync exact by construction
 # ---------------------------------------------------------------------------

@@ -161,7 +161,7 @@ workflow. [Regression commands](../CONTRIBUTING.md#checklist-before-pr)
 Approved package hashes, managed Chromium, trust-tiered isolation policy
 (`VIDCRAFT_BROWSER_ISOLATION` + `VIDCRAFT_UNTRUSTED_ISOLATION`), and browser
 request/WebSocket guards apply across Code Video preview, timeline delivery,
-VCM frame-fx, thumbnails, and scene runtime. On Linux, `bwrap`, `prlimit`, user
+VCM frame-fx, and thumbnails. On Linux, `bwrap`, `prlimit`, user
 `systemd-run` cgroup v2 / delegated cgroup / `/proc` RSS watchdog (`137` kill),
 and launcher/PGID exit tracking (`_wait_process_tree_exit`) isolate Chromium
 namespaces while `make_driver_launcher` hardens the host Playwright Node driver

@@ -4,10 +4,10 @@ Additive capability set (no MCP wiring here — the architect wires tools):
 
 * :class:`KineticTitleSpec` — reusable frame-driven kinetic typography.
   Per-character slide/fade/rise is a pure function of the integer local
-  frame (deterministic, random-access, wall-clock free), mirroring the
-  ``scene_runtime`` motion-primitive convention. :func:`kinetic_snippet`
-  drops into a ``scene_runtime`` section; :func:`stage_kinetic_page`
-  stages a standalone page for :class:`BrowserExecutor`.
+  frame (deterministic, random-access, wall-clock free).
+  :func:`kinetic_snippet` renders the inline HTML snippet;
+  :func:`stage_kinetic_page` stages a standalone page for
+  :class:`BrowserExecutor`.
 * :func:`apply_matte` — luma/alpha track-matte compositing on
   caller-supplied Pillow frames (straight-alpha contract).
 * :class:`ZoneLayoutSpec` — multi-zone compositors beyond ``layouts.py``
@@ -29,6 +29,7 @@ from __future__ import annotations
 import hashlib
 import html
 import json
+import re
 from pathlib import Path
 from typing import Any, Literal
 
@@ -75,6 +76,27 @@ MAX_ZONES = 6
 def _schema(message: str, location: dict[str, Any], hint: str):
     return err("SCHEMA", message, location=location,
                suggestions=[{"hint": hint}])
+
+
+#: Background allow-list: strict hex (staged into an attribute/style).
+_HEX_BG = re.compile(r"#[0-9a-fA-F]{6}(?:[0-9a-fA-F]{2})?")
+
+
+def _safe_background(raw: object, *, scene_id: str) -> str:
+    """Backgrounds must be #RRGGBB[AA] (or the keyword transparent).
+
+    Anything else is SCHEMA: an unvalidated string would land inside a
+    ``style``/attribute context in the staged page.
+    """
+    bg = str(raw or "#000000")
+    if bg == "transparent":
+        return bg
+    if _HEX_BG.fullmatch(bg):
+        return bg
+    raise _schema(f"scene {scene_id!r} background {bg!r} is not "
+                  "#RRGGBB[AA] or transparent",
+                  {"scene_id": scene_id, "background": bg},
+                  "use a hex color such as #101828")
 
 
 # ---------------------------------------------------------------------------
@@ -232,7 +254,7 @@ window.VidCraftKinetic = {
 
 
 def kinetic_section_html(spec: KineticTitleSpec) -> str:
-    """Section-ready wrapper for ``scene_runtime``-style staged pages.
+    """Section-ready wrapper for staged kinetic title pages.
 
     Drop the returned ``<section>`` alongside staged scene sections and call
     ``VidCraftKinetic.apply(section.querySelector('.kinetic-title'), local)``
@@ -264,8 +286,6 @@ def stage_kinetic_page(stage: str | Path, spec: KineticTitleSpec,
         raise _schema(f"canvas {width}x{height} is outside 16..{MAX_DIMENSION}",
                       {"width": width, "height": height},
                       "use a canvas within the still cap")
-    from vidcraft.codevideo.scene_staging import _safe_background
-
     bg = _safe_background(background, scene_id="kinetic-title")
     resolved = candidate.resolve()
     resolved.mkdir(parents=True, exist_ok=True)

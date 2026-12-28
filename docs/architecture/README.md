@@ -11,7 +11,7 @@ plans below preserve past proposals and rationale.
 | Integer frame clock, timeline models, typed ops, and errors | [Domain](../../src/vidcraft/domain/) |
 | Atomic timeline updates, revisions, idempotent commits, and jobs | [Timeline](../../src/vidcraft/timeline/) and [Storage](../../src/vidcraft/storage/) |
 | Source probes, optional local analysis, and asset attribution | [Media](../../src/vidcraft/media/) and [Providers](../../src/vidcraft/providers/) |
-| Code Video manifest, build, trust, and HTML scene staging | [Code Video](../../src/vidcraft/codevideo/) |
+| Code Video manifest, package, trust, authoring, and build | [Code Video](../../src/vidcraft/codevideo/) |
 | Frame preview, render graphs, subprocesses, delivery and QA | [Preview](../../src/vidcraft/preview/) and [Render](../../src/vidcraft/render/) |
 | Native paths, locks, and process integration | [Platforms](../../src/vidcraft/platforms/) |
 
@@ -43,6 +43,13 @@ with `trust_tier="draft"|"external"`; production callers currently pass
 `approved`).
 Background jobs (`storage/jobs.py`) support bounded condition-variable waiting
 (`wait_job`), MCP progress notifications, and process-tree cancellation.
+Creative execution is split into shared composition infrastructure
+(`codevideo/manifest.py`, `package.py`, `trust.py`, `authoring.py`, `build.py`,
+timeline `VcmRef`, cache and FFmpeg replacement), a frozen browser-html VCM
+runtime (`render/codevideo_render.py` plus its overlay/frame-fx helpers), and
+an optional experimental Remotion adapter (`remotion/` and
+`integrations/remotion/`) that is absent from basic installs. FFmpeg remains
+the default delivery backend; see [optional Remotion](../REMOTION_OPTIONAL.md).
 Optional speech synthesis (`ai/tts_vieneu.py`) reuses a hardened persistent
 isolated worker lifecycle with `_PipeLineReader` and `TtsDiskCache`, and
 optional forced alignment (`media/align.py`) maps canonical scripts to local

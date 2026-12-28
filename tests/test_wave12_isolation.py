@@ -13,7 +13,6 @@ import pytest
 from vidcraft import platforms
 from vidcraft.app.codevideo import preview_codevideo
 from vidcraft.codevideo import runtime
-from vidcraft.codevideo.composition import Composition, Layer, Scene
 from vidcraft.codevideo.package import build_package, inspect_package
 from vidcraft.codevideo.trust import TrustStore
 from vidcraft.domain.errors import DomainError
@@ -29,12 +28,6 @@ from vidcraft.render.browser_thumbnail import (
     BrowserThumbnailSource,
     BrowserThumbnailSpec,
     render_browser_thumbnail,
-)
-from vidcraft.render.scene_runtime import (
-    CompositionSession,
-    SceneRenderContext,
-    composition_cache_key,
-    render_composition_frame,
 )
 from vidcraft.render.vcm_frame_fx import (
     FrameEffectSpec,
@@ -627,38 +620,6 @@ def test_agent_a_entrypoints_run_under_resolve_browser_sandbox(
     )
     assert fx.width == 16 and fx.height == 16 and fx.rgba[:4] == b"\xff\x00\x00\xff"
 
-    # 3. scene_runtime
-    comp = Composition(
-        id="w12_scene",
-        width=64,
-        height=64,
-        scenes=[
-            Scene(
-                id="s1",
-                duration_frames=4,
-                background="#0000ff",
-                layers=[
-                    Layer(
-                        id="l1",
-                        kind="component",
-                        ref="TitleCard",
-                        start_frame=0,
-                        duration_frames=4,
-                        params={"headline": "W12"},
-                    )
-                ],
-            )
-        ],
-    )
-    scene_res = render_composition_frame(
-        comp,
-        0,
-        SceneRenderContext(sandbox=profile),
-    )
-    assert scene_res.scene_id == "s1"
-    assert len(scene_res.frame.rgba) == 64 * 64 * 4
-
-
 @requires_linux_isolation
 def test_frame_fx_cache_separates_isolated_vs_unisolated_and_rejects_none_helper(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
@@ -715,81 +676,6 @@ def test_frame_fx_cache_separates_isolated_vs_unisolated_and_rejects_none_helper
     with pytest.raises(DomainError) as thumb_err:
         render_browser_thumbnail(thumb_spec, sandbox=none_profile, settings=required_settings)
     assert thumb_err.value.payload["code"] == "SANDBOX_UNAVAILABLE"
-
-
-@requires_linux_isolation
-def test_scene_runtime_settings_enforcement_and_cache_isolation_separation(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.delenv("VIDCRAFT_BROWSER_ISOLATION", raising=False)
-    comp = Composition(
-        id="w12_scene_cache",
-        width=64,
-        height=64,
-        scenes=[
-            Scene(
-                id="s1",
-                duration_frames=2,
-                background="#112233",
-                layers=[
-                    Layer(
-                        id="l1",
-                        kind="component",
-                        ref="TitleCard",
-                        start_frame=0,
-                        duration_frames=2,
-                        params={"headline": "Cache"},
-                    )
-                ],
-            )
-        ],
-    )
-    cache_dir = tmp_path / "scene_cache"
-    trusted_settings = Settings(
-        data_dir=tmp_path / "ws",
-        allowed_roots=(tmp_path.resolve(),),
-        browser_isolation="TRUSTED_LOCAL_ONLY",
-    )
-    required_settings = Settings(
-        data_dir=tmp_path / "ws",
-        allowed_roots=(tmp_path.resolve(),),
-        browser_isolation="ISOLATION_REQUIRED",
-    )
-
-    trusted_ctx = SceneRenderContext(cache_dir=cache_dir, settings=trusted_settings)
-    required_ctx = SceneRenderContext(cache_dir=cache_dir, settings=required_settings)
-    assert composition_cache_key(comp, trusted_ctx) != composition_cache_key(comp, required_ctx)
-
-    # Render unisolated cache entry
-    unisolated = render_composition_frame(comp, 0, trusted_ctx)
-    assert len(unisolated.frame.rgba) == 64 * 64 * 4
-
-    # Render isolated: must NOT hit unisolated disk cache and must run isolated
-    with CompositionSession(comp, required_ctx) as iso_session:
-        iso_frame = iso_session.render_frame(0)
-        assert iso_session._executor is not None
-        assert iso_frame.frame.png is not None
-        sidecar = cache_dir / iso_session.cache_key / "isolation.json"
-        assert sidecar.is_file()
-        assert json.loads(sidecar.read_text(encoding="utf-8"))["enforced"] is True
-
-    # Tampered/unisolated sidecar on the isolated cache key must invalidate the cache hit
-    sidecar.write_text('{"enforced": false, "mode": "trusted_local_only"}', encoding="utf-8")
-    with CompositionSession(comp, required_ctx) as iso_recheck:
-        iso_recheck.render_frame(0)
-        assert iso_recheck._executor is not None
-
-    # Explicit SandboxProfile(helper="none") refused under settings=ISOLATION_REQUIRED (even without env var)
-    none_profile = SandboxProfile(helper="none", policy="TRUSTED_LOCAL_ONLY")
-    with pytest.raises(DomainError) as scene_err:
-        CompositionSession(comp, required_ctx, sandbox=none_profile)
-    assert scene_err.value.payload["code"] == "SANDBOX_UNAVAILABLE"
-
-    # Missing bwrap with in-process Settings(browser_isolation="ISOLATION_REQUIRED") fails closed
-    monkeypatch.setattr("vidcraft.render.browser_executor.which", lambda _name: None)
-    with pytest.raises(DomainError) as no_bwrap_err:
-        CompositionSession(comp, SceneRenderContext(settings=required_settings))
-    assert no_bwrap_err.value.payload["code"] == "SANDBOX_UNAVAILABLE"
 
 
 def test_posix_kill_process_tree_terminates_descendants() -> None:
