@@ -24,13 +24,17 @@
   color/VFR changes, preserves timeline placement and edit stacks, stores
   copy-mode versions under `source/revisions/`, bumps project revision and
   pins a new asset snapshot, invalidates content-addressed caches and derived
-  thumbs/waves, and supports `revert_asset` as a new asset revision. Original
-  bytes are never overwritten.
+  thumbs/waves, and supports `revert_asset` as a new asset revision validated
+  against the current timeline usages with the same conflict/review rules
+  (dry-run, `base_revision`, `allow_review_required`). Original bytes are never
+  overwritten.
 - **Portability/security:** `package` optionally includes single referenced
   source files (`include_sources=true`, 128 MiB cap, excludes dependency trees,
   `.env`/credentials/keys/model weights and symlinks); handoff records
-  `external_sources`; missing/changed sources are warnings, not invalid
-  projects. Existing 42 Full / 10 Simple MCP tools are unchanged; all new
+  `external_sources`; missing sources are portability warnings, while a changed
+  linked source fails packaging/validation instead of shipping stale bytes (the
+  project itself remains valid and playable). Existing 42 Full / 10 Simple MCP
+  tools are unchanged; all new
   behavior uses existing tools/actions and no new dependencies.
 - **Verification:** focused offline suites `tests/test_phase5a_interop.py` and
   `tests/test_phase5a_sequences.py`; see Phase 5 PR checks for full CI and

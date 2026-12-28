@@ -119,7 +119,8 @@ def project_maintain_impl(settings, inp) -> dict:
             report = revert_asset(
                 settings, inp.project_id, inp.asset_id,
                 asset_revision=inp.asset_revision, dry_run=inp.dry_run,
-                base_revision=inp.base_revision)
+                base_revision=inp.base_revision,
+                allow_review_required=inp.allow_review_required)
             return ok(report, report["revision"])
         if inp.action == "compatibility":
             if not inp.project_id:

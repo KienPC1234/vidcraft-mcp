@@ -68,7 +68,7 @@ class MaintainIn(BaseModel):
     replacement_path: str = Field(default="", description="replace_asset/compatibility: candidate artifact inside approved roots")
     asset_revision: int | None = Field(default=None, ge=1, description="revert_asset: target asset revision (default: previous)")
     verify_hash: bool = Field(default=False, description="source_status/compatibility: verify file sha256 instead of size/mtime")
-    allow_review_required: bool = Field(default=False, description="replace_asset: explicitly accept reviewed compatibility warnings")
+    allow_review_required: bool = Field(default=False, description="replace_asset/revert_asset: explicitly accept reviewed compatibility warnings")
     include_sources: bool = Field(default=False, description="package: optionally include referenced external source files (not directories)")
 
 

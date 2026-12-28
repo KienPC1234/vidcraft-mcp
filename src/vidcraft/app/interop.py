@@ -703,6 +703,21 @@ def _candidate_meta(s: Settings, path: Path, kind: str) -> tuple[dict[str, Any],
     return meta, report
 
 
+def _current_report(s: Settings, project_id: str, info: dict[str, Any],
+                    kind: str) -> tuple[dict[str, Any], bool]:
+    """Probe the current artifact; fall back to manifest metadata if unreadable."""
+    report = report_from_record(info)
+    readable = False
+    try:
+        path = _resolve_asset(s, project_id, info)
+        if path.is_file():
+            report = technical_report(s, path, kind)
+            readable = True
+    except Exception:  # noqa: BLE001 — corrupt/missing old artifact must not block review
+        pass
+    return report, readable
+
+
 def _resolve_replacement_path(s: Settings, raw: str) -> Path:
     text = str(raw or "").strip()
     if not text or len(text) > 1024 or "\x00" in text or any(ord(c) < 32 for c in text):
@@ -862,7 +877,14 @@ def _evaluate_replacement(
                 "previous_source_frames": int(diffs["frame_count_old"])})
         if report_audio(new_report) and not report_audio(old_report):
             warnings.append({"code": "AUDIO_ADDED", "message": "Replacement adds an audio stream"})
-        if report_audio(old_report) and not report_audio(new_report):
+        if usage.get("has_audio_usage") and not report_audio(new_report):
+            conflicts.append({
+                "code": "AUDIO_REQUIRED_FOR_CLIP",
+                "message": ("Replacement has no audio stream while audio-track clips "
+                            "use this video's audio"),
+                "suggestion": ("export a replacement with audio, or remove/relink the affected "
+                               "audio clips explicitly")})
+        elif report_audio(old_report) and not report_audio(new_report):
             warnings.append({
                 "code": "AUDIO_REMOVED", "severity": "warn",
                 "message": "Replacement removes the previous audio stream"})
@@ -1057,15 +1079,7 @@ def replace_asset(
             candidate_kind = _classify_extension(ext, candidate_path)
         except DomainError:
             candidate_kind = "unsupported"
-        old_report = report_from_record(info)
-        old_readable = False
-        try:
-            old_path = _resolve_asset(s, project_id, info)
-            if old_path.is_file():
-                old_report = technical_report(s, old_path, old_kind)
-                old_readable = True
-        except Exception:  # noqa: BLE001 — corrupt old artifact must not block replacement
-            pass
+        old_report, old_readable = _current_report(s, project_id, info, old_kind)
         if candidate_kind != old_kind:
             diffs = compare_technical(old_report, {"kind": candidate_kind})
             compat = _evaluate_replacement(project, info, old_report,
@@ -1247,8 +1261,13 @@ def revert_asset(
     asset_revision: int | None = None,
     dry_run: bool = False,
     base_revision: int | None = None,
+    allow_review_required: bool = False,
 ) -> dict[str, Any]:
-    """Restore an earlier artifact version as a NEW revision (never reuses ids)."""
+    """Restore an earlier artifact version as a NEW revision (never reuses ids).
+
+    The restored bytes are validated against CURRENT timeline usages with the
+    same compatibility rules as ``replace_asset`` before any mutation happens.
+    """
     with project_lock(s, project_id):
         try:
             project = load_project(s, project_id)
@@ -1305,6 +1324,8 @@ def revert_asset(
                       location={"asset_id": asset_id, "asset_revision": target.get("asset_revision")},
                       details={"reason": "ASSET_REVISION_HASH_MISMATCH",
                                "path": str(restored_path)})
+        usages = _usage_index(project, asset_id)
+        clip_count = len({u["clip_id"] for u in usages})
         all_revs = [current_rev] + [int(h.get("asset_revision") or 0)
                                     for h in history if isinstance(h, dict)]
         new_rev = max(all_revs) + 1
@@ -1312,24 +1333,86 @@ def revert_asset(
         snapshot.pop("asset_history", None)
         snapshot.setdefault("asset_revision", current_rev)
         new_history = [copy.deepcopy(h) for h in history] + [snapshot]
-        report: dict[str, Any] = {
+        base_report: dict[str, Any] = {
             "schema_version": REPORT_SCHEMA_VERSION,
             "project_id": project_id, "asset_id": asset_id,
             "dry_run": dry_run, "changed": True,
             "restored_from": int(target.get("asset_revision") or 0),
             "previous_asset_revision": current_rev,
+            "asset_revision": new_rev,
             "new_asset_revision": new_rev,
             "revision": project.revision,
             "would_be_revision": project.revision + 1,
             "sha256": expected_sha,
             "kind": restored_kind,
-            "usages_preserved": _usage_index(project, asset_id),
-            "cache_invalidation": {"content_addressed": True, "sha_changed": True,
+            "usages": usages,
+            "usages_preserved": usages,
+            "clips_preserved": clip_count,
+            "cache_invalidation": {"content_addressed": True,
                                    "old_sha256": info.get("sha256", ""),
                                    "new_sha256": expected_sha},
+            "source_link_preserved": isinstance(info.get("external_source"), dict),
         }
+        if expected_sha and expected_sha == str(info.get("sha256") or ""):
+            base_report.update({
+                "changed": False, "status": "CURRENT", "compatible": True,
+                "would_apply": False, "requires_review": False,
+                "asset_revision": current_rev, "new_asset_revision": current_rev,
+                "would_be_revision": project.revision,
+                "cache_invalidation": {"content_addressed": True, "sha_changed": False},
+                "note": "Restored revision bytes are identical to the current artifact; no revision created",
+            })
+            return base_report
+        old_kind = str(info.get("kind") or "")
+        old_report, old_readable = _current_report(s, project_id, info, old_kind)
+        try:
+            restored_report = technical_report(s, restored_path, restored_kind)
+        except DomainError as exc:
+            raise err("CONFLICT",
+                      f"Bytes for asset revision {target.get('asset_revision')} cannot be probed",
+                      location={"asset_id": asset_id,
+                                "asset_revision": target.get("asset_revision")},
+                      details={"reason": "ASSET_REVISION_UNREADABLE",
+                               "path": str(restored_path),
+                               "probe_error": exc.payload.get("message", "")}) from None
+        diffs = compare_technical(old_report, restored_report)
+        compat = _evaluate_replacement(project, info, old_report, restored_report,
+                                       restored_kind, diffs, usages)
+        would_apply = bool(compat["conflicts"] == [] and
+                           (not compat["requires_review"] or allow_review_required))
+        base_report.update({
+            "status": compat["status"],
+            "compatible": compat["compatible"],
+            "would_apply": would_apply,
+            "requires_review": compat["requires_review"],
+            "requires_review_opt_in": bool(compat["requires_review"] and allow_review_required),
+            "technical": {"old": old_report, "old_artifact_readable": old_readable,
+                          "candidate": restored_report,
+                          "differences": diffs["differences"]},
+            "compatibility": compat,
+            "cache_invalidation": {
+                "content_addressed": True, "sha_changed": True,
+                "old_sha256": info.get("sha256", ""),
+                "new_sha256": expected_sha,
+                "note": "Render/preview cache keys include asset sha256; derived thumbs/waves regenerated",
+            },
+        })
         if dry_run:
-            return report
+            return base_report
+        if compat["conflicts"]:
+            first = compat["conflicts"][0]
+            raise err("CONFLICT", first["message"],
+                      location={"asset_id": asset_id},
+                      details={"reason": first["code"],
+                               "conflicts": compat["conflicts"], "report": base_report},
+                      suggestions=([{"hint": first["suggestion"]}] if first.get("suggestion") else None))
+        if compat["requires_review"] and not allow_review_required:
+            raise err("CONFLICT",
+                      "Reverting changes technical properties and needs explicit review",
+                      location={"asset_id": asset_id},
+                      details={"reason": "REVIEW_REQUIRED",
+                               "warnings": compat["warnings"], "report": base_report},
+                      suggestions=[{"hint": "re-run revert_asset with allow_review_required=true after review"}])
         new_info: dict[str, Any] = copy.deepcopy(restored)
         for keep in ("asset_id", "media_mode", "provenance",
                      "external_source", "edit_stack", "edit_stack_version"):
@@ -1344,9 +1427,12 @@ def revert_asset(
         new_info.pop("waves", None)
         _replace_with_snapshot(s, project_id, asset_id, manifest, project, new_info)
         derived = _regenerate_derivatives(s, project_id, asset_id, new_info, restored_path)
-        report["revision"] = project.revision
-        report["cache_invalidation"]["derived_touched"] = derived
-        return report
+        base_report["revision"] = project.revision
+        base_report["status"] = ("compatible_with_warnings"
+                                 if compat["warnings"] else "compatible")
+        base_report["compatibility"]["status"] = base_report["status"]
+        base_report["cache_invalidation"]["derived_touched"] = derived
+        return base_report
 
 
 def packaging_source_entry(

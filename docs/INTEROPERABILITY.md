@@ -195,6 +195,8 @@ Hard conflicts (no commit; returns `CONFLICT` with details):
   timeline placement is never shifted or truncated automatically;
 - `FPS_MISMATCH`: frame rate changed while video/audio clips use the asset;
 - `ALPHA_REQUIRED_FOR_MATTE`: alpha removed while used as an alpha matte;
+- `AUDIO_REQUIRED_FOR_CLIP`: audio removed while audio-track clips use this
+  video asset's audio;
 - `REPLACEMENT_UNSUPPORTED`: unreadable/unsupported candidate media.
 
 Warnings that require explicit review (`review_required`):
@@ -209,10 +211,20 @@ creating a revision.
 
 On commit the project revision advances, a new `assets.vN.json` snapshot is
 pinned, derived thumbnails/waveforms are regenerated, and content-addressed
-render/preview caches pick up the new sha256. `project_maintain(action="revert_asset")`
-restores a previous `asset_revision` as a **new** asset revision and project
-revision (for example `r1 -> r2 -> r3(revert r1)`), never deleting stored
-versions and preserving current source associations.
+render/preview caches pick up the new sha256.
+
+`project_maintain(action="revert_asset")` restores a previous `asset_revision`
+as a **new** asset revision and project revision (for example
+`r1 -> r2 -> r3(revert r1)`), never deleting stored versions and preserving
+current source associations. Revert runs the same compatibility validation as
+replacement against the **current** timeline usages: a historical artifact that
+can no longer cover current clips (or that lacks required alpha/audio, changes
+FPS, aspect ratio, etc.) is reported with the same conflict / `review_required`
+rules and rejected before any mutation. Use `dry_run=true` to preview, pass
+`base_revision` to guard against concurrent edits, and pass
+`allow_review_required=true` only after reviewing a `review_required` report.
+Reverting to bytes identical to the current artifact returns `changed=false`
+without creating a revision.
 
 ## Project portability
 
