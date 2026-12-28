@@ -858,7 +858,7 @@ def test_malformed_manifest_rel_reports_diagnostics_instead_of_crashing(env):
     assert comp["artifact_status"] == "UNLINKED"
 
 
-def test_overlay_window_is_end_exclusive_and_alpha_linked(env, monkeypatch):
+def test_overlay_alpha_metadata_and_window_render(env, monkeypatch):
     if not HAS_FFMPEG:
         pytest.skip("FFmpeg required")
     s, pid, tmp = env
@@ -870,9 +870,9 @@ def test_overlay_window_is_end_exclusive_and_alpha_linked(env, monkeypatch):
     _patch(pid, 1, [
         {"op": "add_track", "track_id": "O1", "type": "overlay"},
         {"op": "insert_clip", "track_id": "V1", "asset_id": base_id,
-         "at_frame": 0, "duration_frames": 6},
+         "at_frame": 0, "duration_frames": 15},
         {"op": "insert_clip", "track_id": "O1", "asset_id": overlay_id,
-         "at_frame": 2, "duration_frames": 2},
+         "at_frame": 10, "duration_frames": 3},
     ])
     assert get_assets_manifest(s, pid)[overlay_id]["alpha"] is True
     from vidcraft.codevideo.trust import TrustStore
@@ -903,10 +903,10 @@ def test_overlay_window_is_end_exclusive_and_alpha_linked(env, monkeypatch):
         counts.append(int(((frame[:, :, 2] > 180) & (frame[:, :, 1] > 90) &
                            (frame[:, :, 0] < 80)).sum()))
     cap.release()
-    assert len(counts) == 6
-    assert counts[2] > 100 and counts[3] > 100
-    assert counts[4] == 0
-    assert counts[0] == 0 and counts[1] == 0
+    assert len(counts) == 15
+    assert max(counts[:10]) == 0
+    assert counts[10] > 100 and counts[11] > 100 and counts[12] > 100
+    assert counts[13] == 0 and counts[14] == 0
 
 
 def test_compare_technical_reports_differences():
