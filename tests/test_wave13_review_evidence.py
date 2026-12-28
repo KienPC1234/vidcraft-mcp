@@ -2,8 +2,10 @@
 from __future__ import annotations
 
 import json
+import pytest
 import math
 import subprocess
+import time
 import sys
 import wave
 from pathlib import Path
@@ -441,11 +443,23 @@ def test_mcp_trace_proxy_call_client_and_eval_rubric_smoke(tmp_path: Path) -> No
         job = exp["data"]
     else:
         job_id = exp["data"]["job_id"]
-        while True:
-            st = job_get_impl(s, pid, job_id, wait_ms=15000)
-            job = st["data"]["job"]
-            if job["status"] in {"completed", "failed", "cancelled"}:
-                break
+        deadline = time.monotonic() + 180
+        job = {}
+        try:
+            while time.monotonic() < deadline:
+                remaining_ms = int(max(1, min(15000, (deadline - time.monotonic()) * 1000)))
+                st = job_get_impl(s, pid, job_id, wait_ms=remaining_ms)
+                assert st["ok"], st
+                job = st["data"]["job"]
+                if job["status"] in {"completed", "failed", "cancelled"}:
+                    break
+            else:
+                pytest.fail(f"export job timed out; last job={job}")
+        finally:
+            if job.get("status") not in {"completed", "failed", "cancelled"}:
+                from vidcraft.mcp.tools.timeline import job_cancel_impl
+
+                job_cancel_impl(s, pid, job_id)
     assert job["status"] == "completed", job
     export_path = Path(job["artifacts"]["export"])
 

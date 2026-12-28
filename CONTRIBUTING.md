@@ -71,9 +71,35 @@ uv run ruff check src tests
 uv run pytest -q
 ```
 
-CI runs the core checks on Linux and Windows on Python 3.12.
-The full regression suite runs in four Linux shards on Python 3.11.
-Manual CI dispatch runs the full suite with managed Chromium per OS.
+CI runs the core checks (`tests/core`, plus lint/types/lockfile on Linux) on
+Linux and Windows with Python 3.12. Non-doc PRs and pushes to `master` run the
+full regression suite in four duration-balanced Linux shards on Python 3.11
+with managed Chromium; `tests/core` is excluded from the shard assignment to
+avoid repeating every core test, and integration shard 0 runs a short
+`tests/core` parity step on Python 3.11 (both Linux and Windows on manual
+dispatch). Docs/skills-only changes run lightweight documentation/skill checks
+(including release/RFC documentation contracts) instead of the full matrix,
+while `ci-ok` always reports the aggregate status. Manual CI dispatch runs the
+full matrix on Linux and Windows.
+
+Useful focused commands:
+
+```bash
+uv run pytest tests/core -q                            # fast core checks
+uv run pytest tests/test_expansion_skills.py -q        # docs/skills contracts
+uv run pytest tests/test_wave9_providers.py tests/test_wave10_keyless_providers.py -q
+uv run pytest tests/test_wave13_incremental_render.py tests/test_wave12_hybrid_compositing.py -q
+uv run pytest tests/test_browser_executor.py -q
+VIDCRAFT_REMOTION_E2E=1 uv run pytest tests/test_remotion_timeline_e2e.py -q
+```
+
+To preview shard assignment without running tests:
+`uv run python .github/scripts/test_shard.py 0 4 --dry-run`.
+To refresh `.github/test-timings.json` from a full run with JUnit XML:
+`uv run pytest -q --junitxml=junit.xml`, then
+`uv run python .github/scripts/collect_test_timings.py --platform linux --input junit.xml --output .github/test-timings.json`
+(use `--platform windows` from a Windows run; missing platform data falls back
+to the other platform/default weights).
 
 - [ ] CLA signed via bot
 - [ ] Golden test + QA gate for every new effect or op

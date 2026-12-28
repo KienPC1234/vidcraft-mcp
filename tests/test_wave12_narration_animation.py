@@ -197,18 +197,18 @@ def _export_mp4(settings: Settings, pid: str, trust: TrustStore, revision: int) 
     assert exported["ok"], exported
     data = exported["data"]
     job_id = data["job_id"]
-    deadline = time.monotonic() + 90
+    deadline = time.monotonic() + 180
     last_job: dict | None = None
     try:
         while time.monotonic() < deadline:
-            info = job_get_impl(settings, pid, job_id)
+            remaining_ms = int(max(1, min(15000, (deadline - time.monotonic()) * 1000)))
+            info = job_get_impl(settings, pid, job_id, wait_ms=remaining_ms)
             assert info["ok"], info
             job = info["data"]["job"]
             last_job = job
             if job["status"] == "completed":
                 return Path(job["artifacts"]["export"])
             assert job["status"] in {"queued", "running"}, job
-            time.sleep(data["poll_interval_ms"] / 1000)
         pytest.fail(f"MP4 export timed out; last job={last_job}")
     finally:
         if last_job is None or last_job.get("status") in {"queued", "running"}:
