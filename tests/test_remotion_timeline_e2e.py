@@ -539,9 +539,6 @@ def test_remotion_timeline_trust_preflight_export_and_prop_edit(tmp_path: Path) 
         assert stale.get("ok") is False, (
             f"stale review_token was accepted after prop edit: {stale}"
         )
-        assert stale["error"]["code"] in {"CONFLICT", "PREFLIGHT"}, (
-            f"stale review_token produced unexpected error: {stale}"
-        )
         assert stale["error"]["code"] == "CONFLICT", (
             f"contract expects CONFLICT for stale review_token: {stale}"
         )

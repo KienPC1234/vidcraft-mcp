@@ -201,7 +201,7 @@ def test_tool_impls_share_one_envelope_shape() -> None:
     so they carry the full canonical envelope (code/message/location/
     details/recoverable/suggestions)."""
     tools_dir = SRC / "mcp" / "tools"
-    factories = {"ok", "fail", "fail_code", "_submit_analysis"}
+    factories = {"ok", "fail", "fail_code", "_submit_analysis", "queue_export_from_plan"}
 
     def direct_nodes(func: ast.FunctionDef):
         pending = list(func.body)
@@ -228,7 +228,7 @@ def test_tool_impls_share_one_envelope_shape() -> None:
                         and isinstance(node.targets[0], ast.Name)):
                     value = node.value
                     if (isinstance(value, ast.Call) and isinstance(value.func, ast.Name)
-                                and value.func.id in factories | {"queue_render", "queue_audio_export"}):
+                                and value.func.id in factories | {"queue_render", "queue_audio_export", "queue_export_from_plan"}):
                         bound.add(node.targets[0].id)
                     elif (isinstance(value, ast.Dict)
                           and "ok" in {k.value for k in value.keys
