@@ -8,9 +8,10 @@
   with safe fallbacks for missing/malformed timings, new/deleted/renamed modules,
   empty shards and `--dry-run`. `tests/core` is excluded from shard assignment;
   integration shard 0 runs a short Python 3.11 `tests/core` parity step. Local
-  predicted shard loads: **312.0 / 312.0 / 308.9 / 311.9 s** versus old
-  alphabetical **257.0 / 296.6 / 265.8 / 425.4 s** (imbalance max-vs-mean
-  **36.7% → 0.3%**).
+  predicted shard loads: **312.0 / 312.0 / 311.9 / 311.9 s** versus old
+  alphabetical **260.0 / 296.6 / 265.8 / 425.4 s** (max-vs-mean imbalance
+  **36.4% → <0.1%**, max/min ratio **1.64 → 1.00**; `test_gui_state.py` uses
+  the 3.0 s default fallback).
 - **CI optimization:** branch pushes no longer duplicate PR runs (`push` only
   `master`); PR concurrency cancels stale runs while master/manual runs get
   unique groups; a conservative fail-open `change_scope.py` classifier skips
@@ -22,14 +23,17 @@
   direct smoke test (full CLI flagship E2E retained); memoized repeated host
   probes in the P03 setup integration test; bounded long-poll + cancel cleanup
   in narration/review-evidence export waits; clearer strict-preflight assertion
-  in creator baseline; removed dead `_tiny_wav` helper. No tests skipped or
+  in creator baseline; removed dead `_tiny_wav` helper; closed the persistent
+  preview browser pool at test-module teardown so balanced browser-heavy shards
+  cannot leak Chromium descendants into containment security tests; bounded
+  kernel teardown grace in those zero-orphan assertions. No tests skipped or
   assertions weakened.
 - **Verification:** local monolithic run recorded 1927 passed/13 skipped with 7
   failures caused by an attempted session-scoped font fixture breaking per-test
   `allowed_roots`; fixture reverted to function scope and all 7 tests rerun
   green (effective **1934 passed, 13 skipped, 0 failed**). Sharding/CI routing
   unit suites: `tests/test_shard_tooling.py` (38) and
-  `tests/core/test_ci_routing.py` (15). Branch CI results (including manual
+  `tests/core/test_ci_routing.py` (16). Branch CI results (including manual
   Windows dispatch) are recorded in the Phase 4A PR.
 
 

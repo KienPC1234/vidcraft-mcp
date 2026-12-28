@@ -11,7 +11,7 @@ import numpy as np
 from click.testing import CliRunner
 
 from vidcraft import cli
-from vidcraft.app.demo import generate_ambient_bed, run_flagship_demo, run_smoke_demo
+from vidcraft.app.demo import generate_ambient_bed, run_smoke_demo
 from vidcraft.app.projects import open_project
 from vidcraft.app.showcase import SHOWCASE_NAMES, run_showcase
 from vidcraft.codevideo.trust import TrustStore
@@ -202,4 +202,3 @@ def test_p01_smoke_function_directly(tmp_path: Path) -> None:
     # The flagship render is exercised end-to-end (with reopen/edit/QA) by
     # test_p01_flagship_demo_offline_reopen_and_edit above; avoid encoding an
     # identical flagship MP4 a second time in the same test module.
-    assert callable(run_flagship_demo)

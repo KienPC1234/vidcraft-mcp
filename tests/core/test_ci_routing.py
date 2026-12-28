@@ -147,11 +147,17 @@ def test_required_jobs_always_report_and_heavy_work_is_guarded() -> None:
     assert "needs.changes.result == 'success'" in integration_steps[0]["if"]
     heavy_steps = [s for s in integration_steps if "needs.changes.result != 'success'" in str(s.get("if", ""))]
     assert len(heavy_steps) >= 8
+    combined_conditions = [str(s.get("if", "")) for s in heavy_steps]
     assert all(
-        "needs.changes.result != 'success' || needs.changes.outputs.heavy == 'true'" in str(s.get("if", ""))
-        or "needs.changes.result != 'success' || needs.changes.outputs.heavy == 'true'" in str(s.get("if", ""))
-        for s in heavy_steps
-        if "runner.os" not in str(s.get("if", "")) and "chromium-cache" not in str(s.get("if", ""))
+        "needs.changes.result != 'success' || needs.changes.outputs.heavy == 'true'" in cond
+        for cond in combined_conditions
+    )
+    # OS/shard-gated heavy steps must parenthesize the fail-open expression so
+    # a classifier failure cannot run Linux-only steps on Windows or vice versa.
+    os_conditions = [cond for cond in combined_conditions if "runner.os" in cond]
+    assert os_conditions and all(
+        "(needs.changes.result != 'success' || needs.changes.outputs.heavy == 'true')" in cond
+        for cond in os_conditions
     )
     parity = [s for s in integration_steps if s.get("name") == "Core parity on integration Python (shard 0)"]
     assert parity and "tests/core" in parity[0]["run"] and "matrix.shard == 0" in parity[0]["if"]
