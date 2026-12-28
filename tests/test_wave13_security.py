@@ -68,6 +68,50 @@ def _descendant_pids(root_pid: int) -> list[int]:
     return out
 
 
+def _descendant_chrome_pids(*, include_chromium: bool = False) -> list[int]:
+    prefixes = ("chrome", "chromium") if include_chromium else ("chrome",)
+    pids: list[int] = []
+    for pid in _descendant_pids(os.getpid()):
+        comm_path = Path("/proc") / str(pid) / "comm"
+        try:
+            comm = comm_path.read_text(encoding="ascii", errors="ignore").strip()
+        except OSError:
+            continue
+        if comm.startswith(prefixes):
+            pids.append(pid)
+    return pids
+
+
+def _descendant_driver_pids() -> list[int]:
+    pids: list[int] = []
+    for pid in _descendant_pids(os.getpid()):
+        cmdline_path = Path("/proc") / str(pid) / "cmdline"
+        try:
+            cmdline = cmdline_path.read_bytes()
+        except OSError:
+            continue
+        if b"playwright/driver" in cmdline:
+            pids.append(pid)
+    return pids
+
+
+def _wait_until_no_descendants(
+    *,
+    include_chromium: bool = False,
+    include_driver: bool = False,
+    timeout: float = 5.0,
+) -> list[int]:
+    """Bound the kernel teardown grace period after process-group SIGKILL."""
+    deadline = time.monotonic() + timeout
+    while True:
+        leftover = _descendant_chrome_pids(include_chromium=include_chromium)
+        if include_driver:
+            leftover += _descendant_driver_pids()
+        if not leftover or time.monotonic() >= deadline:
+            return leftover
+        time.sleep(0.05)
+
+
 def _proc_environ(pid: int) -> dict[str, str]:
     raw = (Path("/proc") / str(pid) / "environ").read_bytes()
     env: dict[str, str] = {}
@@ -431,12 +475,7 @@ def test_driver_containment_and_real_chromium_under_bwrap(
     while Path(f"/proc/{driver_pid}").exists() and time.monotonic() < deadline:
         time.sleep(0.05)
     assert not Path(f"/proc/{driver_pid}").exists()
-    assert not [
-        pid
-        for pid in _descendant_pids(os.getpid())
-        if (Path("/proc") / str(pid) / "comm").exists()
-        and (Path("/proc") / str(pid) / "comm").read_text(encoding="ascii", errors="ignore").strip().startswith("chrome")
-    ]
+    assert not _wait_until_no_descendants()
 
 
 @requires_linux_isolation
@@ -592,16 +631,4 @@ def test_hostile_negative_controls_and_timeout_cleanup(tmp_path: Path) -> None:
             hang_exec.render(0)
         assert err_caught.value.payload["code"] == "BROWSER_RENDER_FAILED"
 
-    descendants = _descendant_pids(os.getpid())
-    assert not [
-        pid
-        for pid in descendants
-        if (Path("/proc") / str(pid) / "comm").exists()
-        and (Path("/proc") / str(pid) / "comm").read_text(encoding="ascii", errors="ignore").strip().startswith(("chrome", "chromium"))
-    ]
-    assert not [
-        pid
-        for pid in descendants
-        if (Path("/proc") / str(pid) / "cmdline").exists()
-        and b"playwright/driver" in (Path("/proc") / str(pid) / "cmdline").read_bytes()
-    ]
+    assert not _wait_until_no_descendants(include_chromium=True, include_driver=True)

@@ -2,85 +2,184 @@ name: CI
 
 on:
   push:
-    branches: ["**"]
+    branches: ["master"]
   pull_request:
   workflow_dispatch:
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
-  cancel-in-progress: ${{ github.event_name != 'workflow_dispatch' }}
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  changes:
+    name: change-scope
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      scope: ${{ steps.scope.outputs.scope }}
+      heavy: ${{ steps.scope.outputs.heavy }}
+      docs_only: ${{ steps.scope.outputs.docs_only }}
+      categories: ${{ steps.scope.outputs.categories }}
+      reason: ${{ steps.scope.outputs.reason }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - id: scope
+        name: Classify changed files (fails open to full CI)
+        env:
+          BASE_SHA: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || (github.event_name == 'push' && github.event.before || '') }}
+          HEAD_SHA: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
+          FORCE_HEAVY: ${{ github.event_name == 'workflow_dispatch' }}
+        run: |
+          if [ "$FORCE_HEAVY" = "true" ]; then
+            python3 .github/scripts/change_scope.py --base "$BASE_SHA" --head "$HEAD_SHA" --force-heavy
+          else
+            python3 .github/scripts/change_scope.py --base "$BASE_SHA" --head "$HEAD_SHA"
+          fi
+
   core:
+    name: core (${{ matrix.os }})
+    needs: changes
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, windows-latest]
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           enable-cache: true
       - run: uv sync --frozen --extra dev --python 3.12
-      - run: uv run --no-sync pytest tests/core
-      - if: runner.os == 'Linux'
+      - name: Core tests (code change)
+        if: needs.changes.result != 'success' || needs.changes.outputs.heavy == 'true'
+        run: uv run --no-sync pytest tests/core
+      - name: Documentation and skill checks (docs/skills-only change)
+        if: needs.changes.result == 'success' && needs.changes.outputs.heavy != 'true'
+        run: |
+          uv run --no-sync pytest tests/test_expansion_skills.py -q
+          uv run --no-sync pytest tests/test_p11_hardening.py -q -k "documentation or rfc"
+      - name: Lint, types and lockfile (Linux, code change)
+        if: runner.os == 'Linux' && (needs.changes.result != 'success' || needs.changes.outputs.heavy == 'true')
         run: |
           uv lock --check
           uv run --no-sync ruff check src tests
           uv run --no-sync mypy src
 
   integration:
+    name: integration (${{ matrix.os }}, ${{ matrix.shard }})
+    needs: changes
     strategy:
       fail-fast: false
       matrix:
         os: ${{ fromJSON(github.event_name == 'workflow_dispatch' && '["ubuntu-latest","windows-latest"]' || '["ubuntu-latest"]') }}
         shard: [0, 1, 2, 3]
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
     steps:
+      - name: Docs/skills-only no-op
+        if: needs.changes.result == 'success' && needs.changes.outputs.heavy != 'true'
+        run: |
+          echo "Docs/skills-only change: full integration skipped."
+          echo "scope=${{ needs.changes.outputs.scope }} categories=${{ needs.changes.outputs.categories }} reason=${{ needs.changes.outputs.reason }}"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: needs.changes.result != 'success' || needs.changes.outputs.heavy == 'true'
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        if: needs.changes.result != 'success' || needs.changes.outputs.heavy == 'true'
         with:
           enable-cache: true
       - name: Install FFmpeg (Linux)
-        if: runner.os == 'Linux'
+        if: (needs.changes.result != 'success' || needs.changes.outputs.heavy == 'true') && runner.os == 'Linux'
         timeout-minutes: 5
         run: |
-          apt_options=(-o Acquire::Retries=2 -o Acquire::http::Timeout=25 -o Acquire::https::Timeout=25)
-          sudo apt-get "${apt_options[@]}" update
-          sudo apt-get "${apt_options[@]}" install -y ffmpeg
+          if ! command -v ffmpeg >/dev/null 2>&1; then
+            apt_options=(-o Acquire::Retries=2 -o Acquire::http::Timeout=25 -o Acquire::https::Timeout=25)
+            sudo apt-get "${apt_options[@]}" update
+            sudo apt-get "${apt_options[@]}" install -y ffmpeg
+          fi
       - name: Install FFmpeg (Windows)
-        if: runner.os == 'Windows'
+        if: (needs.changes.result != 'success' || needs.changes.outputs.heavy == 'true') && runner.os == 'Windows'
+        timeout-minutes: 10
         run: choco install ffmpeg --no-progress -y
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        if: needs.changes.result != 'success' || needs.changes.outputs.heavy == 'true'
         with:
           node-version: "22"
+      - name: Cache npm downloads
+        if: needs.changes.result != 'success' || needs.changes.outputs.heavy == 'true'
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: ~/.npm
+          key: npm-global-${{ runner.os }}-esbuild-0.21.0-tailwind-4.3.5
       - name: Install Code Video build tools
+        if: needs.changes.result != 'success' || needs.changes.outputs.heavy == 'true'
         run: npm install --global esbuild@0.21.0 tailwindcss@4.3.5 @tailwindcss/cli@4.3.5
       - name: Sync integration dependencies
+        if: needs.changes.result != 'success' || needs.changes.outputs.heavy == 'true'
         run: uv sync --frozen --extra dev --extra codevideo-render --python 3.11
       - name: Check FFmpeg and local prerequisites
-        if: matrix.shard == 0
+        if: (needs.changes.result != 'success' || needs.changes.outputs.heavy == 'true') && matrix.shard == 0
         run: |
           ffmpeg -version
           uv run --no-sync vidcraft-doctor
           uv run --no-sync python -c "from vidcraft.codevideo.worker.toolchain import probe_toolchain; assert probe_toolchain()['tailwind_available']"
-      - name: Install managed Chromium (Linux)
-        if: runner.os == 'Linux'
+      - name: Cache managed Chromium
+        id: chromium-cache
+        if: needs.changes.result != 'success' || needs.changes.outputs.heavy == 'true'
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: |
+            ~/.cache/ms-playwright
+            ~/AppData/Local/ms-playwright
+          key: playwright-${{ runner.os }}-${{ hashFiles('uv.lock') }}
+      - name: Install managed Chromium (Linux, cache miss)
+        if: (needs.changes.result != 'success' || needs.changes.outputs.heavy == 'true') && runner.os == 'Linux' && steps.chromium-cache.outputs.cache-hit != 'true'
+        timeout-minutes: 10
         run: uv run --no-sync playwright install --with-deps chromium
-      - name: Install managed Chromium (Windows)
-        if: runner.os == 'Windows'
+      - name: Install Chromium system dependencies (Linux, cache hit)
+        if: (needs.changes.result != 'success' || needs.changes.outputs.heavy == 'true') && runner.os == 'Linux' && steps.chromium-cache.outputs.cache-hit == 'true'
+        timeout-minutes: 10
+        run: uv run --no-sync playwright install-deps chromium
+      - name: Install managed Chromium (Windows, cache miss)
+        if: (needs.changes.result != 'success' || needs.changes.outputs.heavy == 'true') && runner.os == 'Windows' && steps.chromium-cache.outputs.cache-hit != 'true'
+        timeout-minutes: 10
         run: uv run --no-sync playwright install chromium
       - name: Verify managed Chromium is discoverable
+        if: needs.changes.result != 'success' || needs.changes.outputs.heavy == 'true'
         run: uv run --no-sync python -c "from vidcraft.codevideo.runtime import probe_render; assert probe_render()['configured']"
       - name: Run regression suite
+        if: needs.changes.result != 'success' || needs.changes.outputs.heavy == 'true'
         timeout-minutes: 30
         run: uv run --no-sync python .github/scripts/test_shard.py ${{ matrix.shard }} 4
         env:
           UV_OFFLINE: "1"
+      - name: Core parity on integration Python (shard 0)
+        if: (needs.changes.result != 'success' || needs.changes.outputs.heavy == 'true') && matrix.shard == 0
+        run: uv run --no-sync pytest -q tests/core
       - name: Smoke installed wheel
-        if: matrix.shard == 0
+        if: (needs.changes.result != 'success' || needs.changes.outputs.heavy == 'true') && matrix.shard == 0
         shell: bash
         run: |
           uv build --wheel
           uv run --isolated --no-project --with ./dist/*.whl python -c "from vidcraft.resources import packaged_yaml; assert all(packaged_yaml(name).read_bytes() for name in ('formats.yaml','effects.yaml'))"
+
+  ci-ok:
+    name: ci-ok
+    if: always()
+    needs: [changes, core, integration]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Verify required job results
+        env:
+          CHANGES_RESULT: ${{ needs.changes.result }}
+          CORE_RESULT: ${{ needs.core.result }}
+          INTEGRATION_RESULT: ${{ needs.integration.result }}
+        run: |
+          echo "changes=$CHANGES_RESULT core=$CORE_RESULT integration=$INTEGRATION_RESULT"
+          if [ "$CHANGES_RESULT" != "success" ] || [ "$CORE_RESULT" != "success" ] || [ "$INTEGRATION_RESULT" != "success" ]; then
+            echo "A required CI job failed, was cancelled or was skipped."
+            exit 1
+          fi

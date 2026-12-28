@@ -13,7 +13,6 @@ from __future__ import annotations
 import json
 import shutil
 import subprocess
-from pathlib import Path
 
 import cv2
 import numpy as np
@@ -475,21 +474,6 @@ def test_two_disjoint_folds_compose(tmp_path, monkeypatch):
     # m2 sits after the first fold in the shifted clock.
     m2 = prepared.track("V1").clips[4]
     assert (m2.start_frame, m2.duration_frames) == (90, D)
-
-
-def _tiny_wav(path: Path) -> Path:
-    """One second of stereo silence (stdlib only; existence + decodable)."""
-    import struct
-    import wave
-
-    frames = 48000
-    with wave.open(str(path), "wb") as handle:
-        handle.setnchannels(2)
-        handle.setsampwidth(2)
-        handle.setframerate(48000)
-        handle.writeframes(struct.pack("<%dh" % (frames * 2),
-                                       *([0] * frames * 2)))
-    return path
 
 
 def test_styled_sides_refuse(tmp_path, monkeypatch):

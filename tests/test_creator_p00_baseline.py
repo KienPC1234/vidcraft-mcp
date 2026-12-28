@@ -182,6 +182,7 @@ def test_p00_baseline_e2e_workflow_and_persistence(tmp_path: Path) -> None:
         s, store, QAInspectIn(project_id=project_id, revision=rev, strict=True),
     )
     assert qa_res["ok"], qa_res
+    assert (qa_res["data"].get("preflight") or {}).get("ok") is True, qa_res["data"].get("preflight")
     token = qa_res["data"]["review_token"]
     export_sub = t_render.render_export_impl(
         s, store, project_id, revision=rev, strict=True, review_token=token, subtitles=True, preset="veryfast",
