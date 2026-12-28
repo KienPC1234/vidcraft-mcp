@@ -23,6 +23,14 @@ description: Deliver a complete VIDCraft project from source assets through prev
    For an editable handoff use `project_maintain(action="health")` and
    `project_maintain(action="package")`. Include the reported
    `linked_asset_ids` when explaining which originals the recipient needs.
+5. For externally generated media (3D, animation, generative images/video,
+   narration, design exports), ingest standard files, link editable sources
+   with `project_maintain(action="link_source")`, check
+   `project_maintain(action="source_status")`, and update rendered artifacts
+   only after `project_maintain(action="replace_asset", dry_run=true)`. Read
+   [external tool handoffs](references/external-tools.md) before coordinating
+   another MCP server or CLI; missing external tools must not block preview or
+   export of existing rendered assets.
 
 When using external or local discovered assets, preserve provenance and use
 `asset_provider(action="attribution")` to collect required credits before

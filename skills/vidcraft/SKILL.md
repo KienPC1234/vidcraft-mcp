@@ -17,6 +17,7 @@ description: Local-first AI video editing with VidCraft MCP. Route creator reque
    - Discover and apply P04 creator templates with `video_project(action="template_list")` / `video_project(action="apply_template")`; save reusable brand colors, fonts, logo and watermark tokens once with `video_project(action="brand_kit_set")`. Re-applying a template replaces its tagged layers idempotently without duplicate tracks.
    - Search existing local footage by metadata/transcript with `video_analyze(action="search", search_mode="local")` before importing or acquiring new media. External discovery/acquisition uses Full Mode `asset_provider` (see the Asset Finder skill).
    - For human review, mention the opt-in local browser Studio: `vidcraft studio` (loopback-only, token-authenticated). Frame comments and approvals written there are returned by `director` reviews and `video_status`.
+   - For externally generated 3D, animation, generative media or narration, hand off standard files and use the [external tool handoff reference](../vidcraft-project-workflow/references/external-tools.md) (linked sources, dry-run replacement, missing-tool recovery).
 3. Recovery:
    - On `CONFLICT`, reload current state with `video_history(action="list")` or `video_project(action="open")` and re-propose edits — never silently rebase.
    - On expired/restarted session (`NOT_FOUND`), reopen the project via `video_project(action="open")` with `project_id`; timeline and assets on disk remain preserved.

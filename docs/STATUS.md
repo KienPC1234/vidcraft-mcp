@@ -1,5 +1,44 @@
 # Current capabilities and release status
 
+## Phase 5B external tool workflows (`feat/phase5b-external-tool-workflows`, stacked on Phase 5A; draft PR)
+
+- **Tool strategy:** external creative tools remain optional and external;
+  this phase adds no new tool integrations, runtime dependencies, installer
+  steps or MCP-server discovery. Existing optional integrations (FFmpeg,
+  browser runtime, Remotion adapter, whisper.cpp STT) are unchanged.
+  Integration catalog and honest verification states live in
+  [Interoperability](INTEROPERABILITY.md) and the
+  [external-tool skill reference](../skills/vidcraft-project-workflow/references/external-tools.md).
+- **Sculta POC:** official v0.5.1 prebuilt Linux binary run in an isolated
+  `/tmp` directory (SHA-256 verified). Verified CLI `eval` (including
+  `--render`/`--out`) and `inspect`; the official Sculta MCP server was verified
+  separately with a direct local stdio JSON-RPC smoke (`initialize`,
+  `tools/list` = eval/inspect/tx/export, `eval`→GLB, `export`→PNG with inline
+  image), not through a commercial MCP host. Sculta CLI has no `export`
+  subcommand (`export` is an MCP tool). Demo A itself uses the CLI. GLB/PNG
+  handoff, linked `.sculta` source, Product Orbit timeline export, source
+  revision, replacement and reopen are demonstrated with original models (demo
+  evidence in the Phase 5B PR/report).
+- **Generic external workflows:** transparent PNG-sequence overlay export,
+  narration WAV replacement/duration conflict/revert, external image revision,
+  and missing-tool/source recovery export + relink verified offline via the
+  Phase 5A handoff with generic fixtures (`VERIFIED_FILE_HANDOFF`,
+  `VERIFIED_GENERIC_FIXTURE`). Blender, VoxCPM2, ComfyUI, Manim, Inkscape,
+  Playwright MCP and Figma MCP are documented/skill workflows only
+  (`NOT_INSTALLED` or `NOT_CONFIGURED`; no fabricated execution). Whisper.cpp's
+  existing optional STT integration is unchanged; its external binary was not
+  installed on this host (`NOT_INSTALLED`). External Remotion project handoff
+  is file-only; the existing optional adapter is untouched.
+- **OpenTimelineIO:** isolated `0.18.1` POC round-tripped rational timing,
+  tracks, clip and a text marker; effects/transforms/mattes/VCM are
+  metadata-only, text maps to markers and media references need relinking.
+  Recommendation: keep `timeline.json` canonical; no production OTIO subsystem
+  in this phase.
+- **Skill/docs:** updated `vidcraft-project-workflow` (+
+  `references/external-tools.md`) and primary `vidcraft` skill; focused guide in
+  [Interoperability](INTEROPERABILITY.md). No new skill packages, tools,
+  dependencies or plugin/catalog runtime.
+
 ## Phase 5A external media handoff (`feat/phase5a-external-media-handoff`; draft PR)
 
 - **Shared handoff:** existing `asset_ingest`/`asset_inspect` and project
@@ -31,17 +70,27 @@
   remove stale thumbs/waves and are reported instead of claimed; failed
   revision commits roll back manifest and revision-pinned snapshots. Original
   bytes are never overwritten.
-- **Portability/security:** `package` optionally includes single referenced
-  source files (`include_sources=true`, 128 MiB cap, excludes dependency trees,
-  `.env`/credentials/keys/model weights and symlinks); handoff records
-  `external_sources`; missing sources are portability warnings, while a changed
-  linked source fails packaging/validation instead of shipping stale bytes (the
-  project itself remains valid and playable). Existing 42 Full / 10 Simple MCP
-  tools are unchanged; all new
-  behavior uses existing tools/actions and no new dependencies.
-- **Verification:** focused offline suites `tests/test_phase5a_interop.py` and
-  `tests/test_phase5a_sequences.py`; see Phase 5 PR checks for full CI and
-  external-tool demonstrations. No new mandatory dependency, second asset
+- **Portability/security:** non-excluded project-relative source files are
+  included in the project archive; when a fingerprint was recorded
+  (`fingerprint=true`, the default) sha256 is verified; `package` optionally
+  includes single referenced external source files (`include_sources=true`,
+  128 MiB cap). Sensitive/dependency paths (`.env*`, credentials/keys, model
+  weights, `node_modules`, virtualenvs, VCS/cache dirs, symlinks) are excluded
+  from the project walk and external inclusion; handoff `external_sources` are
+  validated for archive presence and sha256 (when a fingerprint was recorded).
+  Missing sources are portability warnings; a changed linked source fails
+  packaging and `validate_package` hash validation instead of shipping stale
+  bytes (project portability validation reports it as a warning; the project
+  itself remains valid and playable). Archive validation accepts directory
+  entries, rejects unsafe/Windows-reserved member names, caps archives at
+  20,000 entries / 2 GiB uncompressed and rejects symlinked variant/snapshot
+  targets.
+  Existing 42 Full / 10 Simple MCP tools are unchanged; all new behavior uses
+  existing tools/actions and no new dependencies.
+- **Verification:** focused offline suites `tests/test_phase5a_interop.py`,
+  `tests/test_phase5a_sequences.py` and `tests/test_phase5a_hardening.py`
+  (62 tests); see Phase 5 PR checks for full CI and external-tool
+  demonstrations. No new mandatory dependency, second asset
   database, plugin framework or execution capability.
 
 ## Phase 4A engineering efficiency & CI (`perf/phase4a-ci-test-optimization`)
