@@ -29,7 +29,7 @@ from typing import Any
 from vidcraft.domain.models import Clip, Project
 
 #: Bump when the composition semantics for a frame change.
-FRAME_SIGNATURE_VERSION = "preview-frame/5"
+FRAME_SIGNATURE_VERSION = "preview-frame/6"
 
 _AUDIO_ONLY_CLIP_KEYS = frozenset({
     "gain_db", "fade_in_frames", "fade_out_frames", "audio_layout", "eq",
@@ -160,6 +160,10 @@ def _timing_payload(project: Project) -> dict:
     )
     return {
         "version": FRAME_SIGNATURE_VERSION,
+        # Effective authored duration includes audio tracks; the v1 reference
+        # timeline (and frame validity) depends on it, so trimming an audio
+        # clip below/above the video end must invalidate cached frames.
+        "duration_frames": int(project.duration_frames()),
         "canvas": [int(project.canvas.width), int(project.canvas.height)],
         "timebase": [int(project.timebase.fps_num), int(project.timebase.fps_den)],
         "profile_id": project.profile_id,
@@ -317,7 +321,20 @@ def _reference_project_payload(project: Project) -> dict:
     # the reference key is content-addressed, so omit the revision counter.
     data.pop("revision", None)
     for track in data.get("tracks", []) or []:
-        for clip in track.get("clips", []) or []:
+        is_audio_track = track.get("type") == "audio"
+        if is_audio_track:
+            # Muting an audio track cannot change video pixels.
+            track.pop("muted", None)
+        clips = track.get("clips", []) or []
+        for i, clip in enumerate(clips):
+            if is_audio_track:
+                # Audio clip timing can extend the project duration, so keep
+                # only timing/identity fields; gain/speed/src offsets do not
+                # affect the video-only reference pixels or length.
+                clips[i] = {k: clip[k] for k in
+                            ("id", "start_frame", "duration_frames", "enabled")
+                            if k in clip}
+                continue
             for key in _AUDIO_ONLY_CLIP_KEYS:
                 clip.pop(key, None)
     for key in ("audio_duck", "audio_loudness"):

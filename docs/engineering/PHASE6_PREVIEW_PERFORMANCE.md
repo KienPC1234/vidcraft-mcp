@@ -56,7 +56,7 @@ scaling), not the full S/M/L/L10/X harness.
 | M incremental export after asset replace (s) | 30.0 | 29.0 | -3.3% |
 | L full export (s) | 243.2 | 244.2 | ~0% |
 | L incremental export after overlay move (s) | 33.1 | 32.8 | ~0% |
-| Peak RSS (MB) | 1432.1 | 1386.1 | -3.2% |
+| Peak RSS, parent benchmark process `VmHWM` (MB) | 1432.1 | 1386.1 | -3.2% |
 | `PreviewFrameCache.put` at 3900 entries (ms) | 180.7 | 11.0 | **-94% (16.5x)** |
 | `PreviewFrameCache.put` at 2000 entries (ms) | 91.5 | 6.0 | **-93.5%** |
 
@@ -107,8 +107,13 @@ cancelled and the replacement frame completes in 200 ms (after) vs 324 ms
 Baseline JSON records `805b78a` (production `src/` identical to `c2d3459`).
 The after JSON was captured from the 6A worktree before its final commit
 (equivalent to `726bba1` for the hot paths). Follow-up commits harden cache
-payload validation, manifest-stat trust, memo copies and docs; none changes the
-measured algorithms or cache layout. `bench/bench_phase6_preview.py` is a
+payload validation, manifest-stat trust (stat identity fields), memo copies,
+the v1 frame signature duration field and docs; none changes the measured V2
+hot-path algorithms or cache layout. Child-process peak RSS was unchanged
+(1871.8 → 1872.2 MB in the evidence JSON). The evidence JSON's
+`workload_M_v1_fallback` / `workload_L_v1_fallback` entries did not actually
+enter the v1 fallback (their sampled frames missed the blend-mode overlay
+window; backend `v2-slice`); they are not used in the tables above. `bench/bench_phase6_preview.py` is a
 small reproducible smoke benchmark added to the branch; the full S/M/L/L10/X
 evidence scripts remain outside Git in `/data/phase6-evidence/`.
 

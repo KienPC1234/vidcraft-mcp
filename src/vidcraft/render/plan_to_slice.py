@@ -216,18 +216,22 @@ def _attach_vfr_table(source: SliceSource, node_id: str,
 
     manifest_info = (infos or {}).get(asset_id) if asset_id else None
     suspect: bool | None = None
-    if isinstance(manifest_info, dict) and "vfr_suspect" in manifest_info:
+    if (isinstance(manifest_info, dict) and "vfr_suspect" in manifest_info
+            and os.name != "nt"):
         # Trust recorded VFR metadata only when the live file still matches
-        # the ingest record (size + recorded stat mtime). Older manifests
-        # without file_mtime_ns, or out-of-band replacements, re-probe so a
-        # VFR source can never be silently average-mapped.
-        recorded_mtime = manifest_info.get("file_mtime_ns")
-        recorded_size = manifest_info.get("size")
-        if recorded_mtime is not None and recorded_size is not None:
+        # the full ingest stat identity (size+mtime+ctime+dev+ino; POSIX ctime
+        # advances on writes). Older manifests, Windows (st_ctime is creation
+        # time), or out-of-band replacements re-probe so a VFR source is never
+        # silently average-mapped.
+        fields = ("file_mtime_ns", "file_ctime_ns", "file_dev", "file_ino")
+        if all(manifest_info.get(k) is not None for k in fields):
             try:
                 st = Path(path).stat()
-                if (st.st_mtime_ns == int(recorded_mtime)
-                        and st.st_size == int(recorded_size)):
+                if (st.st_mtime_ns == int(manifest_info["file_mtime_ns"])
+                        and st.st_ctime_ns == int(manifest_info["file_ctime_ns"])
+                        and st.st_size == int(manifest_info.get("size") or -1)
+                        and int(getattr(st, "st_dev", 0)) == int(manifest_info["file_dev"])
+                        and int(getattr(st, "st_ino", 0)) == int(manifest_info["file_ino"])):
                     suspect = bool(manifest_info.get("vfr_suspect"))
             except (OSError, TypeError, ValueError):
                 suspect = None

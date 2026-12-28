@@ -4,6 +4,7 @@ from __future__ import annotations
 import hashlib
 import io
 import json
+import os
 import shutil
 import subprocess
 
@@ -170,6 +171,7 @@ def test_reference_signature_ignores_audio_params_but_not_timing_or_visuals():
 
 
 @pytest.mark.skipif(not HAS_FFMPEG, reason="FFmpeg required for media fixtures")
+@pytest.mark.skipif(os.name == "nt", reason="verification memo is disabled on Windows")
 def test_ref_usable_verification_memo_skips_rehash_and_probe(tmp_path, monkeypatch):
     from vidcraft.preview import evaluator
     from vidcraft.preview.evaluator import V1_REFERENCE_VERSION, _ref_usable
@@ -293,23 +295,29 @@ def test_vfr_manifest_metadata_trust_requires_matching_stat(tmp_path, monkeypatc
     monkeypatch.setattr(pts_mod, "scan_frame_pts_cached", fake_pts)
     # Matching ingest stat + recorded False: no probe needed.
     fresh = {"vfr_suspect": False, "file_mtime_ns": st.st_mtime_ns,
-             "size": st.st_size}
+             "file_ctime_ns": st.st_ctime_ns, "file_dev": st.st_dev,
+             "file_ino": st.st_ino, "size": st.st_size}
     out = _attach_vfr_table(source, "n1", s, asset_id="a1", infos={"a1": fresh})
-    assert out.vfr_pts is None and calls["probe"] == 0
+    if os.name != "nt":
+        assert out.vfr_pts is None and calls["probe"] == 0
+    else:  # manifest stat trust is disabled on Windows
+        assert calls["probe"] == 1
     # Legacy manifest without file_mtime_ns falls back to probing.
     legacy = {"vfr_suspect": False, "size": st.st_size}
     _attach_vfr_table(source, "n2", s, asset_id="a1", infos={"a1": legacy})
-    assert calls["probe"] == 1
+    assert calls["probe"] == 2 if os.name == "nt" else calls["probe"] == 1
     # Out-of-band replacement (mtime/size mismatch) probes and honours the live
     # VFR flag -> exact PTS table attached, never average-mapped.
     stale = {"vfr_suspect": False, "file_mtime_ns": st.st_mtime_ns - 1,
-             "size": st.st_size}
+             "file_ctime_ns": st.st_ctime_ns, "file_dev": st.st_dev,
+             "file_ino": st.st_ino, "size": st.st_size}
     monkeypatch.setattr(probe_mod, "probe", lambda *a, **k: {"vfr_suspect": True})
     out2 = _attach_vfr_table(source, "n3", s, asset_id="a1", infos={"a1": stale})
     assert calls["pts"] == 1 and out2.vfr_pts is not None and len(out2.vfr_pts) == 3
     # Recorded True with matching stat uses the exact PTS scan directly.
     truth = {"vfr_suspect": True, "file_mtime_ns": st.st_mtime_ns,
-             "size": st.st_size}
+             "file_ctime_ns": st.st_ctime_ns, "file_dev": st.st_dev,
+             "file_ino": st.st_ino, "size": st.st_size}
     out3 = _attach_vfr_table(source, "n4", s, asset_id="a1", infos={"a1": truth})
     assert calls["pts"] == 2 and out3.vfr_pts is not None
 
@@ -318,8 +326,8 @@ def test_windows_style_memo_and_image_cache_can_be_disabled(tmp_path, monkeypatc
     from vidcraft.preview import evaluator
     from vidcraft.render import plan_to_slice
 
-    assert evaluator._REF_VERIFY_MEMO_ENABLED is True
-    assert plan_to_slice._NATIVE_IMAGE_CACHE_ENABLED is True
+    assert evaluator._REF_VERIFY_MEMO_ENABLED == (os.name != "nt")
+    assert plan_to_slice._NATIVE_IMAGE_CACHE_ENABLED == (os.name != "nt")
     # Disabled caches still decode/return copies correctly.
     plan_to_slice._NATIVE_IMAGE_CACHE_ENABLED = False
     try:
@@ -330,3 +338,30 @@ def test_windows_style_memo_and_image_cache_can_be_disabled(tmp_path, monkeypatc
         assert a is not b and a.size == (8, 8)
     finally:
         plan_to_slice._NATIVE_IMAGE_CACHE_ENABLED = True
+
+
+def test_frame_signature_tracks_effective_duration_but_not_audio_mute():
+    project = Project(
+        project_id="p", timebase=Timebase(fps_num=30, fps_den=1),
+        tracks=[
+            Track(id="V1", type="video", clips=[
+                Clip(id="v1", asset_id="vid_a", track_id="V1",
+                     start_frame=0, duration_frames=60, src_out=60)]),
+            Track(id="A1", type="audio", clips=[
+                Clip(id="a1", asset_id="aud_a", track_id="A1",
+                     start_frame=0, duration_frames=90)]),
+        ])
+    from vidcraft.preview.signature import frame_dependency_signature
+
+    base = frame_dependency_signature(project, {}, 75)
+    # Trimming the audio clip below the video end shrinks project duration:
+    # previously valid frame 75 must invalidate (v1 reference bounds changed).
+    shorter = project.model_copy(deep=True)
+    shorter.tracks[1].clips[0].duration_frames = 30
+    assert frame_dependency_signature(shorter, {}, 75) != base
+    # Muting audio or changing audio playback params does not move video pixels.
+    muted = project.model_copy(deep=True)
+    muted.tracks[1].muted = True
+    muted.tracks[1].clips[0].gain_db = -12.0
+    muted.tracks[1].clips[0].speed = 1.25
+    assert frame_dependency_signature(muted, {}, 75) == base
