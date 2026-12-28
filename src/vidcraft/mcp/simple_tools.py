@@ -17,9 +17,10 @@ from fastmcp import Context
 from pydantic import Field, TypeAdapter
 
 from vidcraft.app.execution import (
-    inspect_project_qa,
     load_edit_revision,
+    plan_export,
     preview_action_core,
+    verify_export_artifact,
 )
 from vidcraft.domain.errors import DomainError, err
 from vidcraft.domain.models import Project
@@ -1820,12 +1821,12 @@ class SimpleToolsService:
         revision: int | None = None,
         ctx: Any = None,
     ) -> dict[str, Any]:
-        from vidcraft.mcp.tools.render import render_export_impl
+        from vidcraft.mcp.tools.render import queue_export_from_plan
 
         try:
             s, st, p = self._resolve_target(session_id=session_id, project_id=project_id, expected_revision=revision)
             sid = st.session_id if st else ""
-            qa_out, qa_rev = inspect_project_qa(
+            plan = plan_export(
                 s,
                 self._get_trust_store(),
                 project_id=p.project_id,
@@ -1834,7 +1835,7 @@ class SimpleToolsService:
                 allow_fallbacks=list(allow_fallbacks or []),
                 commercial=commercial,
             )
-            pre = qa_out.get("preflight") or {}
+            pre = plan.pre
             if not pre.get("ok"):
                 return _compact_error(
                     err(
@@ -1848,27 +1849,22 @@ class SimpleToolsService:
                     project_id=p.project_id,
                 )
 
-            computed_token = str(qa_out.get("review_token") or "")
+            computed_token = str(plan.review_token or "")
             if review_token and review_token != computed_token:
                 raise err(
                     "CONFLICT",
                     "review_token does not match current project state or QA policy",
                     location={"project_id": p.project_id},
-                    details={"current_revision": qa_rev},
+                    details={"current_revision": plan.revision},
                 )
             delivery = dict(_EXPORT_PROFILE_MAP.get(profile) or {})
-            res = render_export_impl(
+            res = queue_export_from_plan(
                 s,
                 self._get_trust_store(),
-                p.project_id,
+                plan,
                 audio_only=(format == "audio_only"),
                 subtitles=bool(subtitles),
-                strict=bool(strict_qa),
-                allow_fallbacks=list(allow_fallbacks or []),
-                commercial=commercial,
-                revision=p.revision,
-                review_token=computed_token,
-                **delivery,
+                delivery_kwargs=delivery,
             )
             if not res.get("ok"):
                 return _compact_error(res["error"], session_id=sid, project_id=p.project_id)
@@ -1884,17 +1880,14 @@ class SimpleToolsService:
             if status == "completed":
                 if not out_path or not Path(out_path).is_file():
                     raise err("INTERNAL", "Export reported completed without output artifact")
-                post_out, _post_rev = inspect_project_qa(
+                verified = verify_export_artifact(
                     s,
-                    self._get_trust_store(),
                     project_id=p.project_id,
                     artifact=out_path,
                     profile="final",
                     revision=p.revision,
-                    strict=False,
-                    commercial=commercial,
                 )
-                post_qa = post_out.get("post_export")
+                post_qa = verified.get("post_export")
 
             out_data: dict[str, Any] = {"status": status, "format": format}
             if job.get("job_id"):

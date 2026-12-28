@@ -11,6 +11,7 @@ import hashlib
 import json
 import os
 import uuid
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -137,21 +138,35 @@ def artifact_scopes(art: Path, samples: int = 3) -> list[dict[str, Any]]:
     return out
 
 
-def inspect_project_qa(
+@dataclass(frozen=True)
+class ExportPlan:
+    """Single-snapshot export preflight shared by QA, Full MCP, and Simple MCP."""
+
+    project: Project
+    assets: dict[str, Path]
+    meta: dict[str, Any]
+    seq: dict[str, Any]
+    provenance: Any
+    pre: dict[str, Any]
+    review_token: str
+    strict: bool
+
+    @property
+    def revision(self) -> int:
+        return self.project.revision
+
+
+def plan_export(
     settings: Settings,
     trust_store: Any,
     *,
     project_id: str,
-    artifact: str = "",
-    profile: str = "final",
     revision: int | None = None,
-    scopes: bool = False,
     strict: bool = False,
     allow_fallbacks: list[str] | None = None,
     commercial: bool | None = None,
-) -> tuple[dict[str, Any], int]:
-    """Run static preflight (plus optional post-export checks and scopes) in app layer."""
-    from vidcraft.render import qa as _qa
+) -> ExportPlan:
+    """Load inputs once and compute provenance, strict preflight, and review token."""
     from vidcraft.render.preflight_strict import StrictPreflightPolicy, evaluate
 
     validate_project_id(project_id)
@@ -179,6 +194,84 @@ def inspect_project_qa(
         policy=policy,
         provenance=provenance,
     )
+    token = compute_review_token(
+        project,
+        assets,
+        meta,
+        seq,
+        strict=strict,
+        commercial=policy.commercial,
+        allow_fallbacks=policy.allow_fallbacks,
+    )
+    return ExportPlan(
+        project=project,
+        assets=assets,
+        meta=meta,
+        seq=seq,
+        provenance=provenance,
+        pre=pre,
+        review_token=token,
+        strict=strict,
+    )
+
+
+def verify_export_artifact(
+    settings: Settings,
+    *,
+    project_id: str,
+    artifact: str,
+    profile: str = "final",
+    revision: int | None = None,
+    include_scopes: bool = False,
+) -> dict[str, Any]:
+    """Verify an existing export artifact without rerunning static preflight."""
+    from vidcraft.render import qa as _qa
+
+    if revision is not None:
+        validate_project_id(project_id)
+        load_edit_revision(settings, project_id, revision)
+    art = Path(artifact).expanduser()
+    if not is_path_allowed(settings, art) and not art.resolve().is_relative_to(
+        settings.project_dir(project_id).resolve()
+    ):
+        raise err("POLICY", "Artifact is outside approved roots")
+    if not art.is_file():
+        raise err(
+            "NOT_FOUND",
+            f"Artifact not found: {artifact}",
+            location={"artifact": artifact},
+            suggestions=[{"action": "render an export first, then inspect it"}],
+        )
+    out: dict[str, Any] = {"post_export": _qa.post_export(settings, art, profile)}
+    if include_scopes:
+        out["scopes"] = artifact_scopes(art)
+    return out
+
+
+def inspect_project_qa(
+    settings: Settings,
+    trust_store: Any,
+    *,
+    project_id: str,
+    artifact: str = "",
+    profile: str = "final",
+    revision: int | None = None,
+    scopes: bool = False,
+    strict: bool = False,
+    allow_fallbacks: list[str] | None = None,
+    commercial: bool | None = None,
+) -> tuple[dict[str, Any], int]:
+    """Run static preflight (plus optional post-export checks and scopes) in app layer."""
+    plan = plan_export(
+        settings,
+        trust_store,
+        project_id=project_id,
+        revision=revision,
+        strict=strict,
+        allow_fallbacks=allow_fallbacks,
+        commercial=commercial,
+    )
+    pre = plan.pre
     if strict:
         out: dict[str, Any] = {
             "preflight": pre,
@@ -195,33 +288,18 @@ def inspect_project_qa(
             }
         }
     if pre["ok"]:
-        out["review_token"] = compute_review_token(
-            project,
-            assets,
-            meta,
-            seq,
-            strict=strict,
-            commercial=policy.commercial,
-            allow_fallbacks=policy.allow_fallbacks,
-        )
+        out["review_token"] = plan.review_token
     if artifact:
-        art = Path(artifact).expanduser()
-        if not is_path_allowed(settings, art) and not art.resolve().is_relative_to(
-            settings.project_dir(project_id).resolve()
-        ):
-            raise err("POLICY", "Artifact is outside approved roots")
-        if not art.is_file():
-            raise err(
-                "NOT_FOUND",
-                f"Artifact not found: {artifact}",
-                location={"artifact": artifact},
-                suggestions=[{"action": "render an export first, then inspect it"}],
+        out.update(
+            verify_export_artifact(
+                settings,
+                project_id=project_id,
+                artifact=artifact,
+                profile=profile,
+                include_scopes=scopes,
             )
-        post = _qa.post_export(settings, art, profile)
-        out["post_export"] = post
-        if scopes:
-            out["scopes"] = artifact_scopes(art)
-    return out, project.revision
+        )
+    return out, plan.revision
 
 
 def write_frame_artifact(
@@ -433,13 +511,16 @@ def preview_action_core(
 
 __all__ = [
     "MAX_INLINE_BYTES",
+    "ExportPlan",
     "artifact_scopes",
     "compute_review_token",
     "inspect_project_qa",
     "load_edit_revision",
+    "plan_export",
     "preview_action_core",
     "render_inputs",
     "seq_context",
     "timeline_assets_sha",
+    "verify_export_artifact",
     "write_frame_artifact",
 ]

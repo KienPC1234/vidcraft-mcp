@@ -5,8 +5,9 @@ import hashlib
 from pathlib import Path
 
 from vidcraft.app.execution import (
-    compute_review_token as _review_token,
+    ExportPlan,
     inspect_project_qa,
+    plan_export as _plan_export,
     render_inputs as _render_inputs,
 )
 from .common import (
@@ -152,23 +153,53 @@ def render_preview_impl(settings, trust_store, project_id: str, *,
         return fail(e)
 
 
+def queue_export_from_plan(settings, trust_store, plan: ExportPlan, *,
+                           audio_only: bool = False, subtitles: bool = False,
+                           delivery_kwargs: dict | None = None) -> dict:
+    """Queue an export from an already verified planning snapshot."""
+    from vidcraft.mcp.contracts import DeliveryIn
+
+    delivery_kwargs = delivery_kwargs or {}
+    p, assets, meta, seq = plan.project, plan.assets, plan.meta, plan.seq
+    project_id = p.project_id
+    exports = settings.project_dir(project_id) / "exports"
+    if audio_only:
+        rec = queue_audio_export(
+            settings, project_id, p,
+            {**assets, **seq.get("assets", {})}, seq, exports,
+            delivery_kwargs.get("audio_bitrate", "192k"),
+            delivery_kwargs.get("channels", 0), subtitles,
+            provenance=plan.provenance,
+            asset_meta={**meta, **seq.get("meta", {})})
+    else:
+        out = exports / f"export_r{p.revision}.mp4"
+        rec = queue_render(
+            settings, trust_store, project_id, p, assets, meta, out,
+            crf=18, preset="medium", kind="export",
+            provenance=plan.provenance, sequence_context=seq, subtitles=subtitles,
+            delivery=delivery_request(DeliveryIn(
+                **{k: v for k, v in delivery_kwargs.items()
+                   if k in DeliveryIn.model_fields})))
+    if rec.get("ok"):
+        rec.setdefault("data", {}).setdefault("warnings", plan.pre["warns"])
+    return rec
+
+
 def render_export_impl(settings, trust_store, project_id: str, audio_only: bool = False,
                        subtitles: bool = False, strict: bool = False,
                        allow_fallbacks: list[str] | None = None,
                        commercial: bool | None = None, *, revision: int | None = None,
                        review_token: str | None = None,
                        **delivery_kwargs) -> dict:
-    from vidcraft.render.preflight_strict import StrictPreflightPolicy, evaluate, format_message
-    from vidcraft.render.provenance import export_provenance
-
-    from vidcraft.mcp.contracts import DeliveryIn
+    from vidcraft.render.preflight_strict import format_message
 
     try:
-        p, assets, meta = _render_inputs(settings, project_id, revision)
-        seq = seq_context(settings, p)
-        if review_token is not None and review_token != _review_token(
-                p, assets, meta, seq, strict=strict, commercial=commercial,
-                allow_fallbacks=allow_fallbacks):
+        plan = _plan_export(
+            settings, trust_store, project_id=project_id, revision=revision,
+            strict=strict, allow_fallbacks=allow_fallbacks, commercial=commercial)
+        p = plan.project
+        seq = plan.seq
+        if review_token is not None and review_token != plan.review_token:
             return fail_code(
                 "CONFLICT", "Render inputs or review options changed since QA",
                 location={"project_id": project_id},
@@ -178,15 +209,7 @@ def render_export_impl(settings, trust_store, project_id: str, audio_only: bool 
                 suggestions=[{"action": "qa_inspect", "params": {
                     "project_id": project_id, "revision": p.revision, "strict": strict,
                     "commercial": commercial, "allow_fallbacks": allow_fallbacks or []}}])
-        provenance = export_provenance(
-            p, meta, seq=seq, commercial=commercial,
-            caption_fonts=tuple(settings.caption_fonts))
-        pre = evaluate(
-            p, {k: str(v) for k, v in assets.items()}, meta, settings,
-            seq=seq or None, trust_store=trust_store, strict=strict,
-            policy=StrictPreflightPolicy(allow_fallbacks=allow_fallbacks or [],
-                                         commercial=commercial),
-            provenance=provenance)
+        pre = plan.pre
         if not pre["ok"]:
             params = {"strict": strict, "commercial": commercial}
             return fail_code(
@@ -194,26 +217,9 @@ def render_export_impl(settings, trust_store, project_id: str, audio_only: bool 
                 location={"project_id": project_id},
                 details={"strict" if strict else "preflight": pre},
                 suggestions=[{"action": "qa_inspect", "params": params}])
-        exports = settings.project_dir(project_id) / "exports"
-        if audio_only:
-            rec = queue_audio_export(settings, project_id, p,
-                                      {**assets, **seq.get("assets", {})}, seq, exports,
-                                      delivery_kwargs.get("audio_bitrate", "192k"),
-                                      delivery_kwargs.get("channels", 0), subtitles,
-                                      provenance=provenance, asset_meta={**meta, **seq.get("meta", {})})
-            if rec.get("ok"):
-                rec.setdefault("data", {}).setdefault("warnings", pre["warns"])
-            return rec
-        out = exports / f"export_r{p.revision}.mp4"
-        rec = queue_render(settings, trust_store, project_id, p, assets, meta, out,
-                            crf=18, preset="medium", kind="export",
-                            provenance=provenance, sequence_context=seq, subtitles=subtitles,
-                            delivery=delivery_request(DeliveryIn(
-                                **{k: v for k, v in delivery_kwargs.items()
-                                   if k in DeliveryIn.model_fields})))
-        if rec.get("ok"):
-            rec.setdefault("data", {}).setdefault("warnings", pre["warns"])
-        return rec
+        return queue_export_from_plan(
+            settings, trust_store, plan, audio_only=audio_only,
+            subtitles=subtitles, delivery_kwargs=delivery_kwargs)
     except Exception as e:  # noqa: BLE001
         return fail(e)
 
