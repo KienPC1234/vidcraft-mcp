@@ -260,15 +260,11 @@ validated by `package_validation` (member presence and sha256). Project-relative
 source files travel with the project archive (subject to those exclusions)
 regardless of the 128 MiB cap, which bounds external source inclusion only;
 sha256 is verified when a fingerprint was recorded (`fingerprint=true`,
-default). Archive validation rejects unsafe/Windows-reserved member names,
-archives with more than 20,000 entries or more than 2 GiB uncompressed,
-directory entries are accepted, and symlinked variant/snapshot references are
-rejected. Project-relative
-source files travel with the project archive (subject to those exclusions)
-regardless of the 128 MiB cap, which bounds external source inclusion only.
-Archive validation rejects unsafe/Windows-reserved member names, archives with
-more than 20,000 entries or more than 2 GiB uncompressed, and symlinked
-variant/snapshot references.
+default). Archive validation accepts standard directory entries, rejects
+unsafe/Windows-reserved member names or characters and case-colliding paths,
+skips decompression of archives with more than 20,000 entries or more than
+2 GiB uncompressed, rejects symlinked variant/snapshot references, and
+packaging fails for non-portable project paths.
 
 Portability expectations:
 
