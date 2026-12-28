@@ -77,14 +77,20 @@
   128 MiB cap). Sensitive/dependency paths (`.env*`, credentials/keys, model
   weights, `node_modules`, virtualenvs, VCS/cache dirs, symlinks) are excluded
   from the project walk and external inclusion; handoff `external_sources` are
-  validated for archive presence and sha256. Missing sources are portability
-  warnings; a changed linked source fails packaging/validation instead of
-  shipping stale bytes (the project itself remains valid and playable).
+  validated for archive presence and sha256 (when a fingerprint was recorded).
+  Missing sources are portability warnings; a changed linked source fails
+  packaging and `validate_package` hash validation instead of shipping stale
+  bytes (project portability validation reports it as a warning; the project
+  itself remains valid and playable). Archive validation accepts directory
+  entries, rejects unsafe/Windows-reserved member names, caps archives at
+  20,000 entries / 2 GiB uncompressed and rejects symlinked variant/snapshot
+  targets.
   Existing 42 Full / 10 Simple MCP tools are unchanged; all new behavior uses
   existing tools/actions and no new dependencies.
 - **Verification:** focused offline suites `tests/test_phase5a_interop.py`,
-  `tests/test_phase5a_sequences.py` and `tests/test_phase5a_hardening.py`; see
-  Phase 5 PR checks for full CI and external-tool demonstrations. No new mandatory dependency, second asset
+  `tests/test_phase5a_sequences.py` and `tests/test_phase5a_hardening.py`
+  (55 tests); see Phase 5 PR checks for full CI and external-tool
+  demonstrations. No new mandatory dependency, second asset
   database, plugin framework or execution capability.
 
 ## Phase 4A engineering efficiency & CI (`perf/phase4a-ci-test-optimization`)

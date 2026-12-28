@@ -106,14 +106,15 @@ the full contract and security boundaries in
   project archive (they are not subject to the 128 MiB external cap; sha256 is
   verified when a fingerprint was recorded). Without `include_sources`,
   external references are recorded and the recipient relinks them. Missing
-  sources are warnings; a changed linked source fails packaging rather than
-  shipping stale bytes.
+  sources are warnings; a changed linked source fails packaging/package hash
+  validation rather than shipping stale bytes (sha256 is checked when a
+  fingerprint was recorded, `fingerprint=true` by default).
 
 ## Verification honesty
 
-Report how a workflow was verified: `VERIFIED_CLI`/`VERIFIED_MCP`/`VERIFIED_LIVE`
-for an actual external tool run (state the transport; a local stdio smoke is
-not a host-orchestrated run), `VERIFIED_FILE_HANDOFF` for the handoff path,
+Report how a workflow was verified: `VERIFIED_CLI`/`VERIFIED_MCP` for an actual
+external tool run (state the transport; a local stdio smoke is not a
+host-orchestrated run), `VERIFIED_FILE_HANDOFF` for the handoff path,
 `VERIFIED_GENERIC_FIXTURE` when media came from a generic synthetic fixture
 rather than the target tool, `RESEARCH_ONLY` for docs-only work, `MOCKED_ONLY`,
 `NOT_INSTALLED`, `NOT_CONFIGURED`, `NOT_TESTED` or `UNSUPPORTED`. Never claim

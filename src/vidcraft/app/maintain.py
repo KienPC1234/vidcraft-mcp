@@ -374,13 +374,31 @@ def package_project(s: Settings, project_id: str, dest: str = "", *,
                             continue
                         linked_by_path.setdefault(key, []).append((aid, plan))
                 project_meta = read_manifest(s, pid) or {}
-                protected_rels = {
-                    str(meta.get("file") or "").replace("\\", "/")
-                    for section in ("variants", "snapshots")
-                    if isinstance(project_meta.get(section), dict)
-                    for meta in project_meta[section].values()
-                    if isinstance(meta, dict) and meta.get("file")
-                }
+                protected_rels: set[str] = set()
+                for section in ("variants", "snapshots"):
+                    entries = project_meta.get(section)
+                    if not isinstance(entries, dict):
+                        continue
+                    for meta in entries.values():
+                        if not isinstance(meta, dict) or not meta.get("file"):
+                            continue
+                        raw = str(meta["file"]).replace("\\", "/")
+                        rel_path = Path(raw)
+                        if rel_path.is_absolute() or ".." in rel_path.parts:
+                            continue
+                        normalized = rel_path.as_posix()
+                        protected_rels.add(normalized)
+                        # A symlinked parent directory is skipped by rglob without
+                        # visiting the leaf, so inspect every component explicitly.
+                        cur = folder
+                        for part in rel_path.parts:
+                            cur = cur / part
+                            if cur.is_symlink():
+                                raise err(
+                                    "MEDIA",
+                                    "Variant/snapshot metadata references a symlink; "
+                                    "package would not be portable",
+                                    location={"project_id": pid, "path": normalized})
                 for p in sorted(folder.rglob("*")):
                     rel = p.relative_to(folder)
                     if p.is_symlink() and rel.as_posix() in protected_rels:
@@ -780,9 +798,16 @@ def _portable_archive_part(part: str) -> bool:
 
 
 def _safe_zip_member_name(info: zipfile.ZipInfo) -> tuple[str | None, str | None]:
-    name = info.filename
-    if not name or name.startswith("/") or "\\" in name:
+    raw_name = info.filename
+    if not raw_name or raw_name.startswith("/") or "\\" in raw_name:
         return None, "unsafe_archive_path"
+    name = raw_name
+    is_dir = raw_name.endswith("/")
+    if is_dir:
+        # Directory entries are normal in archives produced by zip(1)/OS tools.
+        name = raw_name[:-1]
+        if not name or name.endswith("/"):
+            return None, "unsafe_archive_path"
     mode = (info.external_attr >> 16) & 0o170000
     if mode == 0o120000:
         return None, "symlink_in_archive"
