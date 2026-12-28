@@ -37,7 +37,7 @@ VidCraft separates MCP tool discovery, transactional timeline state, rendering b
 ## Optional Local AI and Asset Providers
 
 - **Local AI models and GPU**: [GPU and model setup](GPU_SETUP.md) (`vidcraft models fetch`, Faster Whisper STT/alignment, VieNeu Turbo TTS warm worker, OpenCLIP, YOLOv8) and [Speech cleanup](AUDIO_CLEAN.md) (GTCRN ONNX, RNNoise).
-- **Licensed stock and fonts**: [Asset providers](ASSET_PROVIDERS.md) (Production Library, Google Fonts offline index, Khronos CC0 GLBs, Wikimedia Commons, Internet Archive, Openverse, keyed Pexels/Pixabay).
+- **Licensed stock, open media and local discovery**: [Asset providers](ASSET_PROVIDERS.md) (Production Library, Google Fonts offline index, Khronos CC0 GLBs, Wikimedia Commons, Internet Archive, Openverse, keyed Pexels/Pixabay, NASA Image and Video Library, reference-only YouTube discovery, `local_library` local footage search).
 
 ## Testing and Contributing
 

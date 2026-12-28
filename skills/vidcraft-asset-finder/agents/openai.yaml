@@ -1,0 +1,4 @@
+interface:
+  display_name: "VIDCraft Asset Finder"
+  short_description: "Discover local and licensed footage rights-aware"
+  default_prompt: "Use $vidcraft-asset-finder to find suitable footage for this video brief."

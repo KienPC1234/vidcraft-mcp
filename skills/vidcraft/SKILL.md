@@ -15,6 +15,7 @@ description: Local-first AI video editing with VidCraft MCP. Route creator reque
    - Inspect frames before final export using `video_preview(kind="frame")` (fastest) or `video_preview(kind="video")`, then run `video_export` (enforces strict QA preflight, commercial rights checks, and post-export verification).
    - Undo the session's last revision safely with `video_history(action="undo")`, track background renders with `video_status`, and stop queued/running jobs cleanly with `video_cancel`.
    - Discover and apply P04 creator templates with `video_project(action="template_list")` / `video_project(action="apply_template")`; save reusable brand colors, fonts, logo and watermark tokens once with `video_project(action="brand_kit_set")`. Re-applying a template replaces its tagged layers idempotently without duplicate tracks.
+   - Search existing local footage by metadata/transcript with `video_analyze(action="search", search_mode="local")` before importing or acquiring new media. External discovery/acquisition uses Full Mode `asset_provider` (see the Asset Finder skill).
    - For human review, mention the opt-in local browser Studio: `vidcraft studio` (loopback-only, token-authenticated). Frame comments and approvals written there are returned by `director` reviews and `video_status`.
 3. Recovery:
    - On `CONFLICT`, reload current state with `video_history(action="list")` or `video_project(action="open")` and re-propose edits — never silently rebase.
@@ -29,6 +30,7 @@ Read only the specialist package matching the request when Simple Mode is insuff
 |---|---|
 | Direct 53-op framing/masks/tracks/multicam in Full Mode | [Core Editing](../vidcraft-core-editing/SKILL.md) |
 | Brief -> EDL compilation or stock candidate planning | [Video Director](../vidcraft-video-director/SKILL.md) |
+| Discover local/licensed footage, rights and attribution | [Asset Finder](../vidcraft-asset-finder/SKILL.md) |
 | End-to-end Full Mode project packaging | [Project Workflow](../vidcraft-project-workflow/SKILL.md) |
 | Custom `.vcm` motion packages / HTML scenes / optional Remotion TSX | [Code Video](../vidcraft-code-video/SKILL.md) |
 | Keyframe PiP, motion ramps, and transitions | [Motion Design](../vidcraft-motion-design/SKILL.md) |

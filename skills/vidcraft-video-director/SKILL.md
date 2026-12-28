@@ -31,3 +31,7 @@ Use `asset_provider` with a production role for a separate music, SFX,
 video-effect or font request. Use `asset_provider(action="catalog")` to
 list sources and `provider="google_fonts"` with `asset_role="font"` for
 more font families. Keep those assets distinct from shot selections.
+
+For standalone discovery across local footage, NASA, YouTube references and
+other providers, use the [Asset Finder](../vidcraft-asset-finder/SKILL.md)
+workflow before selecting explicit IDs for `director(action="acquire_assets")`.
