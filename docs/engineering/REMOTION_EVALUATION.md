@@ -515,14 +515,18 @@ request WAVs and concurrent resource extraction, Win32 fake K32 RSS
 precedence, POSIX-only browser-pool default-sandbox assumption, and an
 fc-list-dependent isolation assertion.
 
-Six pre-existing Windows integration failures remain and are not caused by
-Phase 2 changes (their paths are untouched on this branch): three tests assume
-`fc-list` exists for strict caption-font verification (`tests/test_creator_p00_baseline.py`,
+Re-run on `6647843`: `tests/core`, Windows integration shards 1–3, and all
+Linux integration shards are green. Windows shard 0 has 4 remaining
+pre-existing failures not caused by Phase 2 changes (their code paths are
+untouched on this branch): three tests assume `fc-list` exists for strict
+caption-font verification (`tests/test_creator_p00_baseline.py`,
 `tests/test_wave12_director_qa_loop.py`, `tests/test_wave13_review_evidence.py`),
 so Windows reports `FONT_UNVERIFIED` instead of `FONT_CLIP_UNRESOLVED` and
-strict QA blocks; three VCM background-export tests time out at 90 s on the
-Windows runner (`tests/test_wave12_narration_animation.py`,
-`tests/test_wave5_hybrid_export.py`), while direct VCM prepare/export passes.
-Windows integration therefore remains **not green**; default push/PR CI
-(Linux integration) is the gating suite. Native Windows Remotion isolation is
-still `NOT_TESTED`.
+strict QA blocks (an honest Windows capability limitation); one VCM
+background-export test times out at 90 s on the Windows runner
+(`tests/test_wave12_narration_animation.py`), while direct VCM prepare/export
+and the other VCM export tests pass (the two hybrid-export timeouts from the
+first run passed on the re-run, indicating runner-load variance). Windows
+integration therefore remains **not fully green**; default push/PR CI (Linux
+integration) is the gating suite. Native Windows Remotion isolation is still
+`NOT_TESTED`.

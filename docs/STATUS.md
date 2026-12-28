@@ -51,9 +51,9 @@ Phase 2 work (Linux x86_64 verification; details and evidence in
   **224.66 s** (Phase 1: 258.95 s); hybrid prop-edit export 8.6 s (was 10.1 s).
   All standalone/timeline showcase videos probe as `yuv420p / tv / bt709`.
   Native Windows/macOS Remotion remain `NOT_TESTED`; the manual Windows
-  integration workflow still has six pre-existing failures (fc-list font
-  verification and VCM background-export timeouts) documented in
-  `docs/engineering/REMOTION_EVALUATION.md` §8.11.
+  integration workflow still has four pre-existing failures on shard 0
+  (fc-list font verification and one VCM background-export timeout) documented
+  in `docs/engineering/REMOTION_EVALUATION.md` §8.11.
 - **GPU / hardware acceleration (measured, not enabled by default):** on the
   RTX 4070 SUPER host, NVENC encode is 2.07× faster than libx264 in isolation
   and `hwaccel=auto` makes VidCraft's 135 f export ~14% faster (only the final
