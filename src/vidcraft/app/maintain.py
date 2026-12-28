@@ -377,7 +377,8 @@ def package_project(s: Settings, project_id: str, dest: str = "", *,
                 protected_rels = {
                     str(meta.get("file") or "").replace("\\", "/")
                     for section in ("variants", "snapshots")
-                    for meta in (project_meta.get(section) or {}).values()
+                    if isinstance(project_meta.get(section), dict)
+                    for meta in project_meta[section].values()
                     if isinstance(meta, dict) and meta.get("file")
                 }
                 for p in sorted(folder.rglob("*")):
