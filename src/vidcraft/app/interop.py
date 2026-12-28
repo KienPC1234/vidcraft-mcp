@@ -69,13 +69,19 @@ MAX_PACKAGE_SOURCE_BYTES = 128 * 1024 * 1024
 _SAFE_ARCHIVE_SEGMENT = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
 
 
-def package_path_exclusion(path: Path) -> str:
+def package_path_exclusion(path: Path, *, relative_to: Path | None = None) -> str:
     """Classify a path against shared packaging exclusions.
 
     Returns ``"cache"`` (rebuildable cache), ``"excluded"`` (dependency/VCS/
     secret path) or ``""`` (allowed to be archived).
     """
-    parts = [part.casefold() for part in path.parts]
+    checked = path
+    if relative_to is not None:
+        try:
+            checked = path.resolve().relative_to(relative_to.resolve())
+        except (ValueError, OSError):
+            checked = Path(path.name)
+    parts = [part.casefold() for part in checked.parts]
     if any(part in PACKAGE_CACHE_DIRS for part in parts):
         return "cache"
     if any(part in PACKAGE_EXCLUDED_DIRS for part in parts):
@@ -144,6 +150,18 @@ def _reference_is_symlink(s: Settings, project_id: str, text: str) -> bool:
         if path_has_symlink(rel, rp):
             return True
     return raw.is_symlink()
+
+
+def _allowed_root_scope(s: Settings, path: Path) -> Path | None:
+    resolved = path.resolve()
+    for root in s.allowed_roots:
+        try:
+            rp = Path(root).resolve()
+            resolved.relative_to(rp)
+            return rp
+        except (ValueError, OSError):
+            continue
+    return None
 
 
 def _validate_token(value: str, field: str) -> str:
@@ -1014,7 +1032,6 @@ def replace_asset(
     dry_run: bool = False,
     base_revision: int | None = None,
     allow_review_required: bool = False,
-    source_change_guard: bool = True,
 ) -> dict[str, Any]:
     """Safely replace a rendered artifact while preserving timeline edits."""
     candidate_path = _resolve_replacement_path(s, replacement_path)
@@ -1360,7 +1377,9 @@ def packaging_source_entry(
     entry["resolved_path"] = str(path)
     project_root = s.project_dir(project_id).resolve()
     in_project = project_root in path.resolve().parents
-    exclusion = package_path_exclusion(path)
+    scope = _allowed_root_scope(s, path)
+    exclusion = package_path_exclusion(path, relative_to=scope) if scope else (
+        package_path_exclusion(Path(path.name)))
     if exclusion:
         entry["reason"] = ("ignored_dependency_or_secret_path" if exclusion == "excluded"
                            else "project_cache_file")

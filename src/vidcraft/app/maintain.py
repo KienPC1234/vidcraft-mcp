@@ -262,6 +262,23 @@ def _search_file(roots: list[Path], filename: str, size: int) -> Path | None:
     return found
 
 
+def _open_regular_nofollow(path: Path):
+    """Open a regular file without following a final-component symlink."""
+    import stat as _stat
+
+    flags = os.O_RDONLY | getattr(os, "O_BINARY", 0)
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    fd = os.open(path, flags)
+    try:
+        if not _stat.S_ISREG(os.fstat(fd).st_mode):
+            raise OSError("not a regular file")
+    except Exception:
+        os.close(fd)
+        raise
+    return os.fdopen(fd, "rb")
+
+
 def package_project(s: Settings, project_id: str, dest: str = "", *,
                     base_revision: int | None = None,
                     include_sources: bool = False) -> dict:
@@ -379,7 +396,8 @@ def package_project(s: Settings, project_id: str, dest: str = "", *,
                     linked = linked_by_path.get(p_res, [])
                     if records or linked:
                         digest = sha256()
-                        with z.open(arc, "w", force_zip64=True) as entry_fp, p.open("rb") as source_fp:
+                        with z.open(arc, "w", force_zip64=True) as entry_fp, \
+                                _open_regular_nofollow(p) as source_fp:
                             for chunk in iter(lambda: source_fp.read(1024 * 1024), b""):
                                 digest.update(chunk)
                                 entry_fp.write(chunk)
@@ -419,7 +437,8 @@ def package_project(s: Settings, project_id: str, dest: str = "", *,
                         arc = (prefix / "sources" / safe_aid / safe_name).as_posix()
                         expected = str(plan.get("source_sha256") or "")
                         digest = sha256()
-                        with z.open(arc, "w", force_zip64=True) as entry_fp, sp.open("rb") as source_fp:
+                        with z.open(arc, "w", force_zip64=True) as entry_fp, \
+                                _open_regular_nofollow(sp) as source_fp:
                             for chunk in iter(lambda: source_fp.read(1024 * 1024), b""):
                                 digest.update(chunk)
                                 entry_fp.write(chunk)
