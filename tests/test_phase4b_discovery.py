@@ -660,3 +660,37 @@ def test_acquire_falls_back_to_next_variant_when_first_exceeds_byte_cap(tmp_path
         intended_use="personal_noncommercial", allow_review_required=True))
     assert record.provider == "nasa" and record.bytes == len(body)
     assert len(calls) == 2 and calls[1].endswith("~thumb.png")
+
+
+def test_strict_filter_validation_and_service_provider_ambiguity(tmp_path, monkeypatch):
+    from vidcraft.providers.ranking import filter_candidates
+
+    settings = _settings(tmp_path)
+    monkeypatch.setattr(service, "_secrets_store", lambda secrets=None: FakeSecrets({}))
+    # String "false" is coerced rather than treated as truthy.
+    req = SearchRequest(query="ocean", intent={"subject": "data center"},
+                        filters={"expand_intent": "false"})
+    assert plan_queries(req) == ["ocean"]
+    # Invalid license_statuses shape and boolean values are typed SCHEMA errors.
+    with pytest.raises(DomainError) as bad_statuses:
+        filter_candidates(
+            SearchRequest(query="x", filters={"license_statuses": "ALLOWED"}),
+            [_candidate("pexels", "1")], provider="pexels")
+    assert bad_statuses.value.payload["code"] == "SCHEMA"
+    with pytest.raises(DomainError) as bad_bool:
+        filter_candidates(
+            SearchRequest(query="x", filters={"commercial_use": "not-a-bool"}),
+            [_candidate("pexels", "1")], provider="pexels")
+    assert bad_bool.value.payload["code"] == "SCHEMA"
+    with pytest.raises(DomainError) as ambiguous:
+        service.multi_search(
+            settings,
+            SearchRequest(query="x", provider="pexels", providers=["pixabay"]),
+            FakeSecrets({"pexels": "k"}),
+        )
+    assert ambiguous.value.payload["code"] == "SCHEMA"
+    # MCP rejects >3 variants instead of silently truncating them.
+    rejected = asset_provider_impl(settings, AssetProviderIn(
+        action="search", provider="nasa", query="mars", media_type="image",
+        query_variants=["a", "b", "c", "d"]))
+    assert rejected["ok"] is False and rejected["error"]["code"] == "SCHEMA"

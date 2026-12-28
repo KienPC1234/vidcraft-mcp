@@ -230,11 +230,17 @@ def filter_candidates(
         or _filter_bool(filters, "verified_rights_only") is True
     )
     include_review = _filter_bool(filters, "include_review_required")
-    license_statuses = filters.get("license_statuses")
-    if isinstance(license_statuses, (list, tuple, set)):
-        license_statuses = {str(s) for s in license_statuses}
-    else:
-        license_statuses = None
+    raw_license_statuses = filters.get("license_statuses")
+    license_statuses: set[str] | None = None
+    if "license_statuses" in filters and raw_license_statuses is not None:
+        if not isinstance(raw_license_statuses, (list, tuple, set)) or not all(
+            isinstance(s, str) for s in raw_license_statuses
+        ):
+            raise provider_schema_error(
+                "Discovery filter 'license_statuses' must be a list of strings",
+                details={"filter": "license_statuses"},
+            )
+        license_statuses = set(raw_license_statuses)
     wanted_tags = filters.get("tags")
     if isinstance(wanted_tags, (list, tuple)):
         wanted_tags = {str(t).casefold() for t in wanted_tags if str(t).strip()}

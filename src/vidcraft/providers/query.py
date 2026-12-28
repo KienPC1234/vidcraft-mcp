@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from vidcraft.providers.contracts import SearchRequest
+from vidcraft.providers.contracts import SearchRequest, provider_schema_error
 
 MAX_QUERIES = 3
 MAX_ONLINE_QUERIES = 2
@@ -22,6 +22,24 @@ _INTENT_ORDER = (
     "mood",
     "time_of_day",
 )
+
+
+def _flag(filters: dict[str, Any], key: str, default: bool) -> bool:
+    if key not in filters or filters.get(key) is None:
+        return default
+    value = filters[key]
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        lowered = value.strip().lower()
+        if lowered in ("true", "1", "yes", "on"):
+            return True
+        if lowered in ("false", "0", "no", "off"):
+            return False
+    if isinstance(value, int) and not isinstance(value, bool):
+        return bool(value)
+    raise provider_schema_error(
+        f"Discovery filter {key!r} must be a boolean", details={"filter": key})
 
 
 def _clean(value: Any, limit: int = 200) -> str:
@@ -45,7 +63,7 @@ def plan_queries(request: SearchRequest) -> list[str]:
     if primary:
         raw.append(primary)
     intent_query = compose_intent(request.intent)
-    if intent_query and (not primary or filters.get("expand_intent", True) is not False):
+    if intent_query and (not primary or _flag(filters, "expand_intent", True)):
         raw.append(intent_query)
     for variant in request.query_variants or []:
         cleaned = _clean(variant)

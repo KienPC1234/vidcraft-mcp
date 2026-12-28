@@ -506,6 +506,11 @@ def search(
     settings: Settings, request: SearchRequest, secrets: Any | None = None
 ) -> dict[str, Any]:
     """Search one provider, rank deterministically, and cache the result."""
+    if len(str(request.query or "")) > 1024:
+        raise provider_schema_error(
+            "Search query is too long (max 1024 characters)",
+            location={"query": "too long"},
+        )
     request = _coerce_media(request)
     store = _secrets_store(secrets)
     provider = _resolve_provider_name(request, store)
@@ -531,6 +536,11 @@ def multi_search(
     """
     from vidcraft.domain.errors import scrub_secrets
 
+    if len(str(request.query or "")) > 1024:
+        raise provider_schema_error(
+            "Search query is too long (max 1024 characters)",
+            location={"query": "too long"},
+        )
     request = _coerce_media(request)
     store = _secrets_store(secrets)
     filters = request.filters if isinstance(request.filters, dict) else {}
@@ -539,6 +549,11 @@ def multi_search(
         name = str(raw or "").strip().lower()
         if name and name not in requested:
             requested.append(name)
+    if request.providers and str(request.provider or "").strip():
+        raise provider_schema_error(
+            "Use either provider (single source) or providers (multi-source), not both",
+            location={"provider": request.provider, "providers": list(request.providers)},
+        )
     if not requested and request.provider:
         name = str(request.provider).strip().lower()
         if name:

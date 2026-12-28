@@ -63,6 +63,13 @@ def asset_provider_impl(settings, inp) -> dict:
                 ],
             })
         if action == "search":
+            raw_variants = [str(v) for v in (inp.query_variants or [])]
+            if len(raw_variants) > 3:
+                return fail(err("SCHEMA", "at most 3 query_variants are allowed",
+                                location={"query_variants": len(raw_variants)}))
+            if any(len(v) > 512 for v in raw_variants):
+                return fail(err("SCHEMA", "each query variant must be at most 512 characters",
+                                location={"query_variants": "too long"}))
             request = SearchRequest(
                 query=str(inp.query or "").strip(),
                 media_type=str(inp.media_type),
@@ -80,7 +87,7 @@ def asset_provider_impl(settings, inp) -> dict:
                 intended_use=str(inp.intended_use or "personal_noncommercial"),
                 license_policy=dict(inp.license_policy or {}),
                 filters=dict(inp.filters or {}),
-                query_variants=[str(v) for v in (inp.query_variants or [])][:3],
+                query_variants=raw_variants[:3],
                 intent={str(k): str(v) for k, v in (inp.intent or {}).items()},
             )
             if request.provider and request.providers:
@@ -92,12 +99,6 @@ def asset_provider_impl(settings, inp) -> dict:
             if len(request.query) > 512:
                 return fail(err("SCHEMA", "query must be at most 512 characters",
                                 location={"query": "too long"}))
-            if len(request.query_variants) > 3:
-                return fail(err("SCHEMA", "at most 3 query_variants are allowed",
-                                location={"query_variants": len(request.query_variants)}))
-            if any(len(v) > 512 for v in request.query_variants):
-                return fail(err("SCHEMA", "each query variant must be at most 512 characters",
-                                location={"query_variants": "too long"}))
             browse = {"local_library", "nasa"}
             selected_for_browse = (
                 {request.provider.strip().lower()} if request.provider.strip()
@@ -139,19 +140,24 @@ def asset_provider_impl(settings, inp) -> dict:
             actions = [] if data.get("reference_only") else ["asset_provider(approve)"]
             return ok(data, next_actions=actions)
         if action == "inspect":
-            if inp.candidate:
-                candidate = dict(inp.candidate)
-                provider = str(candidate.get("provider") or inp.provider or "")
-            elif inp.provider and inp.provider_asset_id:
+            caps_map = _capability_map(_svc)
+            if inp.provider and inp.provider_asset_id:
                 candidate = _svc.resolve(settings, inp.provider, inp.provider_asset_id)
                 provider = str(candidate.get("provider") or inp.provider)
+            elif inp.candidate:
+                candidate = dict(inp.candidate)
+                provider = str(candidate.get("provider") or inp.provider or "")
+                if provider in caps_map and candidate.get("provider_asset_id"):
+                    candidate = _svc.resolve(
+                        settings, provider, str(candidate["provider_asset_id"]))
+                    provider = str(candidate.get("provider") or provider)
             else:
                 return fail(err(
                     "SCHEMA",
                     "inspect needs a candidate dict or provider + provider_asset_id",
                     location={"provider": inp.provider,
                               "provider_asset_id": inp.provider_asset_id}))
-            capabilities = _capability_map(_svc).get(provider, {})
+            capabilities = caps_map.get(provider, {})
             reference_only = bool(candidate.get("reference_only")) or bool(
                 capabilities.get("capabilities", {}).get("reference_only"))
             provider_acquirable = bool(

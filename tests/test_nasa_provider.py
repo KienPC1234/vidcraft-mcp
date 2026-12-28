@@ -931,6 +931,8 @@ def test_service_acquire_nasa_review_policy_and_manifest(tmp_path, monkeypatch):
         "Not CC0; contact the rights holder.",
         "No public domain status has been confirmed.",
         "Public domain not confirmed for this item.",
+        "This work is not in the public domain.",
+        "Not in the public domain",
     ],
 )
 def test_rights_negated_public_domain_terms_stay_review_required(tmp_path, monkeypatch, description):

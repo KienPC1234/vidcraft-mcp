@@ -55,9 +55,10 @@ _PD_RE = re.compile(
     re.IGNORECASE,
 )
 _PD_NEGATION_RE = re.compile(
-    r"\b(?:not|no|never|isn't|is\s+not|non)[-\s]+"
-    r"(?:public\s+domain|cc-?0|creative\s+commons\s+zero)\b"
-    r"|\b(?:public\s+domain|cc-?0)[-\s]+(?:not|no|never)\b",
+    r"\b(?:not|no|never|isn't|is\s+not|non)\b[^.;]{0,32}"
+    r"\b(?:public\s+domain|cc-?0|creative\s+commons\s+zero)\b"
+    r"|\b(?:public\s+domain|cc-?0|creative\s+commons\s+zero)\b[^.;]{0,32}"
+    r"\b(?:not|no|never)\b",
     re.IGNORECASE,
 )
 _THIRD_PARTY_MARKERS = (

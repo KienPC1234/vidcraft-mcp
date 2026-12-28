@@ -374,8 +374,16 @@ def _doc_passes_filters(
         ):
             return False, "rights"
     license_statuses = filters.get("license_statuses")
-    if isinstance(license_statuses, (list, tuple, set)) and license_statuses:
-        if doc["license_status"] not in {str(s) for s in license_statuses}:
+    if "license_statuses" in filters and license_statuses is not None:
+        if not isinstance(license_statuses, (list, tuple, set)) or not all(
+            isinstance(s, str) for s in license_statuses
+        ):
+            raise err(
+                "SCHEMA",
+                "local search filter 'license_statuses' must be a list of strings",
+                location={"filters": {"license_statuses": license_statuses}},
+            )
+        if license_statuses and doc["license_status"] not in set(license_statuses):
             return False, "license_status"
     if _filter_bool(filters, "include_review_required") is False and doc["license_status"] == "REVIEW_REQUIRED":
         return False, "review_required"
@@ -624,7 +632,7 @@ def search(
 
     filters = dict(filters or {})
     for bool_key in ("commercial_use", "verified_rights_only", "audio_required",
-                     "include_review_required", "verify_files"):
+                     "include_review_required", "verify_files", "semantic"):
         _filter_bool(filters, bool_key)
     from vidcraft.providers.ranking import SUPPORTED_FILTER_KEYS
 
@@ -638,6 +646,8 @@ def search(
     if scope == "project" and not project_id:
         raise err("SCHEMA", "local_library search requires project_id",
                   location={"project_id": project_id})
+    if len(str(query or "")) > 1024 or any(len(str(q or "")) > 1024 for q in (queries or [])):
+        raise err("SCHEMA", "Local search query is too long (max 1024 characters)")
     limit = max(1, min(int(limit), 50))
     query_list = [q.strip() for q in (queries or []) if str(q or "").strip()]
     if not query_list and str(query or "").strip():
@@ -771,7 +781,7 @@ def search(
                     "lang": str(item.get("lang") or ""),
                 })
 
-    if filters.get("semantic") is True:
+    if _filter_bool(filters, "semantic") is True:
         semantic_attempted = True
         target_pid = project_id if project_id and scope == "project" else (
             project_ids[0] if project_ids else "")
