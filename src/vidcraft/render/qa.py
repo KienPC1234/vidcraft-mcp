@@ -315,6 +315,34 @@ def _check_vcm(project: Project, seq: dict | None, blocks: list[str],
             return (f"VCM_UNTRUSTED: {head} — module hash "
                     f"{ref.module_hash} is not approved in the trust store; "
                     "hybrid overlay rendering only executes trusted packages")
+        if isinstance(settings, Settings):
+            from vidcraft.codevideo.build import locate_module
+            from vidcraft.codevideo.trust import hash_hex
+
+            located_hash = hash_hex(ref.module_hash)
+            info: dict[str, Any] | None = None
+            temp = None
+            try:
+                if located_hash:
+                    _, info, temp = locate_module(
+                        settings, project, ref.module_id, located_hash)
+            except DomainError:
+                info = None
+            try:
+                if info is not None:
+                    manifest = info.get("manifest")
+                    runtime_type = str(getattr(
+                        getattr(manifest, "runtime", None), "type", "browser-html"))
+                    expected = "remotion" if runtime_type == "remotion" else "vcm"
+                    declared = str(getattr(ref, "backend", "vcm"))
+                    if declared != expected:
+                        return (f"SCHEMA: {head} declares backend {declared!r} "
+                                f"but the module uses runtime {runtime_type!r}; "
+                                f"use add_vcm_clip/set_vcm_module with "
+                                f"backend={expected!r}")
+            finally:
+                if temp is not None:
+                    temp.cleanup()
         if str(getattr(ref, "backend", "vcm")) == "remotion":
             if ref.bindings:
                 ports = ", ".join(sorted(ref.bindings))
