@@ -1406,8 +1406,9 @@ def _composite_overlays(base: Image.Image,
                     and out_frame >= ov.start_frame + ov.duration_frames)
 
     if not any(_active(ov) for ov in overlays):
-        # No overlay contributes at this frame: avoid the full-canvas RGBA copy.
-        return base
+        # No overlay contributes at this frame: avoid the full-canvas copy,
+        # but keep the historical RGBA output mode for RGB callers.
+        return base if base.mode == "RGBA" else base.convert("RGBA")
     canvas = base if base.mode == "RGBA" else base.convert("RGBA")
     cw, ch = canvas.size
     for ov in overlays:

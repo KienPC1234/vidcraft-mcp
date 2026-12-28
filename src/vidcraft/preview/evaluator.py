@@ -26,6 +26,7 @@ and ``None`` inside a transition blend where two authored frames are visible.
 """
 from __future__ import annotations
 
+import copy
 import io
 import hashlib
 import json
@@ -324,7 +325,7 @@ def _ref_usable(settings: Settings, path: Path, sidecar: Path,
                 cached = _REF_VERIFY_MEMO.get(memo_key)
                 if cached is not None:
                     _REF_VERIFY_MEMO.move_to_end(memo_key)
-                    return cached
+                    return copy.deepcopy(cached)
         try:
             from vidcraft.storage.store import sha256_file
 
@@ -347,7 +348,7 @@ def _ref_usable(settings: Settings, path: Path, sidecar: Path,
             return None
         if _REF_VERIFY_MEMO_ENABLED:
             with _REF_VERIFY_LOCK:
-                _REF_VERIFY_MEMO[memo_key] = meta
+                _REF_VERIFY_MEMO[memo_key] = copy.deepcopy(meta)
                 _REF_VERIFY_MEMO.move_to_end(memo_key)
                 while len(_REF_VERIFY_MEMO) > _REF_VERIFY_MAX:
                     _REF_VERIFY_MEMO.popitem(last=False)

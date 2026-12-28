@@ -149,6 +149,7 @@ def test_reference_signature_ignores_audio_params_but_not_timing_or_visuals():
         ])
     base = reference_preview_signature(project, {}, {}, delivery_tag="d")
     edited = project.model_copy(deep=True)
+    edited.revision += 1  # real audio-only commits bump the project revision
     edited.tracks[0].clips[0].gain_db = -9.0
     edited.tracks[0].clips[0].audio_clean = {"engine": "spectral"}
     edited.tracks[0].clips[0].fade_in_frames = 12
@@ -158,10 +159,12 @@ def test_reference_signature_ignores_audio_params_but_not_timing_or_visuals():
     assert reference_preview_signature(edited, {}, {}, delivery_tag="d") == base
     # Audio CLIP TIMING still participates (it can change project duration).
     moved = project.model_copy(deep=True)
+    moved.revision += 1
     moved.tracks[1].clips[0].duration_frames = 90
     assert reference_preview_signature(moved, {}, {}, delivery_tag="d") != base
     # Visual edits invalidate.
     visual = project.model_copy(deep=True)
+    visual.revision += 1
     visual.tracks[0].clips[0].start_frame = 5
     assert reference_preview_signature(visual, {}, {}, delivery_tag="d") != base
 

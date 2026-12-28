@@ -3,9 +3,12 @@
 Same-host measurements for the Phase 6A preview/rendering changes. Baseline
 commit `805b78a` and the Phase 6A branch share identical dependencies and
 FFmpeg-only delivery path. All numbers below are reproducible with
-`bench/bench_phase6_preview.py`-style synthetic workloads; the evidence JSON
-lives outside Git (`phase6-evidence/baseline`, `phase6-evidence/benchmarks`,
-`phase6-evidence/comparisons`).
+the evidence scripts under `/data/phase6-evidence/baseline/run_phase6_bench.py`
+and `/data/phase6-evidence/benchmarks/bench_cache_put.py`; their JSON lives
+outside Git (`phase6-evidence/baseline`, `phase6-evidence/benchmarks`,
+`phase6-evidence/comparisons`). The checked-in `bench/bench_phase6_preview.py`
+is a quick single-project smoke benchmark (720-frame V2 project + cache-put
+scaling), not the full S/M/L/L10/X harness.
 
 ## Environment
 
@@ -55,10 +58,14 @@ lives outside Git (`phase6-evidence/baseline`, `phase6-evidence/benchmarks`,
 | L incremental export after overlay move (s) | 33.1 | 32.8 | ~0% |
 | Peak RSS (MB) | 1432.1 | 1386.1 | -3.2% |
 | `PreviewFrameCache.put` at 3900 entries (ms) | 180.7 | 11.0 | **-94% (16.5x)** |
-| `PreviewFrameCache.put` at 2000 entries (ms) | n/a (O(N) scan) | ~7 | cheap scandir path |
+| `PreviewFrameCache.put` at 2000 entries (ms) | 91.5 | 6.0 | **-93.5%** |
 
-Warm cache hits remain 10–30 ms (well below the 250 ms target) in both runs;
-the cache key already invalidated only frames whose visible clips changed.
+Warm cache hits on repeated frames remain 10–29 ms (S `warm_repeat` 28.7 ms;
+localized-edit `edited_frame_warm` M 10.7 ms / L 13.7 ms), well below the
+250 ms target. The raw JSON's `warm_4` blocks request *new* frames, so their
+`cache_hits: 0` samples are cold-cache renders, not warm-cache results; they
+are not used for the warm-cache claim. The cache key already invalidated only
+frames whose visible clips changed.
 
 Cancellation: a cold v1 request superseded inside a preview session is
 cancelled and the replacement frame completes in 200 ms (after) vs 324 ms
@@ -95,6 +102,16 @@ cancelled and the replacement frame completes in 200 ms (after) vs 324 ms
 9. **Cancellation checks** around V2 single-frame compose and v1 frame
    extraction (FFmpeg kill on cancel).
 
+## Evidence provenance
+
+Baseline JSON records `805b78a` (production `src/` identical to `c2d3459`).
+The after JSON was captured from the 6A worktree before its final commit
+(equivalent to `726bba1` for the hot paths). Follow-up commits harden cache
+payload validation, manifest-stat trust, memo copies and docs; none changes the
+measured algorithms or cache layout. `bench/bench_phase6_preview.py` is a
+small reproducible smoke benchmark added to the branch; the full S/M/L/L10/X
+evidence scripts remain outside Git in `/data/phase6-evidence/`.
+
 ## Correctness evidence
 
 - **160/160 sampled preview PNGs byte-identical** between baseline and Phase
@@ -110,8 +127,8 @@ cancelled and the replacement frame completes in 200 ms (after) vs 324 ms
 
 ## Remaining bottlenecks and limits
 
-- **V1 cold reference preview** still renders the full project once (S shows
-  ~37 s for 43 s of vertical output). This is the documented v1 fallback; no
+- **V1 cold reference preview** still renders the full project once (S, a
+  20 s / 552-frame vertical preview, shows ~37 s cold; its export is 43 s). This is the documented v1 fallback; no
   windowed v1 renderer was introduced in Phase 6A. On this branch the
   `preview` default timeout is still 30 s; callers previewing long/complex
   v1-fallback timelines should pass `timeout_ms` (up to 600000). The separate

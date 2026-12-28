@@ -313,6 +313,9 @@ def _reference_project_payload(project: Project) -> dict:
     stay in the key, so duration or layout edits still invalidate it.
     """
     data = project.model_dump(mode="json")
+    # Revisions advance on every committed edit (including audio-only ones);
+    # the reference key is content-addressed, so omit the revision counter.
+    data.pop("revision", None)
     for track in data.get("tracks", []) or []:
         for clip in track.get("clips", []) or []:
             for key in _AUDIO_ONLY_CLIP_KEYS:

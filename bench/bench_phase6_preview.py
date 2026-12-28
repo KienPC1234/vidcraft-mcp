@@ -56,8 +56,10 @@ def _peak_rss_mb() -> float:
 def _ms(values: list[float]) -> dict[str, float]:
     if not values:
         return {"n": 0}
-    return {"n": len(values), "median_ms": round(statistics.median(values), 2),
-            "p95_ms": round(sorted(values)[max(0, int(0.95 * (len(values) - 1)))], 2)}
+    ordered = sorted(values)
+    idx = min(len(ordered) - 1, max(0, -(-95 * len(ordered) // 100) - 1))
+    return {"n": len(ordered), "median_ms": round(statistics.median(ordered), 2),
+            "p95_ms": round(ordered[idx], 2)}
 
 
 def _cache_put_bench(root: Path, sizes=(0, 500, 1000, 2000)) -> dict:
@@ -99,7 +101,7 @@ def _cache_put_bench(root: Path, sizes=(0, 500, 1000, 2000)) -> dict:
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--work", default="")
-    ap.add_argument("--out", default="/tmp/phase6-preview-bench.json")
+    ap.add_argument("--out", default=str(Path(tempfile.gettempdir()) / "phase6-preview-bench.json"))
     args = ap.parse_args()
     stamp = time.strftime("%Y%m%d-%H%M%S")
     work = (Path(args.work) if args.work
