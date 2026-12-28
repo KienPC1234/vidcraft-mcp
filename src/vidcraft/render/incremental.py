@@ -7,9 +7,11 @@ bounded disk quota, and falls back explicitly when unsafe.
 """
 from __future__ import annotations
 
+import errno
 import hashlib
 import json
 import os
+import time
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
@@ -17,6 +19,7 @@ from typing import Any, Callable
 
 import ffmpeg
 
+from vidcraft.domain.errors import DomainError, err
 from vidcraft.domain.models import Project
 from vidcraft.render import compiler
 from vidcraft.render.cache_keys import (
@@ -191,26 +194,63 @@ def _lock_path(artifact: Path) -> Path:
     return artifact.with_name(artifact.name + ".use.lock")
 
 
-def _try_flock(path: Path, *, shared: bool) -> Any | None:
-    """Non-blocking POSIX advisory lock; ``None`` on other platforms."""
+_LEASE_RETRY_TIMEOUT_S = 2.0
+_LEASE_RETRY_INTERVAL_S = 0.02
+
+
+def _flock_backend() -> Any | None:
+    """Return the POSIX ``fcntl`` module, or None when leases are unsupported."""
     if os.name != "posix":
         return None
     try:
         import fcntl
     except ImportError:  # pragma: no cover - POSIX without fcntl
         return None
+    return fcntl
 
+
+def _lease_conflict_error(reason: str) -> DomainError:
+    return err(
+        "CONFLICT",
+        "Chunk cache lease is unavailable; another render may be purging the same artifact",
+        location={"resource": "chunk_cache_lease"},
+        details={"reason": reason},
+        suggestions=[{"action": "retry_render"}],
+    )
+
+
+def _try_flock(path: Path, *, shared: bool, timeout_s: float = 0.0) -> Any | None:
+    """Acquire a POSIX advisory lock, or return ``None`` on unsupported hosts.
+
+    ``None`` means the host has no POSIX ``flock`` support (non-POSIX platforms
+    or missing ``fcntl``); callers treat that as an explicit no-op lease. On
+    POSIX, open/lock failures and shared-lock contention that outlasts
+    ``timeout_s`` raise a typed ``CONFLICT`` instead of silently proceeding
+    unleased.
+    """
+    fcntl = _flock_backend()
+    if fcntl is None:
+        return None
     try:
         handle = open(path, "a+b")
-    except OSError:
-        return None
-    try:
-        mode = fcntl.LOCK_SH if shared else fcntl.LOCK_EX
-        fcntl.flock(handle, mode | fcntl.LOCK_NB)
-        return handle
-    except OSError:
-        handle.close()
-        return None
+    except OSError as exc:
+        raise _lease_conflict_error("open_failed") from exc
+    mode = fcntl.LOCK_SH if shared else fcntl.LOCK_EX
+    deadline = time.monotonic() + max(0.0, timeout_s)
+    while True:
+        try:
+            fcntl.flock(handle, mode | fcntl.LOCK_NB)
+            return handle
+        except OSError as exc:
+            contended = exc.errno in (
+                errno.EAGAIN, errno.EWOULDBLOCK, errno.EACCES,
+            )
+            if shared and contended and time.monotonic() < deadline:
+                time.sleep(_LEASE_RETRY_INTERVAL_S)
+                continue
+            handle.close()
+            reason = "contention" if contended else "lock_failed"
+            raise _lease_conflict_error(reason) from exc
 
 
 def _release_flock(handle: Any | None) -> None:
@@ -234,45 +274,57 @@ class _ChunkLeases:
     Quota eviction and corrupt-artifact purges only delete artifacts whose
     ``.use.lock`` can be taken exclusively, so one concurrent render can never
     remove a chunk another job has verified and is about to concatenate.
+
+    Leases are tracked by lock path in a dict and never store failed ``None``
+    entries. On non-POSIX hosts shared leases are an explicit no-op (the
+    eviction guard is best-effort only there); on POSIX an unavailable shared
+    lease raises ``CONFLICT`` instead of proceeding unguarded.
     """
 
-    def __init__(self) -> None:
-        self._handles: list[Any] = []
-
-    def _find(self, artifact: Path) -> int:
-        name = str(_lock_path(artifact))
-        for idx, handle in enumerate(self._handles):
-            if getattr(handle, "name", "") == name:
-                return idx
-        return -1
+    def __init__(self, *, acquire_timeout_s: float = _LEASE_RETRY_TIMEOUT_S) -> None:
+        self._handles: dict[str, Any] = {}
+        self._acquire_timeout_s = acquire_timeout_s
 
     def acquire(self, artifact: Path) -> None:
-        if self._find(artifact) >= 0:
+        key = str(_lock_path(artifact))
+        if key in self._handles:
             return
-        self._handles.append(_try_flock(_lock_path(artifact), shared=True))
+        handle = _try_flock(
+            _lock_path(artifact),
+            shared=True,
+            timeout_s=self._acquire_timeout_s,
+        )
+        if handle is None:
+            # Explicit no-op on platforms without POSIX advisory leases.
+            return
+        self._handles[key] = handle
 
     def release_artifact(self, artifact: Path) -> None:
-        idx = self._find(artifact)
-        if idx >= 0:
-            _release_flock(self._handles.pop(idx))
+        handle = self._handles.pop(str(_lock_path(artifact)), None)
+        if handle is not None:
+            _release_flock(handle)
 
     def release(self) -> None:
-        for handle in self._handles:
+        for handle in list(self._handles.values()):
             _release_flock(handle)
         self._handles.clear()
 
 
-def _purge_artifact(path: Path, meta_path: Path, *, force: bool = False) -> bool:
+def _purge_artifact(path: Path, meta_path: Path) -> bool:
     """Delete a cached artifact only while holding its exclusive lease.
 
-    On POSIX the exclusive lock is held across the unlink, so a concurrent
-    job cannot acquire a shared lease between the check and the deletion.
-    Platforms without shared advisory locks keep the previous unguarded
-    behaviour. Returns True when the files were removed.
+    On POSIX the exclusive lock is non-blocking and held across the unlink, so
+    a concurrent job cannot acquire a shared lease between the check and the
+    deletion; an active shared lease makes this return False. Platforms
+    without shared advisory locks keep the previous unguarded behaviour.
+    Returns True when the files were removed.
     """
     handle: Any | None = None
-    if os.name == "posix":
-        handle = _try_flock(_lock_path(path), shared=False)
+    if _flock_backend() is not None:
+        try:
+            handle = _try_flock(_lock_path(path), shared=False)
+        except DomainError:
+            return False
         if handle is None:
             return False
     try:
@@ -442,7 +494,7 @@ def enforce_chunk_cache_quota(
     for _, combined_sz, art, meta_p in entries:
         if total_bytes <= max_bytes:
             break
-        if not _purge_artifact(art, meta_p, force=True):
+        if not _purge_artifact(art, meta_p):
             # Another render holds the lease (or the file disappeared).
             continue
         total_bytes = max(0, total_bytes - combined_sz)
@@ -901,10 +953,10 @@ def try_render_incremental(
     # Hold shared leases for every chunk this job verifies/reuses/muxes so
     # concurrent quota eviction cannot delete a file between verify and mux.
     leases = _ChunkLeases()
-    for _chunk, *_rest in chunk_jobs:
-        if _chunk.cache_path is not None:
-            leases.acquire(_chunk.cache_path)
     try:
+        for _chunk, *_rest in chunk_jobs:
+            if _chunk.cache_path is not None:
+                leases.acquire(_chunk.cache_path)
         # Render dirty chunks
         reused_chunks = 0
         rendered_chunks = 0

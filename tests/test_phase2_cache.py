@@ -358,3 +358,100 @@ def test_chunk_lease_release_allows_corrupt_purge(tmp_path):
     assert _purge_artifact(artifact, meta) is True
     assert not artifact.exists() and not meta.exists()
     leases.release()
+
+
+@pytest.mark.skipif(os.name != "posix", reason="shared advisory leases are POSIX-only")
+def test_chunk_lease_retries_contention_and_releases_by_path(tmp_path):
+    import threading
+    import time
+
+    from vidcraft.render.incremental import (
+        _ChunkLeases,
+        _lock_path,
+        _purge_artifact,
+        _release_flock,
+        _try_flock,
+    )
+
+    artifact = tmp_path / "chunk_retry.mp4"
+    meta = tmp_path / "chunk_retry.mp4.meta.json"
+    artifact.write_bytes(b"chunk")
+    meta.write_text("{}", encoding="utf-8")
+    exclusive = _try_flock(_lock_path(artifact), shared=False)
+    assert exclusive is not None
+    released = threading.Event()
+
+    def _release_shortly() -> None:
+        time.sleep(0.08)
+        _release_flock(exclusive)
+        released.set()
+
+    releaser = threading.Thread(target=_release_shortly)
+    releaser.start()
+    leases = _ChunkLeases(acquire_timeout_s=1.0)
+    try:
+        leases.acquire(artifact)
+        assert released.wait(1.0)
+        assert list(leases._handles) == [str(_lock_path(artifact))]
+        assert all(handle is not None for handle in leases._handles.values())
+        # Duplicate acquisition is idempotent and keeps one handle.
+        leases.acquire(artifact)
+        assert len(leases._handles) == 1
+        assert _purge_artifact(artifact, meta) is False
+        leases.release_artifact(artifact)
+        leases.release_artifact(artifact)  # idempotent by artifact path
+        assert leases._handles == {}
+        assert _purge_artifact(artifact, meta) is True
+    finally:
+        leases.release()
+        releaser.join(timeout=2.0)
+
+
+@pytest.mark.skipif(os.name != "posix", reason="shared advisory leases are POSIX-only")
+def test_chunk_lease_persistent_failure_raises_conflict_and_records_nothing(tmp_path):
+    from vidcraft.domain.errors import DomainError
+    from vidcraft.render.incremental import (
+        _ChunkLeases,
+        _lock_path,
+        _release_flock,
+        _try_flock,
+    )
+
+    artifact = tmp_path / "chunk_busy.mp4"
+    artifact.write_bytes(b"chunk")
+    exclusive = _try_flock(_lock_path(artifact), shared=False)
+    assert exclusive is not None
+    try:
+        leases = _ChunkLeases(acquire_timeout_s=0.05)
+        for _ in range(2):
+            with pytest.raises(DomainError) as exc:
+                leases.acquire(artifact)
+            assert exc.value.payload["code"] == "CONFLICT"
+            assert leases._handles == {}
+        _release_flock(exclusive)
+        exclusive = None
+        leases.acquire(artifact)
+        assert list(leases._handles) == [str(_lock_path(artifact))]
+        leases.release()
+        assert leases._handles == {}
+    finally:
+        _release_flock(exclusive)
+
+
+def test_chunk_leases_unsupported_platform_is_explicit_noop(tmp_path, monkeypatch):
+    from vidcraft.render import incremental
+    from vidcraft.render.incremental import _ChunkLeases, _purge_artifact
+
+    monkeypatch.setattr(incremental, "_flock_backend", lambda: None)
+    artifact = tmp_path / "chunk_no_lease.mp4"
+    meta = tmp_path / "chunk_no_lease.mp4.meta.json"
+    artifact.write_bytes(b"chunk")
+    meta.write_text("{}", encoding="utf-8")
+    leases = _ChunkLeases()
+    leases.acquire(artifact)
+    assert leases._handles == {}
+    leases.release_artifact(artifact)
+    leases.release()
+    # Without advisory locks purge keeps its unguarded best-effort behavior.
+    assert _purge_artifact(artifact, meta) is True
+    assert not artifact.exists() and not meta.exists()
