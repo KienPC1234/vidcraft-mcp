@@ -12,7 +12,7 @@ a configured VIDCraft MCP server and do not install or start it themselves.
 | Cut, arrange or change an existing timeline and manage revisions | [Core Editing](../skills/vidcraft-core-editing/SKILL.md) |
 | Resolve missing footage and compile a brief into a shot plan and EDL | [Video Director](../skills/vidcraft-video-director/SKILL.md) |
 | Discover local/licensed footage, compare candidates and check rights | [Asset Finder](../skills/vidcraft-asset-finder/SKILL.md) |
-| Deliver an editable project, media, QA and credits from a complete brief | [Project Workflow](../skills/vidcraft-project-workflow/SKILL.md) |
+| Deliver an editable project, media, QA and credits from a complete brief (incl. external tool handoff/linked sources) | [Project Workflow](../skills/vidcraft-project-workflow/SKILL.md) · [external tools reference](../skills/vidcraft-project-workflow/references/external-tools.md) |
 | Build, preview, or place a VCM package, code-driven title/effect, or optional Remotion TSX composition | [Code Video](../skills/vidcraft-code-video/SKILL.md) (see [Remotion reference](../skills/vidcraft-code-video/references/remotion-optional.md)) |
 | Animate timeline clips, transitions, overlays and PiP | [Motion Design](../skills/vidcraft-motion-design/SKILL.md) |
 | Capture a cover with Pillow or HTML/TSX and generate variants | [HTML Thumbnail](../skills/vidcraft-html-thumbnail/SKILL.md) |

@@ -28,6 +28,7 @@ This matrix summarizes what works out of the box, what requires optional depende
 | Browser graphics, Code Video & HTML thumbnails | `--extra codevideo-render` + Chromium (+ Node/esbuild/Tailwind for TSX) | Runs under `VIDCRAFT_BROWSER_ISOLATION`; requires human hash approval (`vidcraft codevideo trust`) |
 | Stock media, Google Fonts & 3D GLBs | HTTPS network (keyed Pexels/Pixabay need local API keys) | Production Library & Google Fonts index work locally; license policy enforced at export |
 | Local Settings GUI | `--extra gui` (DearPyGui) | Separate local process (`vidcraft settings`) so secrets never cross MCP |
+| External creative tools (3D, animation, generative media, voice, design, transcripts) | No VidCraft dependency; operator-installed tools/host MCP servers | File-first handoff + linked sources + safe replacement + dry-run compatibility reports; see [Interoperability guide](INTEROPERABILITY.md) and [external-tool skill reference](../skills/vidcraft-project-workflow/references/external-tools.md) |
 
 ## Platform Verification Status
 

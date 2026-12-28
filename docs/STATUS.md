@@ -1,5 +1,36 @@
 # Current capabilities and release status
 
+## Phase 5B external tool workflows (`feat/phase5b-external-tool-workflows`, stacked on Phase 5A)
+
+- **Tool strategy:** external creative tools remain optional and external;
+  VidCraft adds zero tool integrations, runtime dependencies, installer steps
+  or MCP-server discovery. Integration catalog and honest verification states
+  live in [Interoperability](INTEROPERABILITY.md) and the
+  [external-tool skill reference](../skills/vidcraft-project-workflow/references/external-tools.md).
+- **Sculta POC:** official v0.5.1 prebuilt Linux binary run in an isolated
+  `/tmp` directory (SHA-256 verified). Verified CLI `eval`/`inspect`/`render`/
+  `export` and official stdio MCP separately (`initialize`, `tools/list` =
+  eval/inspect/tx/export, eval→GLB, export→PNG with inline image; Demo A itself
+  uses the CLI). GLB/PNG handoff, linked `.sculta` source, Product Orbit
+  timeline export, source revision, replacement and reopen are demonstrated
+  with original models (demo evidence in the Phase 5B PR/report).
+- **Generic external workflows:** transparent PNG-sequence overlay export,
+  narration WAV replacement/duration conflict/revert, external image revision,
+  and missing-tool/source recovery export + relink verified offline via the
+  Phase 5A handoff. Blender, VoxCPM2, ComfyUI, Manim, Inkscape, Playwright MCP,
+  Figma MCP and whisper.cpp are documented/skill workflows only (`NOT_INSTALLED`
+  or `NOT_CONFIGURED`; no fabricated execution). External Remotion project
+  handoff is file-only; the existing optional adapter is untouched.
+- **OpenTimelineIO:** isolated `0.18.1` POC round-tripped rational timing,
+  tracks, clip and a text marker; effects/transforms/mattes/VCM are
+  metadata-only, text maps to markers and media references need relinking.
+  Recommendation: keep `timeline.json` canonical; no production OTIO subsystem
+  in this phase.
+- **Skill/docs:** updated `vidcraft-project-workflow` (+
+  `references/external-tools.md`) and primary `vidcraft` skill; focused guide in
+  [Interoperability](INTEROPERABILITY.md). No new skill packages, tools,
+  dependencies or plugin/catalog runtime.
+
 ## Phase 5A external media handoff (`feat/phase5a-external-media-handoff`)
 
 - **Shared handoff:** existing `asset_ingest`/`asset_inspect` and project
@@ -26,12 +57,15 @@
   pins a new asset snapshot, invalidates content-addressed caches and derived
   thumbs/waves, and supports `revert_asset` as a new asset revision. Original
   bytes are never overwritten.
-- **Portability/security:** `package` optionally includes single referenced
-  source files (`include_sources=true`, 128 MiB cap, excludes dependency trees,
-  `.env`/credentials/keys/model weights and symlinks); handoff records
-  `external_sources`; missing/changed sources are warnings, not invalid
-  projects. Existing 42 Full / 10 Simple MCP tools are unchanged; all new
-  behavior uses existing tools/actions and no new dependencies.
+- **Portability/security:** project-relative source files are always part of
+  the project archive with sha256 verification; `package` optionally includes
+  single referenced external source files (`include_sources=true`, 128 MiB
+  cap). Sensitive/dependency paths (`.env*`, credentials/keys, model weights,
+  `node_modules`, virtualenvs, VCS/cache dirs, symlinks) are excluded from the
+  project walk and external inclusion; handoff `external_sources` are validated
+  for archive presence and sha256; missing/changed sources are warnings, not
+  invalid projects. Existing 42 Full / 10 Simple MCP tools are unchanged; all
+  new behavior uses existing tools/actions and no new dependencies.
 - **Verification:** focused offline suites `tests/test_phase5a_interop.py` and
   `tests/test_phase5a_sequences.py`; see Phase 5 PR checks for full CI and
   external-tool demonstrations. No new mandatory dependency, second asset
