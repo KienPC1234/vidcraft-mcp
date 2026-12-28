@@ -12,10 +12,10 @@ and live behaviour remain NOT_VERIFIED until the separate live gate runs.
 from __future__ import annotations
 
 import json
-import re
 import time
 import uuid
 from collections.abc import Iterator
+from concurrent.futures import ThreadPoolExecutor, wait
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
@@ -37,18 +37,28 @@ from vidcraft.providers.contracts import (
     AcquisitionRecord,
     AssetCandidate,
     LicensePolicy,
+    MultiSearchResult,
     ProviderCapability,
+    ProviderDiagnostic,
     SearchRequest,
     SearchResult,
     provider_media_error,
     provider_not_found,
     provider_policy_error,
+    provider_reference_only,
     provider_schema_error,
     provider_unsupported,
     rate_limit_from_headers,
     restricted_cc_license,
 )
 from vidcraft.providers.http import safe_fetch, validate_download_url
+from vidcraft.providers.query import plan_queries, provider_queries
+from vidcraft.providers.ranking import (
+    SUPPORTED_FILTER_KEYS,
+    dedupe_candidates,
+    filter_candidates,
+    rank_candidates,
+)
 from vidcraft.providers.registry import PROVIDERS
 from vidcraft.media.glb import GLB_MIME, MAX_MODEL_BYTES, inspect_glb
 from vidcraft.settings import Settings, is_path_allowed
@@ -59,7 +69,6 @@ DEFAULT_QUOTA_BYTES = 2 * 1024**3
 ITEM_TTL_SEC = 60 * 60
 ITEM_MAX_ENTRIES = 4096
 MIN_DOWNLOAD_BYTES = 16
-_TOKEN_RE = re.compile(r"[^\W_]+", re.UNICODE)
 
 def _validate_asset_id(provider: str, aid: Any) -> str:
     text = str(aid or "").strip()
@@ -184,6 +193,8 @@ def catalog(secrets: Any | None = None) -> list[ProviderCapability]:
             provider=name, media_types=sorted(spec.media), catalog_roles=sorted(spec.roles),
             local_catalog=spec.local_catalog, needs_api_key=spec.keyed,
             configured=not spec.keyed or bool(_configured_key(store, name)),
+            category=spec.category, capabilities=spec.capabilities(),
+            requires_project=spec.requires_project,
         )
         for name, spec in PROVIDERS.items()
     ]
@@ -219,154 +230,11 @@ def _sanitize(payload: dict[str, Any]) -> dict[str, Any]:
 # ---------------------------------------------------------------------------
 
 
-def _tokens(text: Any) -> set[str]:
-    return {m.group(0).casefold() for m in _TOKEN_RE.finditer(str(text or ""))}
-
-
-def _candidate_tokens(candidate: AssetCandidate) -> set[str]:
-    tags = candidate.source_metadata.get("tags")
-    if isinstance(tags, (list, tuple)):
-        tag_text = " ".join(str(t) for t in tags)
-    else:
-        tag_text = str(tags or "")
-    return _tokens(candidate.title) | _tokens(tag_text)
-
-
-def _orientation_of(width: int, height: int) -> str:
-    if width <= 0 or height <= 0:
-        return ""
-    if width > height:
-        return "landscape"
-    if height > width:
-        return "portrait"
-    return "square"
-
-
-def _orientation_request(value: str) -> str:
-    return {
-        "landscape": "landscape",
-        "horizontal": "landscape",
-        "portrait": "portrait",
-        "vertical": "portrait",
-        "square": "square",
-    }.get(str(value or "").strip().lower(), "")
-
-
-def _license_component(status: str) -> float:
-    return {
-        "ALLOWED": 1.0,
-        "REVIEW_REQUIRED": 0.5,
-        "DENIED": 0.0,
-        "UNKNOWN": 0.0,
-    }.get(status, 0.0)
-
-
 def _rank_candidates(
     request: SearchRequest, candidates: list[AssetCandidate]
 ) -> tuple[list[AssetCandidate], list[str]]:
-    query_tokens = _tokens(request.query)
-    wanted_orientation = _orientation_request(request.orientation)
-    scored: list[tuple[float, AssetCandidate]] = []
-    dropped_duration = 0
-
-    for candidate in candidates:
-        if request.min_width > 0 and candidate.width > 0 and candidate.width < request.min_width:
-            continue
-        if (
-            request.min_height > 0
-            and candidate.height > 0
-            and candidate.height < request.min_height
-        ):
-            continue
-
-        constrained_duration = request.min_duration_sec > 0 or request.max_duration_sec > 0
-        if constrained_duration:
-            if candidate.duration_sec <= 0:
-                dropped_duration += 1
-                continue
-            if (
-                request.min_duration_sec > 0
-                and candidate.duration_sec < request.min_duration_sec
-            ):
-                continue
-            if (
-                request.max_duration_sec > 0
-                and candidate.duration_sec > request.max_duration_sec
-            ):
-                continue
-
-        if query_tokens:
-            overlap = len(query_tokens & _candidate_tokens(candidate)) / len(query_tokens)
-        else:
-            overlap = 0.0
-
-        if wanted_orientation:
-            orientation_match = (
-                1.0
-                if _orientation_of(candidate.width, candidate.height) == wanted_orientation
-                else 0.0
-            )
-        else:
-            orientation_match = 1.0
-
-        if request.min_width > 0 or request.min_height > 0:
-            if candidate.width <= 0 or candidate.height <= 0:
-                resolution_score = 0.0
-            else:
-                ratios: list[float] = []
-                if request.min_width > 0:
-                    ratios.append(candidate.width / request.min_width)
-                if request.min_height > 0:
-                    ratios.append(candidate.height / request.min_height)
-                resolution_score = min(1.0, min(ratios)) if ratios else 1.0
-        else:
-            resolution_score = 0.0
-
-        duration_score = 1.0 if constrained_duration else 0.5
-        media_score = (
-            1.0
-            if candidate.media_type == str(request.media_type or "").strip().lower()
-            else 0.0
-        )
-        license_score = _license_component(str(candidate.license_status))
-
-        score = (
-            3.0 * overlap
-            + 1.0 * orientation_match
-            + 1.0 * resolution_score
-            + 1.0 * duration_score
-            + 1.0 * media_score
-            + 0.5 * license_score
-        )
-        signals = {
-            "token_overlap": round(overlap, 6),
-            "orientation_match": round(orientation_match, 6),
-            "resolution": round(resolution_score, 6),
-            "duration": round(duration_score, 6),
-            "media_type": round(media_score, 6),
-            "license": round(license_score, 6),
-            "score": round(score, 6),
-        }
-        scored.append((score, candidate.model_copy(update={"ranking_signals": signals})))
-
-    scored.sort(key=lambda item: (-item[0], item[1].provider_asset_id))
-    ranked: list[AssetCandidate] = []
-    seen: set[str] = set()
-    for _score, candidate in scored:
-        if candidate.provider_asset_id in seen:
-            continue
-        seen.add(candidate.provider_asset_id)
-        ranked.append(candidate)
-        if len(ranked) >= request.limit:
-            break
-
-    warnings: list[str] = []
-    if dropped_duration:
-        warnings.append(
-            f"Excluded {dropped_duration} candidate(s) with unknown duration "
-            "because a duration range was requested."
-        )
-    return ranked, warnings
+    """Backward-compatible wrapper around the deterministic ranking module."""
+    return rank_candidates(request, candidates)
 
 
 def _item_path(settings: Settings, provider: str, aid: str) -> Path:
@@ -377,6 +245,11 @@ def _item_path(settings: Settings, provider: str, aid: str) -> Path:
 
 def _write_item(settings: Settings, candidate: AssetCandidate) -> None:
     """Best-effort local item cache.  Search must not fail on cache issues."""
+    if candidate.reference_only:
+        return
+    spec = PROVIDERS.get(candidate.provider)
+    if spec is not None and spec.reference_only:
+        return
     try:
         path = _item_path(settings, candidate.provider, candidate.provider_asset_id)
     except DomainError:
@@ -415,6 +288,12 @@ def _load_item(settings: Settings, provider: str, aid: str) -> AssetCandidate | 
     except OSError:
         return None
     if age > ITEM_TTL_SEC:
+        # Do not retain stale provider metadata (and any download URLs) past
+        # its TTL; a later resolve re-fetches from the provider.
+        try:
+            path.unlink(missing_ok=True)
+        except OSError:
+            pass
         return None
     return candidate
 
@@ -424,65 +303,436 @@ def _load_item(settings: Settings, provider: str, aid: str) -> AssetCandidate | 
 # ---------------------------------------------------------------------------
 
 
-def search(
-    settings: Settings, request: SearchRequest, secrets: Any | None = None
-) -> dict[str, Any]:
-    """Search the chosen provider, rank deterministically, and cache the result."""
-    role_media = {
-        "sound_effect": "audio", "music": "audio", "video_effect": "video",
-        "footage": "video", "font": "font",
-        "model_3d": "model_3d",
+_ROLE_MEDIA = {
+    "sound_effect": "audio", "music": "audio", "video_effect": "video",
+    "footage": "video", "font": "font",
+    "model_3d": "model_3d",
+}
+
+
+def _coerce_media(request: SearchRequest) -> SearchRequest:
+    media = _ROLE_MEDIA.get(request.asset_role, request.media_type.strip().lower())
+    return request.model_copy(update={"media_type": media})
+
+
+def _cache_params(request: SearchRequest) -> dict[str, Any]:
+    """Cache-key parameters; empty Phase 4 fields are omitted to preserve keys."""
+    params = request.model_dump(exclude={"query", "provider"})
+    for key in ("providers", "project_id", "query_variants", "intent"):
+        if not params.get(key):
+            params.pop(key, None)
+    if not params.get("filters"):
+        params.pop("filters", None)
+    return params
+
+
+def _base_report(provider: str, count: int) -> dict[str, Any]:
+    return {
+        "provider": provider,
+        "input": count,
+        "kept": count,
+        "filters_applied": [],
+        "dropped": {},
+        "unknown_metadata": {},
     }
-    media = role_media.get(request.asset_role, request.media_type.strip().lower())
-    request = request.model_copy(update={"media_type": media})
-    store = _secrets_store(secrets)
-    provider = _resolve_provider_name(request, store)
-    if media not in PROVIDERS[provider].media:
-        raise provider_unsupported(
-            f"{provider} does not support {media} search", provider=provider,
-            suggestions=[{"provider": name} for name, spec in PROVIDERS.items() if media in spec.media])
+
+
+def _search_one(
+    settings: Settings,
+    request: SearchRequest,
+    provider: str,
+    store: Any,
+    *,
+    enforce_filters: bool = False,
+) -> tuple[SearchResult, dict[str, Any]]:
     spec = PROVIDERS[provider]
     key = _get_key(store, provider)
     if spec.local_catalog:
-        return _sanitize(spec.adapter.search(settings, request, key).model_dump())
+        res = spec.adapter.search(settings, request, key)
+        report = _base_report(provider, len(res.candidates))
+        return res, report
+    if spec.reference_only:
+        queries = provider_queries(request, provider) or [request.query]
+        merged: list[AssetCandidate] = []
+        seen: set[tuple[str, str]] = set()
+        ref_warnings: list[str] = []
+        ref_diagnostics: list[dict[str, Any]] = []
+        next_token = ""
+        total = 0
+        rate_limit: dict[str, Any] = {"limited": False}
+        page = request.page
+        per_page = request.limit
+        for index, query in enumerate(queries):
+            sub_request = request if query == request.query else request.model_copy(
+                update={"query": query})
+            sub = spec.adapter.search(settings, sub_request, key)
+            for candidate in sub.candidates:
+                clean = candidate.model_copy(update={
+                    "reference_only": True,
+                    "acquisition_eligible": False,
+                    "download_options": [],
+                    "preview_url": "",
+                    "thumbnail_url": "",
+                })
+                id_key = (clean.provider, clean.provider_asset_id)
+                if id_key in seen:
+                    continue
+                seen.add(id_key)
+                merged.append(clean)
+            ref_warnings.extend(sub.warnings)
+            ref_diagnostics.extend(sub.diagnostics)
+            if index == 0:
+                next_token = sub.next_page_token
+                total = sub.total_results
+                rate_limit = sub.rate_limit
+                page = sub.page
+                per_page = sub.per_page
+        if not merged:
+            ref_warnings.append(f"No {provider} reference videos matched the query.")
+        ref_warnings.append(
+            "Reference-only results: metadata for human review; media download, "
+            "clipping or reuse is not permitted."
+        )
+        res = SearchResult(
+            provider=provider,
+            query=request.query,
+            candidates=merged[:request.limit],
+            page=page,
+            per_page=per_page,
+            total_results=total,
+            rate_limit=rate_limit,
+            cached=False,
+            warnings=list(dict.fromkeys(ref_warnings)),
+            reference_only=True,
+            queries_used=queries,
+            diagnostics=ref_diagnostics,
+            next_page_token=next_token,
+        )
+        report = _base_report(provider, len(merged))
+        report["filtered"] = "reference_only_preserved_order"
+        return res, report
 
-    params = request.model_dump(exclude={"query", "provider"})
-    ckey = cache_key(provider, request.query, params)
+    queries = provider_queries(request, provider) or [request.query]
     cache = ProviderCache(settings)
-    cached = cache.get(ckey)
-    if cached is not None:
-        try:
-            res = SearchResult.model_validate(cached)
-        except ValidationError:
-            res = None
-        if res is not None:
-            res.cached = True
-            # A cache hit must still leave resolve() enough local state to work
-            # (Pixabay has no single-item endpoint; item files can be pruned).
-            for candidate in res.candidates:
-                try:
-                    _write_item(settings, candidate)
-                except OSError:
-                    pass
-            return _sanitize(res.model_dump())
+    params = _cache_params(request)
+    single = len(queries) == 1
+    ckey = cache_key(provider, request.query, params)
+    if single:
+        cached = cache.get(ckey)
+        if cached is not None:
+            try:
+                cached_res = SearchResult.model_validate(cached)
+            except ValidationError:
+                cached_res = None
+            if cached_res is not None:
+                cached_res.cached = True
+                cached_res.queries_used = queries
+                for candidate in cached_res.candidates:
+                    try:
+                        _write_item(settings, candidate)
+                    except OSError:
+                        pass
+                report = _base_report(provider, len(cached_res.candidates))
+                report["cached"] = True
+                return cached_res, report
 
-    result = PROVIDERS[provider].adapter.search(settings, request, key)
+    base: SearchResult | None = None
+    merged_candidates: list[AssetCandidate] = []
+    seen_ids: set[tuple[str, str]] = set()
+    warnings: list[str] = []
+    diagnostics: list[dict[str, Any]] = []
+    for index, query in enumerate(queries):
+        sub_request = request if query == request.query else request.model_copy(
+            update={"query": query})
+        sub = spec.adapter.search(settings, sub_request, key)
+        if index == 0:
+            base = sub
+        warnings.extend(sub.warnings)
+        diagnostics.extend(sub.diagnostics)
+        for candidate in sub.candidates:
+            id_key = (candidate.provider, candidate.provider_asset_id)
+            if id_key in seen_ids:
+                continue
+            seen_ids.add(id_key)
+            merged_candidates.append(candidate)
+    assert base is not None
+    result = base.model_copy(update={
+        "query": request.query,
+        "candidates": merged_candidates,
+        "warnings": list(dict.fromkeys(warnings)),
+        "queries_used": queries,
+        "diagnostics": diagnostics,
+        "cached": False,
+    })
+    report = _base_report(provider, len(result.candidates))
+    if enforce_filters:
+        kept, filter_warnings, report, unsupported = filter_candidates(
+            request, result.candidates, provider=provider)
+        result.candidates = kept
+        result.warnings = list(result.warnings) + filter_warnings
+        result.unsupported_filters = unsupported
     ranked, rank_warnings = _rank_candidates(request, result.candidates)
     result.candidates = ranked
-    result.warnings = list(result.warnings) + rank_warnings
+    result.warnings = list(dict.fromkeys(list(result.warnings) + rank_warnings))
 
     for candidate in ranked:
         try:
             _write_item(settings, candidate)
         except OSError:
-            # Cache write failures must not fail a search.
             pass
 
-    if not result.rate_limit.get("limited"):
+    if single and not result.rate_limit.get("limited"):
         try:
             cache.put(ckey, result.model_dump())
         except (OSError, TypeError, ValueError):
             pass
+    report["kept"] = len(result.candidates)
+    return result, report
+
+
+def search(
+    settings: Settings, request: SearchRequest, secrets: Any | None = None
+) -> dict[str, Any]:
+    """Search one provider, rank deterministically, and cache the result."""
+    request = _coerce_media(request)
+    store = _secrets_store(secrets)
+    provider = _resolve_provider_name(request, store)
+    if request.media_type not in PROVIDERS[provider].media:
+        raise provider_unsupported(
+            f"{provider} does not support {request.media_type} search", provider=provider,
+            suggestions=[{"provider": name} for name, spec in PROVIDERS.items()
+                         if request.media_type in spec.media])
+    res, _report = _search_one(
+        settings, request, provider, store,
+        enforce_filters=bool(request.filters),
+    )
+    return _sanitize(res.model_dump())
+
+
+def multi_search(
+    settings: Settings, request: SearchRequest, secrets: Any | None = None
+) -> dict[str, Any]:
+    """Bounded multi-provider discovery with partial failure diagnostics.
+
+    Reference-only providers (YouTube) stay in ``reference_candidates`` and
+    are never cross-ranked with acquisition/local candidates.
+    """
+    from vidcraft.domain.errors import scrub_secrets
+
+    request = _coerce_media(request)
+    store = _secrets_store(secrets)
+    filters = request.filters if isinstance(request.filters, dict) else {}
+    requested: list[str] = []
+    for raw in request.providers or []:
+        name = str(raw or "").strip().lower()
+        if name and name not in requested:
+            requested.append(name)
+    if not requested and request.provider:
+        name = str(request.provider).strip().lower()
+        if name:
+            requested = [name]
+    if not requested:
+        raise provider_schema_error(
+            "providers is required for multi-provider search",
+            location={"providers": []},
+        )
+    if len(requested) > 8:
+        raise provider_schema_error(
+            "At most 8 providers may be searched at once",
+            location={"providers": requested},
+        )
+
+    queries_used: list[str] = list(plan_queries(request))
+    diagnostics: list[ProviderDiagnostic] = []
+    valid_names: list[str] = []
+    providers_failed: list[str] = []
+    for name in requested:
+        if name not in PROVIDERS:
+            providers_failed.append(name)
+            diagnostics.append(ProviderDiagnostic(
+                provider=name, code="UNSUPPORTED",
+                message="Unsupported asset provider",
+                details={"supported": sorted(PROVIDERS)},
+            ))
+            continue
+        spec = PROVIDERS[name]
+        if request.media_type not in spec.media:
+            providers_failed.append(name)
+            diagnostics.append(ProviderDiagnostic(
+                provider=name, code="UNSUPPORTED",
+                message=f"{name} does not support {request.media_type} search",
+            ))
+            continue
+        if spec.requires_project and not request.project_id:
+            providers_failed.append(name)
+            diagnostics.append(ProviderDiagnostic(
+                provider=name, code="SCHEMA",
+                message=f"{name} search requires project_id",
+                details={"field": "project_id"},
+            ))
+            continue
+        if spec.keyed and not _configured_key(store, name):
+            providers_failed.append(name)
+            diagnostics.append(ProviderDiagnostic(
+                provider=name, code="PROVIDER_NOT_CONFIGURED",
+                message=f"{name} API key is not configured",
+                details={"provider": name},
+            ))
+            continue
+        valid_names.append(name)
+
+    raw_workers = filters.get("max_workers", 4)
+    try:
+        max_workers = max(1, min(8, int(raw_workers or 4)))
+    except (TypeError, ValueError):
+        max_workers = 4
+    raw_timeout = filters.get("provider_timeout_sec", 20.0)
+    try:
+        timeout = max(0.05, min(120.0, float(raw_timeout or 20.0)))
+    except (TypeError, ValueError):
+        timeout = 20.0
+
+    results: dict[str, tuple[SearchResult, dict[str, Any]]] = {}
+    errors_by_provider: dict[str, ProviderDiagnostic] = {}
+    executor = ThreadPoolExecutor(
+        max_workers=max(1, min(max_workers, len(valid_names)))
+    ) if valid_names else None
+    futures = {}
+    try:
+        if executor is not None:
+            for name in valid_names:
+                futures[name] = executor.submit(
+                    _search_one, settings, request, name, store, enforce_filters=True)
+            done, pending = wait(futures.values(), timeout=timeout)
+            for name in valid_names:
+                future = futures[name]
+                if future in pending:
+                    future.cancel()
+                    errors_by_provider[name] = ProviderDiagnostic(
+                        provider=name, code="PROVIDER_UNAVAILABLE",
+                        message=f"{name} search timed out after {timeout:g}s",
+                        details={"timeout_sec": timeout},
+                    )
+                    continue
+                try:
+                    results[name] = future.result()
+                except DomainError as exc:
+                    code = str(exc.payload.get("code") or "PROVIDER_UNAVAILABLE")
+                    message = scrub_secrets(str(exc.payload.get("message") or "provider search failed"))
+                    if code == "POLICY" and "not configured" in message.lower():
+                        code = "PROVIDER_NOT_CONFIGURED"
+                    errors_by_provider[name] = ProviderDiagnostic(
+                        provider=name, code=code, message=message[:300],
+                        recoverable=bool(exc.payload.get("recoverable", True)),
+                        details=dict(exc.payload.get("details") or {}),
+                    )
+                except Exception:  # noqa: BLE001 — isolate provider failures
+                    errors_by_provider[name] = ProviderDiagnostic(
+                        provider=name, code="PROVIDER_UNAVAILABLE",
+                        message=f"{name} search failed",
+                    )
+    finally:
+        if executor is not None:
+            executor.shutdown(wait=False, cancel_futures=True)
+
+    providers_succeeded: list[str] = []
+    regular: list[AssetCandidate] = []
+    reference: list[AssetCandidate] = []
+    warnings: list[str] = []
+    reports: list[dict[str, Any]] = []
+    unsupported: set[str] = set()
+    for name in requested:
+        if name in errors_by_provider:
+            if name not in providers_failed:
+                providers_failed.append(name)
+            diagnostics.append(errors_by_provider[name])
+            continue
+        if name not in results:
+            continue
+        res, report = results[name]
+        providers_succeeded.append(name)
+        reports.append(report)
+        warnings.extend(res.warnings)
+        unsupported.update(res.unsupported_filters)
+        for d in res.diagnostics:
+            if isinstance(d, dict):
+                code = str(d.get("code") or "MEDIA")
+                diagnostics.append(ProviderDiagnostic(
+                    provider=name, code=code,
+                    message=str(d.get("message") or "")[:300],
+                    recoverable=bool(d.get("recoverable", True)),
+                    details={k: v for k, v in d.items()
+                             if k not in ("code", "message", "recoverable")},
+                ))
+        if res.rate_limit.get("limited"):
+            diagnostics.append(ProviderDiagnostic(
+                provider=name, code="RATE_LIMITED",
+                message=f"{name} returned a rate-limit response",
+                details=dict(res.rate_limit),
+            ))
+        queries_used.extend(q for q in res.queries_used if q and q not in queries_used)
+        if PROVIDERS[name].reference_only:
+            for candidate in res.candidates:
+                reference.append(candidate.model_copy(update={
+                    "reference_only": True,
+                    "acquisition_eligible": False,
+                    "download_options": [],
+                    "preview_url": "",
+                    "thumbnail_url": "",
+                }))
+        else:
+            regular.extend(res.candidates)
+
+    unknown_filters = [str(k) for k in filters if str(k) not in SUPPORTED_FILTER_KEYS]
+    if unknown_filters:
+        unsupported.update(unknown_filters)
+        warnings.append(f"Ignored unsupported filter(s): {', '.join(sorted(unknown_filters))}")
+
+    # Cross-provider ranking + deterministic dedupe only for eligible/local
+    # candidates.  Reference-only candidates keep provider order and separate
+    # presentation.
+    rank_limit = min(200, max(int(request.limit) * 4, int(request.limit)))
+    ranked_regular, rank_warnings = rank_candidates(
+        request.model_copy(update={"limit": rank_limit}), regular, diversify=True)
+    warnings.extend(rank_warnings)
+    deduped_regular, suppressed_regular = dedupe_candidates(ranked_regular)
+    deduped_regular = deduped_regular[:request.limit]
+    deduped_reference, suppressed_reference = dedupe_candidates(reference)
+    deduped_reference = deduped_reference[:request.limit]
+    if deduped_reference:
+        warnings.append(
+            "Reference-only results are listed separately for human review; "
+            "they are not downloadable assets and are not cross-ranked with eligible media."
+        )
+    if suppressed_regular or suppressed_reference:
+        warnings.append(
+            f"Suppressed {suppressed_regular + suppressed_reference} duplicate candidate(s)."
+        )
+    if not deduped_regular and not deduped_reference and not providers_failed:
+        warnings.append("NO_MATCHES: No candidates matched the query and filters.")
+    for diag in diagnostics:
+        if diag.provider in providers_failed or diag.code in (
+                "QUOTA_EXCEEDED", "RATE_LIMITED", "REFERENCE_ONLY"):
+            warnings.append(f"{diag.provider}: {diag.code}: {diag.message[:160]}")
+
+    result = MultiSearchResult(
+        query=request.query,
+        queries_used=list(dict.fromkeys(q for q in queries_used if q)),
+        providers_requested=requested,
+        providers_succeeded=providers_succeeded,
+        providers_failed=providers_failed,
+        candidates=deduped_regular,
+        reference_candidates=deduped_reference,
+        diagnostics=diagnostics,
+        warnings=list(dict.fromkeys(w for w in warnings if w)),
+        filters=dict(filters),
+        filter_report=reports,
+        unsupported_filters=sorted(unsupported),
+        duplicates_suppressed=suppressed_regular + suppressed_reference,
+        page=request.page,
+        limit=request.limit,
+        cached=False,
+    )
     return _sanitize(result.model_dump())
 
 
@@ -498,7 +748,17 @@ def resolve(
     store = _secrets_store(secrets)
     key = _get_key(store, name)
     candidate = PROVIDERS[name].adapter.resolve(settings, aid, key)
-    if PROVIDERS[name].local_catalog:
+    spec = PROVIDERS[name]
+    if spec.reference_only or candidate.reference_only:
+        candidate = candidate.model_copy(update={
+            "reference_only": True,
+            "acquisition_eligible": False,
+            "download_options": [],
+            "preview_url": "",
+            "thumbnail_url": "",
+        })
+        return _sanitize(candidate.model_dump())
+    if spec.local_catalog:
         return _sanitize(candidate.model_dump())
     try:
         _write_item(settings, candidate)
@@ -513,6 +773,10 @@ def approve(candidate: AssetCandidate | dict[str, Any], policy: Any | None = Non
     status = str(data.get("license_status") or "UNKNOWN")
     if restricted_cc_license(f"{data.get('license_id', '')} {data.get('license_url', '')}"):
         status = "DENIED"
+    provider_name = str(data.get("provider") or "").strip().lower()
+    spec = PROVIDERS.get(provider_name)
+    if data.get("reference_only") or (spec is not None and spec.reference_only):
+        return {"approved": False, "reason": "reference_only", "license_status": status}
     if isinstance(policy, LicensePolicy):
         pol = policy
     elif isinstance(policy, dict):
@@ -944,6 +1208,25 @@ def acquire(
             "intended_use is required",
             location={"intended_use": request.intended_use},
         )
+    spec = PROVIDERS[provider]
+    if spec.reference_only:
+        raise provider_reference_only(
+            f"{provider} is reference-only; media download or reuse is not permitted",
+            provider=provider,
+            location={"provider": provider, "provider_asset_id": aid},
+            suggestions=[{
+                "hint": "Review the reference and ingest an authorized local file "
+                        "through asset_ingest if you have the rights."
+            }],
+        )
+    if not spec.acquirable:
+        raise provider_policy_error(
+            f"{provider} does not support acquisition",
+            provider=provider,
+            suggestions=[{
+                "hint": "Use the local project asset_id directly with timeline operations."
+            }],
+        )
 
     provider_notice = PROVIDERS[provider].license_notice
     notice = provider_notice(aid) if provider_notice else None
@@ -977,6 +1260,16 @@ def acquire(
         raise provider_media_error(
             "Resolved candidate does not match the requested provider asset",
             provider=provider,
+        )
+    if candidate.reference_only:
+        raise provider_reference_only(
+            f"{provider} candidate is reference-only and cannot be acquired",
+            provider=provider,
+            location={"provider": provider, "provider_asset_id": aid},
+            suggestions=[{
+                "hint": "Reference-only content cannot be downloaded by VidCraft; "
+                        "use an authorized local file if you own the rights."
+            }],
         )
 
     policy = LicensePolicy(
@@ -1218,6 +1511,7 @@ __all__ = [
     "acquire",
     "approve",
     "catalog",
+    "multi_search",
     "resolve",
     "search",
     "status",

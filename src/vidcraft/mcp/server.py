@@ -207,25 +207,35 @@ def asset_inspect(project_id: str, kind: str = "",
 def asset_provider(inp: AssetProviderIn) -> dict:
     """Controlled asset discovery/acquisition.
 
-    ``catalog`` lists the current adapters, media types, catalog roles and
-    configuration status. Production Library has checksum-pinned audio
-    SFX, music, video effects and fonts. Choose ``google_fonts`` with
-    ``asset_role="font"`` for the pinned multilingual catalog.
-    Use ``asset_role="model_3d"`` for license-reviewed Khronos GLBs.
-    ``search`` is read-only: normalized candidates with license status,
-    creator, dimensions, page URL and provider-returned download options;
-    nothing is downloaded. ``resolve`` fetches one provider item. ``approve``
-    applies the license policy (``ALLOWED`` by default; ``REVIEW_REQUIRED``
-    needs ``allow_review_required=true``; ``DENIED`` and ``UNKNOWN`` never
-    pass). ``acquire`` downloads ONLY a provider-returned, allow-listed HTTPS
-    URL, verifies media/MIME/SHA-256, ingests it through the existing
-    manifest, records full provenance and a per-project quota; no
-    caller-supplied URL exists. ``status`` reports quota + provenance.
+    ``catalog`` and ``capabilities`` list adapters, media types, catalog
+    roles, provider categories, capabilities and configuration status.
+    Production Library has checksum-pinned audio SFX, music, video effects
+    and fonts. Choose ``google_fonts`` with ``asset_role="font"`` for the
+    pinned multilingual catalog. Use ``asset_role="model_3d"`` for
+    license-reviewed Khronos GLBs. NASA Image and Video Library is keyless
+    scientific media (review-required by default). ``local_library`` searches
+    authorized local project assets (project_id required; optional transcript
+    and existing semantic indexes). ``youtube`` discovers reference videos
+    only through the official Data API; it is never downloadable, ranked
+    with other media, or usable as licensed footage.
+    ``search`` is read-only: pass ``providers=[...]`` for bounded multi-
+    provider discovery (partial failures in diagnostics; reference-only
+    results in ``reference_candidates``). ``filters``, ``query_variants`` and
+    ``intent`` refine discovery. ``resolve`` fetches one provider item;
+    ``inspect`` returns candidate + capability + acquisition eligibility +
+    attribution; ``approve`` applies the license policy (``ALLOWED`` by
+    default; ``REVIEW_REQUIRED`` needs ``allow_review_required=true``;
+    ``DENIED`` and ``UNKNOWN`` never pass; reference-only never passes).
+    ``acquire`` downloads ONLY a provider-returned, allow-listed HTTPS URL,
+    verifies media/MIME/SHA-256, ingests it through the existing manifest,
+    records full provenance and a per-project quota; no caller-supplied URL
+    exists. ``attribution`` returns credits for project assets or one
+    candidate; ``status`` reports quota + provenance.
 
     Keyed provider keys are read server-side and never cross MCP; keyless
-    providers need no credential. YouTube ripping is deliberately absent.
-    Live keyless search/acquisition was exercised separately from CI; mocked
-    tests are not a live claim.
+    providers need no credential. YouTube ripping/downloading is absent by
+    design (typed REFERENCE_ONLY). Live provider verification is separate
+    from mocked CI tests and is not claimed here.
     """
     return _t_asset_provider.asset_provider_impl(SETTINGS, inp)
 

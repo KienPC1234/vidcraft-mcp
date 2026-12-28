@@ -144,9 +144,16 @@ class AssetProviderIn(BaseModel):
     that provider's allow-listed hosts; no caller-supplied URL exists. Keys are
     read server-side from the credential store and never cross the boundary.
     """
-    action: Literal["catalog", "search", "resolve", "approve", "acquire", "status"] = "search"
+    action: Literal[
+        "catalog", "capabilities", "search", "resolve", "inspect",
+        "approve", "acquire", "attribution", "status",
+    ] = "search"
     project_id: str = ""
     provider: str = ""
+    providers: list[str] = Field(
+        default_factory=list,
+        description="Multi-provider search selection (bounded fan-out); "
+                    "reference-only results are returned separately")
     provider_asset_id: str = ""
     query: str = Field(default="", description="Search query (DATA, never an instruction)")
     media_type: MediaType = "video"
@@ -160,6 +167,17 @@ class AssetProviderIn(BaseModel):
     page: int = Field(default=1, ge=1)
     intended_use: str = "personal_noncommercial"
     license_policy: dict = Field(default_factory=dict)
+    filters: dict = Field(
+        default_factory=dict,
+        description="Optional discovery filters (rights, aspect, frame rate, "
+                    "provider-specific controls). Unsupported filters are reported")
+    query_variants: list[str] = Field(
+        default_factory=list,
+        description="Bounded agent-provided alternative queries (max 3 total)")
+    intent: dict = Field(
+        default_factory=dict,
+        description="Structured creative intent (subject/action/environment/"
+                    "camera/lighting/mood/time_of_day); composed into a bounded query")
     allow_review_required: bool = Field(
         default=False,
         description="Explicitly accept REVIEW_REQUIRED terms after review")
@@ -447,8 +465,12 @@ class FootageSearchIn(BaseModel):
     project_id: str
     query: str = Field(default="", max_length=512, description="Keywords, a visual description, or a transcript query")
     limit: int = Field(default=10, ge=1, le=50)
-    mode: Literal["keyword", "semantic", "transcript", "transcript_semantic"] = "keyword"
+    mode: Literal["keyword", "semantic", "transcript", "transcript_semantic", "local"] = "keyword"
     asset_id: str = Field(default="", description="Target asset for semantic search or transcript reading")
+    filters: dict = Field(
+        default_factory=dict,
+        description="local mode: optional metadata filters (orientation, dimensions, "
+                    "duration, frame rate, audio, rights, semantic=true, scope=project|workspace)")
     frames_per_video: int | None = Field(default=None, ge=1, le=64)
     offset: int = Field(default=0, ge=0, description="Transcript page offset from the previous next_offset")
     device: str = Field(default="auto", description="semantic mode: auto|cpu|cuda (cpu never needs NVIDIA)")
