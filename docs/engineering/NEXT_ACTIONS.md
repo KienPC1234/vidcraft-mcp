@@ -24,15 +24,22 @@ inputs, not an automatic implementation queue.
 | 3 Production workflows | Text-based editing/podcast shorts/batch production already exist; harden with real media evaluation instead of adding surface | measured accuracy, human review, failure recovery |
 | 4 Expansion | Additional providers, marketplace/plugin SDK, hosted/uploaded Remotion code | deferred until licensing review and demand evidence |
 
-**Phase 2.5 (2026-12-28) direction:** keep FFmpeg as the delivery default and
-freeze browser-VCM feature growth; keep Remotion optional/experimental and
-frozen behind exact-hash trust with an explicit owner/expiry decision (do not
-promote it to primary). Next cleanup candidates, in order: move
-`scene_staging._safe_background` then delete the five production-dead modules
-(~1,041 lines); split shared package/trust/timeline helpers out of
-`render/codevideo_render.py`; add end-to-end preflight/export coverage for
-Remotion timeline clips; keep the shared `.vcm` package/trust/authoring/cache
-layer engine-agnostic. Evidence and matched 640×360 benchmarks are in
+**Phase 3 (2026-12-28) architecture simplification:** the Phase 2.5 cleanup
+is complete on `refactor/phase3-architecture-simplification`: five dead
+modules (~1,041 lines) removed after preserving `_safe_background`;
+`render/codevideo_render.py` split into contract/prepare/fx modules with
+unchanged public contracts and cache keys; Remotion restored-source cache is
+validated against the verified package lock; corrupt TrustStore writes and
+POSIX chunk-lease contention fail closed; Simple/Full export share one
+single-snapshot preflight plan; QA blocks backend/runtime mismatches; and an
+opt-in real Remotion timeline E2E test covers trust, export, reopen and prop
+re-edit. Remaining: assign an explicit owner/expiry decision for the frozen
+optional Remotion adapter, keep shared `.vcm` infrastructure engine-agnostic,
+and separately evaluate the deferred performance-focused items (V1 bounded
+reference window, rendered-frame creative QA goldens, hardware-encoder VUI
+goldens). Freeze policy and evidence are in
+[architecture/README.md](../architecture/README.md#creative-engine-policy-phase-3)
+and [STATUS.md](../STATUS.md); matched 640×360 benchmarks remain in
 [REMOTION_EVALUATION.md §8.12](REMOTION_EVALUATION.md).
 
 **Stop expanding:** VCM React-like primitive/component surface (duplicates

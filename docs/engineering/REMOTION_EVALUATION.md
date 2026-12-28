@@ -577,3 +577,8 @@ removed or migrated):
   frozen behind exact-hash trust with an explicit owner/expiry decision, not
   as primary. Do not retire browser VCM or promote Remotion without a funded
   parity/migration plan.
+
+> **Phase 3 follow-up:** the dead modules above were removed, the renderer was
+> split, and the freeze policy was recorded in
+> [architecture/README.md](../architecture/README.md#creative-engine-policy-phase-3);
+> see [STATUS.md](../../STATUS.md).

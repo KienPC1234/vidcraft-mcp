@@ -62,6 +62,22 @@ A new provider registers its media capabilities and IDs in the provider registry
 The shared acquisition service owns HTTPS policy, download validation, ingest,
 quota, and provenance. Platform branching belongs at native integration points.
 
+## Creative engine policy (Phase 3)
+
+FFmpeg remains the default media processing and delivery backend. Browser-html
+VCM remains supported for its verified workflows and is feature-frozen: bug,
+reliability, security and necessary compatibility fixes are allowed, while new
+general animation APIs or custom creative primitives require a separate
+architecture decision. Remotion is optional and experimental, absent from
+basic installs, and frozen at its current verified scope: no new component
+collection, no mandatory dependency for basic editing, no promotion to primary
+renderer and no additional UI expansion in this phase. Shared composition
+infrastructure (`.vcm` manifest/package/trust/authoring/build, timeline
+`VcmRef`, transactions, cache keys, preview/signature and FFmpeg overlay
+integration) remains supported and engine-agnostic. Adopting another renderer
+requires a separate evidence-based evaluation; no automatic removal dates are
+set and existing projects remain compatible.
+
 ## Design plans
 
 - [v3.3 Effect Packs](VIDCraft-MCP_MASTER_PLAN_v3.3_Effect_Packs.md)

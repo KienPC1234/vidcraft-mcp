@@ -4,6 +4,8 @@
 > default backend.** Native Windows/macOS, browser-side rendering and full
 > editor UX are `NOT_TESTED`. Remotion is **not** installed by `uv sync`, not
 > bundled in the Python wheel, and not required for any core VidCraft workflow.
+> It is feature-frozen at its current verified scope; see the
+> [creative engine policy](architecture/README.md#creative-engine-policy-phase-3).
 
 ## Why this adapter exists
 
