@@ -493,12 +493,33 @@ def _ingest_image_sequence(
     info = scan_image_sequence(s, directory, fps=sequence_fps,
                                start_frame=sequence_start_frame,
                                is_cancelled=is_cancelled)
+    size_cap = int(s.max_file_mb) * 1024 * 1024
+    if int(info.get("total_bytes") or 0) > size_cap:
+        raise err(
+            "POLICY",
+            f"Image sequence input too large ({int(info['total_bytes']) / (1024 * 1024):.1f}MB > "
+            f"{s.max_file_mb}MB; raise VIDCRAFT_MAX_FILE_MB for long sequences)",
+            location={"path": str(directory)},
+            details={"total_bytes": int(info["total_bytes"]),
+                     "limit_bytes": size_cap, "frame_count": info["frame_count"]},
+        )
     root = s.project_dir(project_id)
     aid = f"vid_{uuid.uuid4().hex[:8]}.mov"
     dest = root / "source" / aid
+    thumb = root / "renders" / "thumbs" / f"{aid}.jpg"
     dest.parent.mkdir(parents=True, exist_ok=True)
     try:
         encode_image_sequence(s, info, dest, is_cancelled=is_cancelled)
+        encoded_bytes = dest.stat().st_size
+        if encoded_bytes > size_cap:
+            raise err(
+                "POLICY",
+                f"Encoded image sequence too large ({encoded_bytes / (1024 * 1024):.1f}MB > "
+                f"{s.max_file_mb}MB; raise VIDCRAFT_MAX_FILE_MB for long sequences)",
+                location={"path": str(directory)},
+                details={"encoded_bytes": encoded_bytes, "limit_bytes": size_cap,
+                         "frame_count": info["frame_count"]},
+            )
         try:
             probed = _validate_av_probe(s, dest, "video")
         except MediaProbeError as exc:
@@ -529,7 +550,7 @@ def _ingest_image_sequence(
             },
         }
         try:
-            make_thumb(s, dest, root / "renders" / "thumbs" / f"{aid}.jpg")
+            make_thumb(s, dest, thumb)
         except Exception:  # noqa: BLE001, S110 — best effort
             pass
         with project_lock(s, project_id):
@@ -537,6 +558,7 @@ def _ingest_image_sequence(
         return meta
     except BaseException:
         dest.unlink(missing_ok=True)
+        thumb.unlink(missing_ok=True)
         raise
 
 

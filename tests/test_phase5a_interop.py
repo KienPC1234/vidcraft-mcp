@@ -926,3 +926,267 @@ def test_compare_technical_reports_differences():
     assert diffs["alpha_changed"] is True and diffs["audio_changed"] is True
     assert diffs["codec_changed"] is True
     assert any(d["field"] == "fps" for d in diffs["differences"])
+
+
+# --- Revert safety: shared compatibility rules against CURRENT timeline usages ---
+
+def _rev(s, pid) -> int:
+    return load_project(s, pid).revision
+
+
+@pytest.mark.skipif(not HAS_FFMPEG, reason="FFmpeg required for media fixtures")
+def test_revert_video_rejects_incompatible_current_timeline_state(env):
+    s, pid, tmp = env
+    meta = ingest_local(s, pid, _video(tmp / "five.mp4", duration=5, fps=30), mode="copy")
+    aid = meta["asset_id"]
+    _patch(pid, 1, [{"op": "insert_clip", "track_id": "V1", "asset_id": aid,
+                     "start_frame": 0, "duration_frames": 150}])
+    long = _video(tmp / "fifteen.mp4", duration=15, fps=30, color="blue")
+    replaced = replace_asset(s, pid, aid, str(long))
+    assert replaced["asset_revision"] == 2
+    project = load_project(s, pid)
+    clip_id = project.tracks[0].clips[0].id
+    # Extend the clip to 12 s while the 15 s replacement is current.
+    _patch(pid, project.revision, [{"op": "trim", "clip_id": clip_id,
+                                    "duration_frames": 360}])
+    rev_before = _rev(s, pid)
+    manifest_before = get_assets_manifest(s, pid)[aid]
+    snapshot_before = (s.project_dir(pid) / ".vidcraft" / f"assets.v{rev_before}.json").read_bytes()
+
+    # Dry-run reports the conflict without mutating anything.
+    draft = revert_asset(s, pid, aid, dry_run=True)
+    assert draft["dry_run"] is True
+    assert draft["status"] == "conflict" and draft["compatible"] is False
+    assert draft["would_apply"] is False
+    conflict = draft["compatibility"]["conflicts"][0]
+    assert conflict["code"] == "ASSET_TOO_SHORT"
+    assert conflict["required_source_frames"] == 360
+    assert conflict["available_source_frames"] == 150
+    assert conflict["shortfall_frames"] == 210
+    assert draft["usages_preserved"][0]["duration_frames"] == 360
+    assert get_assets_manifest(s, pid)[aid] == manifest_before
+    assert _rev(s, pid) == rev_before
+    assert (s.project_dir(pid) / ".vidcraft" / f"assets.v{rev_before}.json").read_bytes() == snapshot_before
+
+    # Commit rejects before mutating; previous valid state stays intact.
+    exc = _expect_error(lambda: revert_asset(s, pid, aid), "CONFLICT", "ASSET_TOO_SHORT")
+    assert exc.payload["details"]["report"]["status"] == "conflict"
+    assert get_assets_manifest(s, pid)[aid] == manifest_before
+    assert _rev(s, pid) == rev_before
+    clip = load_project(s, pid).tracks[0].clips[0]
+    assert (clip.start_frame, clip.duration_frames, clip.src_in, clip.src_out) == (0, 360, 0, 360)
+
+    # Stale base_revision is rejected before compatibility evaluation.
+    stale = _expect_error(lambda: revert_asset(s, pid, aid, base_revision=rev_before - 1),
+                          "CONFLICT")
+    assert stale.payload["details"]["base_revision"] == rev_before - 1
+    assert stale.payload["details"]["current_revision"] == rev_before
+
+    # Once the clip fits the historical artifact again, revert succeeds.
+    _patch(pid, _rev(s, pid), [{"op": "trim", "clip_id": clip_id,
+                                "duration_frames": 150}])
+    back = revert_asset(s, pid, aid, base_revision=_rev(s, pid))
+    assert back["restored_from"] == 1
+    assert back["new_asset_revision"] == 3
+    assert back["status"] in ("compatible", "compatible_with_warnings")
+    assert back["compatible"] is True
+    assert any(w["code"] == "SHORTER_THAN_PREVIOUS" for w in back["compatibility"]["warnings"])
+    info = get_assets_manifest(s, pid)[aid]
+    assert info["sha256"] == meta["sha256"] and info["asset_revision"] == 3
+    assert [h["asset_revision"] for h in info["asset_history"]] == [1, 2]
+    # Original copy-mode bytes remain immutable and the clip is untouched.
+    assert (s.project_dir(pid) / meta["rel"]).read_bytes() == Path(meta["path"]).read_bytes()
+    clip = load_project(s, pid).tracks[0].clips[0]
+    assert (clip.start_frame, clip.duration_frames, clip.src_in, clip.src_out) == (0, 150, 0, 150)
+
+    # Repeated replace/revert cycles keep asset revisions unique and monotonic.
+    replace_asset(s, pid, aid, str(long))
+    again = revert_asset(s, pid, aid, asset_revision=1)
+    assert again["new_asset_revision"] == 5
+    info = get_assets_manifest(s, pid)[aid]
+    assert info["asset_revision"] == 5
+    assert sorted(h["asset_revision"] for h in info["asset_history"]) == [1, 2, 3, 4]
+    # Reverting to bytes that already equal the current artifact is a no-op.
+    rev_now = _rev(s, pid)
+    noop = revert_asset(s, pid, aid, asset_revision=3)
+    assert noop["changed"] is False and noop["status"] == "CURRENT"
+    assert noop["revision"] == rev_now and _rev(s, pid) == rev_now
+    assert get_assets_manifest(s, pid)[aid]["asset_revision"] == 5
+
+
+@pytest.mark.skipif(not HAS_FFMPEG, reason="FFmpeg required for media fixtures")
+def test_revert_audio_video_audio_requirements_and_fps(env):
+    s, pid, tmp = env
+    # Audio asset: revert must fail when the clip was extended past old duration.
+    meta = ingest_local(s, pid, _audio(tmp / "a2.wav", duration=2.0), mode="copy")
+    aid = meta["asset_id"]
+    _patch(pid, 1, [{"op": "insert_clip", "track_id": "A1", "asset_id": aid,
+                     "start_frame": 0, "duration_frames": 45}])
+    replace_asset(s, pid, aid, str(_audio(tmp / "a3.wav", duration=3.0, frequency=660)))
+    project = load_project(s, pid)
+    clip_id = project.tracks[1].clips[0].id
+    _patch(pid, project.revision, [{"op": "trim", "clip_id": clip_id,
+                                    "duration_frames": 80}])
+    rev_before = _rev(s, pid)
+    sha_before = get_assets_manifest(s, pid)[aid]["sha256"]
+    draft = revert_asset(s, pid, aid, dry_run=True)
+    assert draft["status"] == "conflict"
+    assert draft["compatibility"]["conflicts"][0]["code"] == "ASSET_TOO_SHORT"
+    _expect_error(lambda: revert_asset(s, pid, aid), "CONFLICT", "ASSET_TOO_SHORT")
+    assert _rev(s, pid) == rev_before
+    assert get_assets_manifest(s, pid)[aid]["sha256"] == sha_before
+
+    # Video asset used by an audio-track clip: audio is required (replace + revert).
+    v_with = _video(tmp / "with_audio.mp4", duration=2, audio=True)
+    vm = ingest_local(s, pid, v_with, mode="copy")
+    vid = vm["asset_id"]
+    _patch(pid, _rev(s, pid), [{"op": "insert_clip", "track_id": "A1", "asset_id": vid,
+                                "start_frame": 0, "duration_frames": 30}])
+    silent = _video(tmp / "silent.mp4", duration=2, color="green")
+    rep_draft = replace_asset(s, pid, vid, str(silent), dry_run=True)
+    assert any(c["code"] == "AUDIO_REQUIRED_FOR_CLIP"
+               for c in rep_draft["compatibility"]["conflicts"])
+    _expect_error(lambda: replace_asset(s, pid, vid, str(silent)),
+                  "CONFLICT", "AUDIO_REQUIRED_FOR_CLIP")
+    # Revert path: replace to a 2.5s clip WITH audio, then extend usage, then revert
+    # to the original 2s file (enough) — and separately verify no-audio target.
+    longer_audio = _video(tmp / "long_audio.mp4", duration=2.5, audio=True, color="blue")
+    replace_asset(s, pid, vid, str(longer_audio))
+    back = revert_asset(s, pid, vid)
+    assert back["restored_from"] == 1 and back["compatible"] is True
+    # Silent historical target: clip uses the asset on an audio track, the current
+    # revision has audio, and reverting to the original silent revision is blocked.
+    pid2 = create_project(s, "RevertSilent", profile="youtube_landscape").project_id
+    vid2 = ingest_local(s, pid2, silent, mode="copy")["asset_id"]
+    _patch(pid2, 1, [{"op": "insert_clip", "track_id": "A1", "asset_id": vid2,
+                      "start_frame": 0, "duration_frames": 30}])
+    replaced2 = replace_asset(s, pid2, vid2, str(v_with))
+    assert replaced2["compatible"] is True
+    rv = revert_asset(s, pid2, vid2, dry_run=True)
+    assert rv["status"] == "conflict"
+    assert any(c["code"] == "AUDIO_REQUIRED_FOR_CLIP"
+               for c in rv["compatibility"]["conflicts"])
+    _expect_error(lambda: revert_asset(s, pid2, vid2), "CONFLICT", "AUDIO_REQUIRED_FOR_CLIP")
+
+    # FPS: replace while unused may switch fps; adding a usage then makes reverting
+    # to the previous fps a hard conflict.
+    pid3 = create_project(s, "RevertFps", profile="youtube_landscape").project_id
+    v30 = _video(tmp / "v30.mp4", duration=2, fps=30)
+    v24 = _video(tmp / "v24.mp4", duration=2, fps=24, color="yellow")
+    aid3 = ingest_local(s, pid3, v30, mode="copy")["asset_id"]
+    replace_asset(s, pid3, aid3, str(v24))
+    _patch(pid3, _rev(s, pid3), [{"op": "insert_clip", "track_id": "V1", "asset_id": aid3,
+                      "start_frame": 0, "duration_frames": 30}])
+    fps_draft = revert_asset(s, pid3, aid3, dry_run=True)
+    assert any(c["code"] == "FPS_MISMATCH"
+               for c in fps_draft["compatibility"]["conflicts"])
+    _expect_error(lambda: revert_asset(s, pid3, aid3), "CONFLICT", "FPS_MISMATCH")
+
+
+def test_revert_matte_alpha_aspect_review_and_linked_source(env):
+    s, pid, tmp = env
+    # --- Matte role: reverting to an opaque historical image is a hard conflict.
+    matte = ingest_local(s, pid, _image(tmp / "matte_v1.png", (64, 64), mode="RGB"),
+                         mode="copy")["asset_id"]
+    replace_asset(s, pid, matte, str(_image(tmp / "matte_v2.png", (64, 64), mode="RGBA")),
+                  allow_review_required=True)
+    overlay = ingest_local(s, pid, _image(tmp / "ov.png", (320, 180)), mode="copy")["asset_id"]
+    _patch(pid, _rev(s, pid), [
+        {"op": "add_track", "track_id": "O1", "type": "overlay"},
+        {"op": "insert_clip", "track_id": "O1", "asset_id": overlay,
+         "start_frame": 0, "duration_frames": 30},
+    ])
+    project = load_project(s, pid)
+    ov_clip = next(t for t in project.tracks if t.id == "O1").clips[0].id
+    _patch(pid, project.revision, [{"op": "set_clip_matte", "clip_id": ov_clip,
+                                    "asset_id": matte, "mode": "alpha"}])
+    matte_draft = revert_asset(s, pid, matte, dry_run=True)
+    assert matte_draft["status"] == "conflict"
+    assert matte_draft["compatibility"]["conflicts"][0]["code"] == "ALPHA_REQUIRED_FOR_MATTE"
+    _expect_error(lambda: revert_asset(s, pid, matte), "CONFLICT", "ALPHA_REQUIRED_FOR_MATTE")
+    assert get_assets_manifest(s, pid)[matte]["asset_revision"] == 2
+
+    # --- Review-required differences on revert (aspect ratio + alpha change).
+    img = ingest_local(s, pid, _image(tmp / "wide.png", (640, 360), mode="RGBA", color=(10, 20, 30)),
+                       mode="copy")["asset_id"]
+    _patch(pid, _rev(s, pid), [{"op": "insert_clip", "track_id": "V1", "asset_id": img,
+                                "start_frame": 0, "duration_frames": 30}])
+    square = _image(tmp / "sq.png", (640, 640), mode="RGBA", color=(90, 80, 70))
+    replace_asset(s, pid, img, str(square), allow_review_required=True)
+    draft = revert_asset(s, pid, img, dry_run=True)
+    assert draft["status"] == "review_required"
+    assert draft["would_apply"] is False
+    assert draft["requires_review"] is True
+    assert any(w["code"] == "ASPECT_RATIO_CHANGED" for w in draft["compatibility"]["warnings"])
+    rev_before = _rev(s, pid)
+    _expect_error(lambda: revert_asset(s, pid, img), "CONFLICT", "REVIEW_REQUIRED")
+    assert _rev(s, pid) == rev_before
+    assert get_assets_manifest(s, pid)[img]["width"] == 640
+    committed = revert_asset(s, pid, img, allow_review_required=True)
+    assert committed["requires_review_opt_in"] is True
+    assert get_assets_manifest(s, pid)[img]["width"] == 640
+    assert get_assets_manifest(s, pid)[img]["height"] == 360
+    assert committed["revision"] == rev_before + 1
+
+    # --- Linked external source stays on the current source reference after revert.
+    linked = ingest_local(s, pid, _image(tmp / "src_v1.png", color=(1, 2, 3)), mode="copy")["asset_id"]
+    src = s.project_dir(pid) / "sources" / "art.workflow.json"
+    src.parent.mkdir(parents=True, exist_ok=True)
+    src.write_text('{"v": 1}', encoding="utf-8")
+    link_external_source(s, pid, linked, source_reference="sources/art.workflow.json",
+                         application="comfyui", source_kind="workflow")
+    replace_asset(s, pid, linked, str(_image(tmp / "src_v2.png", color=(9, 8, 7))))
+    reverted = revert_asset(s, pid, linked)
+    info = get_assets_manifest(s, pid)[linked]
+    assert reverted["source_link_preserved"] is True
+    assert info["external_source"]["application"] == "comfyui"
+    assert info["external_source"]["source_reference"] == "sources/art.workflow.json"
+    assert info["sha256"] == ingest_local(s, pid, _image(tmp / "src_v1_eq.png", color=(1, 2, 3)),
+                                          mode="link")["sha256"]
+
+    # --- Missing or modified historical bytes are rejected without mutation.
+    info = get_assets_manifest(s, pid)[linked]
+    old = next(h for h in info["asset_history"] if h["asset_revision"] == 2)
+    old_path = Path(old["path"])
+    original_bytes = old_path.read_bytes()
+    old_path.write_bytes(original_bytes + b"tamper")
+    rev_now = _rev(s, pid)
+    _expect_error(lambda: revert_asset(s, pid, linked, asset_revision=2, dry_run=True),
+                  "CONFLICT", "ASSET_REVISION_HASH_MISMATCH")
+    _expect_error(lambda: revert_asset(s, pid, linked, asset_revision=2),
+                  "CONFLICT", "ASSET_REVISION_HASH_MISMATCH")
+    assert _rev(s, pid) == rev_now
+    old_path.unlink()
+    _expect_error(lambda: revert_asset(s, pid, linked, asset_revision=2),
+                  "CONFLICT", "ASSET_REVISION_FILE_MISSING")
+    assert _rev(s, pid) == rev_now
+    old_path.write_bytes(original_bytes)
+    # Reopen (fresh load) still observes the reverted artifact and can revert again.
+    reopened = revert_asset(s, pid, linked, asset_revision=2)
+    assert reopened["new_asset_revision"] > reverted["new_asset_revision"]
+    assert get_assets_manifest(s, pid)[linked]["sha256"] == old["sha256"]
+    _expect_error(lambda: revert_asset(s, pid, linked, asset_revision=99),
+                  "NOT_FOUND")
+
+
+def test_mcp_revert_passes_review_opt_in_and_returns_report(env):
+    s, pid, tmp = env
+    aid = ingest_local(s, pid, _image(tmp / "w.png", (640, 360), mode="RGBA"), mode="copy")["asset_id"]
+    _patch(pid, 1, [{"op": "insert_clip", "track_id": "V1", "asset_id": aid,
+                     "start_frame": 0, "duration_frames": 30}])
+    replace_asset(s, pid, aid, str(_image(tmp / "s.png", (640, 640), mode="RGBA")),
+                  allow_review_required=True)
+    rev = _rev(s, pid)
+    denied = project_maintain_impl(s, MaintainIn(
+        project_id=pid, action="revert_asset", asset_id=aid, dry_run=True))
+    assert denied["ok"] is True and denied["data"]["status"] == "review_required"
+    blocked = project_maintain_impl(s, MaintainIn(
+        project_id=pid, action="revert_asset", asset_id=aid, base_revision=rev))
+    assert blocked["ok"] is False and blocked["error"]["code"] == "CONFLICT"
+    assert blocked["error"]["details"]["reason"] == "REVIEW_REQUIRED"
+    accepted = project_maintain_impl(s, MaintainIn(
+        project_id=pid, action="revert_asset", asset_id=aid, base_revision=rev,
+        allow_review_required=True))
+    assert accepted["ok"] is True, accepted
+    assert accepted["data"]["requires_review_opt_in"] is True
+    assert accepted["data"]["revision"] == rev + 1

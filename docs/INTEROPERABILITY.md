@@ -206,7 +206,10 @@ Hard conflicts (no commit; returns `CONFLICT` with details):
   the source range used by existing clips (video frames or audio seconds);
   timeline placement is never shifted or truncated automatically;
 - `FPS_MISMATCH`: frame rate changed while video/audio clips use the asset;
-- `ALPHA_REQUIRED_FOR_MATTE`: alpha removed while used as an alpha matte;
+- `ALPHA_REQUIRED_FOR_MATTE`: alpha removed while used as an alpha matte
+  (`alpha`/`alpha_inv` modes; luma mattes do not require alpha);
+- `AUDIO_REQUIRED_FOR_CLIP`: audio removed while audio-track clips use this
+  video asset's audio;
 - `REPLACEMENT_UNSUPPORTED`: unreadable/unsupported candidate media.
 
 Warnings that require explicit review (`review_required`):
@@ -220,11 +223,23 @@ preserved image edit stacks. Identical bytes return `changed=false` without
 creating a revision.
 
 On commit the project revision advances, a new `assets.vN.json` snapshot is
-pinned, derived thumbnails/waveforms are regenerated, and content-addressed
-render/preview caches pick up the new sha256. `project_maintain(action="revert_asset")`
-restores a previous `asset_revision` as a **new** asset revision and project
-revision (for example `r1 -> r2 -> r3(revert r1)`), never deleting stored
-versions and preserving current source associations.
+pinned, derived thumbnails/waveforms are regenerated (failures remove the stale
+derivative and are reported in `cache_invalidation.derived_failed`), and
+content-addressed render/preview caches pick up the new sha256.
+
+`project_maintain(action="revert_asset")` restores a previous `asset_revision`
+as a **new** asset revision and project revision (for example
+`r1 -> r2 -> r3(revert r1)`), never deleting stored versions and preserving
+current source associations. Revert runs the same compatibility validation as
+replacement against the **current** timeline usages: a historical artifact that
+can no longer cover current clips (or that lacks required alpha/audio, changes
+FPS, aspect ratio, etc.) is reported with the same conflict / `review_required`
+rules and rejected before any mutation. Use `dry_run=true` to preview, pass
+`base_revision` to guard against concurrent edits, and pass
+`allow_review_required=true` only after reviewing a `review_required` report.
+Reverting to bytes identical to the current artifact returns `changed=false`
+without creating a revision. An identical replacement also repairs a missing or
+corrupt current artifact as a new revision (`repair=true`).
 
 ## Project portability
 
@@ -241,7 +256,12 @@ file that is authorized and within the 128 MiB cap is copied to
 environments, `__pycache__`, VCS directories, `.env*`, credentials/keys and
 model-weight suffixes are never bundled; symlinked source references and
 external directories are never copied. Handoff external-source entries are
-validated by `package_validation` (member presence and sha256).
+validated by `package_validation` (member presence and sha256). Project-relative
+source files travel with the project archive (subject to those exclusions)
+regardless of the 128 MiB cap, which bounds external source inclusion only.
+Archive validation rejects unsafe/Windows-reserved member names, archives with
+more than 20,000 entries or more than 2 GiB uncompressed, and symlinked
+variant/snapshot references.
 
 Portability expectations:
 
@@ -419,6 +439,29 @@ the adapter for external projects.
 
 No external application is required for the automated test suite; live Sculta
 tests are opt-in (`VIDCRAFT_LIVE_INTEROP_TESTS=1`, `VIDCRAFT_SCULTA_BIN=...`).
+
+## Operational limitations
+
+- Replace/revert roll back manifest and revision-pinned snapshots on Python
+  exceptions. A hard process kill precisely between manifest publication and
+  revision publication can leave the live manifest one asset revision ahead of
+  the committed project revision until the next successful commit; the next
+  commit pins a consistent snapshot. This crash window is documented, not
+  silently repaired.
+- Link-mode replacement re-verifies the candidate hash before commit, but the
+  external file remains mutable afterwards; `source_status`/render guards detect
+  later changes (`ARTIFACT_CHANGED`).
+- `revert_asset` restores artifact bytes under the current `edit_stack`,
+  external source association and media mode; it does not resurrect historical
+  source metadata.
+- VCM clip bindings are reported and preserved by replace/revert and count as
+  video consumers for FPS checks, but port-specific VCM slot constraints are
+  not inspected during replacement.
+- `asset_history` grows by one snapshot per replace/revert cycle; there is no
+  automatic pruning policy yet.
+- Sequence ingest enforces `VIDCRAFT_MAX_FILE_MB` on both the total input
+  frame bytes and the encoded lossless `.mov`; long sequences may need a higher
+  `VIDCRAFT_MAX_FILE_MB`.
 
 ## Verification boundaries
 

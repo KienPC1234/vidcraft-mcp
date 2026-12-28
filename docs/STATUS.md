@@ -39,7 +39,7 @@
   [Interoperability](INTEROPERABILITY.md). No new skill packages, tools,
   dependencies or plugin/catalog runtime.
 
-## Phase 5A external media handoff (`feat/phase5a-external-media-handoff`)
+## Phase 5A external media handoff (`feat/phase5a-external-media-handoff`; draft PR)
 
 - **Shared handoff:** existing `asset_ingest`/`asset_inspect` and project
   asset manifest remain authoritative. Added media compatibility reports
@@ -63,7 +63,12 @@
   color/VFR changes, preserves timeline placement and edit stacks, stores
   copy-mode versions under `source/revisions/`, bumps project revision and
   pins a new asset snapshot, invalidates content-addressed caches and derived
-  thumbs/waves, and supports `revert_asset` as a new asset revision. Original
+  thumbs/waves, and supports `revert_asset` as a new asset revision validated
+  against the current timeline usages with the same conflict/review rules
+  (dry-run, `base_revision`, `allow_review_required`). Identical bytes repair
+  a missing/corrupt current artifact as a new revision; derivative failures
+  remove stale thumbs/waves and are reported instead of claimed; failed
+  revision commits roll back manifest and revision-pinned snapshots. Original
   bytes are never overwritten.
 - **Portability/security:** non-excluded project-relative source files are
   included in the project archive; when a fingerprint was recorded
@@ -77,9 +82,9 @@
   shipping stale bytes (the project itself remains valid and playable).
   Existing 42 Full / 10 Simple MCP tools are unchanged; all new behavior uses
   existing tools/actions and no new dependencies.
-- **Verification:** focused offline suites `tests/test_phase5a_interop.py` and
-  `tests/test_phase5a_sequences.py`; see Phase 5 PR checks for full CI and
-  external-tool demonstrations. No new mandatory dependency, second asset
+- **Verification:** focused offline suites `tests/test_phase5a_interop.py`,
+  `tests/test_phase5a_sequences.py` and `tests/test_phase5a_hardening.py`; see
+  Phase 5 PR checks for full CI and external-tool demonstrations. No new mandatory dependency, second asset
   database, plugin framework or execution capability.
 
 ## Phase 4A engineering efficiency & CI (`perf/phase4a-ci-test-optimization`)

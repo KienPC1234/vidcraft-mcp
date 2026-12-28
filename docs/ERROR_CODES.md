@@ -50,6 +50,7 @@ can branch without parsing prose. These are not top-level envelope codes.
 | `ASSET_TOO_SHORT` / `ASSET_DURATION_UNVERIFIED` | Export a longer replacement or explicitly trim/retime clips |
 | `FPS_MISMATCH` | Keep the source frame rate or retime clips before replacing |
 | `ALPHA_REQUIRED_FOR_MATTE` | Export with alpha when the asset drives a matte |
+| `AUDIO_REQUIRED_FOR_CLIP` | Export with audio while audio-track clips use this video asset |
 | `REVIEW_REQUIRED` | Review warnings, then retry with `allow_review_required=true` |
 | `ASSET_REVISION_FILE_MISSING` / `ASSET_REVISION_HASH_MISMATCH` | Restore the stored revision file or use another revision |
 | `SOURCE_MISSING` / `SOURCE_CHANGED` / `SOURCE_OUTSIDE_ROOTS` / `RELINK_REQUIRED` | Relink the source with `link_source`; rendered media remains usable |
