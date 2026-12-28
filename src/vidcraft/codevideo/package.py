@@ -33,6 +33,7 @@ and never a host-absolute path.
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import re
 import shutil
@@ -916,3 +917,57 @@ def validate_lock(lock: Any) -> dict[str, Any]:
             raise _lock_policy("controlled-build lock must list compiled outputs",
                                reason="lock_missing_compiled")
     return lock
+
+#: Lockfile entry read by :func:`read_package_lock`.
+BUNDLE_LOCK_NAME = "bundle.lock.json"
+MAX_LOCK_BYTES = 1024 * 1024
+
+
+def read_package_lock(
+    path: str | Path,
+    *,
+    compiler_name: str | None = None,
+    max_bytes: int = MAX_LOCK_BYTES,
+) -> dict[str, Any] | None:
+    """Read and validate ``bundle.lock.json`` from a ``.vcm`` without extracting.
+
+    The lock is read directly from the archive with a hard size bound, parsed
+    as JSON and validated by :func:`validate_lock`. Missing, oversized,
+    malformed or invalid locks return ``None`` so callers can fall back to safe
+    private behavior instead of failing normal rendering. When ``compiler_name``
+    is supplied the lock must also name that exact compiler.
+    """
+    package_path = Path(path)
+    try:
+        archive = zipfile.ZipFile(package_path)
+    except (zipfile.BadZipFile, OSError, ValueError):
+        return None
+    try:
+        try:
+            info = archive.getinfo(BUNDLE_LOCK_NAME)
+        except KeyError:
+            return None
+        if info.is_dir() or info.file_size <= 0 or info.file_size > max_bytes:
+            return None
+        try:
+            with archive.open(info) as handle:
+                data = handle.read(max_bytes + 1)
+        except (zipfile.BadZipFile, RuntimeError, OSError, zlib.error, ValueError):
+            return None
+        if len(data) > max_bytes:
+            return None
+        try:
+            lock = json.loads(data.decode("utf-8"))
+        except (UnicodeError, ValueError):
+            return None
+        try:
+            validated = validate_lock(lock)
+        except DomainError:
+            return None
+        if compiler_name is not None:
+            compiler = validated.get("compiler")
+            if not isinstance(compiler, dict) or compiler.get("name") != compiler_name:
+                return None
+        return validated
+    finally:
+        archive.close()

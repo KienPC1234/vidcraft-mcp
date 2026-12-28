@@ -11,6 +11,7 @@ from __future__ import annotations
 import json
 import os
 import shutil
+import stat
 import tempfile
 import time
 import uuid
@@ -24,13 +25,17 @@ from vidcraft.codevideo.package import (
     copy_verified_package,
     extract_package,
     inspect_package,
+    read_package_lock,
 )
 from vidcraft.codevideo.trust import TrustStore, hash_hex
-from vidcraft.domain.errors import err
+from vidcraft.domain.errors import DomainError, err
 from vidcraft.domain.models import Project
 from vidcraft.render.cache_keys import hash_key
+from vidcraft.platforms import replace_file
 from vidcraft.remotion.contracts import (
     REMOTION_CONFIG_NAME,
+    REMOTION_MAX_FILES,
+    REMOTION_MAX_TOTAL_BYTES,
     REMOTION_RUNTIME_TYPE,
     RemotionSourceConfig,
     load_source_config,
@@ -54,6 +59,7 @@ from vidcraft.storage.store import load_project
 
 WORKER_VERSION = "remotion-worker/2"
 RENDERER_VERSION = "remotion-adapter/1"
+_REMOTION_LOCK_COMPILER = "vidcraft-remotion-package"
 
 
 def _file_sha256(path: Path) -> str:
@@ -332,33 +338,130 @@ def _materialize_source(
     return source
 
 
-def _cached_source(s: Settings, package: Path, package_sha: str) -> Path:
+def _package_source_tree_hash(package: Path) -> str | None:
+    """Return the approved package's locked source tree hash, if usable.
+
+    The lock is read from the verified package archive rather than the mutable
+    shared cache. Packages without a valid Remotion lock (for example
+    hand-built packages) simply have no shared-cache identity.
+    """
+    lock = read_package_lock(package, compiler_name=_REMOTION_LOCK_COMPILER)
+    if lock is None:
+        return None
+    tree_hash = lock.get("source_tree_hash")
+    return tree_hash if isinstance(tree_hash, str) and tree_hash else None
+
+
+def _verify_remotion_source_tree(source: Path, expected_hash: str) -> bool:
+    """Bounded, symlink-free verification of a cached or staged source tree."""
+    try:
+        root_stat = source.lstat()
+    except OSError:
+        return False
+    if not stat.S_ISDIR(root_stat.st_mode):
+        return False
+    total_bytes = 0
+    file_count = 0
+
+    def _raise_walk_error(exc: OSError) -> None:
+        raise exc
+
+    try:
+        for current, dir_names, file_names in os.walk(
+            source, followlinks=False, onerror=_raise_walk_error
+        ):
+            for name in dir_names:
+                full = Path(current) / name
+                info = full.lstat()
+                if not stat.S_ISDIR(info.st_mode):
+                    return False
+                if full.is_symlink():
+                    return False
+            for name in file_names:
+                full = Path(current) / name
+                info = full.lstat()
+                if not stat.S_ISREG(info.st_mode):
+                    return False
+                file_count += 1
+                if file_count > REMOTION_MAX_FILES:
+                    return False
+                total_bytes += info.st_size
+                if total_bytes > REMOTION_MAX_TOTAL_BYTES:
+                    return False
+        actual, _per_file = source_tree_hash(source, exclude=())
+    except (OSError, DomainError, ValueError):
+        return False
+    return actual == expected_hash
+
+
+def _publish_cached_source(source: Path, target: Path, package_sha: str) -> None:
+    """Swap a fully verified staging tree into the shared cache under its lock."""
+    backup: Path | None = None
+    if target.exists() or target.is_symlink():
+        if target.is_symlink() or not target.is_dir():
+            target.unlink(missing_ok=True)
+        else:
+            backup = target.with_name(f".old-{package_sha}-{uuid.uuid4().hex[:8]}")
+            replace_file(target, backup)
+    try:
+        replace_file(source, target)
+    except BaseException:
+        if backup is not None and not (target.exists() or target.is_symlink()):
+            try:
+                replace_file(backup, target)
+            except OSError:
+                pass
+        raise
+    if backup is not None:
+        shutil.rmtree(backup, ignore_errors=True)
+
+
+def _cached_source(
+    s: Settings, package: Path, package_sha: str, work: Path,
+) -> tuple[Path, str]:
     """Content-addressed immutable source tree restored from a verified ``.vcm``.
 
-    Restored once per exact package hash under the shared cache, then reused
-    read-only by still renders (and persistent workers). The archive bytes
-    are always re-verified while copying into staging before publication.
+    Cache reuse is allowed only when the package archive carries a valid
+    Remotion lock whose ``source_tree_hash`` matches the entire cached tree.
+    Tampered or corrupt cached trees are rebuilt from the verified package copy
+    into staging and swapped in atomically. Packages without a valid lock fall
+    back to private materialization in the caller's work directory so they
+    render normally without ever reusing the shared cache.
     """
+    expected_hash = _package_source_tree_hash(package)
+    if expected_hash is None:
+        source = _materialize_source(s, package, package_sha, work)
+        try:
+            actual, _per_file = source_tree_hash(source, exclude=())
+        except (OSError, DomainError, ValueError):
+            actual = ""
+        return source, actual
     root = _remotion_cache(s) / "sources"
     target = root / package_sha
-    if (target / REMOTION_CONFIG_NAME).is_file() and not target.is_symlink():
-        return target
+    if _verify_remotion_source_tree(target, expected_hash):
+        return target, expected_hash
     root.mkdir(parents=True, exist_ok=True)
     with file_lock(root / f".lock-{package_sha}"):
-        if (target / REMOTION_CONFIG_NAME).is_file() and not target.is_symlink():
-            return target
+        if _verify_remotion_source_tree(target, expected_hash):
+            return target, expected_hash
         staging = Path(tempfile.mkdtemp(prefix=".src-", dir=root))
         try:
             source = _materialize_source(s, package, package_sha, staging)
-            if target.exists() or target.is_symlink():
-                if target.is_symlink() or not target.is_dir():
-                    target.unlink(missing_ok=True)
-                else:
-                    shutil.rmtree(target, ignore_errors=True)
-            os.replace(source, target)
+            if not _verify_remotion_source_tree(source, expected_hash):
+                raise err(
+                    "POLICY",
+                    "Restored Remotion source does not match the package lock",
+                    location={"package_sha256": package_sha},
+                    details={"reason": "remotion_source_lock_mismatch"},
+                    suggestions=[
+                        {"action": "rebuild_remotion_module"},
+                        {"action": "revalidate_package"},
+                    ],
+                )
+            _publish_cached_source(source, target, package_sha)
         finally:
             shutil.rmtree(staging, ignore_errors=True)
-    return target
+    return target, expected_hash
 
 
 def _load_config_from_source(source: Path) -> RemotionSourceConfig:
@@ -410,7 +513,7 @@ def render_remotion_still(
         worker_sandbox = effective_sandbox_mode(s, require_os_isolation=require_os_isolation)
         with tempfile.TemporaryDirectory(prefix="still-", dir=_work_cache(s)) as temp_name:
             work = Path(temp_name)
-            source = _cached_source(s, package, package_sha)
+            source, source_tree_hash = _cached_source(s, package, package_sha, work)
             config = _load_config_from_source(source)
             if frame >= config.duration_frames:
                 raise err(
@@ -461,6 +564,7 @@ def render_remotion_still(
                 "work_dir": str(work),
                 "bundle_root": str(_bundle_cache(s)),
                 "source_hash": package_sha,
+                "source_tree_hash": source_tree_hash,
                 "entry": config.entry,
                 "composition": config.composition,
                 "props": effective,
