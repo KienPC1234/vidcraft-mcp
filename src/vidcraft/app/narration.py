@@ -14,6 +14,7 @@ from typing import Annotated, Any, Literal
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from vidcraft.app.assets import _resolve_asset, get_assets_manifest
+from vidcraft.codevideo.trust import hash_hex
 from vidcraft.domain.errors import err, require_revision
 from vidcraft.domain.language import LanguageTag
 from vidcraft.domain.models import Clip, Project, Track
@@ -324,15 +325,6 @@ def _clean_match_form(text: str) -> str:
     return "".join(ch for ch in nfc if unicodedata.category(ch)[0] in ("L", "N"))
 
 
-def _hash_hex(value: str) -> str:
-    raw = str(value or "").strip().lower()
-    if raw.startswith("sha256:"):
-        raw = raw[len("sha256:"):]
-    if len(raw) == 64 and all(ch in "0123456789abcdef" for ch in raw):
-        return raw
-    return ""
-
-
 def _validate_word_timings(
     words: list[AlignedWordIn],
     samples: int,
@@ -399,7 +391,7 @@ def _resolve_vcm_timing(settings: Settings, project: Project, vcm_clip: Clip) ->
     assert vcm_clip.vcm is not None
     project_fps = Fraction(project.timebase.fps_num, max(project.timebase.fps_den, 1))
     vcm_ref = vcm_clip.vcm
-    target_hash = _hash_hex(vcm_ref.module_hash)
+    target_hash = hash_hex(vcm_ref.module_hash)
     fallback_dur = int(vcm_ref.local_offset_frames) + int(vcm_clip.src_in) + int(vcm_clip.duration_frames)
     modules_dir = settings.project_dir(project.project_id) / ".vidcraft" / "modules"
     if modules_dir.is_symlink() or not modules_dir.is_dir():
@@ -421,7 +413,7 @@ def _resolve_vcm_timing(settings: Settings, project: Project, vcm_clip: Clip) ->
         manifest = info.get("manifest")
         if manifest is None or manifest.id != vcm_ref.module_id:
             return None
-        if target_hash and _hash_hex(info.get("sha256", "")) != target_hash:
+        if target_hash and hash_hex(info.get("sha256", "")) != target_hash:
             return None
         comp_fps = Fraction(manifest.canvas.fps.num, max(manifest.canvas.fps.den, 1))
         manifest_dur = int(manifest.canvas.duration_frames)

@@ -18,14 +18,14 @@ from pathlib import Path
 from typing import Any, Callable
 
 from vidcraft.codevideo.authoring import freeze_source, restore_source, store_source
-from vidcraft.codevideo.build import LOCK_NAME, source_tree_hash
+from vidcraft.codevideo.build import LOCK_NAME, locate_module, source_tree_hash
 from vidcraft.codevideo.package import (
     build_package,
     copy_verified_package,
     extract_package,
     inspect_package,
 )
-from vidcraft.codevideo.trust import TrustStore
+from vidcraft.codevideo.trust import TrustStore, hash_hex
 from vidcraft.domain.errors import err
 from vidcraft.domain.models import Project
 from vidcraft.render.cache_keys import hash_key
@@ -269,9 +269,7 @@ def _verified_remotion_package(
     imported from another project) with the same exact-hash requirements as
     a module already registered in this project's module directory.
     """
-    from vidcraft.render.codevideo_render import _hash_hex, _locate_module
-
-    expected = _hash_hex(module_hash)
+    expected = hash_hex(module_hash)
     if not expected:
         raise err("VCM_MODULE_MISSING", "Remotion module hash is missing")
     if package_path is not None:
@@ -285,7 +283,7 @@ def _verified_remotion_package(
             info = inspect_package(candidate)
         except Exception as exc:  # noqa: BLE001
             raise err("VCM_SCHEMA_INVALID", f"Remotion package is unreadable: {exc}") from exc
-        if _hash_hex(info.get("sha256", "")) != expected:
+        if hash_hex(info.get("sha256", "")) != expected:
             raise err("VCM_HASH_MISMATCH", "Remotion package hash does not match module_hash")
         package_manifest = info.get("manifest")
         if (package_manifest is None
@@ -297,9 +295,9 @@ def _verified_remotion_package(
             )
         package, temp = candidate, None
     else:
-        package, info, temp = _locate_module(s, project, module_id, expected)
+        package, info, temp = locate_module(s, project, module_id, expected)
     try:
-        package_sha = _hash_hex(info.get("sha256", ""))
+        package_sha = hash_hex(info.get("sha256", ""))
         manifest = info["manifest"]
         runtime_type = str(getattr(manifest.runtime, "type", ""))
         if runtime_type != REMOTION_RUNTIME_TYPE:

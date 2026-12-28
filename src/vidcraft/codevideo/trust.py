@@ -56,6 +56,12 @@ def _try_normalize(raw: Any) -> str | None:
     return f"sha256:{match.group(1).lower()}" if match is not None else None
 
 
+def hash_hex(value: object) -> str:
+    """Lowercase 64-hex form of ``sha256:<hex>``/``<hex>``; invalid -> ''."""
+    canonical = _try_normalize(value)
+    return canonical.split(":", 1)[1] if canonical else ""
+
+
 def _utc_now() -> str:
     return datetime.now(timezone.utc).replace(microsecond=0).isoformat()
 

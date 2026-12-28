@@ -58,11 +58,14 @@ import json
 import os
 import shutil
 import tempfile
+import threading
+from collections import OrderedDict
 from collections.abc import Iterable
 from pathlib import Path, PurePosixPath
 from typing import Any
 
 from vidcraft.domain.errors import DomainError, err
+from vidcraft.domain.models import Project
 from vidcraft.render.cache_keys import hash_key
 from vidcraft.settings import Settings, is_path_allowed
 from vidcraft.storage.atomic import copy_file
@@ -72,6 +75,7 @@ from .authoring import SCRIPT_EXTENSIONS, freeze_source, store_source
 from .manifest import dump_manifest, load_manifest
 from .package import build_package, inspect_package
 from .runtime import probe_build
+from .trust import hash_hex
 
 #: Directory names skipped by every build scan.  ``dist`` is intentionally not
 #: listed: a prebuilt bundle may live there and is copied like any other file.
@@ -631,3 +635,125 @@ def _build_source(s: Settings, source: Path, *, out_path: str | Path | None,
         "lock": lock,
         "path_kind": path_kind,
     }
+
+# ---------------------------------------------------------------- module lookup
+
+# Bounded process-local cache of validated package inspections. Identity
+# includes file size + mtime_ns so any package replacement misses; trust is
+# still re-checked by callers on every frame and is never cached here.
+_PACKAGE_MATCH_CACHE: OrderedDict[tuple[Any, ...], dict[str, Any]] = OrderedDict()
+_PACKAGE_MATCH_CACHE_MAX = 64
+_PACKAGE_MATCH_LOCK = threading.Lock()
+
+
+def _module_missing(module_id: str, module_hash: str) -> DomainError:
+    return err(
+        "VCM_MODULE_MISSING",
+        f"no .vcm package under .vidcraft/modules matches {module_id!r} "
+        f"({module_hash}); build/import the module and pin its hash",
+        location={"module_id": module_id, "module_hash": module_hash},
+        details={"module_id": module_id, "module_hash": module_hash},
+        suggestions=[
+            {"action": "codevideo build", "module_id": module_id},
+            {"action": "codevideo list"},
+        ],
+    )
+
+
+def _package_matches(package: Path, module_id: str, module_hash: str) -> dict | None:
+    """Inspect a package and return its info only on an exact id+hash match."""
+    cache_key: tuple[Any, ...] | None = None
+    try:
+        st = package.stat()
+        cache_key = (
+            str(package.resolve()), st.st_size, st.st_mtime_ns, st.st_ctime_ns,
+            int(getattr(st, "st_dev", 0)), int(getattr(st, "st_ino", 0)),
+            module_id, module_hash,
+        )
+        with _PACKAGE_MATCH_LOCK:
+            cached = _PACKAGE_MATCH_CACHE.get(cache_key)
+            if cached is not None:
+                _PACKAGE_MATCH_CACHE.move_to_end(cache_key)
+                return cached
+    except OSError:
+        cache_key = None
+    try:
+        info = inspect_package(package)
+    except Exception:  # noqa: BLE001 - a broken neighbour never hides a good one
+        return None
+    manifest = info.get("manifest")
+    if manifest is None or manifest.id != module_id:
+        return None
+    if hash_hex(info.get("sha256", "")) != module_hash:
+        return None
+    if cache_key is not None:
+        with _PACKAGE_MATCH_LOCK:
+            _PACKAGE_MATCH_CACHE[cache_key] = info
+            _PACKAGE_MATCH_CACHE.move_to_end(cache_key)
+            while len(_PACKAGE_MATCH_CACHE) > _PACKAGE_MATCH_CACHE_MAX:
+                _PACKAGE_MATCH_CACHE.popitem(last=False)
+    return info
+
+
+def locate_module(s: Settings, project: Project, module_id: str,
+                  module_hash: str) -> tuple[Path, dict, tempfile.TemporaryDirectory | None]:
+    """Find the matching package under ``<project>/.vidcraft/modules``.
+
+    Packages are inspected as-is.  A plain source directory (no TS/JSX, no
+    bundler config/build script) is copy-built into a throwaway ``.vcm`` and
+    inspected with the same rules.  The returned temporary directory, when not
+    ``None``, stays alive until the caller has extracted the built package.
+    """
+    modules = s.project_dir(project.project_id) / ".vidcraft" / "modules"
+    if not modules.is_dir():
+        raise _module_missing(module_id, module_hash)
+
+    entries = []
+    for entry in sorted(modules.iterdir(), key=lambda item: item.name):
+        if entry.name.startswith(".") or entry.is_symlink():
+            continue
+        if not is_path_allowed(s, entry):
+            continue
+        entries.append(entry)
+
+    for entry in entries:
+        if entry.is_file() and entry.suffix.lower() == ".vcm":
+            info = _package_matches(entry, module_id, module_hash)
+            if info is not None:
+                return entry, info, None
+
+    for entry in entries:
+        if not entry.is_dir() or not (entry / "manifest.json").is_file():
+            continue
+        try:
+            if requires_toolchain(entry):
+                continue
+        except Exception:  # noqa: BLE001 - an unreadable source is just a miss
+            continue
+        temp = tempfile.TemporaryDirectory(prefix="vidcraft-vcm-render-")
+        built = Path(temp.name) / f"{entry.name or 'module'}.vcm"
+        try:
+            build_package(entry, built)
+        except Exception:  # noqa: BLE001 - broken source, keep scanning
+            temp.cleanup()
+            continue
+        info = _package_matches(built, module_id, module_hash)
+        if info is not None:
+            return built, info, temp
+        temp.cleanup()
+
+    raise _module_missing(module_id, module_hash)
+
+
+def has_local_vcm_module(s: Settings, project: Project,
+                         module_id: str, module_hash: str) -> bool:
+    """Return True when a matching ``.vcm`` package or source dir is present."""
+    temp: tempfile.TemporaryDirectory | None = None
+    try:
+        _, _, temp = locate_module(s, project, module_id, module_hash)
+        return True
+    except DomainError:
+        return False
+    finally:
+        if temp is not None:
+            temp.cleanup()

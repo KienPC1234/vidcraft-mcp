@@ -134,11 +134,15 @@ from typing import Any
 
 from PIL import Image
 
-from vidcraft.codevideo.build import requires_toolchain
+from vidcraft.codevideo.build import (
+    _module_missing,
+    has_local_vcm_module as has_local_vcm_module,
+    locate_module as _locate_module,
+)
 from vidcraft.codevideo.manifest import CompositionManifest, Entrypoint
-from vidcraft.codevideo.package import build_package, copy_verified_package, extract_package, inspect_package
+from vidcraft.codevideo.package import copy_verified_package, extract_package
 from vidcraft.codevideo.runtime import probe_render
-from vidcraft.codevideo.trust import TrustStore
+from vidcraft.codevideo.trust import TrustStore, hash_hex as _hash_hex
 from vidcraft.domain.errors import DomainError, err
 from vidcraft.domain.models import Clip, Project
 from vidcraft.render import ffmpeg_backend
@@ -212,14 +216,6 @@ _OVERLAY_FILE = "overlay.mov"
 _FX_FILE = "fx.mp4"
 _META_FILE = "meta.json"
 _FRAME_PATTERN = "frame_%06d.png"
-
-# Bounded process-local cache of validated package inspections. Identity
-# includes file size + mtime_ns so any package replacement misses; trust is
-# still re-checked by callers on every frame and is never cached here.
-_PACKAGE_MATCH_CACHE: OrderedDict[tuple[Any, ...], dict[str, Any]] = OrderedDict()
-_PACKAGE_MATCH_CACHE_MAX = 64
-_PACKAGE_MATCH_LOCK = threading.Lock()
-
 
 def supported_roles() -> list[str]:
     """Roles with a real executor (advertised); the rest stay experimental."""
@@ -308,20 +304,6 @@ def _needs_extra(reason: object) -> DomainError:
             {"action": "install_os_sandbox",
              "reason": "provide bubblewrap/nsjail on Linux or sandbox-exec on "
                        "macOS before running untrusted compositions"},
-        ],
-    )
-
-
-def _module_missing(module_id: str, module_hash: str) -> DomainError:
-    return err(
-        "VCM_MODULE_MISSING",
-        f"no .vcm package under .vidcraft/modules matches {module_id!r} "
-        f"({module_hash}); build/import the module and pin its hash",
-        location={"module_id": module_id, "module_hash": module_hash},
-        details={"module_id": module_id, "module_hash": module_hash},
-        suggestions=[
-            {"action": "codevideo build", "module_id": module_id},
-            {"action": "codevideo list"},
         ],
     )
 
@@ -567,16 +549,6 @@ def _unsupported_contract(clip_id: str, reason: str,
 
 
 # ------------------------------------------------------------------ helpers
-
-
-def _hash_hex(value: str) -> str:
-    """Lowercase 64-hex form of ``sha256:<hex>``/``<hex>``; invalid -> ''."""
-    raw = str(value or "").strip().lower()
-    if raw.startswith("sha256:"):
-        raw = raw[len("sha256:"):]
-    if len(raw) == 64 and all(ch in "0123456789abcdef" for ch in raw):
-        return raw
-    return ""
 
 
 def _local_frame(index: int, src_in: int, comp_fps: Fraction,
@@ -843,105 +815,6 @@ def _write_meta(path: Path, key: str, *, module_id: str, module_hash: str,
     with path.open("w", encoding="utf-8", newline="\n") as handle:
         json.dump(payload, handle, sort_keys=True, ensure_ascii=False, indent=2)
         handle.write("\n")
-
-
-def _package_matches(package: Path, module_id: str, module_hash: str) -> dict | None:
-    """Inspect a package and return its info only on an exact id+hash match."""
-    cache_key: tuple[Any, ...] | None = None
-    try:
-        st = package.stat()
-        cache_key = (
-            str(package.resolve()), st.st_size, st.st_mtime_ns, st.st_ctime_ns,
-            int(getattr(st, "st_dev", 0)), int(getattr(st, "st_ino", 0)),
-            module_id, module_hash,
-        )
-        with _PACKAGE_MATCH_LOCK:
-            cached = _PACKAGE_MATCH_CACHE.get(cache_key)
-            if cached is not None:
-                _PACKAGE_MATCH_CACHE.move_to_end(cache_key)
-                return cached
-    except OSError:
-        cache_key = None
-    try:
-        info = inspect_package(package)
-    except Exception:  # noqa: BLE001 - a broken neighbour never hides a good one
-        return None
-    manifest = info.get("manifest")
-    if manifest is None or manifest.id != module_id:
-        return None
-    if _hash_hex(info.get("sha256", "")) != module_hash:
-        return None
-    if cache_key is not None:
-        with _PACKAGE_MATCH_LOCK:
-            _PACKAGE_MATCH_CACHE[cache_key] = info
-            _PACKAGE_MATCH_CACHE.move_to_end(cache_key)
-            while len(_PACKAGE_MATCH_CACHE) > _PACKAGE_MATCH_CACHE_MAX:
-                _PACKAGE_MATCH_CACHE.popitem(last=False)
-    return info
-
-
-def has_local_vcm_module(s: Settings, project: Project,
-                         module_id: str, module_hash: str) -> bool:
-    """Return True when a matching ``.vcm`` package or source dir is present."""
-    temp: tempfile.TemporaryDirectory | None = None
-    try:
-        _, _, temp = _locate_module(s, project, module_id, module_hash)
-        return True
-    except DomainError:
-        return False
-    finally:
-        if temp is not None:
-            temp.cleanup()
-
-
-def _locate_module(s: Settings, project: Project, module_id: str,
-                   module_hash: str) -> tuple[Path, dict, tempfile.TemporaryDirectory | None]:
-    """Find the matching package under ``<project>/.vidcraft/modules``.
-
-    Packages are inspected as-is.  A plain source directory (no TS/JSX, no
-    bundler config/build script) is copy-built into a throwaway ``.vcm`` and
-    inspected with the same rules.  The returned temporary directory, when not
-    ``None``, stays alive until the caller has extracted the built package.
-    """
-    modules = s.project_dir(project.project_id) / ".vidcraft" / "modules"
-    if not modules.is_dir():
-        raise _module_missing(module_id, module_hash)
-
-    entries = []
-    for entry in sorted(modules.iterdir(), key=lambda item: item.name):
-        if entry.name.startswith(".") or entry.is_symlink():
-            continue
-        if not is_path_allowed(s, entry):
-            continue
-        entries.append(entry)
-
-    for entry in entries:
-        if entry.is_file() and entry.suffix.lower() == ".vcm":
-            info = _package_matches(entry, module_id, module_hash)
-            if info is not None:
-                return entry, info, None
-
-    for entry in entries:
-        if not entry.is_dir() or not (entry / "manifest.json").is_file():
-            continue
-        try:
-            if requires_toolchain(entry):
-                continue
-        except Exception:  # noqa: BLE001 - an unreadable source is just a miss
-            continue
-        temp = tempfile.TemporaryDirectory(prefix="vidcraft-vcm-render-")
-        built = Path(temp.name) / f"{entry.name or 'module'}.vcm"
-        try:
-            build_package(entry, built)
-        except Exception:  # noqa: BLE001 - broken source, keep scanning
-            temp.cleanup()
-            continue
-        info = _package_matches(built, module_id, module_hash)
-        if info is not None:
-            return built, info, temp
-        temp.cleanup()
-
-    raise _module_missing(module_id, module_hash)
 
 
 def _composition_dir(s: Settings, package: Path, package_sha: str) -> Path:
