@@ -325,6 +325,21 @@ def test_cli_trust_status_untrust(tmp_path, monkeypatch):
     assert missing.exit_code == 1
 
 
+def test_cli_trust_commands_report_corrupt_store_without_overwriting(tmp_path, monkeypatch):
+    path = tmp_path / "trust.json"
+    path.write_text("{not json", encoding="utf-8")
+    monkeypatch.setenv("VIDCRAFT_TRUST_FILE", str(path))
+    runner = CliRunner()
+
+    approved = runner.invoke(main, ["codevideo", "trust", HASH])
+    assert approved.exit_code != 0
+    assert "TRUST_STORE_CORRUPT" in approved.output
+    removed = runner.invoke(main, ["codevideo", "untrust", HASH])
+    assert removed.exit_code != 0
+    assert "TRUST_STORE_CORRUPT" in removed.output
+    assert path.read_text(encoding="utf-8") == "{not json"
+
+
 def test_mcp_trust_request_does_not_approve_and_timeline_gate(tmp_path, monkeypatch):
     settings = _settings(tmp_path)
     monkeypatch.setattr(server, "SETTINGS", settings)
