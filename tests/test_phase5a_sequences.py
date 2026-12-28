@@ -197,11 +197,13 @@ def test_percent_prefix_rejected_and_mixed_alpha_order_independent(tmp_path):
 
 
 def test_non_regular_frame_is_rejected(tmp_path):
+    import os
+
     s = _settings(tmp_path)
     directory = _frames(tmp_path / "fifo_seq", 2)
     fifo = directory / "frame_0003.png"
     try:
-        fifo.mkfifo()
+        os.mkfifo(fifo)
     except (AttributeError, OSError):
         pytest.skip("FIFO creation unavailable")
     _expect_error(lambda: scan_image_sequence(s, directory, fps="24", start_frame=1),
