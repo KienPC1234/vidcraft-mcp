@@ -194,7 +194,8 @@ Hard conflicts (no commit; returns `CONFLICT` with details):
   the source range used by existing clips (video frames or audio seconds);
   timeline placement is never shifted or truncated automatically;
 - `FPS_MISMATCH`: frame rate changed while video/audio clips use the asset;
-- `ALPHA_REQUIRED_FOR_MATTE`: alpha removed while used as an alpha matte;
+- `ALPHA_REQUIRED_FOR_MATTE`: alpha removed while used as an alpha matte
+  (`alpha`/`alpha_inv` modes; luma mattes do not require alpha);
 - `AUDIO_REQUIRED_FOR_CLIP`: audio removed while audio-track clips use this
   video asset's audio;
 - `REPLACEMENT_UNSUPPORTED`: unreadable/unsupported candidate media.
@@ -237,7 +238,11 @@ is authorized and within the 128 MiB cap is copied to `sources/<asset_id>/<filen
 (or recorded as its existing project-relative archive path when already inside
 the project folder). Paths containing `node_modules`, virtual environments,
 `__pycache__`, `.git`, `.env*`, credentials/keys and model-weight suffixes are
-never bundled; external directories are never copied.
+never bundled; external directories are never copied. Project-relative source
+files travel with the project archive (subject to those exclusions) regardless
+of the 128 MiB cap, which bounds external source inclusion only. Archive
+validation rejects unsafe/Windows-reserved member names, archives with more
+than 20,000 entries or more than 2 GiB uncompressed.
 
 Portability expectations:
 

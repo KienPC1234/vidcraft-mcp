@@ -26,8 +26,11 @@
   pins a new asset snapshot, invalidates content-addressed caches and derived
   thumbs/waves, and supports `revert_asset` as a new asset revision validated
   against the current timeline usages with the same conflict/review rules
-  (dry-run, `base_revision`, `allow_review_required`). Original bytes are never
-  overwritten.
+  (dry-run, `base_revision`, `allow_review_required`). Identical bytes repair
+  a missing/corrupt current artifact as a new revision; derivative failures
+  remove stale thumbs/waves and are reported instead of claimed; failed
+  revision commits roll back manifest and revision-pinned snapshots. Original
+  bytes are never overwritten.
 - **Portability/security:** `package` optionally includes single referenced
   source files (`include_sources=true`, 128 MiB cap, excludes dependency trees,
   `.env`/credentials/keys/model weights and symlinks); handoff records

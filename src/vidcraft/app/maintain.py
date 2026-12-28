@@ -373,8 +373,19 @@ def package_project(s: Settings, project_id: str, dest: str = "", *,
                         except OSError:
                             continue
                         linked_by_path.setdefault(key, []).append((aid, plan))
+                project_meta = read_manifest(s, pid) or {}
+                protected_rels = {
+                    str(meta.get("file") or "").replace("\\", "/")
+                    for section in ("variants", "snapshots")
+                    for meta in (project_meta.get(section) or {}).values()
+                    if isinstance(meta, dict) and meta.get("file")
+                }
                 for p in sorted(folder.rglob("*")):
                     rel = p.relative_to(folder)
+                    if p.is_symlink() and rel.as_posix() in protected_rels:
+                        raise err("MEDIA",
+                                  "Variant/snapshot metadata references a symlink; package would not be portable",
+                                  location={"project_id": pid, "path": rel.as_posix()})
                     if p.is_symlink() or not p.resolve().is_relative_to(folder):
                         skipped_links += 1
                         continue
@@ -690,31 +701,44 @@ def validate_project_portable(s: Settings, project_id: str) -> dict:
     if linked_status["items"]:
         checks.append({"name": "external_sources_checked", "ok": True,
                        "linked": len(linked_status["items"])})
+    def _portable_member(rel: str) -> tuple[bool, bool]:
+        """Return (usable, symlinked) for a manifest-referenced relative path."""
+        if not rel or Path(rel).is_absolute():
+            return False, False
+        cur = resolved_root
+        for part in Path(rel).parts:
+            cur = cur / part
+            if cur.is_symlink():
+                return False, True
+        return cur.is_file() and cur.resolve().is_relative_to(resolved_root), False
+
     raw_variants = manifest.get("variants")
     variants: dict[str, Any] = raw_variants if isinstance(raw_variants, dict) else {}
     for name, meta in sorted(variants.items()):
         rel = str(meta.get("file") or "") if isinstance(meta, dict) else ""
-        ok = bool(rel) and (resolved_root / rel).resolve().is_relative_to(resolved_root) \
-            and (resolved_root / rel).is_file()
+        ok, symlinked = _portable_member(rel)
         checks.append({"name": f"variant:{name}", "ok": ok})
         if not ok:
             errors.append({
-                "code": "VARIANT_MISSING",
+                "code": "VARIANT_SYMLINK_NOT_PORTABLE" if symlinked else "VARIANT_MISSING",
                 "variant": name,
-                "message": f"variant metadata for {name!r} points at a missing/invalid file",
+                "message": (f"variant {name!r} targets a symlink that is not packaged portably"
+                            if symlinked else
+                            f"variant metadata for {name!r} points at a missing/invalid file"),
             })
     raw_snapshots = manifest.get("snapshots")
     snapshots: dict[str, Any] = raw_snapshots if isinstance(raw_snapshots, dict) else {}
     for name, meta in sorted(snapshots.items()):
         rel = str(meta.get("file") or "") if isinstance(meta, dict) else ""
-        ok = bool(rel) and (resolved_root / rel).resolve().is_relative_to(resolved_root) \
-            and (resolved_root / rel).is_file()
+        ok, symlinked = _portable_member(rel)
         checks.append({"name": f"snapshot:{name}", "ok": ok})
         if not ok:
             errors.append({
-                "code": "SNAPSHOT_MISSING",
+                "code": "SNAPSHOT_SYMLINK_NOT_PORTABLE" if symlinked else "SNAPSHOT_MISSING",
                 "snapshot": name,
-                "message": f"snapshot metadata for {name!r} points at a missing/invalid file",
+                "message": (f"snapshot {name!r} targets a symlink that is not packaged portably"
+                            if symlinked else
+                            f"snapshot metadata for {name!r} points at a missing/invalid file"),
             })
     if resolved_root.exists():
         for p in resolved_root.rglob("*"):
@@ -738,6 +762,22 @@ def validate_project_portable(s: Settings, project_id: str) -> dict:
     }
 
 
+_WINDOWS_RESERVED_STEMS = frozenset({
+    "CON", "PRN", "AUX", "NUL",
+    *(f"COM{i}" for i in range(1, 10)),
+    *(f"LPT{i}" for i in range(1, 10)),
+})
+MAX_PACKAGE_MEMBERS = 20_000
+MAX_PACKAGE_UNCOMPRESSED_BYTES = 2 * 1024 ** 3
+
+
+def _portable_archive_part(part: str) -> bool:
+    if part in ("", ".", "..") or ":" in part or part.endswith((".", " ")):
+        return False
+    stem = part.split(".")[0].upper()
+    return stem not in _WINDOWS_RESERVED_STEMS
+
+
 def _safe_zip_member_name(info: zipfile.ZipInfo) -> tuple[str | None, str | None]:
     name = info.filename
     if not name or name.startswith("/") or "\\" in name:
@@ -748,7 +788,7 @@ def _safe_zip_member_name(info: zipfile.ZipInfo) -> tuple[str | None, str | None
     parts = name.split("/")
     if any(part in ("", ".", "..") for part in parts[:-1]):
         return None, "archive_path_traversal"
-    if parts[-1] in (".", "..") or ":" in parts[0]:
+    if parts[-1] in (".", "..") or not all(_portable_archive_part(part) for part in parts):
         return None, "unsafe_archive_path"
     return name, None
 
@@ -780,6 +820,14 @@ def validate_package(package_path: str | Path) -> dict[str, Any]:
     try:
         with zipfile.ZipFile(path, "r") as archive:
             infos = archive.infolist()
+            if len(infos) > MAX_PACKAGE_MEMBERS:
+                errors.append({"code": "PACKAGE_TOO_MANY_ENTRIES",
+                               "entries": len(infos), "limit": MAX_PACKAGE_MEMBERS})
+            total_uncompressed = sum(max(0, int(info.file_size)) for info in infos)
+            if total_uncompressed > MAX_PACKAGE_UNCOMPRESSED_BYTES:
+                errors.append({"code": "PACKAGE_TOO_LARGE",
+                               "bytes": total_uncompressed,
+                               "limit": MAX_PACKAGE_UNCOMPRESSED_BYTES})
             bad = archive.testzip()
             if bad is not None:
                 errors.append({"code": "ZIP_CORRUPT", "member": bad,
@@ -1030,7 +1078,12 @@ def import_package(s: Settings, package_path: str | Path, *,
         staging = Path(tmp)
         try:
             with zipfile.ZipFile(path, "r") as archive:
-                for info in archive.infolist():
+                members = archive.infolist()
+                if len(members) > MAX_PACKAGE_MEMBERS:
+                    raise err("POLICY", "Archive has too many entries",
+                              location={"package": str(path)})
+                written_bytes = 0
+                for info in members:
                     if info.is_dir():
                         continue
                     safe_name, _problem = _safe_zip_member_name(info)
@@ -1050,6 +1103,10 @@ def import_package(s: Settings, package_path: str | Path, *,
                     dest.parent.mkdir(parents=True, exist_ok=True)
                     with archive.open(info, "r") as src, dest.open("wb") as out:
                         for chunk in iter(lambda: src.read(1024 * 1024), b""):
+                            written_bytes += len(chunk)
+                            if written_bytes > MAX_PACKAGE_UNCOMPRESSED_BYTES:
+                                raise err("POLICY", "Archive expands beyond the import size limit",
+                                          location={"package": str(path)})
                             out.write(chunk)
             moved: list[Path] = []
             try:
@@ -1110,6 +1167,25 @@ def cleanup_project(s: Settings, project_id: str) -> dict:
                     removed += 1
                 except OSError:
                     continue
+    # leftover atomic staging files from interrupted replace_asset writes
+    revisions = root / "source" / "revisions"
+    if revisions.is_dir():
+        for p in revisions.rglob(".staging_*"):
+            try:
+                if p.is_file():
+                    freed += p.stat().st_size
+                    p.unlink()
+                    removed += 1
+            except OSError:
+                continue
+        for p in revisions.rglob(".*.tmp"):
+            try:
+                if p.is_file():
+                    freed += p.stat().st_size
+                    p.unlink()
+                    removed += 1
+            except OSError:
+                continue
     # old-revision previews/storyboards (keep current revision)
     try:
         cur = load_project(s, project_id).revision
