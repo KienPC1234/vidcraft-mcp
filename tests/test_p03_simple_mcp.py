@@ -470,7 +470,23 @@ def test_p03_compiler_ops_rational_timing_and_captions(tmp_path: Path) -> None:
 # ---------- Setup Integration + Real MCP Stdio Tests ----------
 
 
-def test_p03_setup_integration_all_clients_and_preserve_mode(tmp_path: Path) -> None:
+def test_p03_setup_integration_all_clients_and_preserve_mode(tmp_path: Path, monkeypatch) -> None:
+    import copy
+
+    original_inspect = _setup.diagnostics.inspect_environment
+    probe_cache: dict[tuple, dict] = {}
+
+    def cached_inspect(settings, **kwargs):
+        key = (
+            str(settings.data_dir), str(settings.ffmpeg_bin), str(settings.ffprobe_bin),
+            tuple(settings.caption_fonts), kwargs.get("create_workspace_probe"),
+            kwargs.get("platform_override"), kwargs.get("include_codevideo"),
+        )
+        if key not in probe_cache:
+            probe_cache[key] = original_inspect(settings, **kwargs)
+        return copy.deepcopy(probe_cache[key])
+
+    monkeypatch.setattr(_setup.diagnostics, "inspect_environment", cached_inspect)
     home_dir = tmp_path / "home"
     ws_dir = tmp_path / "ws"
     home_dir.mkdir(parents=True, exist_ok=True)
