@@ -189,6 +189,7 @@ def probe(s: Settings, path: Path, timeout: int = 30) -> dict:
         "color_range": str(video.get("color_range", "unknown") or "unknown").lower(),
         "pix_fmt": pix_fmt,
         "has_alpha": _has_alpha_pix_fmt(pix_fmt),
+        "alpha": _has_alpha_pix_fmt(pix_fmt),
         "chroma_location": str(video.get("chroma_location", "") or "").lower(),
         "sample_aspect_ratio": str(video.get("sample_aspect_ratio", "") or ""),
         "rotation": rotation,

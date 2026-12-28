@@ -29,7 +29,7 @@ _TECH_FIELDS = (
     "r_fps", "vfr_suspect", "nb_frames", "nb_frames_int", "has_video",
     "has_audio", "vcodec", "acodec", "audio_codec", "field_order",
     "interlaced", "color_transfer", "color_primaries", "color_space",
-    "color_range", "pix_fmt", "has_alpha", "chroma_location",
+    "color_range", "pix_fmt", "has_alpha", "alpha", "chroma_location",
     "sample_aspect_ratio", "rotation", "format_name", "format_long_name",
     "bit_rate", "video_duration", "audio_duration", "audio_channels",
     "audio_channel_layout", "audio_sample_rate", "audio_sample_fmt",
@@ -67,7 +67,7 @@ def technical_report(s, path: Path, kind: str) -> dict[str, Any]:
             "image_format": fmt, "width": w, "height": h, "duration": 0.0,
             "fps_num": 0, "fps_den": 1, "has_video": True, "has_audio": False,
             "pix_fmt": mode, "image_mode": mode, "has_alpha": alpha,
-            "animated": animated, "n_frames": n_frames,
+            "alpha": alpha, "animated": animated, "n_frames": n_frames,
         }
     if kind == "video":
         from vidcraft.media.probe import probe
@@ -112,13 +112,15 @@ def report_from_record(info: dict[str, Any]) -> dict[str, Any]:
         report.setdefault("fps_num", int(info.get("fps_num") or 0))
         report.setdefault("fps_den", int(info.get("fps_den") or 1))
         report.setdefault("vfr_suspect", bool(info.get("vfr_suspect")))
-        report.setdefault("has_alpha", bool(info.get("has_alpha")))
+        report.setdefault("has_alpha", bool(info.get("has_alpha", info.get("alpha"))))
+        report.setdefault("alpha", bool(info.get("alpha", info.get("has_alpha"))))
         report.setdefault("audio_channels", int(info.get("audio_channels") or 0))
         report.setdefault("audio_sample_rate", int(info.get("audio_sample_rate") or 0))
     elif kind == "image":
         report.setdefault("has_video", True)
         report.setdefault("has_audio", False)
-        report.setdefault("has_alpha", bool(info.get("has_alpha")))
+        report.setdefault("has_alpha", bool(info.get("has_alpha", info.get("alpha"))))
+        report.setdefault("alpha", bool(info.get("alpha", info.get("has_alpha"))))
         report.setdefault("pix_fmt", info.get("pix_fmt") or info.get("image_mode") or "")
         report.setdefault("duration", 0.0)
     elif kind == "model_3d":

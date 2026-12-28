@@ -659,7 +659,7 @@ def ingest_local(s: Settings, project_id: str, src: Path,
                 probed_info = {
                     "width": im.width, "height": im.height, "duration": 0,
                     "image_format": str(im.format or ""), "image_mode": im.mode,
-                    "pix_fmt": im.mode, "has_alpha": has_alpha,
+                    "pix_fmt": im.mode, "has_alpha": has_alpha, "alpha": has_alpha,
                 }
         except Exception as exc:  # noqa: BLE001
             probe_error = str(exc)[:300]
