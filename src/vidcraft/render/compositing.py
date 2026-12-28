@@ -14,8 +14,9 @@ creates a dark halo on translucent pixels. Callers with premultiplied inputs
 must pass ``alpha_mode="premultiplied"`` to :func:`composite_rgba` (or call
 :func:`from_premultiplied` explicitly) before compositing.
 
-sRGB-direct blending is documented as gamma-approximate (see ``frame_ports``);
-linear-light blending stays a future slice and is never silently substituted.
+sRGB-direct blending is gamma-approximate (documented in the straight-alpha
+rendering contract); linear-light blending stays a future slice and is never
+silently substituted.
 
 All functions take and return ``RGBA`` ``PIL`` images; ``apply_matte``
 interprets a ``gray8`` matte (white = keep).

@@ -121,6 +121,100 @@ def test_remotion_preflight_does_not_require_vcm_chromium(monkeypatch) -> None:
     assert "managed Chromium" not in blocks[0]
 
 
+def test_qa_blocks_backend_runtime_mismatch(monkeypatch, tmp_path) -> None:
+    from types import SimpleNamespace
+
+    from vidcraft.domain.models import VcmRef
+    from vidcraft.settings import Settings
+
+    clip = Clip(
+        id="mismatch", asset_id="", track_id="O1", start_frame=0,
+        duration_frames=30,
+        vcm=VcmRef(module_id="org.example.browser", module_hash="b" * 64,
+                   entrypoint="scene", backend="remotion"),
+    )
+    project = Project(
+        project_id="phase25_mismatch",
+        timebase=Timebase(fps_num=30, fps_den=1),
+        canvas=Canvas(width=320, height=180),
+        tracks=[Track(id="O1", type="overlay", clips=[clip])],
+    )
+
+    class _Trust:
+        def is_trusted(self, hash_: str) -> bool:
+            return True
+
+    settings = Settings(data_dir=tmp_path / "ws", allowed_roots=(tmp_path,))
+    fake_manifest = SimpleNamespace(runtime=SimpleNamespace(type="browser-html"))
+    monkeypatch.setattr(
+        "vidcraft.codevideo.build.locate_module",
+        lambda *args, **kwargs: (tmp_path / "fake.vcm", {"manifest": fake_manifest}, None),
+    )
+    blocks: list[str] = []
+    warns: list[str] = []
+    qa._check_vcm(project, None, blocks, warns, settings=settings,
+                  trust_store=_Trust(), asset_paths={}, asset_meta={})
+    assert blocks and blocks[0].startswith("SCHEMA:") and "backend" in blocks[0]
+
+
+def test_qa_blocks_reverse_backend_runtime_mismatch_and_allows_missing_local(
+    monkeypatch, tmp_path,
+) -> None:
+    from types import SimpleNamespace
+
+    from vidcraft.domain.errors import err
+    from vidcraft.domain.models import VcmRef
+    from vidcraft.settings import Settings
+
+    def _project(ref: VcmRef) -> Project:
+        return Project(
+            project_id="phase25_mismatch_reverse",
+            timebase=Timebase(fps_num=30, fps_den=1),
+            canvas=Canvas(width=320, height=180),
+            tracks=[Track(id="O1", type="overlay", clips=[Clip(
+                id="c1", asset_id="", track_id="O1", start_frame=0,
+                duration_frames=30, vcm=ref)])],
+        )
+
+    class _Trust:
+        def is_trusted(self, hash_: str) -> bool:
+            return True
+
+    settings = Settings(data_dir=tmp_path / "ws", allowed_roots=(tmp_path,))
+    remotion_manifest = SimpleNamespace(runtime=SimpleNamespace(type="remotion"))
+
+    # Reverse mismatch: backend="vcm" but the local package is Remotion.
+    monkeypatch.setattr(
+        "vidcraft.codevideo.build.locate_module",
+        lambda *args, **kwargs: (tmp_path / "r.vcm", {"manifest": remotion_manifest}, None),
+    )
+    project = _project(VcmRef(
+        module_id="org.example.remotion", module_hash="c" * 64,
+        entrypoint="scene", backend="vcm",
+    ))
+    blocks: list[str] = []
+    warns: list[str] = []
+    qa._check_vcm(project, None, blocks, warns, settings=settings,
+                  trust_store=_Trust(), asset_paths={}, asset_meta={})
+    assert blocks and blocks[0].startswith("SCHEMA:") and "backend" in blocks[0]
+
+    # Missing local package: trusted non-local workflow is not newly blocked.
+    def missing(*args, **kwargs):
+        raise err("VCM_MODULE_MISSING", "missing")
+
+    monkeypatch.setattr("vidcraft.codevideo.build.locate_module", missing)
+    monkeypatch.setattr(qa, "probe_render",
+                        lambda: {"configured": True, "reason": "ready"})
+    project = _project(VcmRef(
+        module_id="org.example.remote", module_hash="d" * 64,
+        entrypoint="scene", backend="vcm",
+    ))
+    blocks = []
+    qa._check_vcm(project, None, blocks, warns, settings=settings,
+                  trust_store=_Trust(), asset_paths={}, asset_meta={})
+    assert blocks == []
+
+
 def test_ffmpeg_timeout_kills_process_tree(monkeypatch) -> None:
     calls = []
     original = ffmpeg_backend.kill_process_tree

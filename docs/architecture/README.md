@@ -11,7 +11,7 @@ plans below preserve past proposals and rationale.
 | Integer frame clock, timeline models, typed ops, and errors | [Domain](../../src/vidcraft/domain/) |
 | Atomic timeline updates, revisions, idempotent commits, and jobs | [Timeline](../../src/vidcraft/timeline/) and [Storage](../../src/vidcraft/storage/) |
 | Source probes, optional local analysis, and asset attribution | [Media](../../src/vidcraft/media/) and [Providers](../../src/vidcraft/providers/) |
-| Code Video manifest, build, trust, and HTML scene staging | [Code Video](../../src/vidcraft/codevideo/) |
+| Code Video manifest, package, trust, authoring, and build | [Code Video](../../src/vidcraft/codevideo/) |
 | Frame preview, render graphs, subprocesses, delivery and QA | [Preview](../../src/vidcraft/preview/) and [Render](../../src/vidcraft/render/) |
 | Native paths, locks, and process integration | [Platforms](../../src/vidcraft/platforms/) |
 
@@ -43,6 +43,13 @@ with `trust_tier="draft"|"external"`; production callers currently pass
 `approved`).
 Background jobs (`storage/jobs.py`) support bounded condition-variable waiting
 (`wait_job`), MCP progress notifications, and process-tree cancellation.
+Creative execution is split into shared composition infrastructure
+(`codevideo/manifest.py`, `package.py`, `trust.py`, `authoring.py`, `build.py`,
+timeline `VcmRef`, cache and FFmpeg replacement), a frozen browser-html VCM
+runtime (`render/codevideo_render.py` plus its overlay/frame-fx helpers), and
+an optional experimental Remotion adapter (`remotion/` and
+`integrations/remotion/`) that is absent from basic installs. FFmpeg remains
+the default delivery backend; see [optional Remotion](../REMOTION_OPTIONAL.md).
 Optional speech synthesis (`ai/tts_vieneu.py`) reuses a hardened persistent
 isolated worker lifecycle with `_PipeLineReader` and `TtsDiskCache`, and
 optional forced alignment (`media/align.py`) maps canonical scripts to local
@@ -54,6 +61,22 @@ subjective creative reviews.
 A new provider registers its media capabilities and IDs in the provider registry.
 The shared acquisition service owns HTTPS policy, download validation, ingest,
 quota, and provenance. Platform branching belongs at native integration points.
+
+## Creative engine policy (Phase 3)
+
+FFmpeg remains the default media processing and delivery backend. Browser-html
+VCM remains supported for its verified workflows and is feature-frozen: bug,
+reliability, security and necessary compatibility fixes are allowed, while new
+general animation APIs or custom creative primitives require a separate
+architecture decision. Remotion is optional and experimental, absent from
+basic installs, and frozen at its current verified scope: no new component
+collection, no mandatory dependency for basic editing, no promotion to primary
+renderer and no additional UI expansion in this phase. Shared composition
+infrastructure (`.vcm` manifest/package/trust/authoring/build, timeline
+`VcmRef`, transactions, cache keys, preview/signature and FFmpeg overlay
+integration) remains supported and engine-agnostic. Adopting another renderer
+requires a separate evidence-based evaluation; no automatic removal dates are
+set and existing projects remain compatible.
 
 ## Design plans
 

@@ -18,8 +18,8 @@ Pixel contract / color-space boundary note
 Inputs and outputs are 8-bit straight-alpha RGBA in sRGB (``rgba8`` /
 ``straight`` / ``srgb``, row-major ``width * height * 4`` bytes). Canvas 2D
 composites in sRGB directly, so multi-layer blending here is
-gamma-incorrect by construction — the same documented stance as
-:mod:`vidcraft.render.frame_ports`. No linear-light conversion is performed
+gamma-incorrect by construction — the same documented stance as the
+compositing helpers. No linear-light conversion is performed
 and none is claimed. Time is integer project frames in a rational timebase
 (``fps_num``/``fps_den``); float seconds never cross this boundary.
 

@@ -1085,9 +1085,14 @@ def codevideo_trust_cmd(sha256: str, level: str, package_id: str, signer: str) -
     import json
 
     from vidcraft.codevideo.trust import TrustStore
+    from vidcraft.domain.errors import DomainError
 
-    record = TrustStore().approve(sha256, level=level, signer=signer,
-                                   package_id=package_id)
+    try:
+        record = TrustStore().approve(sha256, level=level, signer=signer,
+                                      package_id=package_id)
+    except DomainError as exc:
+        raise click.ClickException(
+            f"{exc.payload['code']}: {exc.payload['message']}") from exc
     click.echo(json.dumps(record, indent=2, ensure_ascii=False))
 
 
@@ -1096,8 +1101,13 @@ def codevideo_trust_cmd(sha256: str, level: str, package_id: str, signer: str) -
 def codevideo_untrust_cmd(sha256: str) -> None:
     """Remove an approved record and any pending request."""
     from vidcraft.codevideo.trust import TrustStore
+    from vidcraft.domain.errors import DomainError
 
-    removed = TrustStore().revoke(sha256)
+    try:
+        removed = TrustStore().revoke(sha256)
+    except DomainError as exc:
+        raise click.ClickException(
+            f"{exc.payload['code']}: {exc.payload['message']}") from exc
     if not removed:
         click.echo(f"not found: {sha256}")
         raise SystemExit(1)

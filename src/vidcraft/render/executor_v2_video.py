@@ -5,8 +5,7 @@ mp4: rational frame scheduling, host-side source decode (images via Pillow,
 video via a pooled cv2 decoder), per-frame grading delegated to the still-
 stage executor (:mod:`vidcraft.render.executor_v2` — imported, never
 modified), Pillow alpha overlays, cut-only concatenation, VCM frame ingest
-(frames produced by :mod:`vidcraft.render.scene_runtime` — this module never
-touches a browser), exact VFR PTS mapping when a table is supplied, audio
+(caller-supplied PNG bytes — this module never touches a browser), exact VFR PTS mapping when a table is supplied, audio
 passthrough muxed with ``apad``/``atrim`` so A/V sync is exact by
 construction, content-addressed segment caching, and cancellation/failure
 cleanup that never presents partial outputs as done.
@@ -82,8 +81,8 @@ Parity matrix (v1 ``compiler`` + ``ffmpeg_backend`` vs this slice)
   the v1 ASS writer (``subtitle_ass.write_ass``) through libass ``ass``,
   so pixels match the v1 burn. Partial windows, karaoke and motion stay
   v1 (each refused with its own reason).
-* ``vcm-ingest`` — caller-supplied PNG bytes per output frame (produced e.g.
-  by ``scene_runtime``); composited as full-frame overlays.
+* ``vcm-ingest`` — caller-supplied PNG bytes per output frame; composited
+  as full-frame overlays.
 * ``vcm-placement`` — per-source ``vcm_fit: none`` pastes a smaller-than-
   canvas VCM frame at ``(vcm_dx, vcm_dy)`` instead of stretching it
   (``cover`` keeps the legacy full-frame resize); frames may span source
@@ -1448,7 +1447,7 @@ def _ingest_vcm_png(raw: bytes, width: int, height: int,
     except OSError as exc:
         raise err("SCHEMA", f"VCM frame {frame} is not decodable PNG bytes",
                   location={"frame": frame},
-                  suggestions=[{"hint": "pass PNG bytes from scene_runtime"}]
+                  suggestions=[{"hint": "pass PNG bytes in the VCM frame map"}]
                   ) from exc
     if fit == "none":
         return img

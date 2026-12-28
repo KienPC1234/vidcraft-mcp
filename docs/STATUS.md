@@ -1,5 +1,48 @@
 # Current capabilities and release status
 
+## Phase 3 architecture simplification (`refactor/phase3-architecture-simplification`)
+
+PR #12 merged into `master` at `92b0b99`; Phase 3 continues from that baseline.
+Linux x86_64 verified locally (full 4-shard suite **1882 passed, 12 skipped,
+0 failed**, including the opt-in real Remotion timeline E2E), with the policy
+below recorded in [architecture/README.md](architecture/README.md).
+
+- **Dead code removal:** deleted five production-dead modules
+  (`render/scene_runtime.py`, `codevideo/{composition,components,scene_staging}.py`,
+  `render/frame_ports.py`; 1,041 production lines and their obsolete tests),
+  after moving `_safe_background` into `render/motion_graphics.py` with
+  regression coverage for unsafe/transparent backgrounds.
+- **Renderer modularization:** `render/codevideo_render.py` (3,345 lines) is
+  now a 1,167-line facade/orchestrator plus `codevideo_contract.py` (698,
+  pure role/entrypoint/neighbor contracts), `codevideo_prepare.py` (712,
+  isolation/cache/package extraction/preflights) and `codevideo_fx.py` (831,
+  H3 frame-input pipeline). Public names and cache keys are unchanged; shared
+  module lookup and hash helpers moved to `codevideo/build.py` and
+  `codevideo/trust.py`, removing Remotion's import of the browser renderer.
+- **Integrity fixes:** Remotion restored source is validated against the
+  verified package's `bundle.lock.json` tree hash before reuse and persistent
+  worker sessions are keyed by source identity; corrupt TrustStore writes fail
+  closed with `TRUST_STORE_CORRUPT` without modifying the file; POSIX chunk
+  leases retry bounded contention and raise `CONFLICT` instead of running
+  unleased. QA rejects clip `backend`/module runtime mismatches.
+- **MCP simplification:** Simple and Full export share one single-snapshot
+  `plan_export` (Simple export static preflight/review-token/render-inputs
+  snapshot **3→1**, post-export verification separate); tool names, schemas,
+  review-token and preflight semantics unchanged.
+- **Verification:** real Remotion timeline flow (build → trust → timeline →
+  preflight → export → reopen → prop edit → re-export, pixel/ffprobe checks)
+  passes opt-in via `VIDCRAFT_REMOTION_E2E=1` (~23 s); GitHub Actions on
+  `d95699d` are green for push `52225010813`, PR `52225031731` and manual
+  Windows integration `52225038846` (Linux/Windows core + integration shards
+  0–3). All matched 640×360 performance
+  checks stayed within run noise (<5%), except Remotion warm cache-hit still
+  **11.7→14.7 ms** (+3 ms absolute) for the package/source verification step.
+- **Policy:** FFmpeg stays the delivery default; browser-html VCM is
+  feature-frozen; Remotion remains optional/experimental and frozen; shared
+  `.vcm` infrastructure stays engine-agnostic (see
+  [architecture/README.md](architecture/README.md#creative-engine-policy-phase-3)).
+
+
 ## Phase 2 stabilization — nextgen branch (`refactor/nextgen-architecture-remotion`)
 
 Independent review of the Phase 1 commits (`0245829..69cfdee`) and targeted
@@ -161,7 +204,7 @@ workflow. [Regression commands](../CONTRIBUTING.md#checklist-before-pr)
 Approved package hashes, managed Chromium, trust-tiered isolation policy
 (`VIDCRAFT_BROWSER_ISOLATION` + `VIDCRAFT_UNTRUSTED_ISOLATION`), and browser
 request/WebSocket guards apply across Code Video preview, timeline delivery,
-VCM frame-fx, thumbnails, and scene runtime. On Linux, `bwrap`, `prlimit`, user
+VCM frame-fx, and thumbnails. On Linux, `bwrap`, `prlimit`, user
 `systemd-run` cgroup v2 / delegated cgroup / `/proc` RSS watchdog (`137` kill),
 and launcher/PGID exit tracking (`_wait_process_tree_exit`) isolate Chromium
 namespaces while `make_driver_launcher` hardens the host Playwright Node driver

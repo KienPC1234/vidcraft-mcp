@@ -49,7 +49,7 @@ The CLA Assistant bot enforces this on your first PR.
 | New output size / safe area | `src/vidcraft/resources/formats.yaml` | Hardcoded render code |
 | New QA check | `render/qa.py` (`block`/`fail`/`warn`) | Silent `print` |
 | OS paths, file locks, process flags, or measurements | `platforms/` | Timeline rules or media algorithms |
-| Code Video scene layout and staging | `codevideo/scene_staging.py` | Browser session or FFmpeg I/O |
+| Code Video package, manifest, trust and authoring | `codevideo/manifest.py`, `package.py`, `trust.py`, `authoring.py`, `build.py` | Browser session or FFmpeg I/O |
 | Code Video capture and frame-input effects | `render/browser_executor.py`, `render/vcm_frame_fx.py` | MCP handler |
 
 New effects need: `id`, `family`, params + ranges, `requires`, backend

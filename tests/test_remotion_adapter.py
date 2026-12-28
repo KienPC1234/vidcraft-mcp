@@ -534,3 +534,314 @@ def test_remotion_player_builds_with_image_and_css_imports(tmp_path):
     html = Path(data["path"]).read_text(encoding="utf-8")
     assert "data:image/png;base64," in html
     assert "TestCompComposition" in html or data["bytes"] > 1000
+
+
+def _install_fake_still_worker(monkeypatch, tmp_path, calls):
+    from PIL import Image
+
+    from vidcraft.remotion import service as service_mod
+
+    def fake_worker(request, **kwargs):
+        source_dir = Path(request["source_dir"])
+        files = sorted(
+            path.relative_to(source_dir).as_posix()
+            for path in source_dir.rglob("*")
+            if path.is_file()
+        )
+        try:
+            config = json.loads(
+                (source_dir / "composition.json").read_text(encoding="utf-8")
+            )
+        except Exception as exc:  # noqa: BLE001
+            config = {"invalid": f"{type(exc).__name__}: {exc}"}
+        from vidcraft.codevideo.build import source_tree_hash
+
+        actual_hash = source_tree_hash(source_dir, exclude=())[0]
+        calls.append({
+            "source_dir": source_dir,
+            "session_key": kwargs.get("session_key"),
+            "actual_tree_hash": actual_hash,
+            "composition": config.get("composition"),
+            "files": files,
+            "sizes": {
+                rel: (source_dir / rel).stat().st_size
+                for rel in files
+            },
+        })
+        out = Path(request["output"])
+        out.parent.mkdir(parents=True, exist_ok=True)
+        Image.new("RGB", (64, 36), (len(calls) * 17 % 255, 0, 0)).save(out)
+        return {
+            "ok": True, "action": "still", "frame": request["frame"],
+            "bundle_reused": False, "_adapter": {"sandbox": "bwrap"},
+            "work_output": str(out), "work_dir": request["work_dir"],
+        }
+
+    monkeypatch.setattr(service_mod, "run_worker_still_persistent", fake_worker)
+    monkeypatch.setattr(service_mod, "require_remotion", lambda: {
+        "configured": True, "runtime_root": str(tmp_path),
+        "node_path": sys.executable, "browser_path": sys.executable,
+        "remotion_version": "4.0.551", "browser_version": "test",
+        "runtime_fingerprint": "fp-1",
+    })
+    return service_mod
+
+
+def _locked_remotion_tree_hash(s, project_id: str, package_name: str) -> str:
+    from vidcraft.codevideo.package import read_package_lock
+
+    package = s.project_dir(project_id) / ".vidcraft" / "modules" / package_name
+    lock = read_package_lock(package, compiler_name="vidcraft-remotion-package")
+    assert lock is not None
+    return lock["source_tree_hash"]
+
+
+def test_remotion_cached_source_repairs_tampering_and_symlinks(tmp_path, monkeypatch):
+    from vidcraft.codevideo.build import source_tree_hash
+    from vidcraft.remotion.service import _remotion_cache
+
+    s = _settings(tmp_path)
+    project = create_project(s, "remotion-cache", "youtube_landscape")
+    source = _write_source(tmp_path / "src")
+    built = build_remotion_module(s, source, project.project_id)
+    expected_hash = _locked_remotion_tree_hash(s, project.project_id, built["package_name"])
+    trust = TrustStore(tmp_path / "trust.json")
+    trust.approve(built["sha256"], level="local", package_id=built["module_id"])
+    calls: list[dict] = []
+    _install_fake_still_worker(monkeypatch, tmp_path, calls)
+    cached_source = _remotion_cache(s) / "sources" / built["sha256"]
+
+    first = render_remotion_still(
+        s, project.project_id, built["module_id"], built["module_hash"],
+        frame=0, trust_store=trust,
+    )
+    assert first["cache_hit"] is False
+    assert len(calls) == 1
+    assert calls[0]["source_dir"] == cached_source
+    assert calls[0]["actual_tree_hash"] == expected_hash
+    assert calls[0]["composition"] == "TestComp"
+    original_root = (cached_source / "Root.tsx").read_bytes()
+    original_config = (cached_source / "composition.json").read_text(encoding="utf-8")
+
+    # Mutate a cached source file.
+    (cached_source / "Root.tsx").write_text("tampered();", encoding="utf-8")
+    render_remotion_still(
+        s, project.project_id, built["module_id"], built["module_hash"],
+        frame=1, trust_store=trust,
+    )
+    assert len(calls) == 2
+    assert calls[1]["actual_tree_hash"] == expected_hash
+    assert (cached_source / "Root.tsx").read_bytes() == original_root
+    assert calls[1]["session_key"] != calls[0]["session_key"]
+
+    # Add an extra file to the cached tree.
+    (cached_source / "Injected.tsx").write_text("export const x = 1;", encoding="utf-8")
+    render_remotion_still(
+        s, project.project_id, built["module_id"], built["module_hash"],
+        frame=2, trust_store=trust,
+    )
+    assert len(calls) == 3
+    assert calls[2]["actual_tree_hash"] == expected_hash
+    assert "Injected.tsx" not in calls[2]["files"]
+    assert not (cached_source / "Injected.tsx").exists()
+    assert calls[2]["session_key"] != calls[1]["session_key"]
+
+    # Corrupt composition.json.
+    (cached_source / "composition.json").write_text("{}", encoding="utf-8")
+    render_remotion_still(
+        s, project.project_id, built["module_id"], built["module_hash"],
+        frame=3, trust_store=trust,
+    )
+    assert len(calls) == 4
+    assert calls[3]["composition"] == "TestComp"
+    assert calls[3]["actual_tree_hash"] == expected_hash
+    assert (cached_source / "composition.json").read_text(encoding="utf-8") == original_config
+    assert calls[3]["session_key"] != calls[2]["session_key"]
+
+    # Reject a symlink substituted for a cached source file.
+    outside = tmp_path / "outside.tsx"
+    outside.write_text("export const outside = 1;", encoding="utf-8")
+    (cached_source / "Root.tsx").unlink()
+    (cached_source / "Root.tsx").symlink_to(outside)
+    render_remotion_still(
+        s, project.project_id, built["module_id"], built["module_hash"],
+        frame=4, trust_store=trust,
+    )
+    assert len(calls) == 5
+    assert calls[4]["actual_tree_hash"] == expected_hash
+    assert calls[4]["session_key"] != calls[3]["session_key"]
+    assert not (cached_source / "Root.tsx").is_symlink()
+    assert (cached_source / "Root.tsx").read_bytes() == original_root
+    assert source_tree_hash(cached_source, exclude=())[0] == expected_hash
+
+
+def test_remotion_cache_revocation_and_reapproval_revalidates(tmp_path, monkeypatch):
+    from vidcraft.remotion.service import _remotion_cache
+
+    s = _settings(tmp_path)
+    project = create_project(s, "remotion-revoke", "youtube_landscape")
+    built = build_remotion_module(s, _write_source(tmp_path / "src"), project.project_id)
+    expected_hash = _locked_remotion_tree_hash(s, project.project_id, built["package_name"])
+    trust = TrustStore(tmp_path / "trust.json")
+    trust.approve(built["sha256"], level="local", package_id=built["module_id"])
+    calls: list[dict] = []
+    _install_fake_still_worker(monkeypatch, tmp_path, calls)
+    cached_source = _remotion_cache(s) / "sources" / built["sha256"]
+
+    render_remotion_still(
+        s, project.project_id, built["module_id"], built["module_hash"],
+        frame=0, trust_store=trust,
+    )
+    assert len(calls) == 1
+    trust.revoke(built["sha256"])
+    (cached_source / "Composition.tsx").write_text("tampered", encoding="utf-8")
+    with pytest.raises(DomainError) as exc:
+        render_remotion_still(
+            s, project.project_id, built["module_id"], built["module_hash"],
+            frame=1, trust_store=trust,
+        )
+    assert exc.value.payload["code"] == "VCM_UNTRUSTED"
+    assert len(calls) == 1
+    assert (cached_source / "Composition.tsx").read_text(encoding="utf-8") == "tampered"
+
+    trust.approve(built["sha256"], level="local", package_id=built["module_id"])
+    render_remotion_still(
+        s, project.project_id, built["module_id"], built["module_hash"],
+        frame=1, trust_store=trust,
+    )
+    assert len(calls) == 2
+    assert calls[1]["actual_tree_hash"] == expected_hash
+
+
+def _package_variant(tmp_path: Path, original: Path, name: str, mutate_lock) -> Path:
+    from vidcraft.codevideo.package import build_package, extract_package
+
+    unpacked = tmp_path / f"unpacked-{name}"
+    extract_package(original, unpacked)
+    mutate_lock(unpacked)
+    return build_package(unpacked, tmp_path / f"{name}.vcm")
+
+
+def test_remotion_missing_or_invalid_lock_falls_back_to_private_source(tmp_path, monkeypatch):
+    from vidcraft.remotion.service import _remotion_cache
+
+    s = _settings(tmp_path)
+    project = create_project(s, "remotion-fallback", "youtube_landscape")
+    built = build_remotion_module(s, _write_source(tmp_path / "src"), project.project_id)
+    original = s.project_dir(project.project_id) / ".vidcraft" / "modules" / built["package_name"]
+    expected_hash = _locked_remotion_tree_hash(s, project.project_id, built["package_name"])
+    calls: list[dict] = []
+    _install_fake_still_worker(monkeypatch, tmp_path, calls)
+    trust = TrustStore(tmp_path / "trust.json")
+
+    def remove_lock(unpacked: Path) -> None:
+        (unpacked / "bundle.lock.json").unlink()
+
+    def corrupt_lock(unpacked: Path) -> None:
+        (unpacked / "bundle.lock.json").write_text("{not json", encoding="utf-8")
+
+    def wrong_compiler(unpacked: Path) -> None:
+        lock_path = unpacked / "bundle.lock.json"
+        lock = json.loads(lock_path.read_text(encoding="utf-8"))
+        lock["compiler"] = {"name": "vidcraft-copy-build", "version": "1", "bundler": None}
+        lock_path.write_text(json.dumps(lock), encoding="utf-8")
+
+    variants = [
+        ("missing-lock", remove_lock),
+        ("corrupt-lock", corrupt_lock),
+        ("wrong-compiler", wrong_compiler),
+    ]
+    for index, (name, mutate) in enumerate(variants):
+        variant = _package_variant(tmp_path, original, name, mutate)
+        variant_sha = str(inspect_package(variant)["sha256"])
+        assert variant_sha != built["sha256"]
+        trust.approve(variant_sha, level="local", package_id=built["module_id"])
+        for frame in (index, index + 10):
+            data = render_remotion_still(
+                s, project.project_id, built["module_id"], f"sha256:{variant_sha}",
+                frame=frame, trust_store=trust, package_path=variant,
+            )
+            assert data["cache_hit"] is False
+            call = calls[-1]
+            source_dir = Path(call["source_dir"])
+            sources_root = _remotion_cache(s) / "sources"
+            assert sources_root not in source_dir.parents
+            assert source_dir.name == "source"
+            assert not (sources_root / variant_sha).exists()
+            assert call["actual_tree_hash"] == expected_hash
+            assert call["composition"] == "TestComp"
+        # Private work dirs are per-call: the persistent session key must
+        # change so a later still never reuses a deleted source path.
+        assert calls[-1]["session_key"] != calls[-2]["session_key"]
+
+
+def test_read_package_lock_rejects_oversized_and_unsupported_entries(
+    tmp_path, monkeypatch,
+) -> None:
+    import zipfile
+
+    from vidcraft.codevideo.package import read_package_lock
+
+    s = _settings(tmp_path)
+    project = create_project(s, "remotion-lock-read", "youtube_landscape")
+    built = build_remotion_module(s, _write_source(tmp_path / "src"), project.project_id)
+    package = s.project_dir(project.project_id) / ".vidcraft" / "modules" / built["package_name"]
+    assert read_package_lock(package, compiler_name="vidcraft-remotion-package") is not None
+    assert read_package_lock(package, max_bytes=1) is None
+
+    original_open = zipfile.ZipFile.open
+
+    def raise_unsupported(self, name, *args, **kwargs):
+        if getattr(name, "filename", name) == "bundle.lock.json":
+            raise NotImplementedError("unsupported compression")
+        return original_open(self, name, *args, **kwargs)
+
+    monkeypatch.setattr(zipfile.ZipFile, "open", raise_unsupported)
+    assert read_package_lock(package) is None
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX flock semantics")
+def test_remotion_concurrent_restore_leaves_complete_tree(tmp_path, monkeypatch):
+    import shutil
+    import tempfile
+    import threading
+
+    from vidcraft.codevideo.build import source_tree_hash
+    from vidcraft.remotion import service as service_mod
+    from vidcraft.remotion.service import _remotion_cache
+
+    s = _settings(tmp_path)
+    project = create_project(s, "remotion-concurrent", "youtube_landscape")
+    built = build_remotion_module(s, _write_source(tmp_path / "src"), project.project_id)
+    package = s.project_dir(project.project_id) / ".vidcraft" / "modules" / built["package_name"]
+    expected_hash = _locked_remotion_tree_hash(s, project.project_id, built["package_name"])
+    target = _remotion_cache(s) / "sources" / built["sha256"]
+
+    errors: list[BaseException] = []
+    barrier = threading.Barrier(2)
+
+    def _restore() -> None:
+        try:
+            with tempfile.TemporaryDirectory(dir=tmp_path) as work_name:
+                barrier.wait(timeout=5)
+                source, tree_hash, identity = service_mod._cached_source(
+                    s, package, built["sha256"], Path(work_name)
+                )
+                assert source == target
+                assert tree_hash == expected_hash
+                assert identity.startswith("cached:")
+                assert source_tree_hash(source, exclude=())[0] == expected_hash
+        except BaseException as exc:  # noqa: BLE001
+            errors.append(exc)
+
+    threads = [threading.Thread(target=_restore) for _ in range(2)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=10)
+    assert not errors
+    assert target.is_dir() and not target.is_symlink()
+    assert source_tree_hash(target, exclude=())[0] == expected_hash
+    assert not list((_remotion_cache(s) / "sources").glob(".src-*"))
+    assert not list((_remotion_cache(s) / "sources").glob(".old-*"))
+    shutil.rmtree(target)

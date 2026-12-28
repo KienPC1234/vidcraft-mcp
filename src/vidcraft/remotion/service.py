@@ -11,6 +11,7 @@ from __future__ import annotations
 import json
 import os
 import shutil
+import stat
 import tempfile
 import time
 import uuid
@@ -18,19 +19,23 @@ from pathlib import Path
 from typing import Any, Callable
 
 from vidcraft.codevideo.authoring import freeze_source, restore_source, store_source
-from vidcraft.codevideo.build import LOCK_NAME, source_tree_hash
+from vidcraft.codevideo.build import LOCK_NAME, locate_module, source_tree_hash
 from vidcraft.codevideo.package import (
     build_package,
     copy_verified_package,
     extract_package,
     inspect_package,
+    read_package_lock,
 )
-from vidcraft.codevideo.trust import TrustStore
-from vidcraft.domain.errors import err
+from vidcraft.codevideo.trust import TrustStore, hash_hex
+from vidcraft.domain.errors import DomainError, err
 from vidcraft.domain.models import Project
 from vidcraft.render.cache_keys import hash_key
+from vidcraft.platforms import replace_file
 from vidcraft.remotion.contracts import (
     REMOTION_CONFIG_NAME,
+    REMOTION_MAX_FILES,
+    REMOTION_MAX_TOTAL_BYTES,
     REMOTION_RUNTIME_TYPE,
     RemotionSourceConfig,
     load_source_config,
@@ -54,6 +59,7 @@ from vidcraft.storage.store import load_project
 
 WORKER_VERSION = "remotion-worker/2"
 RENDERER_VERSION = "remotion-adapter/1"
+_REMOTION_LOCK_COMPILER = "vidcraft-remotion-package"
 
 
 def _file_sha256(path: Path) -> str:
@@ -269,9 +275,7 @@ def _verified_remotion_package(
     imported from another project) with the same exact-hash requirements as
     a module already registered in this project's module directory.
     """
-    from vidcraft.render.codevideo_render import _hash_hex, _locate_module
-
-    expected = _hash_hex(module_hash)
+    expected = hash_hex(module_hash)
     if not expected:
         raise err("VCM_MODULE_MISSING", "Remotion module hash is missing")
     if package_path is not None:
@@ -285,7 +289,7 @@ def _verified_remotion_package(
             info = inspect_package(candidate)
         except Exception as exc:  # noqa: BLE001
             raise err("VCM_SCHEMA_INVALID", f"Remotion package is unreadable: {exc}") from exc
-        if _hash_hex(info.get("sha256", "")) != expected:
+        if hash_hex(info.get("sha256", "")) != expected:
             raise err("VCM_HASH_MISMATCH", "Remotion package hash does not match module_hash")
         package_manifest = info.get("manifest")
         if (package_manifest is None
@@ -297,9 +301,9 @@ def _verified_remotion_package(
             )
         package, temp = candidate, None
     else:
-        package, info, temp = _locate_module(s, project, module_id, expected)
+        package, info, temp = locate_module(s, project, module_id, expected)
     try:
-        package_sha = _hash_hex(info.get("sha256", ""))
+        package_sha = hash_hex(info.get("sha256", ""))
         manifest = info["manifest"]
         runtime_type = str(getattr(manifest.runtime, "type", ""))
         if runtime_type != REMOTION_RUNTIME_TYPE:
@@ -316,12 +320,10 @@ def _verified_remotion_package(
         raise
 
 
-def _materialize_source(
-    s: Settings, package: Path, package_sha: str, work: Path,
+def _restore_verified_source(
+    s: Settings, verified: Path, package_sha: str, work: Path,
 ) -> Path:
-    """Verify the package hash, restore editable source and return its path."""
-    verified = work / "package.vcm"
-    copy_verified_package(package, verified, package_sha)
+    """Restore editable source from an already hash-verified package copy."""
     extract_dir = work / "package"
     extract_package(verified, extract_dir, include_authoring=False)
     # Authoring source is restored from the verified immutable copy, never
@@ -334,33 +336,159 @@ def _materialize_source(
     return source
 
 
-def _cached_source(s: Settings, package: Path, package_sha: str) -> Path:
+def _materialize_source(
+    s: Settings, package: Path, package_sha: str, work: Path,
+) -> Path:
+    """Verify the package hash, restore editable source and return its path."""
+    verified = work / "package.vcm"
+    copy_verified_package(package, verified, package_sha)
+    return _restore_verified_source(s, verified, package_sha, work)
+
+
+def _package_source_tree_hash(verified_package: Path) -> str | None:
+    """Return the locked source tree hash from a verified package copy.
+
+    The lock is read from the copy whose SHA-256 was just verified against the
+    approved package hash (never from the mutable original path). Packages
+    without a valid Remotion lock (for example hand-built packages) simply
+    have no shared-cache identity.
+    """
+    lock = read_package_lock(verified_package, compiler_name=_REMOTION_LOCK_COMPILER)
+    if lock is None:
+        return None
+    tree_hash = lock.get("source_tree_hash")
+    return tree_hash if isinstance(tree_hash, str) and tree_hash else None
+
+
+def _source_identity(kind: str, source: Path) -> str:
+    """Stable identity for persistent-worker reuse (path + directory generation)."""
+    try:
+        info = source.stat()
+        return (f"{kind}:{source.resolve()}:{getattr(info, 'st_ino', 0)}:"
+                f"{info.st_mtime_ns}")
+    except OSError:
+        return f"{kind}:{source.resolve()}"
+
+
+def _verify_remotion_source_tree(source: Path, expected_hash: str) -> bool:
+    """Bounded, symlink-free verification of a cached or staged source tree."""
+    try:
+        root_stat = source.lstat()
+    except OSError:
+        return False
+    if not stat.S_ISDIR(root_stat.st_mode):
+        return False
+    total_bytes = 0
+    file_count = 0
+
+    def _raise_walk_error(exc: OSError) -> None:
+        raise exc
+
+    try:
+        for current, dir_names, file_names in os.walk(
+            source, followlinks=False, onerror=_raise_walk_error
+        ):
+            for name in dir_names:
+                full = Path(current) / name
+                info = full.lstat()
+                if not stat.S_ISDIR(info.st_mode):
+                    return False
+                if full.is_symlink():
+                    return False
+            for name in file_names:
+                full = Path(current) / name
+                info = full.lstat()
+                if not stat.S_ISREG(info.st_mode):
+                    return False
+                file_count += 1
+                if file_count > REMOTION_MAX_FILES:
+                    return False
+                total_bytes += info.st_size
+                if total_bytes > REMOTION_MAX_TOTAL_BYTES:
+                    return False
+        actual, _per_file = source_tree_hash(source, exclude=())
+    except (OSError, DomainError, ValueError):
+        return False
+    return actual == expected_hash
+
+
+def _publish_cached_source(source: Path, target: Path, package_sha: str) -> None:
+    """Swap a fully verified staging tree into the shared cache under its lock."""
+    backup: Path | None = None
+    if target.exists() or target.is_symlink():
+        if target.is_symlink() or not target.is_dir():
+            target.unlink(missing_ok=True)
+        else:
+            backup = target.with_name(f".old-{package_sha}-{uuid.uuid4().hex[:8]}")
+            replace_file(target, backup)
+    try:
+        replace_file(source, target)
+    except BaseException:
+        if backup is not None and not (target.exists() or target.is_symlink()):
+            try:
+                replace_file(backup, target)
+            except OSError:
+                pass
+        raise
+    if backup is not None:
+        shutil.rmtree(backup, ignore_errors=True)
+    for stale in target.parent.glob(f".old-{package_sha}-*"):
+        shutil.rmtree(stale, ignore_errors=True)
+
+
+def _cached_source(
+    s: Settings, package: Path, package_sha: str, work: Path,
+) -> tuple[Path, str, str]:
     """Content-addressed immutable source tree restored from a verified ``.vcm``.
 
-    Restored once per exact package hash under the shared cache, then reused
-    read-only by still renders (and persistent workers). The archive bytes
-    are always re-verified while copying into staging before publication.
+    The package archive is copy-verified (SHA-256) once per call and the lock
+    is read from that verified copy. Cache reuse is allowed only when the
+    lock's ``source_tree_hash`` matches the entire cached tree. Tampered or
+    corrupt cached trees are rebuilt from the verified copy into staging and
+    swapped in atomically. Packages without a valid lock fall back to private
+    materialization in the caller's work directory so they render normally
+    without ever reusing the shared cache.
+
+    Returns ``(source, tree_hash, session_identity)``; the identity changes
+    when a private call directory or a repaired shared-cache directory changes,
+    so persistent workers never reuse a stale source binding.
     """
+    verified = Path(tempfile.mkdtemp(prefix="verified-", dir=work)) / "package.vcm"
+    copy_verified_package(package, verified, package_sha)
+    expected_hash = _package_source_tree_hash(verified)
+    if expected_hash is None:
+        source = _restore_verified_source(s, verified, package_sha, work)
+        try:
+            actual, _per_file = source_tree_hash(source, exclude=())
+        except (OSError, DomainError, ValueError):
+            actual = ""
+        return source, actual, _source_identity("private", source)
     root = _remotion_cache(s) / "sources"
     target = root / package_sha
-    if (target / REMOTION_CONFIG_NAME).is_file() and not target.is_symlink():
-        return target
+    if _verify_remotion_source_tree(target, expected_hash):
+        return target, expected_hash, _source_identity("cached", target)
     root.mkdir(parents=True, exist_ok=True)
     with file_lock(root / f".lock-{package_sha}"):
-        if (target / REMOTION_CONFIG_NAME).is_file() and not target.is_symlink():
-            return target
+        if _verify_remotion_source_tree(target, expected_hash):
+            return target, expected_hash, _source_identity("cached", target)
         staging = Path(tempfile.mkdtemp(prefix=".src-", dir=root))
         try:
-            source = _materialize_source(s, package, package_sha, staging)
-            if target.exists() or target.is_symlink():
-                if target.is_symlink() or not target.is_dir():
-                    target.unlink(missing_ok=True)
-                else:
-                    shutil.rmtree(target, ignore_errors=True)
-            os.replace(source, target)
+            source = _restore_verified_source(s, verified, package_sha, staging)
+            if not _verify_remotion_source_tree(source, expected_hash):
+                raise err(
+                    "POLICY",
+                    "Restored Remotion source does not match the package lock",
+                    location={"package_sha256": package_sha},
+                    details={"reason": "remotion_source_lock_mismatch"},
+                    suggestions=[
+                        {"action": "rebuild_remotion_module"},
+                        {"action": "revalidate_package"},
+                    ],
+                )
+            _publish_cached_source(source, target, package_sha)
         finally:
             shutil.rmtree(staging, ignore_errors=True)
-    return target
+    return target, expected_hash, _source_identity("cached", target)
 
 
 def _load_config_from_source(source: Path) -> RemotionSourceConfig:
@@ -412,7 +540,8 @@ def render_remotion_still(
         worker_sandbox = effective_sandbox_mode(s, require_os_isolation=require_os_isolation)
         with tempfile.TemporaryDirectory(prefix="still-", dir=_work_cache(s)) as temp_name:
             work = Path(temp_name)
-            source = _cached_source(s, package, package_sha)
+            source, _source_tree_hash, source_identity = _cached_source(
+                s, package, package_sha, work)
             config = _load_config_from_source(source)
             if frame >= config.duration_frames:
                 raise err(
@@ -476,7 +605,10 @@ def render_remotion_still(
                 "output": str(work_out),
             }
             response = run_worker_still_persistent(
-                request, session_key=f"{project_id}:{package_sha}:{config.composition}",
+                request,
+                session_key=(
+                    f"{project_id}:{package_sha}:{config.composition}:{source_identity}"
+                ),
                 timeout_sec=timeout_sec, cancel=cancel, sandbox=worker_sandbox,
                 runtime=probe,
             )

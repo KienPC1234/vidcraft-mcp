@@ -18,6 +18,7 @@ carry display text when provided.
 | `NEEDS_EXTRA` | Install or configure the optional runtime named in the error. |
 | `SANDBOX_UNAVAILABLE` | Check sandbox support on the current host. |
 | `VCM_UNTRUSTED` | Inspect and obtain local approval of the exact package hash. |
+| `TRUST_STORE_CORRUPT` | The trust file was left untouched; inspect/back up the file, then restore a good copy or remove it manually to reset. |
 | `MISSING_BINDING`, `PORT_MISMATCH` | Check the declared ports and bound asset IDs or types. |
 | `MEDIA` | Check that the source exists and is usable for the requested operation. |
 | `INTERRUPTED` | Check for a completed artifact before resubmitting the job. |

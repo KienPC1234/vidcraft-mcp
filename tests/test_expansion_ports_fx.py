@@ -6,7 +6,6 @@ from vidcraft.domain.models import Timebase
 from vidcraft.render import code_effects as fx
 from vidcraft.render import compositing as comp
 from vidcraft.render import executor_v2 as ex
-from vidcraft.render import frame_ports as fp
 from vidcraft.render import ir_v2
 
 
@@ -19,41 +18,6 @@ def _plan(nodes, outputs, width=320, height=180):
                               params=n.get("params", {}))
                for n in nodes],
         outputs=outputs)
-
-
-def _spec(**kw):
-    base = dict(width=320, height=180, frame_index=0, duration_frames=10)
-    base.update(kw)
-    return fp.VideoFrameSpec(**base)
-
-
-# ------------------------------------------------------------- frame ports
-
-
-def test_frame_spec_rejects_alpha_mismatch():
-    with pytest.raises(Exception):
-        _spec(alpha="straight", pix_fmt="rgb8")
-    with pytest.raises(Exception):
-        _spec(alpha="opaque", pix_fmt="rgba8")
-    assert _spec(alpha="straight", pix_fmt="rgba8").pix_fmt == "rgba8"
-
-
-def test_transition_window_rejects_mismatch():
-    a = _spec()
-    b = _spec(width=640)
-    with pytest.raises(Exception):
-        fp.TransitionWindow(a=a, b=b, duration_frames=5, progress=0.5)
-    ok = fp.TransitionWindow(a=a, b=_spec(), duration_frames=5, progress=0.5)
-    assert ok.progress == 0.5
-    with pytest.raises(Exception):
-        fp.TransitionWindow(a=a, b=_spec(), duration_frames=99, progress=0.5)
-
-
-def test_check_frame_against_refuses_silent_retime():
-    from vidcraft.domain.errors import DomainError
-    with pytest.raises(DomainError):
-        fp.check_frame_against((640, 360), _spec(width=320, height=180))
-    fp.check_frame_against((320, 180), _spec())
 
 
 # ------------------------------------------------------------ compositing
