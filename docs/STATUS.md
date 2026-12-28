@@ -25,11 +25,15 @@
     `text_truncated` flag), `style_id` and `lang` for text clips, so caption
     audits and revisions usually avoid a per-clip `timeline_get(clip_id=...)`
     call; `clip_id` still returns the complete clip.
-  - Docs/skills now recommend one blocking `job_get(wait_ms=30000)` instead of
-    a poll loop (26 calls / 23,800 bytes → 16 calls / 18,807 bytes with the
-    same harness), and the summary text preview lets the caption revision
-    workflow skip the per-clip fetch (→ 15 calls / 18,040 bytes, -42% calls /
-    -24% payload) at the same ~40 s wall time.
+  - Docs/skills now recommend `job_get(wait_ms=30000)` (blocks up to 30 s,
+    returns early on completion, repeat until terminal) instead of a tight
+    poll loop: naive polling baseline 26 calls / 23,800 bytes → 16 calls /
+    18,807 bytes with the same harness and `wait_ms`. The summary text preview
+    lets the caption revision workflow skip the per-clip fetch → 15 calls /
+    18,040 bytes. Versus the naive baseline that is -42% calls / -24% payload;
+    incremental vs the wait-only baseline is -1 call / -767 bytes (the summary
+    response grows 1,747→1,963 bytes, offset by dropping an 877-byte per-clip
+    read) at the same ~40 s wall time.
 - **Visual/audio QA:** contact sheets and representative preview frames were
   inspected for Vietnamese diacritics, wrapping, safe margins, overlays and
   alpha; `qa_inspect` post-export detected audio clipping when narration used

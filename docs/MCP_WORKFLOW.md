@@ -84,11 +84,14 @@ These operations go through the same dry-run and commit flow.
   resource, or use `path` locally. `inline=true` includes bounded base64
   in the timeline response. A Code Video scene preview also returns an
   image URI when scoped to a project.
+- `preview` waits up to 120 s by default (`timeout_ms`, max 600000) so a cold
+  v1 reference render on a long/complex timeline can finish; Simple Mode
+  `video_preview(kind="frame")` accepts the same `timeout_ms`.
 - Use `render_preview` for motion and audio. For queued jobs pass
-  `wait_ms` (for example `job_get(wait_ms=30000)`) so one blocking call
-  returns as soon as the job finishes instead of a poll loop; the wait is
-  still bounded by the returned `poll_interval_ms`. Read artifacts from
-  completed jobs.
+  `wait_ms` (max 30000): the call blocks up to that budget and returns early
+  as soon as the job finishes; repeat until terminal for longer jobs. With
+  `wait_ms=0`, poll no faster than the returned `poll_interval_ms`. Read
+  artifacts from completed jobs.
 - Run `qa_inspect` before final export. `strict=true` promotes named silent-loss
   warnings to blocks. Pass a named `allow_fallbacks` entry only after the
   user accepts that specific change. Asset rights checks apply to exports
@@ -110,8 +113,9 @@ These operations go through the same dry-run and commit flow.
   `vidcraft models register` or a whisper.cpp executable with `WHISPER_CPP_BIN`.
 - `transcript_transcribe`, `footage_analyze`, `footage_select`, `footage_track`,
   `footage_detect`, and both semantic modes of `footage_search` return a job handle.
-  Call `job_get` with `wait_ms` (up to 30000; returns on completion) and read
-  `data.job.artifacts` when complete. The shared worker also handles render jobs.
+  Call `job_get` with `wait_ms` (up to 30000; blocks up to the budget and returns
+  early on completion; repeat until terminal) and read `data.job.artifacts` when
+  complete. The shared worker also handles render jobs.
 - Read timed speech with `footage_search(mode="transcript", asset_id=...)`.
   Follow `next_offset` to read more cues. The page carries the language,
   word timing when available, and faster-whisper's segment diagnostics when

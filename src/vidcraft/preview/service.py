@@ -110,7 +110,10 @@ class PreviewService:
             if isinstance(exc, JobCancelled):
                 raise err("POLICY",
                           "preview render was cancelled",
-                          location={"frame": frame_index}) from exc
+                          location={"frame": frame_index},
+                          suggestions=[{"hint": "if you were scrubbing or "
+                                                "closed a session, request the "
+                                                "latest frame again"}]) from exc
             raise
 
     def stats(self) -> dict[str, Any]:

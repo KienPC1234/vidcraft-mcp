@@ -25,9 +25,9 @@ description: Apply explicit clip edits to a VIDCraft timeline, including cuts, t
 5. Inspect a storyboard and preview before export. Pass the accepted
    `revision` to preview, `qa_inspect`, and export. Respect named preflight
    blocks. A storyboard may queue a preview job.
-   Prefer one blocking `job_get(wait_ms=30000)` call instead of repeated
-   polling; it returns as soon as the job finishes (the server never polls
-   faster than `poll_interval_ms`).
+   Prefer `job_get(wait_ms=30000)` instead of a tight poll loop: it blocks up
+   to 30 s and returns early on completion (repeat until terminal for longer
+   jobs). With `wait_ms=0`, poll no faster than the returned `poll_interval_ms`.
 
 Make changes through typed patches. Preserve asset files and keep revision
 checks in place. For plan-driven assembly use the Video Director workflow.

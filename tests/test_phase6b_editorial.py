@@ -62,8 +62,10 @@ def test_timeline_get_summary_includes_bounded_text_preview(tmp_path):
 
 def test_preview_default_timeout_supports_cold_v1_reference():
     from vidcraft.mcp.contracts import PreviewIn
+    from vidcraft.preview.contracts import PreviewContext
 
     assert PreviewIn(project_id="p").timeout_ms == 120_000
+    assert PreviewContext().timeout_ms == 120_000
 
 
 def test_overlay_scale_motion_previews_without_filter_mode_error(tmp_path, monkeypatch):

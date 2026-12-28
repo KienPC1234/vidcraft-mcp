@@ -52,9 +52,10 @@ class PreviewContext(BaseModel):
     allow_v1_fallback: bool = True
     #: Refuse the (correct but potentially slow) full-v1-preview fallback.
     require_fast: bool = False
-    #: Advisory budget; the synchronous evaluator does not hard-kill ffmpeg
-    #: on this (the caller owns the process tree), it only informs scheduling.
-    timeout_ms: int = Field(default=30_000, ge=100, le=600_000)
+    #: Wait budget for one preview request (the service returns POLICY on
+    #: timeout and cancels the stream; 120 s covers cold v1 reference renders
+    #: on long/complex timelines).
+    timeout_ms: int = Field(default=120_000, ge=100, le=600_000)
 
 
 class CapabilityLimitation(BaseModel):
