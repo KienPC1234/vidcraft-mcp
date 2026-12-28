@@ -536,7 +536,7 @@ def test_remotion_player_builds_with_image_and_css_imports(tmp_path):
     assert "TestCompComposition" in html or data["bytes"] > 1000
 
 
-def _install_fake_still_worker(monkeypatch, tmp_path, calls, *, fail_on_none=True):
+def _install_fake_still_worker(monkeypatch, tmp_path, calls):
     from PIL import Image
 
     from vidcraft.remotion import service as service_mod
@@ -559,7 +559,7 @@ def _install_fake_still_worker(monkeypatch, tmp_path, calls, *, fail_on_none=Tru
         actual_hash = source_tree_hash(source_dir, exclude=())[0]
         calls.append({
             "source_dir": source_dir,
-            "requested_tree_hash": request.get("source_tree_hash"),
+            "session_key": kwargs.get("session_key"),
             "actual_tree_hash": actual_hash,
             "composition": config.get("composition"),
             "files": files,
@@ -568,8 +568,6 @@ def _install_fake_still_worker(monkeypatch, tmp_path, calls, *, fail_on_none=Tru
                 for rel in files
             },
         })
-        if fail_on_none and request.get("source_tree_hash") is None:
-            raise AssertionError("still request did not carry source_tree_hash")
         out = Path(request["output"])
         out.parent.mkdir(parents=True, exist_ok=True)
         Image.new("RGB", (64, 36), (len(calls) * 17 % 255, 0, 0)).save(out)
@@ -620,7 +618,6 @@ def test_remotion_cached_source_repairs_tampering_and_symlinks(tmp_path, monkeyp
     assert first["cache_hit"] is False
     assert len(calls) == 1
     assert calls[0]["source_dir"] == cached_source
-    assert calls[0]["requested_tree_hash"] == expected_hash
     assert calls[0]["actual_tree_hash"] == expected_hash
     assert calls[0]["composition"] == "TestComp"
     original_root = (cached_source / "Root.tsx").read_bytes()
@@ -634,8 +631,8 @@ def test_remotion_cached_source_repairs_tampering_and_symlinks(tmp_path, monkeyp
     )
     assert len(calls) == 2
     assert calls[1]["actual_tree_hash"] == expected_hash
-    assert calls[1]["requested_tree_hash"] == expected_hash
     assert (cached_source / "Root.tsx").read_bytes() == original_root
+    assert calls[1]["session_key"] != calls[0]["session_key"]
 
     # Add an extra file to the cached tree.
     (cached_source / "Injected.tsx").write_text("export const x = 1;", encoding="utf-8")
@@ -647,6 +644,7 @@ def test_remotion_cached_source_repairs_tampering_and_symlinks(tmp_path, monkeyp
     assert calls[2]["actual_tree_hash"] == expected_hash
     assert "Injected.tsx" not in calls[2]["files"]
     assert not (cached_source / "Injected.tsx").exists()
+    assert calls[2]["session_key"] != calls[1]["session_key"]
 
     # Corrupt composition.json.
     (cached_source / "composition.json").write_text("{}", encoding="utf-8")
@@ -658,6 +656,7 @@ def test_remotion_cached_source_repairs_tampering_and_symlinks(tmp_path, monkeyp
     assert calls[3]["composition"] == "TestComp"
     assert calls[3]["actual_tree_hash"] == expected_hash
     assert (cached_source / "composition.json").read_text(encoding="utf-8") == original_config
+    assert calls[3]["session_key"] != calls[2]["session_key"]
 
     # Reject a symlink substituted for a cached source file.
     outside = tmp_path / "outside.tsx"
@@ -670,6 +669,7 @@ def test_remotion_cached_source_repairs_tampering_and_symlinks(tmp_path, monkeyp
     )
     assert len(calls) == 5
     assert calls[4]["actual_tree_hash"] == expected_hash
+    assert calls[4]["session_key"] != calls[3]["session_key"]
     assert not (cached_source / "Root.tsx").is_symlink()
     assert (cached_source / "Root.tsx").read_bytes() == original_root
     assert source_tree_hash(cached_source, exclude=())[0] == expected_hash
@@ -711,7 +711,6 @@ def test_remotion_cache_revocation_and_reapproval_revalidates(tmp_path, monkeypa
     )
     assert len(calls) == 2
     assert calls[1]["actual_tree_hash"] == expected_hash
-    assert calls[1]["requested_tree_hash"] == expected_hash
 
 
 def _package_variant(tmp_path: Path, original: Path, name: str, mutate_lock) -> Path:
@@ -757,20 +756,48 @@ def test_remotion_missing_or_invalid_lock_falls_back_to_private_source(tmp_path,
         variant_sha = str(inspect_package(variant)["sha256"])
         assert variant_sha != built["sha256"]
         trust.approve(variant_sha, level="local", package_id=built["module_id"])
-        data = render_remotion_still(
-            s, project.project_id, built["module_id"], f"sha256:{variant_sha}",
-            frame=index, trust_store=trust, package_path=variant,
-        )
-        assert data["cache_hit"] is False
-        call = calls[-1]
-        source_dir = Path(call["source_dir"])
-        sources_root = _remotion_cache(s) / "sources"
-        assert sources_root not in source_dir.parents
-        assert source_dir.name == "source"
-        assert not (sources_root / variant_sha).exists()
-        assert call["requested_tree_hash"] == expected_hash
-        assert call["actual_tree_hash"] == expected_hash
-        assert call["composition"] == "TestComp"
+        for frame in (index, index + 10):
+            data = render_remotion_still(
+                s, project.project_id, built["module_id"], f"sha256:{variant_sha}",
+                frame=frame, trust_store=trust, package_path=variant,
+            )
+            assert data["cache_hit"] is False
+            call = calls[-1]
+            source_dir = Path(call["source_dir"])
+            sources_root = _remotion_cache(s) / "sources"
+            assert sources_root not in source_dir.parents
+            assert source_dir.name == "source"
+            assert not (sources_root / variant_sha).exists()
+            assert call["actual_tree_hash"] == expected_hash
+            assert call["composition"] == "TestComp"
+        # Private work dirs are per-call: the persistent session key must
+        # change so a later still never reuses a deleted source path.
+        assert calls[-1]["session_key"] != calls[-2]["session_key"]
+
+
+def test_read_package_lock_rejects_oversized_and_unsupported_entries(
+    tmp_path, monkeypatch,
+) -> None:
+    import zipfile
+
+    from vidcraft.codevideo.package import read_package_lock
+
+    s = _settings(tmp_path)
+    project = create_project(s, "remotion-lock-read", "youtube_landscape")
+    built = build_remotion_module(s, _write_source(tmp_path / "src"), project.project_id)
+    package = s.project_dir(project.project_id) / ".vidcraft" / "modules" / built["package_name"]
+    assert read_package_lock(package, compiler_name="vidcraft-remotion-package") is not None
+    assert read_package_lock(package, max_bytes=1) is None
+
+    original_open = zipfile.ZipFile.open
+
+    def raise_unsupported(self, name, *args, **kwargs):
+        if getattr(name, "filename", name) == "bundle.lock.json":
+            raise NotImplementedError("unsupported compression")
+        return original_open(self, name, *args, **kwargs)
+
+    monkeypatch.setattr(zipfile.ZipFile, "open", raise_unsupported)
+    assert read_package_lock(package) is None
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="POSIX flock semantics")
@@ -797,11 +824,12 @@ def test_remotion_concurrent_restore_leaves_complete_tree(tmp_path, monkeypatch)
         try:
             with tempfile.TemporaryDirectory(dir=tmp_path) as work_name:
                 barrier.wait(timeout=5)
-                source, tree_hash = service_mod._cached_source(
+                source, tree_hash, identity = service_mod._cached_source(
                     s, package, built["sha256"], Path(work_name)
                 )
                 assert source == target
                 assert tree_hash == expected_hash
+                assert identity.startswith("cached:")
                 assert source_tree_hash(source, exclude=())[0] == expected_hash
         except BaseException as exc:  # noqa: BLE001
             errors.append(exc)

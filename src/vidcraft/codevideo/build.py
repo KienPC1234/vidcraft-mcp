@@ -73,7 +73,7 @@ from vidcraft.storage.locks import project_lock
 
 from .authoring import SCRIPT_EXTENSIONS, freeze_source, store_source
 from .manifest import dump_manifest, load_manifest
-from .package import build_package, inspect_package
+from .package import LOCK_NAME, build_package, inspect_package
 from .runtime import probe_build
 from .trust import hash_hex
 
@@ -87,7 +87,6 @@ DEFAULT_EXCLUDED_DIRS: tuple[str, ...] = (
 )
 
 #: Regenerated on every build, never copied from the source tree.
-LOCK_NAME = "bundle.lock.json"
 _LOCK_FORMAT_VERSION = "1.1.0-draft"
 _COMPILER = {"name": "vidcraft-copy-build", "version": "1", "bundler": None}
 _CONTROLLED_COMPILER = {

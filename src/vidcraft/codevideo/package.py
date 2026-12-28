@@ -918,8 +918,9 @@ def validate_lock(lock: Any) -> dict[str, Any]:
                                reason="lock_missing_compiled")
     return lock
 
-#: Lockfile entry read by :func:`read_package_lock`.
-BUNDLE_LOCK_NAME = "bundle.lock.json"
+#: Lockfile entry written by :mod:`vidcraft.codevideo.build` and read here.
+LOCK_NAME = "bundle.lock.json"
+BUNDLE_LOCK_NAME = LOCK_NAME
 MAX_LOCK_BYTES = 1024 * 1024
 
 
@@ -944,7 +945,7 @@ def read_package_lock(
         return None
     try:
         try:
-            info = archive.getinfo(BUNDLE_LOCK_NAME)
+            info = archive.getinfo(LOCK_NAME)
         except KeyError:
             return None
         if info.is_dir() or info.file_size <= 0 or info.file_size > max_bytes:
@@ -952,7 +953,8 @@ def read_package_lock(
         try:
             with archive.open(info) as handle:
                 data = handle.read(max_bytes + 1)
-        except (zipfile.BadZipFile, RuntimeError, OSError, zlib.error, ValueError):
+        except (zipfile.BadZipFile, RuntimeError, OSError, zlib.error, ValueError,
+                NotImplementedError, EOFError, zipfile.LargeZipFile):
             return None
         if len(data) > max_bytes:
             return None
