@@ -89,7 +89,7 @@
   existing tools/actions and no new dependencies.
 - **Verification:** focused offline suites `tests/test_phase5a_interop.py`,
   `tests/test_phase5a_sequences.py` and `tests/test_phase5a_hardening.py`
-  (55 tests); see Phase 5 PR checks for full CI and external-tool
+  (58 tests); see Phase 5 PR checks for full CI and external-tool
   demonstrations. No new mandatory dependency, second asset
   database, plugin framework or execution capability.
 
