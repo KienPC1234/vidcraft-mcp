@@ -207,7 +207,7 @@ def save_revision(s: Settings, project: Project) -> Path:
             write_json(asset_snapshot, {})
         _atomic_write_text(snap, payload)
         _atomic_write_text(cur, payload)
-    except Exception:
+    except BaseException:
         # A failed commit must not leave revision-pinned snapshots that look
         # committed (list_revisions/revert would otherwise see a phantom N).
         from vidcraft.storage.atomic import write_bytes as _atomic_write_bytes
@@ -427,7 +427,7 @@ def _revert_project_locked(s: Settings, project_id: str, revision: int,
                           "manifest kept")
     try:
         save_revision(s, restored)
-    except Exception:
+    except BaseException:
         if report["manifest_restored"]:
             if backup is None:
                 live.unlink(missing_ok=True)

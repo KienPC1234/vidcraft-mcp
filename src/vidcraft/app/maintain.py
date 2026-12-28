@@ -335,6 +335,7 @@ def package_project(s: Settings, project_id: str, dest: str = "", *,
                                "layout": "workspace" if bundle else "project",
                                "projects": {}}
     skipped_cache = skipped_links = skipped_excluded = 0
+    archive_names: dict[str, str] = {"vidcraft-handoff.json".casefold(): "vidcraft-handoff.json"}
     source_plans: dict[str, dict[str, dict[str, Any]]] = {}
     for pid in sorted(closure):
         plans: dict[str, dict[str, Any]] = {}
@@ -421,6 +422,18 @@ def package_project(s: Settings, project_id: str, dest: str = "", *,
                         skipped_cache += 1
                         continue
                     arc = (prefix / rel).as_posix()
+                    if not all(_portable_archive_part(part) for part in arc.split("/")):
+                        raise err("MEDIA",
+                                  "Project path is not portable in a package archive",
+                                  location={"project_id": pid, "path": rel.as_posix()})
+                    folded_arc = arc.casefold()
+                    other_arc = archive_names.get(folded_arc)
+                    if other_arc is not None and other_arc != arc:
+                        raise err("MEDIA",
+                                  "Project paths collide on case-insensitive filesystems",
+                                  location={"project_id": pid, "path": rel.as_posix(),
+                                            "other": other_arc})
+                    archive_names[folded_arc] = arc
                     p_res = p.resolve()
                     records = source_records.get(p_res)
                     linked = linked_by_path.get(p_res, [])
@@ -465,6 +478,19 @@ def package_project(s: Settings, project_id: str, dest: str = "", *,
                         safe_aid = safe_archive_segment(aid)
                         safe_name = safe_archive_filename(sp.name)
                         arc = (prefix / "sources" / safe_aid / safe_name).as_posix()
+                        if not all(_portable_archive_part(part) for part in arc.split("/")):
+                            raise err("MEDIA",
+                                      "External source archive path is not portable",
+                                      location={"project_id": pid, "asset_id": aid})
+                        folded_arc = arc.casefold()
+                        other_arc = archive_names.get(folded_arc)
+                        if other_arc is not None and other_arc != arc:
+                            raise err("MEDIA",
+                                      "External source archive path collides on "
+                                      "case-insensitive filesystems",
+                                      location={"project_id": pid, "asset_id": aid,
+                                                "other": other_arc})
+                        archive_names[folded_arc] = arc
                         expected = str(plan.get("source_sha256") or "")
                         digest = sha256()
                         with z.open(arc, "w", force_zip64=True) as entry_fp, \
@@ -790,8 +816,13 @@ MAX_PACKAGE_MEMBERS = 20_000
 MAX_PACKAGE_UNCOMPRESSED_BYTES = 2 * 1024 ** 3
 
 
+_WINDOWS_INVALID_CHARS = frozenset('<>:"|?*')
+
+
 def _portable_archive_part(part: str) -> bool:
-    if part in ("", ".", "..") or ":" in part or part.endswith((".", " ")):
+    if part in ("", ".", "..") or part.endswith((".", " ")):
+        return False
+    if any(ch in _WINDOWS_INVALID_CHARS or ord(ch) < 32 for ch in part):
         return False
     stem = part.split(".")[0].upper()
     return stem not in _WINDOWS_RESERVED_STEMS
@@ -846,19 +877,38 @@ def validate_package(package_path: str | Path) -> dict[str, Any]:
     try:
         with zipfile.ZipFile(path, "r") as archive:
             infos = archive.infolist()
+            cap_failed = False
             if len(infos) > MAX_PACKAGE_MEMBERS:
                 errors.append({"code": "PACKAGE_TOO_MANY_ENTRIES",
                                "entries": len(infos), "limit": MAX_PACKAGE_MEMBERS})
+                cap_failed = True
             total_uncompressed = sum(max(0, int(info.file_size)) for info in infos)
             if total_uncompressed > MAX_PACKAGE_UNCOMPRESSED_BYTES:
                 errors.append({"code": "PACKAGE_TOO_LARGE",
                                "bytes": total_uncompressed,
                                "limit": MAX_PACKAGE_UNCOMPRESSED_BYTES})
+                cap_failed = True
+            if cap_failed:
+                # Never decompress/CRC or hash members of an oversized archive.
+                return {
+                    "schema_version": REPORT_SCHEMA_VERSION,
+                    "package": str(path),
+                    "valid": False,
+                    "status": "invalid",
+                    "layout": "",
+                    "root_project_id": "",
+                    "project_ids": [],
+                    "projects": {},
+                    "errors": errors,
+                    "warnings": warnings,
+                    "handoff": handoff,
+                }
             bad = archive.testzip()
             if bad is not None:
                 errors.append({"code": "ZIP_CORRUPT", "member": bad,
                                "message": "ZIP CRC check failed"})
             names: dict[str, zipfile.ZipInfo] = {}
+            folded_names: dict[str, str] = {}
             for info in infos:
                 safe_name, problem = _safe_zip_member_name(info)
                 if problem is not None:
@@ -869,6 +919,13 @@ def validate_package(package_path: str | Path) -> dict[str, Any]:
                 if safe_name in names:
                     errors.append({"code": "DUPLICATE_ARCHIVE_ENTRY",
                                    "member": safe_name})
+                folded = safe_name.casefold()
+                other = folded_names.get(folded)
+                if other is not None and other != safe_name:
+                    errors.append({"code": "ARCHIVE_CASE_COLLISION",
+                                   "member": safe_name, "other": other})
+                else:
+                    folded_names[folded] = safe_name
                 names[safe_name] = info
             if "vidcraft-handoff.json" not in names:
                 errors.append({"code": "HANDOFF_MANIFEST_MISSING",

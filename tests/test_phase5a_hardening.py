@@ -435,3 +435,164 @@ def test_default_revert_skips_malformed_trailing_history(env):
     back = revert_asset(s, pid, aid)
     assert back["restored_from"] == 1
     assert back["compatible"] is True
+
+
+def test_revert_identical_sha_repairs_missing_current_and_noop_schema(env):
+    s, pid, tmp = env
+    v1 = _image(tmp / "v1.png", color=(1, 2, 3))
+    v2 = _image(tmp / "v2.png", color=(9, 8, 7))
+    aid = ingest_local(s, pid, v1, mode="copy")["asset_id"]
+    replace_asset(s, pid, aid, str(v2))          # r2 (v2)
+    revert_asset(s, pid, aid)                    # r3 (v1)
+    replace_asset(s, pid, aid, str(v2))          # r4 (v2)
+    cur_path = Path(get_assets_manifest(s, pid)[aid]["path"])
+    cur_path.unlink()
+    draft = revert_asset(s, pid, aid, asset_revision=2, dry_run=True)
+    assert draft["repair"] is True and draft["dry_run"] is True
+    assert draft["status"] == "compatible" and draft["would_apply"] is True
+    assert cur_path.exists() is False  # dry-run never mutates
+    repaired = revert_asset(s, pid, aid, asset_revision=2)
+    assert repaired["changed"] is True and repaired["repair"] is True
+    assert repaired["repair_reason"] == "ARTIFACT_MISSING_OR_CORRUPT"
+    assert repaired["new_asset_revision"] == 5
+    assert repaired["cache_invalidation"]["sha_changed"] is False
+    info = get_assets_manifest(s, pid)[aid]
+    assert info["asset_revision"] == 5
+    assert Path(info["path"]).is_file()
+    assert Path(info["path"]).read_bytes() == v2.read_bytes()
+    # Intact current artifact + identical target bytes is a full-schema no-op.
+    rev_now = _rev(s, pid)
+    noop = revert_asset(s, pid, aid, asset_revision=2)
+    assert noop["changed"] is False and noop["status"] == "CURRENT"
+    assert noop["revision"] == rev_now and _rev(s, pid) == rev_now
+    assert "technical" in noop and "compatibility" in noop
+    assert noop["compatibility"]["conflicts"] == []
+    assert "usage" in noop["compatibility"]
+    assert "project_compatibility" in noop["compatibility"]
+    assert noop["would_apply"] is False and noop["asset_revision"] == 5
+
+
+def test_revert_link_mode_detects_bytes_changed_after_probe(env, monkeypatch):
+    import vidcraft.app.interop as interop
+
+    s, pid, tmp = env
+    v1 = _image(tmp / "link_v1.png", color=(11, 22, 33))
+    v2 = _image(tmp / "link_v2.png", color=(44, 55, 66))
+    aid = ingest_local(s, pid, v1, mode="link")["asset_id"]
+    replace_asset(s, pid, aid, str(v2))
+    manifest_before = get_assets_manifest(s, pid)[aid]
+    real_report = interop.technical_report
+    mutated = {"done": False}
+
+    def mutating_report(settings, path, kind):
+        report = real_report(settings, path, kind)
+        if Path(path).resolve() == v1.resolve() and not mutated["done"]:
+            mutated["done"] = True
+            with open(v1, "ab") as handle:
+                handle.write(b"tampered-after-probe")
+        return report
+
+    monkeypatch.setattr(interop, "technical_report", mutating_report)
+    with pytest.raises(DomainError) as exc:
+        revert_asset(s, pid, aid, asset_revision=1)
+    assert exc.value.payload["code"] == "CONFLICT"
+    assert exc.value.payload["details"]["reason"] == "ASSET_REVISION_HASH_MISMATCH"
+    assert get_assets_manifest(s, pid)[aid] == manifest_before
+
+
+def test_archive_invalid_chars_case_collisions_and_cap_short_circuit(env, monkeypatch, tmp_path):
+    from vidcraft.app import maintain
+
+    bad = tmp_path / "bad_chars.zip"
+    with zipfile.ZipFile(bad, "w") as z:
+        z.writestr("proj/bad?name*here.txt", "x")
+        z.writestr("proj/tab\tname.txt", "y")
+    report = validate_package(bad)
+    assert report["valid"] is False
+    assert {e["member"] for e in report["errors"] if e["code"] == "UNSAFE_ARCHIVE_ENTRY"} >= {
+        "proj/bad?name*here.txt", "proj/tab\tname.txt"}
+    coll = tmp_path / "case_collision.zip"
+    with zipfile.ZipFile(coll, "w") as z:
+        z.writestr("proj/A.txt", "x")
+        z.writestr("proj/a.txt", "y")
+    report2 = validate_package(coll)
+    assert any(e["code"] == "ARCHIVE_CASE_COLLISION" for e in report2["errors"])
+    # package_project must refuse to publish non-portable project paths.
+    s, pid, tmp = env
+    root = s.project_dir(pid)
+    exports = root / "exports"
+    exports.mkdir(parents=True, exist_ok=True)
+    (exports / "bad?name*here.txt").write_text("x", encoding="utf-8")
+    with pytest.raises(DomainError) as exc:
+        package_project(s, pid, str(tmp / "reject1.zip"))
+    assert exc.value.payload["code"] == "MEDIA"
+    assert not (tmp / "reject1.zip").exists()
+    (exports / "bad?name*here.txt").unlink()
+    (exports / "A.txt").write_text("x", encoding="utf-8")
+    (exports / "a.txt").write_text("y", encoding="utf-8")
+    with pytest.raises(DomainError) as exc2:
+        package_project(s, pid, str(tmp / "reject2.zip"))
+    assert exc2.value.payload["code"] == "MEDIA"
+    assert not (tmp / "reject2.zip").exists()
+    # Oversized archives return immediately without testzip/hash scans.
+    monkeypatch.setattr(maintain, "MAX_PACKAGE_UNCOMPRESSED_BYTES", 4)
+    calls: list[str] = []
+    orig = zipfile.ZipFile.testzip
+
+    def spy(self):
+        calls.append(self.filename or "")
+        return orig(self)
+
+    monkeypatch.setattr(zipfile.ZipFile, "testzip", spy)
+    big = tmp_path / "big.zip"
+    with zipfile.ZipFile(big, "w") as z:
+        z.writestr("proj/ok.txt", "0123456789")
+    report3 = validate_package(big)
+    assert any(e["code"] == "PACKAGE_TOO_LARGE" for e in report3["errors"])
+    assert calls == []
+
+
+def test_malformed_history_shapes_and_interrupt_rollback(env, monkeypatch):
+    from vidcraft.app.assets import save_assets_manifest
+
+    s, pid, tmp = env
+    aid = ingest_local(s, pid, _image(tmp / "v1.png"), mode="copy")["asset_id"]
+    replace_asset(s, pid, aid, str(_image(tmp / "v2.png", color=(4, 4, 4))))
+    manifest = get_assets_manifest(s, pid)
+    manifest[aid]["asset_history"] = 5
+    save_assets_manifest(s, pid, manifest)
+    with pytest.raises(DomainError) as exc:
+        revert_asset(s, pid, aid)
+    assert exc.value.payload["code"] == "NOT_FOUND"
+    # Replace still works with a scalar history and resets to a clean list.
+    replace_asset(s, pid, aid, str(_image(tmp / "v3.png", color=(5, 5, 5))))
+    history = get_assets_manifest(s, pid)[aid]["asset_history"]
+    assert isinstance(history, list) and len(history) == 1
+    manifest = get_assets_manifest(s, pid)
+    manifest[aid]["asset_history"] = {"x": {"asset_revision": 1}}
+    save_assets_manifest(s, pid, manifest)
+    with pytest.raises(DomainError) as exc2:
+        revert_asset(s, pid, aid)
+    assert exc2.value.payload["code"] == "NOT_FOUND"
+
+    # BaseException (e.g. KeyboardInterrupt) still rolls back snapshots/manifest.
+    from vidcraft.storage import store
+
+    before_rev = _rev(s, pid)
+    before_manifest = get_assets_manifest(s, pid)
+    real_write = store._atomic_write_text
+
+    def interrupting_write(path, text, *args, **kwargs):
+        p = Path(path)
+        if p.parent.name == ".vidcraft" and p.name == "timeline.json":
+            raise KeyboardInterrupt()
+        return real_write(path, text, *args, **kwargs)
+
+    monkeypatch.setattr(store, "_atomic_write_text", interrupting_write)
+    with pytest.raises(KeyboardInterrupt):
+        replace_asset(s, pid, aid, str(_image(tmp / "v4.png", color=(6, 6, 6))))
+    assert get_assets_manifest(s, pid) == before_manifest
+    assert _rev(s, pid) == before_rev
+    nxt = before_rev + 1
+    assert not (s.project_dir(pid) / ".vidcraft" / f"timeline.v{nxt}.json").exists()
+    assert not (s.project_dir(pid) / ".vidcraft" / f"assets.v{nxt}.json").exists()

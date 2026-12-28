@@ -675,6 +675,12 @@ def _rev_int(value: Any) -> int | None:
     return n if n > 0 else None
 
 
+def _history_list(info: dict[str, Any]) -> list[Any]:
+    """Return asset_history as a list; scalar/corrupt shapes are treated as empty."""
+    history = info.get("asset_history")
+    return list(history) if isinstance(history, (list, tuple)) else []
+
+
 def _usage_index(project, asset_id: str) -> list[dict[str, Any]]:
     usages: list[dict[str, Any]] = []
     for track in project.tracks:
@@ -1093,7 +1099,7 @@ def _replace_with_snapshot(
         manifest[asset_id] = new_info
         save_assets_manifest(s, project_id, manifest)
         save_revision(s, project)
-    except Exception:
+    except BaseException:
         if backup is None:
             live.unlink(missing_ok=True)
         else:
@@ -1218,7 +1224,7 @@ def replace_asset(
             candidate_kind = "unsupported"
         old_report, old_readable = _current_report(s, project_id, info, old_kind)
         old_rev = int(info.get("asset_revision") or 1)
-        history = [h for h in (info.get("asset_history") or [])
+        history = [h for h in _history_list(info)
                    if isinstance(h, dict) and _rev_int(h.get("asset_revision")) is not None]
         snapshot = copy.deepcopy(info)
         snapshot.pop("asset_history", None)
@@ -1294,6 +1300,7 @@ def replace_asset(
             old_report=old_report, old_readable=old_readable, new_report=new_report,
             diffs=diffs, compat=compat, usages=usages, new_rev=new_rev,
             dry_run=dry_run, allow_review_required=allow_review_required,
+            sha_changed=(digest != str(info.get("sha256") or "")),
             old_sha=str(info.get("sha256") or ""), new_sha=digest, extra=extra)
         if repair_reason:
             report["note"] = ("Current artifact is missing or corrupt; identical replacement "
@@ -1400,7 +1407,7 @@ def revert_asset(
         if info is None:
             raise err("NOT_FOUND", f"Asset {asset_id} not ingested",
                       location={"asset_id": asset_id})
-        history = info.get("asset_history") or []
+        history = _history_list(info)
         if not history:
             raise err("NOT_FOUND", f"Asset {asset_id} has no previous artifact version",
                       location={"asset_id": asset_id},
@@ -1467,48 +1474,106 @@ def revert_asset(
             "kind": restored_kind,
             "usages_preserved": usages,
         }
-        if expected_sha and expected_sha == str(info.get("sha256") or ""):
-            return {
-                "schema_version": REPORT_SCHEMA_VERSION,
-                "project_id": project_id, "asset_id": asset_id,
-                "dry_run": dry_run, "changed": False, "status": "CURRENT",
-                "compatible": True, "would_apply": False, "requires_review": False,
-                "requires_review_opt_in": False,
-                "revision": project.revision, "would_be_revision": project.revision,
-                "asset_revision": current_rev, "usages": usages,
-                "clips_preserved": len({u["clip_id"] for u in usages}),
-                "cache_invalidation": {"content_addressed": True, "sha_changed": False},
-                "source_link_preserved": isinstance(info.get("external_source"), dict),
-                "note": "Restored revision bytes are identical to the current artifact; no revision created",
-                **legacy, "new_asset_revision": current_rev,
-            }
+        current_sha = str(info.get("sha256") or "")
+        same_sha = bool(expected_sha and expected_sha == current_sha)
+        repair_reason = ""
+        if same_sha:
+            artifact_ok = False
+            try:
+                current_path = _resolve_asset(s, project_id, info)
+                artifact_ok = current_path.is_file() and sha256_file(current_path) == expected_sha
+            except Exception:  # noqa: BLE001 — missing/unreadable current artifact
+                artifact_ok = False
+            if not artifact_ok:
+                repair_reason = "ARTIFACT_MISSING_OR_CORRUPT"
         old_kind = str(info.get("kind") or "")
         old_report, old_readable = _current_report(s, project_id, info, old_kind)
         try:
             restored_report = technical_report(s, restored_path, restored_kind)
         except DomainError as exc:
-            raise err("CONFLICT",
-                      f"Bytes for asset revision {target.get('asset_revision')} cannot be probed",
-                      location={"asset_id": asset_id,
-                                "asset_revision": target.get("asset_revision")},
-                      details={"reason": "ASSET_REVISION_UNREADABLE",
-                               "path": str(restored_path),
-                               "probe_error": exc.payload.get("message", "")}) from None
+            if same_sha and not repair_reason:
+                restored_report = report_from_record(restored)
+            else:
+                raise err("CONFLICT",
+                          f"Bytes for asset revision {target.get('asset_revision')} cannot be probed",
+                          location={"asset_id": asset_id,
+                                    "asset_revision": target.get("asset_revision")},
+                          details={"reason": "ASSET_REVISION_UNREADABLE",
+                                   "path": str(restored_path),
+                                   "probe_error": exc.payload.get("message", "")}) from None
+        if expected_sha:
+            try:
+                unchanged = sha256_file(restored_path) == expected_sha
+            except OSError:
+                unchanged = False
+            if not unchanged:
+                raise err("CONFLICT",
+                          f"Bytes for asset revision {target.get('asset_revision')} changed during validation",
+                          location={"asset_id": asset_id,
+                                    "asset_revision": target.get("asset_revision")},
+                          details={"reason": "ASSET_REVISION_HASH_MISMATCH",
+                                   "path": str(restored_path)})
         diffs = compare_technical(old_report, restored_report)
         compat = _evaluate_replacement(project, info, old_report, restored_report,
                                        restored_kind, diffs, usages)
+        extra: dict[str, Any] = dict(legacy)
+        if repair_reason:
+            extra.update({"repair": True, "repair_reason": repair_reason})
+        elif same_sha:
+            simple_compat = {
+                "status": "compatible", "compatible": True,
+                "requires_review": False, "conflicts": [], "warnings": [], "checks": [],
+                "technical_differences": diffs,
+                "usage": _required_source_usage(project, usages, old_kind),
+                "project_compatibility": project_compatibility(project, restored_report),
+            }
+            report = _asset_change_report(
+                project=project, project_id=project_id, asset_id=asset_id, info=info,
+                old_report=old_report, old_readable=old_readable,
+                new_report=restored_report, diffs=diffs, compat=simple_compat,
+                usages=usages, new_rev=current_rev, dry_run=dry_run,
+                allow_review_required=allow_review_required, sha_changed=False,
+                old_sha=current_sha, new_sha=expected_sha, extra=extra)
+            report.update({
+                "changed": False, "status": "CURRENT", "compatible": True,
+                "would_apply": False, "requires_review": False,
+                "requires_review_opt_in": False,
+                "revision": project.revision, "would_be_revision": project.revision,
+                "asset_revision": current_rev,
+                "cache_invalidation": {"content_addressed": True, "sha_changed": False},
+                "note": "Restored revision bytes are identical to the current artifact; no revision created",
+                **legacy, "new_asset_revision": current_rev,
+            })
+            report["compatibility"] = simple_compat
+            return report
         report = _asset_change_report(
             project=project, project_id=project_id, asset_id=asset_id, info=info,
             old_report=old_report, old_readable=old_readable,
             new_report=restored_report, diffs=diffs, compat=compat, usages=usages,
             new_rev=new_rev, dry_run=dry_run,
             allow_review_required=allow_review_required,
-            old_sha=str(info.get("sha256") or ""), new_sha=expected_sha, extra=legacy)
+            sha_changed=(expected_sha != current_sha),
+            old_sha=current_sha, new_sha=expected_sha, extra=extra)
+        if repair_reason:
+            report["note"] = ("Current artifact is missing or corrupt; reverting with "
+                              "identical bytes repairs it as a new revision")
         if dry_run:
             return report
         _assert_asset_change_allowed(
             compat, report, asset_id=asset_id, action="revert_asset",
             allow_review_required=allow_review_required)
+        if expected_sha:
+            try:
+                unchanged = sha256_file(restored_path) == expected_sha
+            except OSError:
+                unchanged = False
+            if not unchanged:
+                raise err("CONFLICT",
+                          f"Bytes for asset revision {target.get('asset_revision')} changed before commit",
+                          location={"asset_id": asset_id,
+                                    "asset_revision": target.get("asset_revision")},
+                          details={"reason": "ASSET_REVISION_HASH_MISMATCH",
+                                   "path": str(restored_path)})
         new_info: dict[str, Any] = copy.deepcopy(restored)
         for keep in ("asset_id", "media_mode", "provenance",
                      "external_source", "edit_stack", "edit_stack_version"):
