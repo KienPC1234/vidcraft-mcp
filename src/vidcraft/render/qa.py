@@ -674,16 +674,50 @@ def _check_asset_kind(track, clip, info: dict, blocks: list[str], warns: list[st
                       f"references {kind} {clip.asset_id} (need audio|video)")
 
 
+def _system_font_families() -> set[str] | None:
+    """Installed system font families via ``fc-list`` or native font scan.
+
+    Returns ``None`` when no verifier is available so strict QA keeps emitting
+    ``FONT_UNVERIFIED`` instead of assuming fonts resolve.
+    """
+    import shutil
+    import subprocess
+
+    fc_list = shutil.which("fc-list")
+    if fc_list:
+        try:
+            r = subprocess.run([fc_list, ":family", "family"], capture_output=True,
+                               timeout=15, shell=False)
+            if r.returncode == 0:
+                raw = (r.stdout.decode("utf-8", errors="replace")
+                       if isinstance(r.stdout, bytes) else (r.stdout or ""))
+                families = {
+                    part.strip().casefold()
+                    for line in raw.splitlines()
+                    for part in line.split(",")
+                    if part.strip()
+                }
+                return families
+        except Exception:  # noqa: BLE001 - fall back to native font scan
+            pass
+    try:
+        from vidcraft.render.design_tokens import native_system_font_families
+
+        native = native_system_font_families()
+    except Exception:  # noqa: BLE001
+        native = None
+    return set(native) if native else None
+
+
 def _check_fonts(project: Project, settings: object | None = None,
                  meta: dict | None = None, assets: dict | None = None) -> list[str]:
     """Caption fonts must resolve: ingested project fonts first (by declared
-    family), then the global stack via fontconfig. libass falls back silently,
-    which changes the look without warning. So we warn first.
+    family), then the global stack via fontconfig (or a native font scan on
+    hosts without fc-list). libass falls back silently, which changes the
+    look without warning. So we warn first.
 
     The stack lives in one place (settings.caption_fonts, VIDCRAFT_FONTS
     override); any resolvable entry silences the check."""
-    import shutil
-    import subprocess
     from pathlib import Path
 
     clips = [c for t in project.tracks if t.type == "text" for c in t.clips
@@ -695,7 +729,7 @@ def _check_fonts(project: Project, settings: object | None = None,
     for aid, info in (meta or {}).items():
         if not isinstance(info, dict) or info.get("kind") != "font":
             continue
-        fam = str(info.get("font_family", "") or "").strip().lower()
+        fam = str(info.get("font_family", "") or "").strip().casefold()
         if not fam:
             continue
         p = (assets or {}).get(aid)
@@ -704,28 +738,24 @@ def _check_fonts(project: Project, settings: object | None = None,
     stack = list(getattr(settings, "caption_fonts", None) or ("DejaVu Sans",))
     required = list(dict.fromkeys(
         stack + [(getattr(c, "font_family", "") or "").strip() for c in clips if (getattr(c, "font_family", "") or "").strip()]))
-    if shutil.which("fc-list") is None:
-        pending = [n for n in required if n.lower() not in bundled]
+    families = _system_font_families()
+    if families is None:
+        pending = [n for n in required if n.casefold() not in bundled]
         if not pending:
             return []
-        return [f"FONT_UNVERIFIED: no fc-list; cannot confirm {pending} resolve "
-                "(project fonts are staged, system faces assumed)"]
-    try:
-        r = subprocess.run(["fc-list", ":family", "family"], capture_output=True,
-                           timeout=15, shell=False)
-    except Exception:  # noqa: BLE001
-        return ["FONT_UNVERIFIED: fc-list failed; cannot confirm caption fonts resolve"]
-    fams = r.stdout.decode("utf-8", errors="replace").lower() if isinstance(r.stdout, bytes) else (r.stdout or "").lower()
+        return [f"FONT_UNVERIFIED: no font verifier (fc-list/font scan); cannot confirm "
+                f"{pending} resolve (project fonts are staged, system faces assumed)"]
     out = []
     for i, name in enumerate(required):
-        if name.lower() in bundled or name.lower() in fams:
+        key = name.casefold()
+        if key in bundled or key in families:
             continue
         if i < len(stack):
             out.append(f"FONT_FALLBACK: {name} not found; using next stack entry")
         else:
             out.append(f"FONT_CLIP_UNRESOLVED: caption family '{name}' matches no project "
                        "font and no system face; libass will substitute silently")
-    if out and all(n.lower() not in bundled and n.lower() not in fams for n in stack):
+    if out and all(n.casefold() not in bundled and n.casefold() not in families for n in stack):
         out.append(f"FONT_MISSING: none of {stack} found; libass will substitute silently")
     return out
 

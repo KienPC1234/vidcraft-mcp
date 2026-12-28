@@ -24,7 +24,7 @@ from pydantic import BaseModel, ConfigDict
 
 from vidcraft.domain.errors import err
 from vidcraft.domain.models import Project
-from vidcraft.platforms import process_rss_mb
+from vidcraft.platforms import kill_process_tree, process_rss_mb
 from vidcraft.render.transitions import NATIVE_XFADE
 from vidcraft.settings import Settings
 from vidcraft.storage.jobs import Cancelled, JobContext
@@ -125,8 +125,11 @@ def _run(cmd: list[str], timeout: int = 600, cwd: Path | None = None,
                 raise RuntimeError(f"ffmpeg failed: {reason}")
         finally:
             if proc.poll() is None:
-                with contextlib.suppress(ProcessLookupError):
-                    proc.kill()
+                # Windows package-manager shims (e.g. Chocolatey) are parent
+                # processes of the real ffmpeg.exe; kill the whole tree so a
+                # timed-out/cancelled export cannot leave an orphan encoder.
+                with contextlib.suppress(ProcessLookupError, OSError):
+                    kill_process_tree(proc)
                 proc.wait()
             if on_proc is not None:
                 with contextlib.suppress(Exception):

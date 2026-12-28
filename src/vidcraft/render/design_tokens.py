@@ -424,6 +424,51 @@ def _system_font_index(roots: tuple[str, ...]) -> dict[str, str]:
     return index
 
 
+@lru_cache(maxsize=8)
+def _native_font_families(roots: tuple[str, ...]) -> frozenset[str]:
+    """Read actual family names from font files without fontconfig.
+
+    Windows and macOS do not ship ``fc-list``. PIL is already a core
+    dependency, so reading the font name table is a small, dependency-free
+    way to verify that a required family is installed. Failures on individual
+    malformed files are ignored; an empty result means "unverifiable".
+    """
+    from PIL import ImageFont
+
+    families: set[str] = set()
+    for search in roots:
+        root = Path(search)
+        if not root.is_dir():
+            continue
+        candidates: list[Path] = []
+        for pattern in ("*.ttf", "*.otf", "*.ttc"):
+            try:
+                candidates.extend(root.rglob(pattern))
+            except OSError:
+                continue
+        for match in sorted(candidates):
+            try:
+                font = ImageFont.truetype(str(match), 12)
+                family = str(font.getname()[0] or "").strip().casefold()
+            except Exception:  # noqa: BLE001 - unreadable/corrupt font file
+                continue
+            if family:
+                families.add(family)
+    return frozenset(families)
+
+
+def native_system_font_families() -> frozenset[str] | None:
+    """Return installed system font families, or ``None`` when unverifiable.
+
+    Used as the strict-QA fallback when ``fc-list`` is unavailable. Returns
+    ``None`` rather than an empty set so callers keep emitting
+    ``FONT_UNVERIFIED`` instead of guessing that nothing is installed.
+    """
+    roots = tuple(str(p) for p in system_font_dirs())
+    families = _native_font_families(roots)
+    return families or None
+
+
 def resolve_font(face: str) -> Path | None:
     """Resolve a font family name or file path to a TTF/OTF file, if any.
 

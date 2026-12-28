@@ -508,16 +508,31 @@ def font_caps(s: Settings) -> dict[str, Any]:
 
     fc_list = _resolve_executable("fc-list")
     configured = list(s.caption_fonts)
+    dirs_existing = [str(d) for d in system_font_dirs() if d.is_dir()]
     if not fc_list:
-        dirs_existing = [str(d) for d in system_font_dirs() if d.is_dir()]
+        from vidcraft.render.design_tokens import native_system_font_families
+
+        native = native_system_font_families()
+        if not native:
+            return {
+                "fc_list_available": False,
+                "configured": configured,
+                "resolved_configured": [],
+                "vietnamese_fonts": [],
+                "vietnamese_count": 0,
+                "system_font_dirs_present": dirs_existing,
+                "status": STATUS_UNVERIFIED,
+            }
+        resolved_configured = [c for c in configured if c.casefold() in native]
         return {
             "fc_list_available": False,
             "configured": configured,
-            "resolved_configured": [],
+            "resolved_configured": resolved_configured,
             "vietnamese_fonts": [],
             "vietnamese_count": 0,
             "system_font_dirs_present": dirs_existing,
-            "status": STATUS_UNVERIFIED,
+            "verification_method": "native-font-scan",
+            "status": STATUS_READY if resolved_configured else STATUS_OPTIONAL_MISSING,
         }
 
     ok_all, out_all = _run([fc_list, ":family", "family"], timeout=5)

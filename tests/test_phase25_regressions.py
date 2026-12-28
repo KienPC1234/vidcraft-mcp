@@ -1,0 +1,90 @@
+"""Phase 2.5 Workstream A regressions: native font verification and FFmpeg cleanup."""
+from __future__ import annotations
+
+import shutil
+import sys
+from pathlib import Path
+
+import pytest
+from PIL import ImageFont
+
+from vidcraft.domain.models import Canvas, Clip, Project, Timebase, Track
+from vidcraft.render import design_tokens, ffmpeg_backend, qa
+
+
+def _text_project(family: str = "") -> Project:
+    track = Track(id="T1", type="text", clips=[Clip(
+        id="cap_1", asset_id="", track_id="T1", start_frame=0,
+        duration_frames=30, text="Xin chào", font_family=family)])
+    video = Track(id="V1", type="video")
+    return Project(
+        project_id="phase25_fonts",
+        timebase=Timebase(fps_num=30, fps_den=1),
+        canvas=Canvas(width=320, height=180),
+        tracks=[video, track],
+    )
+
+
+def _first_system_font() -> Path:
+    for root in design_tokens.system_font_dirs():
+        if root.is_dir():
+            for suffix in ("*.ttf", "*.otf"):
+                found = next(iter(sorted(root.rglob(suffix))), None)
+                if found is not None:
+                    return found
+    pytest.skip("no system TTF/OTF available for font verification fixture")
+
+
+def test_native_font_scan_verifies_without_fc_list(tmp_path, monkeypatch) -> None:
+    source = _first_system_font()
+    monkeypatch.setattr(design_tokens, "system_font_dirs", lambda: (tmp_path,))
+    design_tokens._native_font_families.cache_clear()
+    monkeypatch.setattr(shutil, "which", lambda name: None)
+    try:
+        # Empty font dir: no verifier can confirm fonts -> strict FONT_UNVERIFIED.
+        findings = qa._check_fonts(_text_project(), None)
+        assert findings and findings[0].startswith("FONT_UNVERIFIED")
+
+        font_copy = tmp_path / source.name
+        shutil.copyfile(source, font_copy)
+        family = ImageFont.truetype(str(font_copy), 12).getname()[0]
+        design_tokens._native_font_families.cache_clear()
+
+        class _Settings:
+            caption_fonts = (family,)
+
+        assert qa._check_fonts(_text_project(), _Settings()) == []
+
+        missing = _text_project("NoSuchFont_Phase25")
+        findings = qa._check_fonts(missing, _Settings())
+        assert findings == [
+            "FONT_CLIP_UNRESOLVED: caption family 'NoSuchFont_Phase25' matches no "
+            "project font and no system face; libass will substitute silently"
+        ]
+    finally:
+        design_tokens._native_font_families.cache_clear()
+
+
+def test_font_family_matching_is_exact(monkeypatch) -> None:
+    monkeypatch.setattr(qa, "_system_font_families", lambda: {"arial"})
+
+    class _Settings:
+        caption_fonts = ("Arial",)
+
+    findings = qa._check_fonts(_text_project("Arial Black"), _Settings())
+    assert findings and findings[0].startswith("FONT_CLIP_UNRESOLVED")
+
+
+def test_ffmpeg_timeout_kills_process_tree(monkeypatch) -> None:
+    calls = []
+    original = ffmpeg_backend.kill_process_tree
+
+    def record(proc):
+        calls.append(proc.pid)
+        original(proc)
+
+    monkeypatch.setattr(ffmpeg_backend, "kill_process_tree", record)
+    with pytest.raises(RuntimeError, match="ffmpeg timed out"):
+        ffmpeg_backend._run(
+            [sys.executable, "-c", "import time; time.sleep(30)"], timeout=1)
+    assert calls
