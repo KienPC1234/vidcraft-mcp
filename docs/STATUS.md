@@ -33,8 +33,17 @@
   `allowed_roots`; fixture reverted to function scope and all 7 tests rerun
   green (effective **1934 passed, 13 skipped, 0 failed**). Sharding/CI routing
   unit suites: `tests/test_shard_tooling.py` (38) and
-  `tests/core/test_ci_routing.py` (16). Branch CI results (including manual
-  Windows dispatch) are recorded in the Phase 4A PR.
+  `tests/core/test_ci_routing.py` (16).
+- **Measured branch CI (head `ea882cf`):** pull_request run `52236683122`
+  success in **347 s** wall / **1,162** aggregate runner-seconds; shard pytest
+  times **143.3 / 233.3 / 263.8 / 267.3 s** (max-vs-mean **17.7%**, slowest job
+  316 s) versus PR #13 baseline 409 s wall / 1,214 s aggregate / 350 s slowest
+  pytest (**54.9%** imbalance); per-PR-commit runner use drops ~51% because
+  branch pushes no longer duplicate PR runs. Manual `workflow_dispatch`
+  `52238001365` succeeded **12/12 jobs** (Linux + Windows): 509 s wall / 2,750
+  aggregate runner-seconds (baseline manual 639 s / 3,209 s), Windows pytest
+  218 / 255 / 338 / 401 s. Change-aware docs/skills-only routing is verified by
+  the docs-only verification commit's PR run (see Phase 4A PR checks).
 
 
 ## Phase 3 architecture simplification (`refactor/phase3-architecture-simplification`)
