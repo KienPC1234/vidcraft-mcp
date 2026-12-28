@@ -1,0 +1,242 @@
+"""Phase 6A preview/rendering performance and correctness regressions."""
+from __future__ import annotations
+
+import hashlib
+import io
+import json
+import shutil
+import subprocess
+
+import pytest
+from PIL import Image
+
+from vidcraft.domain.errors import DomainError
+from vidcraft.domain.models import Clip, Project, Timebase, Track
+from vidcraft.preview.cache import CACHE_VERSION, PreviewFrameCache
+from vidcraft.preview.signature import reference_preview_signature
+from vidcraft.render.executor_v2_video import (
+    SliceSource,
+    VideoSliceSpec,
+    _cover_fit,
+    frame_plan_entry,
+    slice_frame_plan,
+)
+
+HAS_FFMPEG = shutil.which("ffmpeg") is not None and shutil.which("ffprobe") is not None
+
+
+def _png_bytes(color=(10, 20, 30), size=(64, 36)) -> bytes:
+    buf = io.BytesIO()
+    Image.new("RGB", size, color).save(buf, format="PNG")
+    return buf.getvalue()
+
+
+def _seed_entry(cache: PreviewFrameCache, key: str, png: bytes, index: int) -> None:
+    from vidcraft.preview.contracts import FrameCacheEntry
+
+    (cache.root / f"{key}.png").write_bytes(png)
+    entry = FrameCacheEntry(
+        key=key, project_id="p", revision=1, frame_index=index, quality="standard",
+        width=64, height=36, render_backend="v2-slice", content_signature="sig",
+        png_sha256=hashlib.sha256(png).hexdigest(), bytes=len(png),
+        created_at=1000.0 + index)
+    (cache.root / f"{key}.json").write_text(json.dumps({
+        "cache_version": CACHE_VERSION, "entry": entry.model_dump(mode="json"),
+    }), encoding="utf-8")
+
+
+def test_cache_put_skips_full_sidecar_scan_under_budget(tmp_path, monkeypatch):
+    cache = PreviewFrameCache(None, root=tmp_path / "frames", max_entries=100,
+                              max_bytes=10 * 1024 * 1024)  # type: ignore[arg-type]
+    png = _png_bytes()
+    for i in range(40):
+        _seed_entry(cache, f"seed{i:03d}", png, i)
+    # An orphan PNG and an interrupted temp file are cleaned by the cheap scan.
+    (cache.root / "orphan.png").write_bytes(png)
+    (cache.root / ".dead.tmp").write_bytes(b"partial")
+
+    def forbidden():
+        raise AssertionError("put() must not parse every sidecar while under budget")
+
+    monkeypatch.setattr(cache, "_iter_meta", forbidden)
+    cache.put("fresh", png, project_id="p", revision=1, frame_index=99,
+              quality="standard", render_backend="v2-slice",
+              content_signature="sig", width=64, height=36)
+    assert (cache.root / "fresh.png").is_file()
+    assert not (cache.root / "orphan.png").exists()
+    assert not (cache.root / ".dead.tmp").exists()
+
+
+def test_cache_eviction_stays_bounded_and_dims_fast_path(tmp_path, monkeypatch):
+    cache = PreviewFrameCache(None, root=tmp_path / "frames", max_entries=3,
+                              max_bytes=10 * 1024 * 1024)  # type: ignore[arg-type]
+    png = _png_bytes()
+    for i in range(9):
+        cache.put(f"k{i}", png, project_id="p", revision=1, frame_index=i,
+                  quality="standard", render_backend="v2-slice",
+                  content_signature="sig", width=64, height=36)
+    stats = cache.stats()
+    assert stats.entries <= 3 and stats.bytes <= 10 * 1024 * 1024
+    assert stats.evicted >= 1
+    # Newest entries survive batch eviction; oldest go first.
+    assert cache.png_path("k8").is_file()
+    assert not cache.png_path("k0").exists()
+    # With explicit width/height the cache skip the redundant PNG decode.
+    import vidcraft.preview.cache as cache_mod
+
+    def fail_open(*a, **k):
+        raise AssertionError("Image.open must be skipped when dims are supplied")
+
+    monkeypatch.setattr(cache_mod.Image, "open", fail_open)
+    cache.put("fast", png, project_id="p", revision=1, frame_index=9,
+              quality="standard", render_backend="v2-slice",
+              content_signature="sig", width=64, height=36)
+    with pytest.raises(AssertionError):
+        cache.put("slow", png, project_id="p", revision=1, frame_index=10,
+                  quality="standard", render_backend="v2-slice",
+                  content_signature="sig")
+
+
+def test_frame_plan_entry_matches_full_schedule_with_xfades():
+    spec = VideoSliceSpec(
+        width=64, height=36, fps_num=30, fps_den=1,
+        sources=[SliceSource(kind="color", duration_frames=n, params={"color": "#000000"})
+                 for n in (60, 45, 90, 30)],
+        transitions=["transition.crossfade", "cut", "transition.crossfade"],
+        transition_durations=[10, 0, 8],
+    )
+    full = slice_frame_plan(spec)
+    assert len(full) == 60 + 45 + 90 + 30 - 10 - 8
+    assert all(frame_plan_entry(spec, f) == full[f] for f in range(len(full)))
+    with pytest.raises(DomainError):
+        frame_plan_entry(spec, -1)
+    with pytest.raises(DomainError):
+        frame_plan_entry(spec, len(full))
+
+
+def test_cover_fit_exact_size_and_native_image_cache(tmp_path):
+    from vidcraft.render.plan_to_slice import _decode_native_image
+
+    img = Image.new("RGBA", (64, 36), (1, 2, 3, 255))
+    same = _cover_fit(img, 64, 36)
+    assert same is img
+    resized = _cover_fit(img, 128, 72)
+    assert resized.size == (128, 72)
+    path = tmp_path / "overlay.png"
+    Image.new("RGBA", (64, 36), (200, 10, 10, 255)).save(path)
+    a = _decode_native_image(path)
+    b = _decode_native_image(path)
+    assert a is not b and a.tobytes() == b.tobytes()
+    a.putpixel((0, 0), (0, 0, 0, 255))
+    assert _decode_native_image(path).getpixel((0, 0)) == (200, 10, 10, 255)
+    # Changing the file (different content and size) invalidates the cache.
+    Image.new("RGBA", (32, 18), (10, 220, 30, 255)).save(path)
+    changed = _decode_native_image(path)
+    assert changed.size == (32, 18)
+    assert changed.getpixel((0, 0)) == (10, 220, 30, 255)
+
+
+def test_reference_signature_ignores_audio_params_but_not_timing_or_visuals():
+    project = Project(
+        project_id="p", timebase=Timebase(fps_num=30, fps_den=1),
+        tracks=[
+            Track(id="V1", type="video", clips=[
+                Clip(id="v1", asset_id="vid_a", track_id="V1",
+                     start_frame=0, duration_frames=60, src_out=60)]),
+            Track(id="A1", type="audio", clips=[
+                Clip(id="a1", asset_id="aud_a", track_id="A1",
+                     start_frame=0, duration_frames=60)]),
+        ])
+    base = reference_preview_signature(project, {}, {}, delivery_tag="d")
+    edited = project.model_copy(deep=True)
+    edited.tracks[0].clips[0].gain_db = -9.0
+    edited.tracks[0].clips[0].audio_clean = {"engine": "spectral"}
+    edited.tracks[0].clips[0].fade_in_frames = 12
+    edited.tracks[1].clips[0].gain_db = -20.0
+    edited.audio_duck = {"voice_track": "A1", "music_tracks": ["A1"]}
+    edited.audio_loudness = {"target_lufs": -16.0}
+    assert reference_preview_signature(edited, {}, {}, delivery_tag="d") == base
+    # Audio CLIP TIMING still participates (it can change project duration).
+    moved = project.model_copy(deep=True)
+    moved.tracks[1].clips[0].duration_frames = 90
+    assert reference_preview_signature(moved, {}, {}, delivery_tag="d") != base
+    # Visual edits invalidate.
+    visual = project.model_copy(deep=True)
+    visual.tracks[0].clips[0].start_frame = 5
+    assert reference_preview_signature(visual, {}, {}, delivery_tag="d") != base
+
+
+@pytest.mark.skipif(not HAS_FFMPEG, reason="FFmpeg required for media fixtures")
+def test_ref_usable_verification_memo_skips_rehash_and_probe(tmp_path, monkeypatch):
+    from vidcraft.preview import evaluator
+    from vidcraft.preview.evaluator import V1_REFERENCE_VERSION, _ref_usable
+    from vidcraft.media.probe import probe
+    from vidcraft.settings import Settings
+    from vidcraft.storage.store import sha256_file
+
+    s = Settings(data_dir=tmp_path / "ws", allowed_roots=(tmp_path.resolve(),))
+    video = tmp_path / "ref.mp4"
+    subprocess.run([
+        s.ffmpeg_bin, "-y", "-v", "error", "-f", "lavfi", "-i",
+        "color=c=red:size=64x36:rate=30:duration=0.5", "-c:v", "libx264",
+        "-pix_fmt", "yuv420p", str(video)], check=True, timeout=60)
+    info = probe(s, video)
+    st = video.stat()
+    meta = {
+        "version": V1_REFERENCE_VERSION, "signature": "sig", "project_id": "p",
+        "revision": 1, "width": 64, "height": 36, "fps_num": 30, "fps_den": 1,
+        "duration_sec": float(info.get("duration") or 0.5), "frame_count": 15,
+        "bytes": st.st_size, "mtime_ns": st.st_mtime_ns,
+        "sha256": sha256_file(video), "codevideo": {"isolation": {"enforced": True}},
+    }
+    sidecar = tmp_path / "ref.mp4.json"
+    sidecar.write_text(json.dumps(meta), encoding="utf-8")
+    assert _ref_usable(s, video, sidecar, "sig") is not None
+
+    def boom(*a, **k):
+        raise AssertionError("memoized verification must not re-hash/re-probe")
+
+    monkeypatch.setattr("vidcraft.storage.store.sha256_file", boom)
+    monkeypatch.setattr(evaluator, "_video_probe", boom)
+    again = _ref_usable(s, video, sidecar, "sig")
+    assert again is not None and again["signature"] == "sig"
+    monkeypatch.undo()
+    # Sidecar signature changes are still misses (memo is keyed by content too).
+    meta["signature"] = "other"
+    sidecar.write_text(json.dumps(meta), encoding="utf-8")
+    assert _ref_usable(s, video, sidecar, "sig") is None
+
+
+@pytest.mark.skipif(not HAS_FFMPEG, reason="FFmpeg required for media fixtures")
+def test_incremental_verify_keeps_probe_cache_key_stable(tmp_path, monkeypatch):
+    from vidcraft.render.incremental import verify_cached_artifact, write_artifact_meta
+    from vidcraft.settings import Settings
+
+    s = Settings(data_dir=tmp_path / "ws", allowed_roots=(tmp_path.resolve(),))
+    artifact = tmp_path / "chunk.mp4"
+    subprocess.run([
+        s.ffmpeg_bin, "-y", "-v", "error", "-f", "lavfi", "-i",
+        "color=c=blue:size=64x36:rate=30:duration=0.5", "-c:v", "libx264",
+        "-pix_fmt", "yuv420p", str(artifact)], check=True, timeout=60)
+    meta_path = tmp_path / "chunk.mp4.meta.json"
+    write_artifact_meta(artifact, meta_path, key="k", version="v", frame_count=15,
+                        width=64, height=36, fps_num=30, fps_den=1, duration_sec=0.5)
+    calls = {"n": 0}
+    real_run = subprocess.run
+
+    def spy(cmd, *a, **k):
+        if isinstance(cmd, (list, tuple)) and cmd and str(cmd[0]) == s.ffprobe_bin:
+            calls["n"] += 1
+        return real_run(cmd, *a, **k)
+
+    monkeypatch.setattr(subprocess, "run", spy)
+    kwargs = dict(expected_key="k", expected_version="v", fps=30.0,
+                  expect_frames=15, expect_width=64, expect_height=36,
+                  expect_duration=0.5)
+    before_mtime = artifact.stat().st_mtime_ns
+    assert verify_cached_artifact(s, artifact, meta_path, **kwargs) is True
+    first_calls = calls["n"]
+    assert artifact.stat().st_mtime_ns == before_mtime  # fresh file: no LRU churn
+    assert verify_cached_artifact(s, artifact, meta_path, **kwargs) is True
+    # Second verification reuses the probe cache (same stable mtime/ctime/size).
+    assert calls["n"] == first_calls

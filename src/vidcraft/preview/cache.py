@@ -206,14 +206,20 @@ class PreviewFrameCache:
     # -- write -----------------------------------------------------------
     def put(self, key: str, png_bytes: bytes, *, project_id: str,
             revision: int, frame_index: int, quality: str,
-            render_backend: str, content_signature: str) -> FrameCacheEntry:
+            render_backend: str, content_signature: str,
+            width: int | None = None, height: int | None = None) -> FrameCacheEntry:
         if not png_bytes:
             raise ValueError("refusing to cache an empty preview PNG")
-        with Image.open(io.BytesIO(png_bytes)) as im:
-            if im.format != "PNG":
-                raise ValueError("preview cache only accepts PNG payloads")
-            width, height = im.size
-            im.load()
+        if width is not None and height is not None and int(width) > 0 and int(height) > 0:
+            # Internal callers (evaluator) already decoded/encoded the PNG and
+            # know its dimensions; skip the second decode in the cache hot path.
+            width, height = int(width), int(height)
+        else:
+            with Image.open(io.BytesIO(png_bytes)) as im:
+                if im.format != "PNG":
+                    raise ValueError("preview cache only accepts PNG payloads")
+                width, height = im.size
+                im.load()
         entry = FrameCacheEntry(
             key=key, project_id=project_id, revision=int(revision),
             frame_index=int(frame_index), quality=quality, width=width,
@@ -229,7 +235,7 @@ class PreviewFrameCache:
                     "entry": entry.model_dump(mode="json"),
                 })
                 self._remember(key, png_bytes, entry)
-                self._evict()
+                self._maintain()
         return entry.model_copy(deep=True)
 
     @staticmethod
@@ -319,13 +325,76 @@ class PreviewFrameCache:
                 continue
         return out
 
+    def _quick_scan(self) -> tuple[int, int]:
+        """Cheap directory scan for quota checks (caller holds publish lock).
+
+        Returns ``(sidecar_count, referenced_png_bytes)``; removes unreferenced
+        PNGs and interrupted ``.*.tmp`` files without parsing sidecars. This
+        keeps ``put()`` O(scandir) instead of parsing every sidecar JSON.
+        """
+        json_stems: set[str] = set()
+        pngs: dict[str, int] = {}
+        try:
+            with os.scandir(self._root) as entries:
+                for entry in entries:
+                    name = entry.name
+                    if name.startswith(".") and name.endswith(".tmp"):
+                        try:
+                            Path(entry.path).unlink(missing_ok=True)
+                        except OSError:
+                            pass
+                        continue
+                    if name.endswith(".json"):
+                        json_stems.add(name[:-5])
+                    elif name.endswith(".png"):
+                        try:
+                            pngs[name[:-4]] = int(entry.stat().st_size)
+                        except OSError:
+                            continue
+        except OSError:
+            return 0, 0
+        total = 0
+        for stem, size in pngs.items():
+            if stem in json_stems:
+                total += size
+            else:
+                try:
+                    (self._root / f"{stem}.png").unlink(missing_ok=True)
+                except OSError:
+                    pass
+        return len(json_stems), total
+
+    def _maintain(self) -> None:
+        """Enforce quotas when over budget; skip sidecar parsing otherwise."""
+        count, total = self._quick_scan()
+        if count > self._max_entries or total > self._max_bytes:
+            self._evict()
+
     def _evict(self) -> None:
-        """Evict under the caller's publish lock (see ``put``/invalidate)."""
+        """Evict under the caller's publish lock (see ``put``/invalidate).
+
+        Runs only when a quota is exceeded (or explicitly requested), so the
+        expensive sidecar parse/sort is amortized: once over budget the oldest
+        batch (10%, capped at 64 entries) is evicted, keeping subsequent puts
+        on the cheap scandir path until the cache fills again.
+        """
         metas = self._iter_meta()
         known = {path.stem for path, _raw in metas}
+        # Malformed sidecars are unreachable; remove them with their pairs.
+        for path in self._root.glob("*.json"):
+            if path.stem in known:
+                continue
+            key = path.stem
+            dropped = self._mem.pop(key, None)
+            if dropped is not None:
+                self._mem_bytes = max(0, self._mem_bytes - len(dropped[1]))
+            for target in (path, self.png_path(key)):
+                try:
+                    target.unlink(missing_ok=True)
+                except OSError:
+                    pass
         # A crash between the PNG and sidecar writes leaves an unreferenced
-        # PNG; it can never be served and must not grow forever. Publishers
-        # hold the publish lock, so no in-flight PNG is visible here.
+        # PNG; it can never be served and must not grow forever.
         for png in self._root.glob("*.png"):
             if png.stem in known:
                 continue
@@ -334,10 +403,16 @@ class PreviewFrameCache:
             except OSError:
                 pass
         total = sum(int(raw["entry"].get("bytes", 0)) for _, raw in metas)
+        over = total > self._max_bytes or len(metas) > self._max_entries
+        if not over:
+            return
         # Oldest first by creation time, then path for determinism.
         metas.sort(key=lambda item: (float(item[1]["entry"].get("created_at", 0)),
                                      str(item[0])))
-        while metas and (total > self._max_bytes
+        batch = max(1, min(len(metas) // 10, 64))
+        evicted_now = 0
+        while metas and (evicted_now < batch
+                         or total > self._max_bytes
                          or len(metas) > self._max_entries):
             path, raw = metas.pop(0)
             key = path.stem
@@ -351,6 +426,7 @@ class PreviewFrameCache:
                 except OSError:
                     pass
             total -= size
+            evicted_now += 1
             self._evicted += 1
 
     def invalidate_project(self, project_id: str) -> int:

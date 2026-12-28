@@ -304,6 +304,24 @@ def project_content_signature(project: Project, meta: dict,
     return hashlib.sha256(_canonical(payload).encode("utf-8")).hexdigest()
 
 
+def _reference_project_payload(project: Project) -> dict:
+    """Project dump without audio-only *parameters* for the video reference key.
+
+    The v1 reference preview is rendered with ``include_audio=False``, so clip
+    gain/fades/EQ/space/cleanup and project duck/loudness cannot change its
+    pixels. Track/clip timing, captions, transitions and every visual field
+    stay in the key, so duration or layout edits still invalidate it.
+    """
+    data = project.model_dump(mode="json")
+    for track in data.get("tracks", []) or []:
+        for clip in track.get("clips", []) or []:
+            for key in _AUDIO_ONLY_CLIP_KEYS:
+                clip.pop(key, None)
+    for key in ("audio_duck", "audio_loudness"):
+        data.pop(key, None)
+    return data
+
+
 def reference_preview_signature(project: Project, assets: dict[str, Path],
                                 meta: dict, *, delivery_tag: str = "",
                                 sequences: dict[str, Project] | None = None
@@ -314,7 +332,8 @@ def reference_preview_signature(project: Project, assets: dict[str, Path],
     per-asset content stamp. Manifest SHA-256 is trusted when present (ingest
     records it); otherwise size+mtime_ns is a bounded last resort. Nested
     mounted projects participate so a nested edit never reuses a stale
-    reference.
+    reference. Audio-only parameters are excluded because the reference video
+    is rendered without audio.
     """
     stamps: dict[str, dict] = {}
     for aid, path in sorted(assets.items()):
@@ -332,12 +351,12 @@ def reference_preview_signature(project: Project, assets: dict[str, Path],
             stamp["stat"] = ["missing"]
         stamps[aid] = stamp
     payload = {
-        "version": "preview-reference/2",
-        "project": project.model_dump(mode="json"),
+        "version": "preview-reference/3",
+        "project": _reference_project_payload(project),
         "assets": stamps,
         "delivery": delivery_tag,
         "sequences": {
-            pid: seq.model_dump(mode="json")
+            pid: _reference_project_payload(seq)
             for pid, seq in sorted((sequences or {}).items())
         },
     }

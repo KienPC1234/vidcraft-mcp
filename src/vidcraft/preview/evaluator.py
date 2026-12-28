@@ -69,7 +69,7 @@ from vidcraft.render.executor_v2_video import (
     VideoSliceSpec,
     compose_slice_frame,
     ensure_supported as _v2_ensure_supported,
-    slice_frame_plan,
+    frame_plan_entry,
 )
 from vidcraft.render.lowering import lower_project
 from vidcraft.render.plan_to_slice import (
@@ -102,8 +102,7 @@ class _V2Refusal(Exception):
 #: turns repeated scrub requests from "re-lower and re-probe every clip" into
 #: an in-memory lookup; the disk frame cache remains the correctness layer.
 _SPEC_CACHE: OrderedDict[
-    str, tuple[VideoSliceSpec | None, int, list[tuple[Any, ...]],
-               _V2Refusal | None]] = OrderedDict()
+    str, tuple[VideoSliceSpec | None, int, _V2Refusal | None]] = OrderedDict()
 _SPEC_LOCK = threading.RLock()
 _SPEC_CACHE_MAX = 8
 #: A compiled spec can retain overlay PIL images and VFR timestamp tables.
@@ -112,6 +111,13 @@ _SPEC_CACHE_MAX = 8
 _SPEC_MAX_SOURCES = 128
 _SPEC_MAX_OVERLAYS = 16
 _SPEC_MAX_VFR_STAMPS = 2_000_000
+#: Verified reference-preview metadata keyed by path + stat + sidecar digest.
+#: A new frame on an existing reference skips the whole-file SHA-256/ffprobe
+#: re-validation while the file and sidecar are unchanged; any change (file or
+#: sidecar bytes, signature, isolation requirement) is a cache miss.
+_REF_VERIFY_MEMO: OrderedDict[tuple[Any, ...], dict[str, Any]] = OrderedDict()
+_REF_VERIFY_LOCK = threading.Lock()
+_REF_VERIFY_MAX = 64
 
 
 def _spec_cache_worthy(spec: VideoSliceSpec) -> bool:
@@ -135,23 +141,21 @@ def _spec_cache_worthy(spec: VideoSliceSpec) -> bool:
 
 def _compiled_v2(settings: Settings, project: Project, assets: dict[str, Any],
                  meta: dict, sequences: dict[str, Project] | None
-                 ) -> tuple[VideoSliceSpec | None, int, list[tuple[Any, ...]],
-                            _V2Refusal | None]:
+                 ) -> tuple[VideoSliceSpec | None, int, _V2Refusal | None]:
     key = (f"{settings.data_dir.resolve()}|"
            f"{project_content_signature(project, meta, assets, sequences)}")
     with _SPEC_LOCK:
         hit = _SPEC_CACHE.get(key)
         if hit is not None:
             _SPEC_CACHE.move_to_end(key)
-            spec, total, schedule, refusal = hit
-            return spec, total, schedule, refusal
+            return hit
     try:
-        spec, total, schedule = _build_v2_spec(settings, project, assets, meta,
-                                                sequences)
-        entry: tuple[VideoSliceSpec | None, int, list[tuple[Any, ...]],
-                     _V2Refusal | None] = (spec, total, schedule, None)
+        spec, total = _build_v2_spec(settings, project, assets, meta,
+                                     sequences)
+        entry: tuple[VideoSliceSpec | None, int, _V2Refusal | None] = (
+            spec, total, None)
     except _V2Refusal as exc:
-        entry = (None, 0, [], exc)
+        entry = (None, 0, exc)
     if entry[0] is not None and not _spec_cache_worthy(entry[0]):
         return entry
     with _SPEC_LOCK:
@@ -176,7 +180,8 @@ def _png_bytes(image: Image.Image, width: int, height: int,
     if image.size != (target_w, target_h):
         image = image.resize((target_w, target_h), Image.Resampling.LANCZOS)
     buf = io.BytesIO()
-    image.convert("RGB").save(buf, format="PNG", compress_level=6)
+    out_image = image if image.mode == "RGB" else image.convert("RGB")
+    out_image.save(buf, format="PNG", compress_level=6)
     return buf.getvalue(), target_w, target_h
 
 
@@ -187,18 +192,22 @@ def _cache_key(content_signature: str, quality: str) -> str:
 
 def _build_v2_spec(settings: Settings, project: Project, assets: dict[str, Any],
                    meta: dict, sequences: dict[str, Project] | None
-                   ) -> tuple[VideoSliceSpec, int, list[tuple[Any, ...]]]:
+                   ) -> tuple[VideoSliceSpec, int]:
     try:
         plan, diagnostics = lower_project(
             project, asset_meta=meta, sequences=sequences or None)
-        spec = plan_to_slice(plan, diagnostics, assets, settings=settings)
+        # asset_meta lets the adapter reuse ingest-recorded VFR flags instead
+        # of spawning ffprobe for every source on a cold preview compile.
+        spec = plan_to_slice(plan, diagnostics, assets, settings=settings,
+                             asset_meta=meta)
         if spec.captions:
             raise _V2Refusal(
                 "captions are burned after encode by libass; single-frame v2 "
                 "compose would silently omit them")
         total = _v2_ensure_supported(spec)
-        schedule = slice_frame_plan(spec)
-        return spec, int(total), schedule
+        # The per-frame schedule is computed lazily (frame_plan_entry) for the
+        # requested frame instead of materializing O(timeline) entries here.
+        return spec, int(total)
     except _V2Refusal:
         raise
     except DomainError as exc:
@@ -209,14 +218,13 @@ def _build_v2_spec(settings: Settings, project: Project, assets: dict[str, Any],
         raise _V2Refusal(f"v2 frame path unavailable: {exc}") from exc
 
 
-def _authored_frame(spec: VideoSliceSpec, schedule: list[tuple[Any, ...]],
-                    frame: int) -> int | None:
+def _authored_frame(spec: VideoSliceSpec,
+                    entry: tuple[Any, ...]) -> int | None:
     prefix: list[int] = []
     acc = 0
     for source in spec.sources:
         prefix.append(acc)
         acc += int(source.duration_frames)
-    entry = schedule[frame]
     if entry[0] == "single":
         return prefix[int(entry[1])] + int(entry[2])
     # Inside a crossfade blend two authored frames are visible at once.
@@ -300,6 +308,18 @@ def _ref_usable(settings: Settings, path: Path, sidecar: Path,
         expected_sha = str(meta.get("sha256", ""))
         if not expected_sha:
             return None
+        memo_key = (
+            str(path.resolve()), stat.st_size, stat.st_mtime_ns,
+            stat.st_ctime_ns, int(getattr(stat, "st_dev", 0)),
+            int(getattr(stat, "st_ino", 0)), signature, bool(require_isolated),
+            hashlib.sha256(json.dumps(meta, sort_keys=True, default=str)
+                           .encode("utf-8")).hexdigest(),
+        )
+        with _REF_VERIFY_LOCK:
+            cached = _REF_VERIFY_MEMO.get(memo_key)
+            if cached is not None:
+                _REF_VERIFY_MEMO.move_to_end(memo_key)
+                return cached
         try:
             from vidcraft.storage.store import sha256_file
 
@@ -320,6 +340,11 @@ def _ref_usable(settings: Settings, path: Path, sidecar: Path,
         tolerance = (2.0 / fps + 0.1) if fps > 0 else 0.25
         if abs(float(info.get("duration", 0) or 0) - expected) > tolerance:
             return None
+        with _REF_VERIFY_LOCK:
+            _REF_VERIFY_MEMO[memo_key] = meta
+            _REF_VERIFY_MEMO.move_to_end(memo_key)
+            while len(_REF_VERIFY_MEMO) > _REF_VERIFY_MAX:
+                _REF_VERIFY_MEMO.popitem(last=False)
         return meta
     except (TypeError, ValueError, AttributeError, OSError):
         return None
@@ -488,12 +513,14 @@ def _ensure_reference_preview(
             pass
 
 
-def _extract_v1_frame(settings: Settings, video: Path, frame: int) -> Image.Image:
+def _extract_v1_frame(settings: Settings, video: Path, frame: int,
+                      cancel: Callable[[], bool] | None = None) -> Image.Image:
     from vidcraft.render.ffmpeg_backend import extract_numbered_frame
 
     out = video.with_name(f".frame_{os.getpid()}_{uuid.uuid4().hex[:8]}.png")
     try:
-        extract_numbered_frame(settings, video, frame, out)
+        extract_numbered_frame(settings, video, frame, out,
+                               is_cancelled=cancel)
         if not out.is_file() or out.stat().st_size <= 0:
             raise err("SCHEMA",
                       f"frame {frame} is outside this project's rendered "
@@ -690,7 +717,7 @@ def _apply_ass_captions_single_frame(
 
     fps_num = int(project.timebase.fps_num)
     fps_den = max(int(project.timebase.fps_den), 1)
-    rgba = image.convert("RGBA")
+    rgba = image if image.mode == "RGBA" else image.convert("RGBA")
     with tempfile.TemporaryDirectory(prefix="vidcraft-ass-frame-") as tmp_dir:
         tmp = Path(tmp_dir)
         fonts_dir = ffmpeg_backend._stage_project_fonts(settings, assets, meta, tmp)
@@ -709,7 +736,9 @@ def _apply_ass_captions_single_frame(
                 "-i", "pipe:0",
                 "-vf", vf,
                 "-frames:v", "1",
-                "-f", "image2pipe", "-vcodec", "png", "pipe:1",
+                # Raw RGBA output is byte-identical to the previous lossless
+                # PNG round-trip and skips PNG encode+decode (~70 ms/frame).
+                "-f", "rawvideo", "-pix_fmt", "rgba", "pipe:1",
             ],
             input=rgba.tobytes("raw", "RGBA"),
             capture_output=True,
@@ -717,11 +746,12 @@ def _apply_ass_captions_single_frame(
             timeout=60,
             shell=False,
         )
-        if proc.returncode != 0 or not proc.stdout:
+        expected = rgba.width * rgba.height * 4
+        if proc.returncode != 0 or len(proc.stdout or b"") != expected:
             stderr = (proc.stderr or b"").decode(errors="replace")[-400:]
             raise RuntimeError(f"single-frame ASS subtitle burn failed: {stderr}")
-        with Image.open(io.BytesIO(proc.stdout)) as burned:
-            return burned.convert("RGBA").copy()
+        return Image.frombuffer("RGBA", (rgba.width, rgba.height),
+                                proc.stdout, "raw", "RGBA", 0, 1).copy()
 
 
 def _bound_model_hashes(settings: Settings, overlays: list[Clip],
@@ -878,7 +908,7 @@ def render_project_frame(
         if overlays:
             overlay_sandbox, overlay_isolation = resolve_browser_sandbox(settings)
             limitations.append(_isolation_limitation(overlay_isolation, backend))
-        spec, total, schedule, refusal = _compiled_v2(settings, base, assets, meta, sequences)
+        spec, total, refusal = _compiled_v2(settings, base, assets, meta, sequences)
         if refusal is not None:
             raise refusal
         assert spec is not None  # refusal handled above
@@ -893,6 +923,9 @@ def render_project_frame(
                       f"frame {frame_index} outside rendered timeline "
                       f"[0,{total})",
                       location={"frame": frame_index, "frames": total})
+        # Bounded-window schedule: compute only this output frame's entry
+        # instead of a full-timeline per-frame table.
+        frame_entry = frame_plan_entry(spec, frame_index)
 
         applied_folds = _applied_folds_from_spec(spec)
         active_overlay_layers: list[tuple[Clip, int]] = []
@@ -936,7 +969,7 @@ def render_project_frame(
             if png is not None:
                 current_rev = _current_revision(settings, current.project_id,
                                                 current.revision)
-                authored = _authored_frame(spec, schedule, frame_index)
+                authored = _authored_frame(spec, frame_entry)
                 return ProjectFrameResult(
                     project_id=current.project_id, revision=current.revision,
                     current_revision=current_rev, frame_index=frame_index,
@@ -956,11 +989,11 @@ def render_project_frame(
                     png_bytes=png)
         try:
             image = compose_slice_frame(spec, frame_index, settings=settings,
-                                        plan=schedule)
+                                        entry=frame_entry, cancel=cancel)
             if active_overlay_layers:
                 from vidcraft.render.codevideo_render import capture_overlay_frame
 
-                image = image.convert("RGBA")
+                image = image if image.mode == "RGBA" else image.convert("RGBA")
                 fps_num = int(current.timebase.fps_num)
                 fps_den = max(int(current.timebase.fps_den), 1)
                 for clip, out_start in active_overlay_layers:
@@ -1007,7 +1040,8 @@ def render_project_frame(
         cache.put(key, png, project_id=current.project_id,
                   revision=current.revision, frame_index=frame_index,
                   quality=quality, render_backend=backend,
-                  content_signature=content_signature)
+                  content_signature=content_signature,
+                  width=width, height=height)
         current_rev = _current_revision(settings, current.project_id,
                                         current.revision)
         return ProjectFrameResult(
@@ -1024,7 +1058,7 @@ def render_project_frame(
             limitations=limitations,
             render_ms=round((time.perf_counter() - started) * 1000, 2),
             stale=current_rev != current.revision,
-            authored_frame=_authored_frame(spec, schedule, frame_index),
+            authored_frame=_authored_frame(spec, frame_entry),
             telemetry=_renderer_telemetry(backend, cache_hit=False),
             png_bytes=png)
     except _V2Refusal as exc:
@@ -1100,14 +1134,15 @@ def render_project_frame(
                   f"[0,{frame_count}) (transitions fold the output shorter)",
                   location={"frame": frame_index, "frames": frame_count},
                   details={"reference": reference.name})
-    image = _extract_v1_frame(settings, reference, frame_index)
+    image = _extract_v1_frame(settings, reference, frame_index, cancel=cancel)
     png, width, height = _png_bytes(image, int(ref_meta.get(
         "width", current.canvas.width)), int(ref_meta.get(
             "height", current.canvas.height)), quality)
     cache.put(key, png, project_id=current.project_id,
               revision=current.revision, frame_index=frame_index,
               quality=quality, render_backend="v1-preview",
-              content_signature=content_signature)
+              content_signature=content_signature,
+              width=width, height=height)
     current_rev = _current_revision(settings, current.project_id,
                                     current.revision)
     return ProjectFrameResult(

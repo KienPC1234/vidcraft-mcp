@@ -46,6 +46,8 @@ per-effect proof).
 """
 from __future__ import annotations
 
+import functools
+
 import math
 from fractions import Fraction
 from pathlib import Path
@@ -104,14 +106,38 @@ def _unsup(feature: str, message: str, **location: Any) -> Any:
                                     "subset covers this feature"}])
 
 
+@functools.lru_cache(maxsize=32)
+def _decode_native_image_cached(path: str, mtime_ns: int, ctime_ns: int,
+                                size: int) -> Image.Image:
+    with Image.open(path) as handle:
+        return handle.convert("RGBA")
+
+
 def _decode_native_image(path: str | Path) -> Image.Image:
+    """Decode an overlay/matte still with a stat-keyed bounded cache.
+
+    The returned image is a copy so callers may composite/transform freely;
+    any file change (mtime/ctime/size) is a cache miss.
+    """
+    target = Path(path)
     try:
-        with Image.open(path) as handle:
-            return handle.convert("RGBA")
+        st = target.stat()
     except FileNotFoundError:
         raise err("NOT_FOUND", f"overlay image not found: {path}",
                   location={"path": str(path)},
-                  suggestions=[{"hint": "ingest the asset first"}])
+                  suggestions=[{"hint": "ingest the asset first"}]) from None
+    except OSError as exc:
+        raise err("MEDIA", f"overlay image undecodable: {exc}",
+                  location={"path": str(path)},
+                  suggestions=[{"hint": "use a PNG/JPEG/WebP still"}]) from exc
+    try:
+        return _decode_native_image_cached(
+            str(target.resolve()), st.st_mtime_ns, st.st_ctime_ns,
+            st.st_size).copy()
+    except FileNotFoundError:
+        raise err("NOT_FOUND", f"overlay image not found: {path}",
+                  location={"path": str(path)},
+                  suggestions=[{"hint": "ingest the asset first"}]) from None
     except OSError as exc:
         raise err("MEDIA", f"overlay image undecodable: {exc}",
                   location={"path": str(path)},
@@ -133,14 +159,18 @@ def _check_speed(params: dict[str, Any], node_id: str) -> tuple[int, int]:
 
 
 def _attach_vfr_table(source: SliceSource, node_id: str,
-                      settings: Settings | None) -> SliceSource:
+                      settings: Settings | None,
+                      asset_id: str = "",
+                      infos: dict[str, Any] | None = None) -> SliceSource:
     """Attach an exact PTS table when the source is VFR (cached scan).
 
     The fast ``probe()`` only flags ``vfr_suspect``; the controlled
     ``media.pts`` scan runs once per content hash and caches the table, so a
     bridge render uses real presentation timestamps instead of the container
     average. A known-VFR source whose scan fails is refused, never
-    average-mapped.
+    average-mapped. When the ingest manifest already recorded ``vfr_suspect``
+    for this asset, use it instead of spawning ffprobe for every source during
+    a preview compile (legacy manifests without the field still probe).
     """
     if settings is None:
         return source
@@ -150,11 +180,16 @@ def _attach_vfr_table(source: SliceSource, node_id: str,
     from vidcraft.media import probe as _probe
     from vidcraft.media import pts as _pts
 
-    try:
-        info = _probe.probe(settings, Path(path))
-    except Exception:  # noqa: BLE001 - unprobeable falls back (v1 guard)
-        return source
-    if not bool(info.get("vfr_suspect")):
+    manifest_info = (infos or {}).get(asset_id) if asset_id else None
+    if isinstance(manifest_info, dict) and "vfr_suspect" in manifest_info:
+        suspect = bool(manifest_info.get("vfr_suspect"))
+    else:
+        try:
+            info = _probe.probe(settings, Path(path))
+        except Exception:  # noqa: BLE001 - unprobeable falls back (v1 guard)
+            return source
+        suspect = bool(info.get("vfr_suspect"))
+    if not suspect:
         return source
     try:
         table = _pts.scan_frame_pts_cached(settings, Path(path))
@@ -170,7 +205,8 @@ def _attach_vfr_table(source: SliceSource, node_id: str,
 
 def _leaf_source(node: IRNodeV2, asset_paths: dict[str, Any],
                  fps_num: int, fps_den: int,
-                 settings: Settings | None = None) -> SliceSource:
+                 settings: Settings | None = None,
+                 asset_meta: dict[str, Any] | None = None) -> SliceSource:
     """Map one base-chain leaf to a slice source (no transitions yet)."""
     params = dict(node.params or {})
     duration = int(node.duration_frames)
@@ -221,7 +257,8 @@ def _leaf_source(node: IRNodeV2, asset_paths: dict[str, Any],
                                         or fps_num),
                     "src_rate_den": int(params.get("src_rate_den", fps_den)
                                         or fps_den)})
-        return _attach_vfr_table(source, node.id, settings)
+        return _attach_vfr_table(source, node.id, settings,
+                                 asset_id=asset_id, infos=asset_meta)
     _unsup("motion-masks-fx" if node.kind == "effect" else "unknown-source",
            f"base node {node.id} kind {node.kind!r} is not consumable",
            node=node.id)
@@ -719,7 +756,7 @@ def plan_to_slice(plan: RenderPlanV2, diagnostics: list[dict] | None,
     spec_durations: list[int] = []
     for i, leaf in enumerate(leaves):
         src = _leaf_source(leaf, asset_paths, fps_num, fps_den,
-                           settings=settings)
+                           settings=settings, asset_meta=asset_meta)
         if (i in bounds or (i - 1) in bounds) and src.kind == "video":
             # The slice blends full side windows (head and tail decode
             # from the same source window); constant speed under an
@@ -1016,7 +1053,7 @@ def compose_direct_overlay(
 
     blend = str(tf.get("blend", "normal") or "normal")
     opacity = float(tf.get("opacity", 1.0) if "opacity" in tf else 1.0)
-    out = canvas.convert("RGBA")
+    out = canvas if canvas.mode == "RGBA" else canvas.convert("RGBA")
     if blend != "normal":
         layer = v2v._cover_fit(pip, cw, ch)
         return compositing.composite_rgba(
