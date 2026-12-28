@@ -328,7 +328,7 @@ def test_mcp_client_config_merge_backup_malformed_and_codex_parity(tmp_path: Pat
     win_cd = mcp_clients.default_client_config_path("claude-desktop", platform_override="win32", home_override=Path("C:/Users/Alice"))
     assert "Claude" in str(win_cd) and str(win_cd).endswith("claude_desktop_config.json")
     mac_vs = mcp_clients.default_client_config_path("vscode", platform_override="darwin", home_override=Path("/Users/alice"))
-    assert "Application Support/Code/User/mcp.json" in str(mac_vs)
+    assert "Application Support/Code/User/mcp.json" in mac_vs.as_posix()
 
 
 def test_setup_repair_workflow_preserves_data(tmp_path: Path, monkeypatch) -> None:

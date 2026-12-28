@@ -91,7 +91,9 @@ def _check_relative_path(value: str, label: str) -> str:
 class Runtime(BaseModel):
     model_config = ConfigDict(extra="allow")
 
-    type: Literal["browser-html"]
+    # ``remotion`` is the optional experimental adapter runtime; the package,
+    # trust and entrypoint contracts stay identical to browser-html modules.
+    type: Literal["browser-html", "remotion"]
     entry: str = Field(min_length=1)
     seek_api: str | None = None
     deterministic: bool = True

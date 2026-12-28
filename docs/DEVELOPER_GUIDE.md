@@ -20,8 +20,8 @@ VidCraft separates MCP tool discovery, transactional timeline state, rendering b
 
 ## Timeline Operations and Rendering
 
-- **Typed operations (`52` ops)**: Defined in [operations.py](../src/vidcraft/domain/operations.py), introspected via `op_catalog` and `op_inspect`.
-- **Effects and formats**: [effects.yaml](../src/vidcraft/resources/effects.yaml) (`22` entries, `19` tested) and [formats.yaml](../src/vidcraft/resources/formats.yaml) (mirrored in `presets/` and checked for parity in tests).
+- **Typed operations (`53` ops)**: Defined in [operations.py](../src/vidcraft/domain/operations.py), introspected via `op_catalog` and `op_inspect`.
+- **Effects and formats**: [effects.yaml](../src/vidcraft/resources/effects.yaml) (`22` entries, `19` tested) and [formats.yaml](../src/vidcraft/resources/formats.yaml). `src/vidcraft/resources/` is the single packaged copy; the legacy `presets/` mirror was removed to prevent drift.
 - **V1 vs V2 rendering**:
   - Production exports and complex scenes use the V1 FFmpeg pipeline (`src/vidcraft/render/ffmpeg_backend.py`) and incremental chunk cache (`src/vidcraft/render/incremental.py`).
   - Interactive frame previews use the V2 direct compositor (`src/vidcraft/preview/evaluator.py`, `src/vidcraft/render/plan_to_slice.py`, `src/vidcraft/render/executor_v2_video.py`) for supported clips and up to 6 VCM overlays, routing unsupported stacks explicitly to `v1-preview`.
@@ -32,6 +32,7 @@ VidCraft separates MCP tool discovery, transactional timeline state, rendering b
 - **Controlled browser isolation**: Managed Chromium runs under `VIDCRAFT_BROWSER_ISOLATION` (`ISOLATION_REQUIRED`, `ISOLATION_BEST_EFFORT`, `TRUSTED_LOCAL_ONLY`) with Linux `bwrap`/`prlimit`/cgroup v2 and Windows `WindowsJobObject` containment.
 - **VCM contracts**: [VCM media slots](VCM_MEDIA_SLOTS.md) and [3D Product Orbit](engineering/VIDEO_3D.md).
 - **Toolchain setup**: Requires `--extra codevideo-render`, `playwright install chromium`, and Node/esbuild/Tailwind CLI for TypeScript/JSX/Tailwind builds.
+- **Optional Remotion adapter (experimental)**: [Remotion guide](REMOTION_OPTIONAL.md), [contracts](../src/vidcraft/remotion/contracts.py), [service](../src/vidcraft/remotion/service.py), [worker](../integrations/remotion/worker.mjs). Compositions are packaged as `.vcm` extensions with retained TSX source and exact-hash trust; the Node runtime is never bundled in the Python wheel.
 
 ## Optional Local AI and Asset Providers
 

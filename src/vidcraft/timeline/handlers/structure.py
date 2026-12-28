@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+from typing import Literal
 
 from vidcraft.domain import errors as E
 from vidcraft.domain.models import Clip, Track, VcmRef
@@ -195,6 +196,12 @@ def handle_add_vcm_clip(ctx: OpCtx, op) -> None:
                     location={"track_id": track.id},
                     suggestions=[{"props": {"title": "text"}}])
     _check_vcm_props_size(props, {"track_id": track.id})
+    backend_raw = str(op_get(op, "backend", "vcm") or "vcm").strip()
+    if backend_raw not in ("vcm", "remotion"):
+        raise E.err("SCHEMA", "add_vcm_clip backend must be vcm|remotion",
+                    location={"track_id": track.id},
+                    suggestions=[{"backend": "vcm"}])
+    backend: Literal["vcm", "remotion"] = "remotion" if backend_raw == "remotion" else "vcm"
     raw_bindings = op_get(op, "bindings", {})
     bindings = vcm_bindings(raw_bindings, track.id)
     requested_at = op_get(op, "at_frame")
@@ -222,8 +229,8 @@ def handle_add_vcm_clip(ctx: OpCtx, op) -> None:
         start_frame=int(at),
         duration_frames=dur,
         vcm=VcmRef(module_id=module_id, module_hash=module_hash,
-                   entrypoint=entrypoint, props=dict(props),
-                   bindings=bindings),
+                   entrypoint=entrypoint, backend=backend,
+                   props=dict(props), bindings=bindings),
     )
     track.clips.append(clip)
     check_no_overlap(track, group_of(nxt))
@@ -302,6 +309,12 @@ def handle_set_vcm_module(ctx: OpCtx, op) -> None:
     module_id = str(op_get(op, "module_id", "") or "").strip()
     module_hash = str(op_get(op, "module_hash", "") or "").strip()
     entrypoint = str(op_get(op, "entrypoint", "scene") or "scene").strip()
+    backend_raw = op_get(op, "backend", None)
+    if backend_raw is not None:
+        backend_raw = str(backend_raw).strip()
+        if backend_raw not in ("vcm", "remotion"):
+            raise E.err("SCHEMA", "set_vcm_module backend must be vcm|remotion",
+                        location={"clip_id": c.id}, suggestions=[{"backend": "vcm"}])
     for fname, fval in (("module_id", module_id),
                         ("module_hash", module_hash),
                         ("entrypoint", entrypoint)):
@@ -314,6 +327,8 @@ def handle_set_vcm_module(ctx: OpCtx, op) -> None:
     vcm.module_id = module_id
     vcm.module_hash = module_hash
     vcm.entrypoint = entrypoint
+    if backend_raw is not None:
+        vcm.backend = "remotion" if backend_raw == "remotion" else "vcm"
     ctx.touched.append(c.id)
 
 

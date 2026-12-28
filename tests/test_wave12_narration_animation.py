@@ -196,16 +196,27 @@ def _export_mp4(settings: Settings, pid: str, trust: TrustStore, revision: int) 
     )
     assert exported["ok"], exported
     data = exported["data"]
+    job_id = data["job_id"]
     deadline = time.monotonic() + 90
-    while time.monotonic() < deadline:
-        info = job_get_impl(settings, pid, data["job_id"])
-        assert info["ok"], info
-        job = info["data"]["job"]
-        if job["status"] == "completed":
-            return Path(job["artifacts"]["export"])
-        assert job["status"] in {"queued", "running"}, job
-        time.sleep(data["poll_interval_ms"] / 1000)
-    pytest.fail("MP4 export timed out")
+    last_job: dict | None = None
+    try:
+        while time.monotonic() < deadline:
+            info = job_get_impl(settings, pid, job_id)
+            assert info["ok"], info
+            job = info["data"]["job"]
+            last_job = job
+            if job["status"] == "completed":
+                return Path(job["artifacts"]["export"])
+            assert job["status"] in {"queued", "running"}, job
+            time.sleep(data["poll_interval_ms"] / 1000)
+        pytest.fail(f"MP4 export timed out; last job={last_job}")
+    finally:
+        if last_job is None or last_job.get("status") in {"queued", "running"}:
+            # A failed/timed-out test must not leave the process-global
+            # single-worker job queue blocked for every later test in the shard.
+            from vidcraft.mcp.tools.timeline import job_cancel_impl
+
+            job_cancel_impl(settings, pid, job_id)
 
 
 def _extract_frame_bgr(mp4_path: Path, frame_idx: int) -> np.ndarray:

@@ -278,37 +278,51 @@ def _ref_usable(settings: Settings, path: Path, sidecar: Path,
         meta = json.loads(sidecar.read_text(encoding="utf-8"))
     except Exception:  # noqa: BLE001
         return None
-    if meta.get("version") != V1_REFERENCE_VERSION \
-            or meta.get("signature") != signature:
+    if not isinstance(meta, dict):
         return None
-    if require_isolated:
-        iso = ((meta.get("codevideo") or {}).get("isolation") or {})
-        if not isinstance(iso, dict) or not bool(iso.get("enforced", iso.get("isolated", False))):
+    try:
+        if meta.get("version") != V1_REFERENCE_VERSION \
+                or meta.get("signature") != signature:
             return None
-    if not path.is_file() or path.stat().st_size <= 0:
-        return None
-    try:
+        if require_isolated:
+            codevideo = meta.get("codevideo")
+            iso = codevideo.get("isolation") if isinstance(codevideo, dict) else None
+            if not isinstance(iso, dict) or not bool(
+                    iso.get("enforced", iso.get("isolated", False))):
+                return None
+        if not path.is_file() or path.stat().st_size <= 0:
+            return None
         stat = path.stat()
-    except OSError:
+        if "bytes" in meta and int(meta["bytes"]) != stat.st_size:
+            return None
+        if "mtime_ns" in meta and int(meta["mtime_ns"]) != stat.st_mtime_ns:
+            return None
+        expected_sha = str(meta.get("sha256", ""))
+        if not expected_sha:
+            return None
+        try:
+            from vidcraft.storage.store import sha256_file
+
+            if sha256_file(path) != expected_sha:
+                return None
+        except OSError:
+            return None
+        try:
+            info = _video_probe(settings, path)
+        except Exception:  # noqa: BLE001
+            return None
+        if int(info.get("width", 0)) != int(meta.get("width", -1)) \
+                or int(info.get("height", 0)) != int(meta.get("height", -1)):
+            return None
+        expected = float(meta.get("duration_sec", 0) or 0)
+        fps = int(meta.get("fps_num", 0) or 0) / max(
+            int(meta.get("fps_den", 1) or 1), 1)
+        tolerance = (2.0 / fps + 0.1) if fps > 0 else 0.25
+        if abs(float(info.get("duration", 0) or 0) - expected) > tolerance:
+            return None
+        return meta
+    except (TypeError, ValueError, AttributeError, OSError):
         return None
-    if "bytes" in meta and int(meta["bytes"]) != stat.st_size:
-        return None
-    if "mtime_ns" in meta and int(meta["mtime_ns"]) != stat.st_mtime_ns:
-        return None
-    try:
-        info = _video_probe(settings, path)
-    except Exception:  # noqa: BLE001
-        return None
-    if int(info.get("width", 0)) != int(meta.get("width", -1)) \
-            or int(info.get("height", 0)) != int(meta.get("height", -1)):
-        return None
-    expected = float(meta.get("duration_sec", 0) or 0)
-    fps = int(meta.get("fps_num", 0) or 0) / max(
-        int(meta.get("fps_den", 1) or 1), 1)
-    tolerance = (2.0 / fps + 0.1) if fps > 0 else 0.25
-    if abs(float(info.get("duration", 0) or 0) - expected) > tolerance:
-        return None
-    return meta
 
 
 def _collect_vcm_hashes(
@@ -430,13 +444,16 @@ def _ensure_reference_preview(
         ffmpeg_backend.render_project(
             settings, prepared, prepared_assets, staging, crf=30,
             preset="veryfast", asset_meta=prepared_meta,
-            cancel=cancel, sequences=sequences or None, record=record)
+            cancel=cancel, sequences=sequences or None, record=record,
+            include_audio=False)
         probe = _video_probe(settings, staging)
         frame_count = _video_frame_count(settings, staging, probe)
         if frame_count <= 0:
             raise RuntimeError("v1 reference preview produced zero frames")
         os.replace(staging, final)
         final_stat = final.stat()
+        from vidcraft.storage.store import sha256_file
+
         payload = {
             "version": V1_REFERENCE_VERSION,
             "signature": signature,
@@ -449,6 +466,7 @@ def _ensure_reference_preview(
             "frame_count": frame_count,
             "bytes": int(final_stat.st_size),
             "mtime_ns": int(final_stat.st_mtime_ns),
+            "sha256": sha256_file(final),
             "xfade_applied_sec": float(record.get("xfade_applied_sec", 0.0) or 0.0),
             "codevideo": cv_report,
             "created_at": time.time(),
@@ -585,6 +603,10 @@ def _direct_vcm_overlays(project: Project, frame: int) -> list[Clip]:
         for clip in clips:
             if not clip.enabled or clip.vcm is None:
                 continue
+            if getattr(clip.vcm, "backend", "vcm") != "vcm":
+                # Remotion clips render through the isolated Node worker and
+                # the v1 reference path; they never use the direct VCM seek.
+                raise _V2Refusal("Remotion composition uses the reference preview")
             if track.type != "overlay":
                 return []
             if clip.start_frame <= frame < clip.start_frame + clip.duration_frames:
@@ -788,7 +810,7 @@ def render_project_frame(
         limitations.append(hdr)
     warnings: list[str] = []
     base_signature = frame_dependency_signature(
-        current, meta, frame_index, sequences=sequences)
+        current, meta, frame_index, sequences=sequences, assets=assets)
 
     # ---- v2 single-frame path ------------------------------------------
     v2_refusal: _V2Refusal | None = None

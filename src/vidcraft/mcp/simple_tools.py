@@ -822,7 +822,10 @@ class SimpleToolsService:
                 return _compact_ok(session_id=session_id, summary="Session closed; project saved on disk", data={"closed": True})
 
             if action == "create":
-                p = create_project(s, name, profile, media_mode=media_mode)
+                p = create_project(
+                    s, name, profile, media_mode=media_mode,
+                    brand_kit=brand_kit or "",
+                )
                 ingested: list[dict[str, Any]] = []
                 failed_media: list[dict[str, Any]] = []
                 ingested_ids: list[str] = []
@@ -1388,13 +1391,18 @@ class SimpleToolsService:
         cues: list[SimpleCaptionCue] | None = None,
         srt_path: str = "",
         asset_id: str = "",
-        style: str = "caption.punchy_vi",
-        font_family: str = "",
-        lang: str = "en",
+        style: str | None = None,
+        font_family: str | None = None,
+        lang: str | None = None,
         export_path: str = "",
         base_revision: int | None = None,
         request_id: str = "",
     ) -> dict[str, Any]:
+        # ``None`` means "unchanged" for update; add/import keep the historical
+        # defaults when the caller omits them.
+        supplied_style, supplied_lang = style, lang
+        style = style or "caption.punchy_vi"
+        lang = lang or "en"
         from vidcraft.media import transcripts as _tr
         from vidcraft.mcp.contracts import PatchIn
         from vidcraft.mcp.tools.timeline import timeline_patch_impl
@@ -1607,9 +1615,9 @@ class SimpleToolsService:
                 new_dur = _pick_timing(duration_sec, duration_frames, fps, field_name="duration", min_frames=1)
                 resolved_start = c_cur.start_frame if new_start is None else new_start
                 resolved_dur = c_cur.duration_frames if new_dur is None else new_dur
-                resolved_style = style if style and style != "caption.punchy_vi" else (c_cur.style_id or style)
-                resolved_font = font_family if font_family else c_cur.font_family
-                resolved_lang = lang if lang and lang != "en" else c_cur.lang
+                resolved_style = supplied_style if supplied_style else (c_cur.style_id or style)
+                resolved_font = c_cur.font_family if font_family is None else font_family
+                resolved_lang = supplied_lang if supplied_lang else c_cur.lang
                 ops.append({"op": "remove_clip", "clip_id": clip_id})
                 ops.append({
                     "op": "add_text",
@@ -1743,6 +1751,21 @@ class SimpleToolsService:
                     out_data["job_id"] = job["job_id"]
                 if art:
                     out_data["path"] = art
+                for key in ("poll_interval_ms", "progress", "estimate_sec", "eta_sec"):
+                    if key in job:
+                        out_data[key] = job[key]
+                if status in ("failed", "cancelled", "interrupted"):
+                    return _compact_error(
+                        err(
+                            "CANCELLED" if status in ("cancelled", "interrupted") else "INTERNAL",
+                            str(job.get("error") or f"Video preview job {status}"),
+                            location={"job_id": str(job.get("job_id") or "")},
+                            details={"status": status, "job_id": job.get("job_id")},
+                            suggestions=[{"action": "video_status"}, {"action": "video_preview"}],
+                        ).payload,
+                        session_id=sid,
+                        project_id=p.project_id,
+                    )
                 return _compact_ok(
                     session_id=sid,
                     project_id=p.project_id,
@@ -1882,6 +1905,29 @@ class SimpleToolsService:
                 out_data["subtitles_path"] = artifacts["subtitles"]
             if post_qa is not None:
                 out_data["post_export_ok"] = bool(post_qa.get("ok", True))
+                out_data["post_export"] = {
+                    "ok": bool(post_qa.get("ok", True)),
+                    "blocks": list(post_qa.get("blocks") or []),
+                    "warns": list(post_qa.get("warns") or []),
+                }
+            for key in ("poll_interval_ms", "progress", "estimate_sec", "eta_sec"):
+                if key in job:
+                    out_data[key] = job[key]
+            if status in ("failed", "cancelled", "interrupted"):
+                return _compact_error(
+                    err(
+                        "CANCELLED" if status in ("cancelled", "interrupted") else "INTERNAL",
+                        str(job.get("error") or f"Export job {status}"),
+                        location={"job_id": str(job.get("job_id") or "")},
+                        details={"status": status, "job_id": job.get("job_id"), "format": format},
+                        suggestions=[{"action": "video_status"}, {"action": "video_export"}],
+                    ).payload,
+                    session_id=sid,
+                    project_id=p.project_id,
+                )
+            post_warns = list(pre.get("warns") or [])
+            if post_qa is not None:
+                post_warns.extend(str(item) for item in (post_qa.get("warns") or []))
 
             return _compact_ok(
                 session_id=sid,
@@ -1889,7 +1935,7 @@ class SimpleToolsService:
                 revision=p.revision,
                 summary=f"Export {status}" + (f": {Path(out_path).name}" if out_path else ""),
                 data=out_data,
-                warnings=pre.get("warns") or [],
+                warnings=post_warns,
                 next_actions=["video_status", "video_cancel"] if status in ("queued", "running") else ["video_history"],
             )
         except Exception as exc:  # noqa: BLE001
@@ -2270,9 +2316,9 @@ def register_simple_tools(
         cues: list[SimpleCaptionCue] | None = None,
         srt_path: str = "",
         asset_id: str = "",
-        style: str = "caption.punchy_vi",
-        font_family: str = "",
-        lang: str = "en",
+        style: str | None = None,
+        font_family: str | None = None,
+        lang: str | None = None,
         export_path: str = "",
         base_revision: Annotated[int | None, Field(ge=1)] = None,
         request_id: str = "",

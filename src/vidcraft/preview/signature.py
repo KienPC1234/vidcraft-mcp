@@ -44,9 +44,10 @@ def _canonical(value: Any) -> str:
                       ensure_ascii=False, default=str)
 
 
-def _asset_stamp(meta: dict, asset_id: str) -> dict:
+def _asset_stamp(meta: dict, asset_id: str,
+                 assets: dict[str, Any] | None = None) -> dict:
     info = meta.get(asset_id, {}) if asset_id else {}
-    return {
+    stamp = {
         "id": asset_id,
         "sha256": info.get("sha256", ""),
         "edit_stack": info.get("edit_stack", []),
@@ -55,6 +56,19 @@ def _asset_stamp(meta: dict, asset_id: str) -> dict:
         "width": info.get("width", 0),
         "height": info.get("height", 0),
     }
+    # Manifest SHA-256 can go stale if bytes on disk are replaced without a
+    # manifest update; include the live file identity so such replacements
+    # still invalidate preview frames.
+    if asset_id and assets:
+        path = assets.get(asset_id)
+        if path:
+            try:
+                st = Path(path).stat()
+                stamp["stat"] = [int(st.st_size), int(st.st_mtime_ns),
+                                 int(getattr(st, "st_ino", 0))]
+            except OSError:
+                stamp["stat"] = ["missing"]
+    return stamp
 
 
 def _extract_asset_refs(value: Any, out: set[str]) -> None:
@@ -72,32 +86,34 @@ def _extract_asset_refs(value: Any, out: set[str]) -> None:
             _extract_asset_refs(item, out)
 
 
-def _visual_clip_payload(clip: Clip, meta: dict) -> dict:
+def _visual_clip_payload(clip: Clip, meta: dict,
+                         assets: dict[str, Any] | None = None) -> dict:
     body = clip.model_dump(mode="json")
     for key in _AUDIO_ONLY_CLIP_KEYS:
         body.pop(key, None)
-    body["_asset"] = _asset_stamp(meta, clip.asset_id)
+    body["_asset"] = _asset_stamp(meta, clip.asset_id, assets)
     if clip.vcm is not None:
         body["_vcm_bindings"] = {
-            port: _asset_stamp(meta, aid)
+            port: _asset_stamp(meta, aid, assets)
             for port, aid in sorted((clip.vcm.bindings or {}).items())
         }
     matte = getattr(clip, "matte", None)
     if matte is not None and getattr(matte, "asset_id", None):
-        body["_matte_asset"] = _asset_stamp(meta, matte.asset_id)
+        body["_matte_asset"] = _asset_stamp(meta, matte.asset_id, assets)
     extra_ids: set[str] = set()
     _extract_asset_refs(clip.effects, extra_ids)
     _extract_asset_refs(clip.masks, extra_ids)
     _extract_asset_refs(clip.transform, extra_ids)
     if extra_ids:
         body["_extra_assets"] = {
-            aid: _asset_stamp(meta, aid)
+            aid: _asset_stamp(meta, aid, assets)
             for aid in sorted(extra_ids)
         }
     return body
 
 
-def _font_stamps(meta: dict) -> dict[str, dict]:
+def _font_stamps(meta: dict,
+                 assets: dict[str, Any] | None = None) -> dict[str, dict]:
     out: dict[str, dict] = {}
     for aid, info in sorted((meta or {}).items()):
         if not isinstance(info, dict) or info.get("kind") != "font":
@@ -105,7 +121,7 @@ def _font_stamps(meta: dict) -> dict[str, dict]:
         fam = str(info.get("font_family") or "").strip()
         if not fam:
             continue
-        stamp = _asset_stamp(meta, aid)
+        stamp = _asset_stamp(meta, aid, assets)
         stamp["font_family"] = fam
         out[aid] = stamp
     return out
@@ -156,7 +172,8 @@ def _timing_payload(project: Project) -> dict:
     }
 
 
-def _visible_payload(project: Project, frame: int, meta: dict) -> dict:
+def _visible_payload(project: Project, frame: int, meta: dict,
+                     assets: dict[str, Any] | None = None) -> dict:
     visible: list[dict] = []
     has_video = False
     has_text = False
@@ -193,7 +210,7 @@ def _visible_payload(project: Project, frame: int, meta: dict) -> dict:
                 "track": track.id,
                 "track_type": track.type,
                 "track_muted": track.muted,
-                "clip": _visual_clip_payload(clip, meta),
+                "clip": _visual_clip_payload(clip, meta, assets),
             })
     out: dict[str, Any] = {
         "frame": int(frame),
@@ -201,12 +218,12 @@ def _visible_payload(project: Project, frame: int, meta: dict) -> dict:
         "visible": visible,
     }
     if has_text:
-        out["fonts"] = _font_stamps(meta)
+        out["fonts"] = _font_stamps(meta, assets)
     return out
 
 
 def _sequences_payload(sequences: dict[str, Project] | None,
-                       meta: dict) -> dict:
+                       meta: dict, assets: dict[str, Any] | None = None) -> dict:
     """Nested project content + nested asset stamps.
 
     A parent mount clip alone does not capture edits inside the mounted
@@ -217,7 +234,7 @@ def _sequences_payload(sequences: dict[str, Project] | None,
         out[pid] = {
             "project": seq.model_dump(mode="json"),
             "assets": {
-                aid: _asset_stamp(meta, aid)
+                aid: _asset_stamp(meta, aid, assets)
                 for aid in sorted(_referenced_assets(seq))
             },
         }
@@ -225,13 +242,14 @@ def _sequences_payload(sequences: dict[str, Project] | None,
 
 
 def frame_dependency_signature(project: Project, meta: dict, frame: int,
-                               *, sequences: dict[str, Project] | None = None
+                               *, sequences: dict[str, Project] | None = None,
+                               assets: dict[str, Any] | None = None
                                ) -> str:
     """SHA-256 of everything that can change the pixels of ``frame``."""
     payload = {
         "timing": _timing_payload(project),
-        "visible": _visible_payload(project, int(frame), meta),
-        "sequences": _sequences_payload(sequences, meta),
+        "visible": _visible_payload(project, int(frame), meta, assets),
+        "sequences": _sequences_payload(sequences, meta, assets),
     }
     return hashlib.sha256(_canonical(payload).encode("utf-8")).hexdigest()
 
@@ -273,7 +291,7 @@ def project_content_signature(project: Project, meta: dict,
     payload = {
         "version": "preview-project/3",
         "project": project.model_dump(mode="json"),
-        "assets": {aid: _asset_stamp(meta, aid) for aid in sorted(ids)},
+        "assets": {aid: _asset_stamp(meta, aid, assets) for aid in sorted(ids)},
         "paths": {
             aid: str((assets or {}).get(aid, ""))
             for aid in sorted(ids)
@@ -306,12 +324,12 @@ def reference_preview_signature(project: Project, assets: dict[str, Path],
                  "edit_stack_version": int(info.get("edit_stack_version", 0) or 0),
                  "kind": info.get("kind", ""),
                  "font_family": info.get("font_family", "")}
-        if not stamp["sha256"]:
-            try:
-                st = Path(path).stat()
-                stamp["stat"] = [st.st_size, st.st_mtime_ns]
-            except OSError:
-                stamp["stat"] = ["missing"]
+        try:
+            st = Path(path).stat()
+            stamp["stat"] = [st.st_size, st.st_mtime_ns,
+                             int(getattr(st, "st_ino", 0))]
+        except OSError:
+            stamp["stat"] = ["missing"]
         stamps[aid] = stamp
     payload = {
         "version": "preview-reference/2",

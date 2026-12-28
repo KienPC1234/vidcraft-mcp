@@ -17,8 +17,9 @@ that was not actually executed on the recorded environment.
   that replaces caption tracks while preserving audio tracks byte-for-byte in
   the timeline model; divergent edits raise `CONFLICT` instead of auto-merging.
 - Additive TikTok, YouTube Shorts, and Instagram Reels delivery/safe-zone
-  profiles in `src/vidcraft/resources/formats.yaml` (mirrored in
-  `presets/formats.yaml`).
+  profiles in `src/vidcraft/resources/formats.yaml`. The legacy `presets/`
+  mirror mentioned in the original P10 note was removed in the nextgen
+  cleanup; `src/vidcraft/resources/` is now the only copy.
 - Structured missing-media, relink, delivery/safe-zone, and portable
   validation reports in `src/vidcraft/app/maintain.py`, plus offline package
   validation (`vidcraft validate-package`) and safe import into a fresh

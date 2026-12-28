@@ -1456,7 +1456,8 @@ class _VieneuWarmWorker:
                     self._teardown_worker(graceful=False)
                     raise err("MEDIA", "VieNeu worker exceeded memory budget") from exc
                 except (_WorkerCrashed, OSError):
-                    req_wav.unlink(missing_ok=True)
+                    with contextlib.suppress(OSError):
+                        req_wav.unlink(missing_ok=True)
                     self._teardown_worker(graceful=False)
                     if cancel is not None and cancel():
                         raise err("INTERRUPTED", "VieNeu synthesis was cancelled") from None
@@ -1465,7 +1466,8 @@ class _VieneuWarmWorker:
                     raise err("MEDIA", "VieNeu could not synthesize and verify audio") from None
 
                 if not resp.get("ok"):
-                    req_wav.unlink(missing_ok=True)
+                    with contextlib.suppress(OSError):
+                        req_wav.unlink(missing_ok=True)
                     self._teardown_worker(graceful=False)
                     raise err("MEDIA", "VieNeu could not synthesize and verify audio")
 
@@ -1476,7 +1478,8 @@ class _VieneuWarmWorker:
                 except OSError as exc:
                     raise err("MEDIA", "VieNeu could not synthesize and verify audio") from exc
                 finally:
-                    req_wav.unlink(missing_ok=True)
+                    with contextlib.suppress(OSError):
+                        req_wav.unlink(missing_ok=True)
 
                 pid = getattr(proc, "pid", None)
                 post_rss = (

@@ -434,6 +434,7 @@ class AddVcmClip(BaseModel):
     module_id: str  # reverse-domain
     module_hash: str  # sha256 of the built bundle
     entrypoint: str = "scene"
+    backend: Literal["vcm", "remotion"] = "vcm"  # package runtime adapter
     at_frame: int | None = Field(default=None, ge=0)  # None = append
     duration_frames: int  # >0, project frames
     # Project-frame offset into the module timeline: split/trim adjust it like
@@ -470,6 +471,7 @@ class SetVcmModule(BaseModel):
     module_id: str
     module_hash: str
     entrypoint: str = "scene"
+    backend: Literal["vcm", "remotion"] | None = None  # None keeps current adapter
 
 
 class MulticamGroup(BaseModel):

@@ -1,0 +1,30 @@
+{
+  "name": "vidcraft-remotion-integration",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Optional, isolated Remotion worker and Player prototype for VidCraft.",
+  "license": "AGPL-3.0-only",
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "worker:status": "node worker.mjs --status"
+  },
+  "dependencies": {
+    "@remotion/bundler": "4.0.551",
+    "@remotion/player": "4.0.551",
+    "@remotion/renderer": "4.0.551",
+    "esbuild": "0.28.1",
+    "react": "19.3.1",
+    "react-dom": "19.3.1",
+    "remotion": "4.0.551"
+  },
+  "devDependencies": {
+    "@types/node": "24.10.1",
+    "@types/react": "19.3.4",
+    "@types/react-dom": "19.3.0",
+    "typescript": "5.9.3"
+  },
+  "engines": {
+    "node": ">=20"
+  }
+}

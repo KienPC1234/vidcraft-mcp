@@ -12,8 +12,8 @@ Everything added in Creator Experience P10-P12 is additive:
 - additive functions/metadata in `src/vidcraft/app/maintain.py`,
   `src/vidcraft/storage/store.py`, `src/vidcraft/app/service.py`, and
   `src/vidcraft/cli.py`;
-- additive profiles in `src/vidcraft/resources/formats.yaml` and
-  `presets/formats.yaml` (must stay byte-identical);
+- additive profiles in `src/vidcraft/resources/formats.yaml` (single canonical
+  file; the legacy `presets/` mirror was removed on the nextgen branch);
 - documentation/tests and optional `variants`/`snapshots` metadata under
   `.vidcraft/`.
 
@@ -27,8 +27,10 @@ remain intact.
 2. Revert the branch commits (or switch back to the prior branch/commit) for
    `src/vidcraft/app/variants.py`, `src/vidcraft/app/maintain.py`,
    `src/vidcraft/storage/store.py`, `src/vidcraft/app/service.py`,
-   `src/vidcraft/cli.py`, `src/vidcraft/resources/formats.yaml`,
-   `presets/formats.yaml`, and the P10/P11 docs/tests.
+   `src/vidcraft/cli.py`, `src/vidcraft/resources/formats.yaml`, and the
+   P10/P11 docs/tests. To roll back only the nextgen cleanup, restore the
+   deleted `presets/*.yaml` mirror and the optional `src/vidcraft/remotion/`
+   adapter independently of P10/P11.
 3. Remove `variants`/`snapshots` from `.vidcraft/project.json` if desired;
    older clients ignore them anyway. Do **not** delete `.vidcraft/timeline.json`,
    `timeline.vN.json`, `assets.vN.json`, or `source/`.

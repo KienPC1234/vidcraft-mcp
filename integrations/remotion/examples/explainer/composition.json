@@ -1,0 +1,78 @@
+{
+  "format": "vidcraft.remotion.composition",
+  "version": 1,
+  "name": "Motion Graphics Explainer",
+  "composition": "Explainer",
+  "component": "ExplainerComposition",
+  "entry": "Root.tsx",
+  "component_entry": "Composition.tsx",
+  "license": "LicenseRef-VidCraft-Showcase",
+  "alpha": false,
+  "width": 1920,
+  "height": 1080,
+  "fps": {
+    "num": 30,
+    "den": 1
+  },
+  "duration_frames": 180,
+  "default_props": {
+    "title": "From brief to finished film",
+    "subtitle": "Every frame stays editable, deterministic and cheap to revise.",
+    "primaryColor": "#2563EB",
+    "accentColor": "#22D3EE",
+    "backgroundColor": "#070B14",
+    "counterLabel": "Faster revisions",
+    "counterValue": 3.4,
+    "counterSuffix": "×",
+    "counterDecimals": 1
+  },
+  "props_schema": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": [
+      "title",
+      "subtitle"
+    ],
+    "properties": {
+      "title": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 80
+      },
+      "subtitle": {
+        "type": "string",
+        "maxLength": 200
+      },
+      "primaryColor": {
+        "type": "string",
+        "pattern": "^#[0-9a-fA-F]{6}$"
+      },
+      "accentColor": {
+        "type": "string",
+        "pattern": "^#[0-9a-fA-F]{6}$"
+      },
+      "backgroundColor": {
+        "type": "string",
+        "pattern": "^#[0-9a-fA-F]{6}$"
+      },
+      "counterLabel": {
+        "type": "string",
+        "maxLength": 40
+      },
+      "counterValue": {
+        "type": "number",
+        "minimum": 0,
+        "maximum": 1000
+      },
+      "counterSuffix": {
+        "type": "string",
+        "maxLength": 8
+      },
+      "counterDecimals": {
+        "type": "integer",
+        "minimum": 0,
+        "maximum": 4
+      }
+    }
+  }
+}

@@ -24,7 +24,7 @@ from pydantic import BaseModel, ConfigDict
 
 from vidcraft.domain.errors import err
 from vidcraft.domain.models import Project
-from vidcraft.platforms import process_rss_mb
+from vidcraft.platforms import kill_process_tree, process_rss_mb
 from vidcraft.render.transitions import NATIVE_XFADE
 from vidcraft.settings import Settings
 from vidcraft.storage.jobs import Cancelled, JobContext
@@ -125,8 +125,11 @@ def _run(cmd: list[str], timeout: int = 600, cwd: Path | None = None,
                 raise RuntimeError(f"ffmpeg failed: {reason}")
         finally:
             if proc.poll() is None:
-                with contextlib.suppress(ProcessLookupError):
-                    proc.kill()
+                # Windows package-manager shims (e.g. Chocolatey) are parent
+                # processes of the real ffmpeg.exe; kill the whole tree so a
+                # timed-out/cancelled export cannot leave an orphan encoder.
+                with contextlib.suppress(ProcessLookupError, OSError):
+                    kill_process_tree(proc)
                 proc.wait()
             if on_proc is not None:
                 with contextlib.suppress(Exception):
@@ -175,7 +178,7 @@ _ORIG_RUN_GRAPH = _run_graph
 
 def encode_alpha_png_sequence(s: Settings, frames_dir: Path, pattern: str,
                               fps_num: int, fps_den: int, out: Path,
-                              timeout: int = 600) -> Path:
+                              timeout: int = 600, is_cancelled=None) -> Path:
     """Encode a numbered PNG sequence to a lossless QTRLE alpha movie.
 
     List-only argv (no shell), pinned ``settings.ffmpeg_bin``, ``cwd`` at the
@@ -204,6 +207,7 @@ def encode_alpha_png_sequence(s: Settings, frames_dir: Path, pattern: str,
         ],
         timeout=timeout,
         cwd=Path(frames_dir),
+        is_cancelled=is_cancelled,
     )
     if not target.is_file() or target.stat().st_size <= 0:
         raise RuntimeError(f"alpha overlay encoder produced no file: {target.name}")
@@ -255,11 +259,35 @@ def extract_slot_frames(s: Settings, asset: Path, duration: int,
 
 
 def extract_numbered_frame(s: Settings, video: Path, frame: int, out: Path) -> None:
-    """Decode exactly one frame from a rendered video by its frame index."""
+    """Decode exactly one frame from a rendered video by its frame index.
+
+    Uses input seeking to a half-frame before the target timestamp when the
+    video has a valid constant frame rate, so long-form reference previews do
+    not decode every preceding frame. Ambiguous/VFR probes keep the exact
+    decode-from-zero selector as a correctness fallback.
+    """
+    seek: list[str] = []
     try:
-        _run([s.ffmpeg_bin, "-y", "-hide_banner", "-loglevel", "error",
-              "-i", str(video), "-vf", f"select=eq(n\\,{frame})",
-              "-fps_mode", "passthrough", "-frames:v", "1", str(out)], timeout=180)
+        from vidcraft.media.probe import probe as _probe
+
+        info = _probe(s, Path(video))
+        num, den = int(info.get("fps_num") or 0), int(info.get("fps_den") or 1)
+        if (num > 0 and den > 0 and not info.get("vfr_suspect")
+                and int(frame) >= 0):
+            timestamp = max(0.0, (int(frame) - 0.5) * den / num)
+            if timestamp > 0:
+                seek = ["-ss", f"{timestamp:.9f}"]
+    except Exception:  # noqa: BLE001 - fallback must still extract correctly
+        seek = []
+    try:
+        if seek:
+            _run([s.ffmpeg_bin, "-y", "-hide_banner", "-loglevel", "error",
+                  *seek, "-i", str(video), "-fps_mode", "passthrough",
+                  "-frames:v", "1", str(out)], timeout=180)
+        else:
+            _run([s.ffmpeg_bin, "-y", "-hide_banner", "-loglevel", "error",
+                  "-i", str(video), "-vf", f"select=eq(n\\,{frame})",
+                  "-fps_mode", "passthrough", "-frames:v", "1", str(out)], timeout=180)
     except (OSError, RuntimeError) as exc:
         raise err("PREFLIGHT", f"v1 reference frame extraction failed: {str(exc)[-400:]}",
                   location={"frame": frame, "video": video.name}) from exc
@@ -1031,6 +1059,7 @@ RATE_CONTROLS = ("crf", "cbr", "vbr")
 
 _SW_PRESETS = ("ultrafast", "superfast", "veryfast", "faster", "fast", "medium",
                "slow", "slower", "veryslow", "placebo")
+_NVENC_CQ_OFFSET = 5  # calibrated against x264 CRF on 1080p H.264
 _NVENC_PRESET = {"ultrafast": "p1", "superfast": "p2", "veryfast": "p3",
                  "faster": "p3", "fast": "p4", "medium": "p5", "slow": "p6",
                  "slower": "p7", "veryslow": "p7", "placebo": "p7"}
@@ -1304,7 +1333,12 @@ def resolve_delivery(request: DeliveryRequest | dict | None = None, *,
         opts["profile:v"] = _PRORES_PROFILES[preset or "hq"]
     elif rc == "crf":
         if encoder.endswith("_nvenc"):
-            opts.update({"rc": "vbr", "cq": crf_eff, "preset": preset_eff})
+            # NVENC CQ is not the same scale as x264 CRF: measured on the
+            # RTX 4070 SUPER fixture, cq18 produced ~64% more bytes than
+            # x264 CRF18 while cq23 (~crf+5) matched size/BT.709 quality.
+            assert crf_eff is not None
+            cq_eff = min(crf_max, crf_eff + (_NVENC_CQ_OFFSET if codec == "h264" else 0))
+            opts.update({"rc": "vbr", "cq": cq_eff, "preset": preset_eff})
         elif encoder.endswith("_qsv"):
             opts.update({"global_quality": crf_eff, "preset": preset})
         elif encoder == "libsvtav1":
@@ -1424,7 +1458,8 @@ def render_project(s: Settings, project: Project, assets: dict[str, Path], out: 
                    sequences: dict[str, Project] | None = None,
                    delivery: dict | None = None,
                    record: dict | None = None,
-                   incremental: bool | None = None) -> Path:
+                   incremental: bool | None = None,
+                   include_audio: bool = True) -> Path:
     """M1 renderer. Renders EXACTLY what compiler.compile_project emits.
 
     ``record`` (optional, caller-owned dict) receives render facts the
@@ -1518,6 +1553,7 @@ def render_project(s: Settings, project: Project, assets: dict[str, Path], out: 
         out_opts = {"vcodec": "libx264", "crf": crf, "preset": preset,
                     "pix_fmt": pix_fmt, "movflags": "+faststart"}
         audio_opts = {"acodec": "aac", "b:a": "192k", "ar": "48000"}
+    audio_opts = _aac_audio_opts(audio_opts, _ffmpeg_major(s))
     segments = compiler.video_segments(plan)
     if not segments or all(n.kind == "gap" for n in segments):
         raise RuntimeError("No video clips to render")
@@ -1775,6 +1811,36 @@ def render_project(s: Settings, project: Project, assets: dict[str, Path], out: 
                                        f"transfer={hdr['transfer']}:"
                                        f"colormatrix={hdr['space']}")
     out_opts["pix_fmt"] = out_pix_fmt
+    sdr_hd = hdr is None and (int(out_h) >= 720 or int(out_w) >= 1280)
+    if hdr is None:
+        out_opts["color_range"] = "tv"
+    if sdr_hd:
+        if record is not None:
+            # Carry the exact applied color plan to delivery QA so the
+            # post-export probe verifies what the renderer actually stamped.
+            record["delivery_color"] = {
+                "color_range": "tv",
+                "color_space": "bt709",
+                "color_primaries": "bt709",
+                "color_transfer": "bt709",
+            }
+        # HD SDR delivery uses the standard BT.709 tags so players and
+        # downstream validators do not guess the matrix from resolution.
+        out_opts.setdefault("colorspace", "bt709")
+        out_opts.setdefault("color_primaries", "bt709")
+        out_opts.setdefault("color_trc", "bt709")
+        # Stock ffmpeg drops -color_primaries/-color_trc VUI on some builds;
+        # encoder params carry them into the bitstream too. Tags must be set
+        # BEFORE the incremental path so chunk encodes include them.
+        for flag in ("x264opts", "x265-params"):
+            if flag == "x264opts" and out_opts.get("vcodec") == "libx264":
+                existing = str(out_opts.get(flag, "") or "")
+                extra = "transfer=bt709:colorprim=bt709:colormatrix=bt709"
+                out_opts[flag] = f"{existing}:{extra}" if existing else extra
+            elif flag == "x265-params" and out_opts.get("vcodec") == "libx265":
+                existing = str(out_opts.get(flag, "") or "")
+                extra = "transfer=bt709:colorprim=bt709:colormatrix=bt709"
+                out_opts[flag] = f"{existing}:{extra}" if existing else extra
 
     from vidcraft.render import incremental as _incremental
 
@@ -1805,6 +1871,7 @@ def render_project(s: Settings, project: Project, assets: dict[str, Path], out: 
         out_opts=out_opts,
         audio_opts=audio_opts,
         delivery=delivery,
+        include_audio=include_audio,
         output_frames=output_frames,
         out_dur=out_dur,
         incremental=incremental,
@@ -1871,21 +1938,26 @@ def render_project(s: Settings, project: Project, assets: dict[str, Path], out: 
 
     _check()
     _report("assembly", len(segments) + 1, len(segments) + 2)
-    mixed = _mix_audio_bed(s, plan, assets, fps, out_dur,
-                           duck=getattr(project, "audio_duck", None) or None,
-                           loudness=getattr(project, "audio_loudness", None) or None,
-                           tmp=tmp, cache=cache,
-                           on_proc=on_proc, is_cancelled=cancel,
-                           asset_meta=meta, xfade_spans=xfade_spans)
+    mixed = None
+    if include_audio:
+        mixed = _mix_audio_bed(s, plan, assets, fps, out_dur,
+                               duck=getattr(project, "audio_duck", None) or None,
+                               loudness=getattr(project, "audio_loudness", None) or None,
+                               tmp=tmp, cache=cache,
+                               on_proc=on_proc, is_cancelled=cancel,
+                               asset_meta=meta, xfade_spans=xfade_spans)
     graph_kwargs: dict[str, Any] = {"cwd": tmp, "on_proc": on_proc, "is_cancelled": cancel}
     if hdr is None:
         # JPEG/PNG stills can carry a full-range (yuvj420p) signal through the
         # graph; convert to limited-range SDR so the delivered file matches the
         # requested yuv420p profile instead of failing the delivery check after
-        # a successful encode.
-        v = v.filter("scale", out_w, out_h, flags="lanczos", out_range="tv")
+        # a successful encode. HD outputs explicitly convert to BT.709 so the
+        # tag matches the pixel matrix even for BT.601/RGB sources.
+        scale_kwargs: dict[str, Any] = {"flags": "lanczos", "out_range": "tv"}
+        if sdr_hd:
+            scale_kwargs["out_color_matrix"] = "bt709"
+        v = v.filter("scale", out_w, out_h, **scale_kwargs)
         v = v.filter("format", out_pix_fmt)
-        out_opts["color_range"] = "tv"
     with _atomic_path(out) as _out_tmp:
         if mixed is not None:
             _run_graph(ffmpeg.output(v, mixed, str(_out_tmp), t=f"{out_dur:.3f}",
@@ -2712,15 +2784,6 @@ def _mix_audio_bed(s: Settings, plan, assets: dict[str, Path],
                                  base_shift_sec=_ashift(a.start_frame))
         fi = int(a.params.get("fade_in_frames", 0) or 0) / fps
         fo = int(a.params.get("fade_out_frames", 0) or 0) / fps
-        # ffmpeg>=9 alimiter workaround (see _edge_fade_for_limiter): a
-        # delayed bed with no fades spins forever on 9.1. The 50 ms edges
-        # sit before the timeline delay like user fades and are far inside
-        # every RMS/onset/duration tolerance; older ffmpeg is untouched.
-        edge = _edge_fade_for_limiter(
-            fi, fo, a.duration_frames / fps, _ffmpeg_major(s))
-        if edge is not None:
-            au = au.filter("afade", t="in", st=0, d=f"{edge[0]:.3f}")
-            au = au.filter("afade", t="out", st=f"{edge[1]:.3f}", d=f"{edge[0]:.3f}")
         if fi > 0:
             au = au.filter("afade", t="in", st=0, d=f"{fi:.3f}")
         if fo > 0:
@@ -2830,10 +2893,6 @@ def db_to_gain(db: float) -> float:
     return 10.0 ** (db / 20.0)
 
 
-#: Edge-fade length for the ffmpeg>=9 alimiter workaround below (50 ms).
-#: Verified on ffmpeg 9.1: 5 ms and 10 ms still hang, 50 ms renders.
-_FF9_EDGE_FADE_SEC = 0.05
-
 _FFMPEG_MAJOR_CACHE: dict[str, int] = {}
 
 
@@ -2860,24 +2919,23 @@ def _ffmpeg_major(s: Settings) -> int:
     return _FFMPEG_MAJOR_CACHE[key]
 
 
-def _edge_fade_for_limiter(fi_sec: float, fo_sec: float, clip_dur_sec: float,
-                           ffmpeg_major: int) -> tuple[float, float] | None:
-    """50 ms edge fades working around an ffmpeg>=9 alimiter hang.
+def _aac_coder_args(ffmpeg_major: int) -> list[str]:
+    """FFmpeg 9.x native-AAC coder override for raw argv callers.
 
-    Reproduced on ffmpeg 9.1 (BtbN static + gyan Windows CI build): a
-    delayed plain audio bed (``adelay`` + ``alimiter`` + ``apad``/``atrim``,
-    no fades) spins forever at 100% CPU with ``Non-monotonic DTS`` at the
-    aac encoder, while ffmpeg 8 completes the identical graph in seconds.
-    A genuine gain ramp anywhere before ``alimiter`` avoids it (verified:
-    5 ms and 10 ms still hang, 50 ms renders; clips that already carry
-    fades or gain envelopes never hung). Returns ``(d, out_start)`` for
-    ``afade in st=0 d`` + ``afade out st=out_start d``, or None when no
-    workaround is needed (older ffmpeg, user fades present, tiny clip).
+    FFmpeg 9.1 changed the native AAC default coder from ``twoloop`` to the
+    new ``nmr`` coder, which can spin forever on near-silent onsets (upstream
+    #25580, fixed after 9.1). ``twoloop`` is the pre-9.1 default and encodes
+    the same content reliably. Older/future majors keep their defaults.
     """
-    if ffmpeg_major < 9 or clip_dur_sec <= 0.02 or fi_sec > 0 or fo_sec > 0:
-        return None
-    d = min(_FF9_EDGE_FADE_SEC, clip_dur_sec / 4)
-    return (d, max(0.0, clip_dur_sec - d))
+    return ["-aac_coder", "twoloop"] if ffmpeg_major == 9 else []
+
+
+def _aac_audio_opts(audio_opts: dict[str, Any], ffmpeg_major: int) -> dict[str, Any]:
+    """Apply the FFmpeg 9.x AAC coder workaround to ffmpeg-python options."""
+    opts = dict(audio_opts)
+    if str(opts.get("acodec", "aac")) == "aac" and ffmpeg_major == 9:
+        opts.setdefault("aac_coder", "twoloop")
+    return opts
 
 
 def _canonical(obj: Any) -> str:
@@ -3120,7 +3178,7 @@ def compose_slot(s: Settings, base: Path, slot_source: Path, matte: Path,
         cmd += ["-frames:v", "1"]
     else:
         cmd += ["-map", "0:a?", "-c:v", "libx264", "-pix_fmt", "yuv420p",
-                "-c:a", "aac", "-shortest"]
+                "-c:a", "aac", *_aac_coder_args(_ffmpeg_major(s)), "-shortest"]
         if duration_sec is not None:
             cmd += ["-t", f"{float(duration_sec):.3f}"]
     cmd += [str(out)]

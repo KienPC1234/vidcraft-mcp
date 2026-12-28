@@ -1,0 +1,91 @@
+{
+  "format": "vidcraft.remotion.composition",
+  "version": 1,
+  "name": "Premium Product Launch",
+  "composition": "ProductLaunch",
+  "component": "ProductLaunchComposition",
+  "entry": "Root.tsx",
+  "component_entry": "Composition.tsx",
+  "license": "LicenseRef-VidCraft-Showcase",
+  "alpha": false,
+  "width": 1920,
+  "height": 1080,
+  "fps": {
+    "num": 30,
+    "den": 1
+  },
+  "duration_frames": 150,
+  "default_props": {
+    "brand": "AURORA",
+    "title": "Light, shaped for you.",
+    "subtitle": "A cinematic launch built from editable components, deterministic motion and frame-accurate timing.",
+    "price": "$249",
+    "badge": "NEW",
+    "primaryColor": "#2563EB",
+    "accentColor": "#22D3EE",
+    "backgroundColor": "#070B14",
+    "animationStyle": "spring",
+    "calloutText": "Editable props · Re-render in seconds",
+    "showCallout": true
+  },
+  "props_schema": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": [
+      "brand",
+      "title",
+      "subtitle"
+    ],
+    "properties": {
+      "brand": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 32
+      },
+      "title": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 80
+      },
+      "subtitle": {
+        "type": "string",
+        "maxLength": 220
+      },
+      "price": {
+        "type": "string",
+        "maxLength": 24
+      },
+      "badge": {
+        "type": "string",
+        "maxLength": 20
+      },
+      "primaryColor": {
+        "type": "string",
+        "pattern": "^#[0-9a-fA-F]{6}$"
+      },
+      "accentColor": {
+        "type": "string",
+        "pattern": "^#[0-9a-fA-F]{6}$"
+      },
+      "backgroundColor": {
+        "type": "string",
+        "pattern": "^#[0-9a-fA-F]{6}$"
+      },
+      "animationStyle": {
+        "type": "string",
+        "enum": [
+          "spring",
+          "fade",
+          "slide"
+        ]
+      },
+      "calloutText": {
+        "type": "string",
+        "maxLength": 80
+      },
+      "showCallout": {
+        "type": "boolean"
+      }
+    }
+  }
+}

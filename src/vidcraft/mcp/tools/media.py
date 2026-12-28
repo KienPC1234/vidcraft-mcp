@@ -245,8 +245,13 @@ def ai_status_impl() -> dict:
     try:
         from vidcraft import ai as _ai
         from vidcraft.media.fetch import status as cached_models
+        from vidcraft.remotion.probe import probe_remotion
 
-        return ok({**_ai.status(), "cached_weights": cached_models()})
+        return ok({
+            **_ai.status(),
+            "cached_weights": cached_models(),
+            "remotion": probe_remotion(),
+        })
     except Exception as e:  # noqa: BLE001
         return fail(e)
 

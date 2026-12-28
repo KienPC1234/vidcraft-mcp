@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import hashlib
 import tempfile
+import time
 from importlib import resources
 from pathlib import Path
 
@@ -63,18 +64,27 @@ def _extract_to_cache(ref: object, name: str) -> Path | None:
         return None
     digest = hashlib.sha256(data).hexdigest()[:16]
     target = _cache_dir() / f"{digest}-{name}"
-    try:
-        target.parent.mkdir(parents=True, exist_ok=True)
-        # Never write through a pre-existing symlink planted in the cache
-        # path (the directory name is derived from a public content hash).
-        if target.parent.is_symlink() or target.is_symlink():
-            return None
-        if target.is_file() and target.read_bytes() == data:
-            return target
-        write_bytes(target, data, durable=False)
-    except OSError:
-        return None
-    return target
+    # Concurrent extractors (threads/processes) may race to publish the same
+    # content-addressed target. On Windows a reader opening the target while
+    # another thread replaces it can transiently fail with a sharing error;
+    # retry and accept the final file once its bytes match.
+    for attempt in range(20):
+        try:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            # Never write through a pre-existing symlink planted in the cache
+            # path (the directory name is derived from a public content hash).
+            if target.parent.is_symlink() or target.is_symlink():
+                return None
+            if target.is_file() and target.read_bytes() == data:
+                return target
+            write_bytes(target, data, durable=False)
+            if target.is_file() and target.read_bytes() == data:
+                return target
+        except OSError:
+            if attempt == 19:
+                return None
+            time.sleep(min(0.005 * (attempt + 1), 0.1))
+    return None
 
 
 def packaged_yaml(name: str) -> Path | None:
@@ -140,26 +150,16 @@ def _packaged(name: str) -> Path | None:
             cached = _extract_to_cache(ref, name)
             if cached is not None:
                 return cached
-    # Fallback: source-tree layout (editable installs / repo checkout).
-    here = Path(__file__).resolve()
-    for parent in (here.parent, *here.parents):
-        cand = parent / "presets" / name if parent.name != "resources" else None
-        if cand is not None and cand.exists():
-            return cand
-    repo_root = here.parents[3] if len(here.parents) >= 4 else here.parent
-    cand = repo_root / "presets" / name
-    if cand.exists():
-        return cand
-    cwd = Path.cwd() / "presets" / name
-    return cwd if cwd.exists() else None
+    # Canonical resources live only under ``vidcraft/resources`` (also packaged
+    # in the wheel). The old presets/ mirror was removed to eliminate drift.
+    return None
 
 
 def load_yaml_resource(name: str, *, many: bool = False):
-    """Canonical YAML resource loader (``src/vidcraft/resources/`` is source of truth).
+    """Canonical YAML resource loader (``src/vidcraft/resources/`` is the only copy).
 
-    ``presets/*.yaml`` remains only as a byte-identical compatibility mirror
-    checked by tests; production code loads through this function so an
-    installed wheel and an editable checkout read the same packaged bytes.
+    Installed wheels and editable checkouts read the same packaged bytes, so
+    there is no second mirror to drift out of sync.
     """
     import yaml
 

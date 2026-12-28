@@ -1,5 +1,12 @@
 # VIDCraft Creator Experience Master Plan
 
+> **Nextgen reset note (2026-12-27):** sequential execution of P04–P12 is
+> paused as the primary queue. The plans below are preserved as historical
+> inputs. Active priorities, the capability-based architecture decision
+> (FFmpeg delivery + VCM + optional experimental Remotion), and stop/defer
+> decisions live in [Engineering priorities](engineering/NEXT_ACTIONS.md) and
+> the [Remotion evaluation](engineering/REMOTION_EVALUATION.md).
+
 ## Program Overview
 
 **VIDCRAFT CREATOR EXPERIENCE** is a 13-phase engineering and product program (`P00` to `P12`) designed to evolve VidCraft-MCP from a capable local editing engine into an approachable, fast, local-first AI video editing product.

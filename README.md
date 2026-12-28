@@ -140,9 +140,10 @@ In **Full Mode** (default `42` tools: `project_create`, `asset_ingest`, `timelin
 
 | Tier | Capabilities | Dependencies |
 |---|---|---|
-| **Core (Included)** | Timeline editing (`52` ops), transitions, Ken Burns motion, audio ducking/fades, UTF-8 captions, frame preview, MP4/SRT export, ZIP handoff | Python 3.11+, FFmpeg (`libass`) |
+| **Core (Included)** | Timeline editing (`53` ops), transitions, Ken Burns motion, audio ducking/fades, UTF-8 captions, frame preview, MP4/SRT export, ZIP handoff | Python 3.11+, FFmpeg (`libass`) |
 | **Optional: Local AI & Speech** | Faster Whisper transcription/alignment, OpenCLIP search, YOLOv8 detection, GTCRN speech cleanup, VieNeu neural TTS | Opt-in extras (`--extra stt`, `vision`, `text-ai`, `audio-ai`) + `vidcraft models fetch` |
-| **Optional: Code Video & HTML** | TSX/HTML/Tailwind motion modules and 3D GLB Product Orbit under browser isolation | `--extra codevideo-render` + Playwright Chromium (+ Node/esbuild/Tailwind) |
+| **Optional: Code Video & HTML** | VCM TSX/HTML/Tailwind motion modules and 3D GLB Product Orbit under browser isolation | `--extra codevideo-render` + Playwright Chromium (+ Node/esbuild/Tailwind) |
+| **Optional: Remotion (experimental)** | React/TSX compositions with editable props, local Player preview, and timeline overlays through the isolated Node worker | Operator-installed Node runtime under `integrations/remotion` or `VIDCRAFT_REMOTION_RUNTIME`; not bundled in the wheel ([guide](docs/REMOTION_OPTIONAL.md)) |
 
 Full matrix: [Capabilities Matrix](docs/CAPABILITIES.md).
 
@@ -160,9 +161,10 @@ Full matrix: [Capabilities Matrix](docs/CAPABILITIES.md).
 
 ## Known Limitations
 
-- **Platform verification**: Linux (`x86_64`) is verified across current checks; Windows Wave 13+/this branch native CI and macOS remain `NOT_VERIFIED` ([Current Status](docs/STATUS.md)).
+- **Platform verification**: Linux (`x86_64`) is verified across current checks; native Windows CI for the current architecture branch and macOS remain `NOT_VERIFIED` ([Current Status](docs/STATUS.md)).
 - **Versioning and handoff**: Independent variants, named snapshots, captions-only sync, delivery/safe-zone profiles, and offline package validate/import are verified on Linux; human usability evaluation and full Flagship A/B/C E2E remain open ([Release Notes](docs/RELEASE_NOTES.md), [RFC Gate](docs/rfcs/README.md)).
-- **Interactive UI**: Frame and video previews run via CLI/MCP artifacts today; a dedicated local Studio Web UI is planned (`P05`), and versioned creator Templates/Brand Kits are planned (`P04`).
+- **Interactive UI**: Local Studio review (`vidcraft studio`), templates, and brand kits are implemented (P04/P05). The Remotion Player prototype is a minimal editable preview, not a full editor ([Remotion guide](docs/REMOTION_OPTIONAL.md)).
+- **Remotion backend**: Optional and experimental. It requires an operator-installed Node runtime and a Remotion Company License where the free-license eligibility does not apply; full video rendering of heavy CSS compositions is slower than real time and remains Linux-verified only.
 - **Speech & autonomous workflows**: Automatic speech transcription/TTS requires opt-in local extras and explicit weight downloads; human listening evaluation (MOS) on natural multi-accent Vietnamese speech remains open.
 
 ---

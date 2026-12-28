@@ -425,6 +425,9 @@ def queue_render(settings, trust_store, project_id: str, p, assets: dict, meta: 
         }
         if plan.get("pix_fmt"):
             expected["pix_fmt"] = plan["pix_fmt"]
+        # The backend records the exact color tags it applied (HD SDR
+        # BT.709); verify them so a future regression cannot slip past QA.
+        expected.update(render_record.get("delivery_color") or {})
         try:
             delivery_qa = _qa.post_export(settings, out_path, "final",
                                           expected=expected)

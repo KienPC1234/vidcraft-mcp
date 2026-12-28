@@ -1,5 +1,12 @@
 # VIDCraft Creator Experience Progress
 
+> **Nextgen reset (2026-12-27):** this ledger remains the historical record of
+> P00–P12. The active architecture-reset branch is
+> `refactor/nextgen-architecture-remotion`; current verified behavior is in
+> [STATUS.md](STATUS.md), the optional Remotion adapter in
+> [REMOTION_OPTIONAL.md](REMOTION_OPTIONAL.md), and revised priorities in
+> [engineering/NEXT_ACTIONS.md](engineering/NEXT_ACTIONS.md).
+
 ## Program Overview
 
 - **Current development baseline**: `master` after P04-P10 integration

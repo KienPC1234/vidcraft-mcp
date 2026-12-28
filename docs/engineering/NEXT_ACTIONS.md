@@ -3,6 +3,50 @@
 Use [current status](../STATUS.md) for verified behavior and
 [engineering history](HISTORY.md) for past checkpoints.
 
+## Nextgen architecture reset (2026-12-27)
+
+**Architecture decision:** Option C — capability-based hybrid engine. FFmpeg
+remains the delivery backend; VCM remains the supported lightweight/legacy
+content type; Remotion is an optional **experimental** React/TSX adapter
+(packaged as a `.vcm` extension, exact-hash trusted, Linux-isolated worker).
+See [Remotion guide](../REMOTION_OPTIONAL.md). P00–P12 remain historical
+inputs, not an automatic implementation queue.
+
+| Tier | Priority | Acceptance evidence |
+|---|---|---|
+| 0 Foundation | Fix remaining correctness/security debt: one canonical commit path (`app.transactions.commit_ops` vs MCP patch), single safe-area source, TrustStore locking (done), remove tracked bytecode/dependency drift (done) | **Phase 2 done:** both entrypoints share `app.transactions.execute_timeline_transaction` with parity/security tests (`tests/test_phase2_timeline.py`); `design_tokens`/`creative_qa`/aspect presets read safe margins from `resources/formats.yaml` (`tests/test_phase2_quality.py`). |
+| 0 Foundation | Keep preview/export performance gains measured: cache hit hot path, probe cache, V1 seek extraction, incremental chunk reuse | re-run Wave 9 / Wave 13 preview + incremental benchmarks on the same host; no stale cache or pixel regressions |
+| 1 Differentiation | Harden optional Remotion adapter: persistent browser worker for repeated stills (<1 s target), GPU/`gl` experiments, cross-platform sandbox, render-quality QA (yuvj420p → yuv420p decision), license/telemetry docs | **Phase 2 progress (Linux):** bounded persistent per-project still worker measured **0.58–0.62 s** warm inside `bwrap` on the 640×360 smoke (1080p showcase 1.17–1.40 s, not <1 s); `renderMedia` normalized to `yuv420p/tv/bt709`; bundle cache publish locked/atomic with runtime-keyed dirs; Player asset/CSS imports fixed; wheel needs `VIDCRAFT_REMOTION_RUNTIME`. Remaining: native Windows/macOS E2E, GPU/WebGL adoption decision, P2 hardening items listed in `REMOTION_EVALUATION.md` §8.10. |
+| 1 Differentiation | Expand creative component library only when component reuse/quality is demonstrated; keep 10 high-quality components instead of shallow templates | contact-sheet review, Vietnamese diacritics checks, editable schema coverage |
+| 1 Differentiation | Close render-based Creative QA gaps (actual frame caption overflow, contrast, safe-zone, missing glyphs) and distinguish deterministic vs heuristic findings | **Phase 2 start:** rendered golden gradient/bars fixture verifies HD levels/gradient/BT.709 tags; safe-margin single source done. Remaining: lower-third/caption clipping and Vietnamese rendered-glyph goldens, advisory-only render sampling. |
+| 2 Creator experience | Agent workflow efficiency: consistent envelopes (Director fixed), bounded waits/poll metadata, structured job failures, shared Simple/Full app services | MCP calls and end-to-end latency benchmark, no duplicate preflight |
+| 2 Creator experience | Studio integration for the Remotion Player preview and editable props as an optional panel; brand/template kits already exist | opt-in loopback UI verification; no Remotion runtime required for core Studio |
+| 3 Production workflows | Text-based editing/podcast shorts/batch production already exist; harden with real media evaluation instead of adding surface | measured accuracy, human review, failure recovery |
+| 4 Expansion | Additional providers, marketplace/plugin SDK, hosted/uploaded Remotion code | deferred until licensing review and demand evidence |
+
+**Phase 2.5 (2026-12-28) direction:** keep FFmpeg as the delivery default and
+freeze browser-VCM feature growth; keep Remotion optional/experimental and
+frozen behind exact-hash trust with an explicit owner/expiry decision (do not
+promote it to primary). Next cleanup candidates, in order: move
+`scene_staging._safe_background` then delete the five production-dead modules
+(~1,041 lines); split shared package/trust/timeline helpers out of
+`render/codevideo_render.py`; add end-to-end preflight/export coverage for
+Remotion timeline clips; keep the shared `.vcm` package/trust/authoring/cache
+layer engine-agnostic. Evidence and matched 640×360 benchmarks are in
+[REMOTION_EVALUATION.md §8.12](REMOTION_EVALUATION.md).
+
+**Stop expanding:** VCM React-like primitive/component surface (duplicates
+Remotion); new MCP tools for one-off actions (extend existing typed actions);
+second timeline/project/cache/job systems; YAML mirrors; default heavy ML or
+browser dependencies.
+
+**Deferred:** P12 marketplace/plugin SDK; hosted Remotion rendering service;
+browser-side `@remotion/web-renderer` delivery (evaluated from official docs
+only, not implemented); OCIO adapters on stock FFmpeg; 4K/GPU parity claims
+without hardware-specific native verification.
+
+## Historical priorities (pre-reset)
+
 | Priority | Work | Acceptance evidence |
 |---|---|---|
 | 1 | Validate native Windows preview, export, jobs, project storage, fonts and browser workflows | Recorded CI runs or equivalent native test runs on the current revision |

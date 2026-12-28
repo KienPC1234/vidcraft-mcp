@@ -81,6 +81,9 @@ def _run(cmd: list[str], timeout: int = 300) -> str:
 
 def _open_fd_snapshot() -> dict[int, str]:
     fds: dict[int, str] = {}
+    if not sys.platform.startswith("linux"):
+        # /proc is Linux-only; the soak still runs, fd-leak checks are no-op.
+        return fds
     fd_dir = Path("/proc/self/fd")
     for entry in fd_dir.iterdir():
         try:
@@ -93,6 +96,9 @@ def _open_fd_snapshot() -> dict[int, str]:
 
 def _descendant_processes(root_pid: int) -> list[dict[str, Any]]:
     children_map: dict[int, list[tuple[int, str, str]]] = {}
+    if not sys.platform.startswith("linux"):
+        # /proc is Linux-only; process-tree checks are no-op elsewhere.
+        return []
     for entry in Path("/proc").iterdir():
         if not entry.name.isdigit():
             continue

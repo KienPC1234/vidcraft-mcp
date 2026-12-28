@@ -31,18 +31,6 @@ def _transition_backend(transition_id: str) -> str | None:
     return NATIVE_XFADE.get(transition_id)
 
 
-_NATIVE_XFADE_MAP = {
-    "transition.crossfade": "fade",
-    "transition.dip_to_black": "fadeblack",
-    "transition.wipe_left": "wipeleft",
-    "transition.wipe_right": "wiperight",
-    "transition.wipe_up": "wipeup",
-    "transition.wipe_down": "wipedown",
-    "transition.slide_left": "slideleft",
-    "transition.slide_right": "slideright",
-}
-
-
 def preflight(project: Project, assets: dict, asset_meta: dict | None = None,
               settings: object | None = None,
               seq: dict | None = None,
@@ -312,6 +300,7 @@ def _check_vcm(project: Project, seq: dict | None, blocks: list[str],
     """
     store = trust_store if trust_store is not None else TrustStore()
     probe = None
+    remotion_probe: dict[str, Any] | None = None
     seen: set[tuple[str, str]] = set()
 
     def _vcm_block(clip, track_id: str, label: str) -> str | None:
@@ -319,13 +308,33 @@ def _check_vcm(project: Project, seq: dict | None, blocks: list[str],
         from vidcraft.render.model_slots import uses_model_slots
         from vidcraft.settings import Settings
 
-        nonlocal probe
+        nonlocal probe, remotion_probe
         ref = clip.vcm
         head = f"{label} on {track_id} ({ref.module_id}#{ref.entrypoint})"
         if not store.is_trusted(ref.module_hash):
             return (f"VCM_UNTRUSTED: {head} — module hash "
                     f"{ref.module_hash} is not approved in the trust store; "
                     "hybrid overlay rendering only executes trusted packages")
+        if str(getattr(ref, "backend", "vcm")) == "remotion":
+            if ref.bindings:
+                ports = ", ".join(sorted(ref.bindings))
+                return (f"UNSUPPORTED: {head} uses media bindings ({ports}); "
+                        "the Remotion adapter does not bind project assets")
+            ignored = _vcm_ignored_features(clip)
+            if ignored:
+                return (f"UNSUPPORTED: {head} sets {', '.join(ignored)}; the "
+                        "Remotion timeline path pre-renders the module as an "
+                        "overlay movie and does not apply these clip features, "
+                        "so the result would be wrong rather than slower")
+            if remotion_probe is None:
+                from vidcraft.remotion.probe import probe_remotion
+
+                remotion_probe = probe_remotion()
+            if not remotion_probe.get("configured"):
+                reason = str(remotion_probe.get("reason", "not configured"))
+                return (f"NEEDS_EXTRA: {head} needs the optional Remotion runtime: "
+                        f"{reason}")
+            return None
         if isinstance(settings, Settings):
             from vidcraft.render.codevideo_render import (
                 has_local_vcm_module,
@@ -686,16 +695,50 @@ def _check_asset_kind(track, clip, info: dict, blocks: list[str], warns: list[st
                       f"references {kind} {clip.asset_id} (need audio|video)")
 
 
+def _system_font_families() -> set[str] | None:
+    """Installed system font families via ``fc-list`` or native font scan.
+
+    Returns ``None`` when no verifier is available so strict QA keeps emitting
+    ``FONT_UNVERIFIED`` instead of assuming fonts resolve.
+    """
+    import shutil
+    import subprocess
+
+    fc_list = shutil.which("fc-list")
+    if fc_list:
+        try:
+            r = subprocess.run([fc_list, ":family", "family"], capture_output=True,
+                               timeout=15, shell=False)
+            if r.returncode == 0:
+                raw = (r.stdout.decode("utf-8", errors="replace")
+                       if isinstance(r.stdout, bytes) else (r.stdout or ""))
+                families = {
+                    part.strip().casefold()
+                    for line in raw.splitlines()
+                    for part in line.split(",")
+                    if part.strip()
+                }
+                return families
+        except Exception:  # noqa: BLE001 - fall back to native font scan
+            pass
+    try:
+        from vidcraft.render.design_tokens import native_system_font_families
+
+        native = native_system_font_families()
+    except Exception:  # noqa: BLE001
+        native = None
+    return set(native) if native else None
+
+
 def _check_fonts(project: Project, settings: object | None = None,
                  meta: dict | None = None, assets: dict | None = None) -> list[str]:
     """Caption fonts must resolve: ingested project fonts first (by declared
-    family), then the global stack via fontconfig. libass falls back silently,
-    which changes the look without warning. So we warn first.
+    family), then the global stack via fontconfig (or a native font scan on
+    hosts without fc-list). libass falls back silently, which changes the
+    look without warning. So we warn first.
 
     The stack lives in one place (settings.caption_fonts, VIDCRAFT_FONTS
     override); any resolvable entry silences the check."""
-    import shutil
-    import subprocess
     from pathlib import Path
 
     clips = [c for t in project.tracks if t.type == "text" for c in t.clips
@@ -707,7 +750,7 @@ def _check_fonts(project: Project, settings: object | None = None,
     for aid, info in (meta or {}).items():
         if not isinstance(info, dict) or info.get("kind") != "font":
             continue
-        fam = str(info.get("font_family", "") or "").strip().lower()
+        fam = str(info.get("font_family", "") or "").strip().casefold()
         if not fam:
             continue
         p = (assets or {}).get(aid)
@@ -716,28 +759,24 @@ def _check_fonts(project: Project, settings: object | None = None,
     stack = list(getattr(settings, "caption_fonts", None) or ("DejaVu Sans",))
     required = list(dict.fromkeys(
         stack + [(getattr(c, "font_family", "") or "").strip() for c in clips if (getattr(c, "font_family", "") or "").strip()]))
-    if shutil.which("fc-list") is None:
-        pending = [n for n in required if n.lower() not in bundled]
+    families = _system_font_families()
+    if families is None:
+        pending = [n for n in required if n.casefold() not in bundled]
         if not pending:
             return []
-        return [f"FONT_UNVERIFIED: no fc-list; cannot confirm {pending} resolve "
-                "(project fonts are staged, system faces assumed)"]
-    try:
-        r = subprocess.run(["fc-list", ":family", "family"], capture_output=True,
-                           timeout=15, shell=False)
-    except Exception:  # noqa: BLE001
-        return ["FONT_UNVERIFIED: fc-list failed; cannot confirm caption fonts resolve"]
-    fams = r.stdout.decode("utf-8", errors="replace").lower() if isinstance(r.stdout, bytes) else (r.stdout or "").lower()
+        return [f"FONT_UNVERIFIED: no font verifier (fc-list/font scan); cannot confirm "
+                f"{pending} resolve (project fonts are staged, system faces assumed)"]
     out = []
     for i, name in enumerate(required):
-        if name.lower() in bundled or name.lower() in fams:
+        key = name.casefold()
+        if key in bundled or key in families:
             continue
         if i < len(stack):
             out.append(f"FONT_FALLBACK: {name} not found; using next stack entry")
         else:
             out.append(f"FONT_CLIP_UNRESOLVED: caption family '{name}' matches no project "
                        "font and no system face; libass will substitute silently")
-    if out and all(n.lower() not in bundled and n.lower() not in fams for n in stack):
+    if out and all(n.casefold() not in bundled and n.casefold() not in families for n in stack):
         out.append(f"FONT_MISSING: none of {stack} found; libass will substitute silently")
     return out
 
@@ -815,6 +854,10 @@ def _probe_delivery(s, path, timeout: int = 30) -> dict:
         "height": int(video.get("height") or 0),
         "fps": str(video.get("avg_frame_rate") or video.get("r_frame_rate") or "0/1"),
         "pix_fmt": str(video.get("pix_fmt") or ""),
+        "color_range": str(video.get("color_range") or "").lower(),
+        "color_space": str(video.get("color_space") or "").lower(),
+        "color_primaries": str(video.get("color_primaries") or "").lower(),
+        "color_transfer": str(video.get("color_transfer") or "").lower(),
         "bit_depth": _bit_depth(video.get("pix_fmt", ""), video.get("bits_per_raw_sample", "")),
         "acodec": str(audio.get("codec_name", "") or "").lower(),
         "channels": int(audio.get("channels") or 0),
@@ -877,6 +920,13 @@ def _delivery_checks(actual: dict, expected: dict) -> tuple[list[dict], list[str
         exp_bits = int(expected["bit_depth"])
         add("bit_depth", exp_bits, actual["bit_depth"],
             actual["bit_depth"] == exp_bits, unverified=actual["bit_depth"] is None)
+    for tag in ("color_range", "color_space", "color_primaries", "color_transfer"):
+        if expected.get(tag):
+            exp_tag = str(expected[tag]).strip().lower()
+            act_tag = str(actual.get(tag, "")).strip().lower()
+            # Required color metadata missing from the probe is a mismatch,
+            # not an "unverified" warning: HD SDR delivery must declare it.
+            add(tag, exp_tag, act_tag, act_tag == exp_tag)
     acodec = expected.get("audio_codec", expected.get("acodec"))
     if acodec:
         exp = str(acodec).strip().lower()
@@ -924,10 +974,11 @@ def post_export(s, path, profile: str = "final", expected: dict | None = None) -
     Skips gracefully when the file is too long for in-RAM audio analysis.
 
     expected (optional) verifies the delivery against the request via ffprobe:
-    vcodec/codec, width, height, fps, pix_fmt, bit_depth, audio_codec/acodec,
+    vcodec/codec, width, height, fps, pix_fmt, bit_depth, color_range,
+    color_space, color_primaries, color_transfer, audio_codec/acodec,
     channels, sample_rate, audio_bitrate (kbps), duration_sec/duration (+
-    duration_tolerance). Mismatches block; missing/unprobeable files block
-    with a reason instead of raising."""
+    duration_tolerance). Mismatches (including missing required color tags)
+    block; missing/unprobeable files block with a reason instead of raising."""
     from vidcraft.media import audio_dsp as _dsp
     from vidcraft.render import frames as _frames
     from vidcraft.render import scan as _scan

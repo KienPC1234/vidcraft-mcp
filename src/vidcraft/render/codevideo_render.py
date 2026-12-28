@@ -213,6 +213,13 @@ _FX_FILE = "fx.mp4"
 _META_FILE = "meta.json"
 _FRAME_PATTERN = "frame_%06d.png"
 
+# Bounded process-local cache of validated package inspections. Identity
+# includes file size + mtime_ns so any package replacement misses; trust is
+# still re-checked by callers on every frame and is never cached here.
+_PACKAGE_MATCH_CACHE: OrderedDict[tuple[Any, ...], dict[str, Any]] = OrderedDict()
+_PACKAGE_MATCH_CACHE_MAX = 64
+_PACKAGE_MATCH_LOCK = threading.Lock()
+
 
 def supported_roles() -> list[str]:
     """Roles with a real executor (advertised); the rest stay experimental."""
@@ -752,6 +759,16 @@ def _cache_root(s: Settings) -> Path:
     return s.shared_cache_dir / "render" / "vcm"
 
 
+def _sha256_path(path: Path) -> str:
+    import hashlib
+
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
 def _cached_movie(cache_dir: Path, key: str, filename: str,
                   *, require_isolated: bool = False) -> Path | None:
     """Validate the recorded identity, size, and isolation posture of a derived VCM movie."""
@@ -767,6 +784,14 @@ def _cached_movie(cache_dir: Path, key: str, filename: str,
         return None
     if (not isinstance(meta, dict) or meta.get("key") != key or size <= 0
             or meta.get("movie_bytes") != size):
+        return None
+    expected_sha = str(meta.get("movie_sha256", ""))
+    if not expected_sha:
+        return None
+    try:
+        if _sha256_path(movie) != expected_sha:
+            return None
+    except OSError:
         return None
     if require_isolated:
         iso = meta.get("isolation")
@@ -799,6 +824,7 @@ def _write_meta(path: Path, key: str, *, module_id: str, module_hash: str,
         "key": key,
         "renderer_version": RENDERER_VERSION,
         "movie_bytes": (path.parent / _OVERLAY_FILE).stat().st_size,
+        "movie_sha256": _sha256_path(path.parent / _OVERLAY_FILE),
         "module_id": module_id,
         "module_hash": module_hash,
         "entry": entry,
@@ -821,6 +847,21 @@ def _write_meta(path: Path, key: str, *, module_id: str, module_hash: str,
 
 def _package_matches(package: Path, module_id: str, module_hash: str) -> dict | None:
     """Inspect a package and return its info only on an exact id+hash match."""
+    cache_key: tuple[Any, ...] | None = None
+    try:
+        st = package.stat()
+        cache_key = (
+            str(package.resolve()), st.st_size, st.st_mtime_ns, st.st_ctime_ns,
+            int(getattr(st, "st_dev", 0)), int(getattr(st, "st_ino", 0)),
+            module_id, module_hash,
+        )
+        with _PACKAGE_MATCH_LOCK:
+            cached = _PACKAGE_MATCH_CACHE.get(cache_key)
+            if cached is not None:
+                _PACKAGE_MATCH_CACHE.move_to_end(cache_key)
+                return cached
+    except OSError:
+        cache_key = None
     try:
         info = inspect_package(package)
     except Exception:  # noqa: BLE001 - a broken neighbour never hides a good one
@@ -830,6 +871,12 @@ def _package_matches(package: Path, module_id: str, module_hash: str) -> dict | 
         return None
     if _hash_hex(info.get("sha256", "")) != module_hash:
         return None
+    if cache_key is not None:
+        with _PACKAGE_MATCH_LOCK:
+            _PACKAGE_MATCH_CACHE[cache_key] = info
+            _PACKAGE_MATCH_CACHE.move_to_end(cache_key)
+            while len(_PACKAGE_MATCH_CACHE) > _PACKAGE_MATCH_CACHE_MAX:
+                _PACKAGE_MATCH_CACHE.popitem(last=False)
     return info
 
 
@@ -1251,6 +1298,7 @@ def _write_fx_meta(path: Path, key: str, *, module_id: str, module_hash: str,
         "key": key,
         "renderer_version": FX_RENDERER_VERSION,
         "movie_bytes": (path.parent / _FX_FILE).stat().st_size,
+        "movie_sha256": _sha256_path(path.parent / _FX_FILE),
         "module_id": module_id,
         "module_hash": module_hash,
         "entry": entry,
@@ -2247,11 +2295,27 @@ def _verified_module(
         package_sha = _hash_hex(info.get("sha256", ""))
         if not package_sha or not store.is_trusted(package_sha):
             raise _module_untrusted(ref.module_id, package_sha or module_hash)
-        if require_browser:
-            capability = probe_render()
-            if not capability.get("configured"):
-                raise _needs_extra(capability.get("reason", "not configured"))
         manifest = info["manifest"]
+        runtime_type = str(getattr(manifest.runtime, "type", "browser-html"))
+        expected_backend = "remotion" if runtime_type == "remotion" else "vcm"
+        if str(getattr(ref, "backend", "vcm")) != expected_backend:
+            raise err(
+                "SCHEMA",
+                f"clip {clip.id!r} declares backend {getattr(ref, 'backend', 'vcm')!r} "
+                f"but module {ref.module_id!r} uses runtime {runtime_type!r}",
+                location={"clip_id": clip.id, "module_id": ref.module_id},
+                details={"backend": getattr(ref, "backend", "vcm"), "runtime": runtime_type},
+                suggestions=[{"hint": f"use add_vcm_clip/set_vcm_module with backend={expected_backend!r}"}],
+            )
+        if require_browser:
+            if runtime_type == "remotion":
+                from vidcraft.remotion.probe import require_remotion
+
+                require_remotion()
+            else:
+                capability = probe_render()
+                if not capability.get("configured"):
+                    raise _needs_extra(capability.get("reason", "not configured"))
         entrypoints = {ep.id: ep for ep in manifest.entrypoints}
         entrypoint = entrypoints.get(ref.entrypoint)
         if entrypoint is None:
@@ -2999,6 +3063,72 @@ def prepare_codevideo_project(
                 report["isolation"] = _sanitize_isolation_meta(isolation_info)
             iso_tag = _isolation_tag(resolved_sandbox, isolation_info)
             require_isolated = _is_info_enforced(isolation_info)
+            # Optional Remotion backend: render through the isolated Node
+            # worker and hand the result to the same FFmpeg asset replacement
+            # path used by VCM. Trust is already enforced by _verified_module.
+            if str(getattr(manifest.runtime, "type", "browser-html")) == "remotion":
+                from vidcraft.remotion.timeline import prepare_remotion_clip_asset
+
+                duration = int(original.duration_frames)
+                src_in = int(original.src_in)
+                if duration <= 0:
+                    raise err(
+                        "SCHEMA",
+                        f"Remotion clip {original.id!r} has no duration to render",
+                        location={"clip_id": original.id, "duration_frames": duration},
+                    )
+                if src_in < 0:
+                    raise err(
+                        "SCHEMA",
+                        f"Remotion clip {original.id!r} has a negative src_in",
+                        location={"clip_id": original.id, "src_in": src_in},
+                        suggestions=[{"hint": "trim forward or set src_in to 0"}],
+                    )
+                comp_fps = Fraction(manifest.canvas.fps.num, max(manifest.canvas.fps.den, 1))
+                local_frames = [
+                    int(ref.local_offset_frames) + _local_frame(i, src_in, comp_fps, project_fps_frac)
+                    for i in range(duration)
+                ]
+                module_duration = int(manifest.canvas.duration_frames)
+                if module_duration > 0 and local_frames and local_frames[-1] >= module_duration:
+                    raise _frame_range_outside(
+                        original.id, local_frames[0], local_frames[-1],
+                        module_duration, ref.module_id)
+                rendered = prepare_remotion_clip_asset(
+                    s,
+                    package=package,
+                    package_sha=package_sha,
+                    manifest=manifest,
+                    props=dict(ref.props or {}),
+                    local_frames=local_frames,
+                    project_fps=project_fps_frac,
+                    width=int(project.canvas.width),
+                    height=int(project.canvas.height),
+                    cancel=cancel,
+                    require_os_isolation=require_isolated,
+                )
+                remotion_key = str(rendered["key"])
+                remotion_asset_id = f"remotion_{remotion_key[:12]}"
+                adapter = rendered.get("adapter") or {}
+                report.setdefault("remotion", []).append({
+                    "key": remotion_key,
+                    "canvas": [int(project.canvas.width), int(project.canvas.height)],
+                    "alpha": bool(rendered["alpha"]),
+                    "sandbox": str(adapter.get("sandbox", "unknown")),
+                    "isolation_requested": str(adapter.get("isolation_requested", "unknown")),
+                })
+                if rendered["rendered"]:
+                    report["rendered"] += 1
+                    report["frames"] += duration
+                else:
+                    report["cached"] += 1
+                _replace_vcm_clip(
+                    prepared, track, original, remotion_asset_id,
+                    Path(rendered["path"]), out_assets, out_meta, report,
+                    remotion_key, duration=duration,
+                    alpha=bool(rendered["alpha"]),
+                )
+                continue
             # H3 frame-input roles render through the managed-Chromium frame
             # loop over host-decoded RGBA and encode opaque H.264 (never an
             # alpha overlay); every other role keeps the H1/H2 path below.

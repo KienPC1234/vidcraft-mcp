@@ -389,12 +389,19 @@ def test_browser_pool_reuse_lru_ttl_trust_isolation_and_cancel(tmp_path, monkeyp
         trust.approve(hashes[0].removeprefix("sha256:"), level="local", package_id="org.vidcraft.pool.0")
 
         # Isolation separation: unisolated SandboxProfile(helper="none") creates a separate session key (never reuses bwrap session).
+        # On a host with no OS sandbox the default session is already unisolated, so
+        # helper="none" legitimately resolves to the same pool key.
         unisolated_sb = SandboxProfile(helper="none", policy="ISOLATION_BEST_EFFORT")
         _ = codevideo_render.capture_overlay_frame(
             s, proj, clip0, 1, trust_store=trust, assets=assets, meta=meta, sandbox=unisolated_sb,
         )
-        assert starts == 2
-        assert len(codevideo_render._PREVIEW_BROWSER_POOL) == 2
+        default_sandbox, _ = codevideo_render._resolve_isolation(s, None)
+        if default_sandbox is not None:
+            assert starts == 2
+            assert len(codevideo_render._PREVIEW_BROWSER_POOL) == 2
+        else:
+            assert starts == 1
+            assert len(codevideo_render._PREVIEW_BROWSER_POOL) == 1
 
         # LRU eviction: filling > 3 distinct module sessions keeps pool size capped at 3.
         for i in range(1, 4):

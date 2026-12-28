@@ -818,6 +818,9 @@ def build_package(
 _KNOWN_COMPILERS: tuple[dict[str, Any], ...] = (
     {"name": "vidcraft-copy-build", "version": "1", "bundler": None},
     {"name": "vidcraft-controlled-build", "version": "1", "bundler": "esbuild"},
+    # Optional Remotion packages retain source and bundle in the isolated
+    # Node worker; packaging itself runs no JavaScript.
+    {"name": "vidcraft-remotion-package", "version": "1", "bundler": None},
 )
 
 _LOCK_REQUIRED_KEYS: tuple[str, ...] = (

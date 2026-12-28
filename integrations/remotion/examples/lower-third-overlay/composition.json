@@ -1,0 +1,67 @@
+{
+  "format": "vidcraft.remotion.composition",
+  "version": 1,
+  "name": "Transparent Lower Third Overlay",
+  "composition": "LowerThirdOverlay",
+  "component": "LowerThirdOverlayComposition",
+  "entry": "Root.tsx",
+  "component_entry": "Composition.tsx",
+  "license": "LicenseRef-VidCraft-Showcase",
+  "alpha": true,
+  "width": 1920,
+  "height": 1080,
+  "fps": {
+    "num": 30,
+    "den": 1
+  },
+  "duration_frames": 120,
+  "default_props": {
+    "name": "Nguyễn Minh Anh",
+    "role": "Creative Director",
+    "accentColor": "#22D3EE",
+    "primaryColor": "#2563EB",
+    "textColor": "#F8FAFC",
+    "backgroundColor": "#0B1220",
+    "eyebrow": "LIVE FROM STUDIO"
+  },
+  "props_schema": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": [
+      "name",
+      "role"
+    ],
+    "properties": {
+      "name": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 60
+      },
+      "role": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 60
+      },
+      "eyebrow": {
+        "type": "string",
+        "maxLength": 40
+      },
+      "accentColor": {
+        "type": "string",
+        "pattern": "^#[0-9a-fA-F]{6}$"
+      },
+      "primaryColor": {
+        "type": "string",
+        "pattern": "^#[0-9a-fA-F]{6}$"
+      },
+      "textColor": {
+        "type": "string",
+        "pattern": "^#[0-9a-fA-F]{6}$"
+      },
+      "backgroundColor": {
+        "type": "string",
+        "pattern": "^#[0-9a-fA-F]{6}$"
+      }
+    }
+  }
+}

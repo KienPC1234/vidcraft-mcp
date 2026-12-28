@@ -148,9 +148,10 @@ def render_audio_only(s: Settings, project: Project, assets: dict[str, Path],
     mixed = (mixed.filter("apad")
              .filter("atrim", duration=exact)
              .filter("asetpts", "PTS-STARTPTS"))
+    audio_opts = ffmpeg_backend._aac_audio_opts(
+        _audio_opts(target, bitrate, channels), ffmpeg_backend._ffmpeg_major(s))
     ffmpeg_backend._run_graph(
-        ffmpeg.output(mixed, str(target), t=exact,
-                      **_audio_opts(target, bitrate, channels)),
+        ffmpeg.output(mixed, str(target), t=exact, **audio_opts),
         s, cwd=tmp, on_proc=on_proc, is_cancelled=is_cancelled)
 
     if not target.exists() or target.stat().st_size == 0:
