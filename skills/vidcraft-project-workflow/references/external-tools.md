@@ -1,9 +1,11 @@
 # Working with external creative tools
 
-VidCraft does not install or launch external applications. The AI host
-coordinates VidCraft MCP and any user-configured external MCP servers or CLIs,
-and hands standard media files into the project. Read the full contract and
-security boundaries in [Interoperability](../../../docs/INTEROPERABILITY.md).
+VidCraft does not install external creative applications or add new launch
+paths. The AI host coordinates VidCraft MCP and any user-configured external
+MCP servers or CLIs, and hands standard media files into the project (existing
+optional FFmpeg/browser/Remotion/whisper.cpp integrations are unchanged). Read
+the full contract and security boundaries in
+[Interoperability](../../../docs/INTEROPERABILITY.md).
 
 ## Choose the lightest handoff
 
@@ -72,10 +74,13 @@ security boundaries in [Interoperability](../../../docs/INTEROPERABILITY.md).
   artifact and source match; `SOURCE_CHANGED`/`SOURCE_MISSING` means the
   editable source moved or changed while the rendered artifact stays usable;
   `ARTIFACT_MISSING`/`ARTIFACT_CHANGED` needs relink or replacement; a missing
-  external application only reports `editing_available=false`.
+  external application reports `source.editing_available=false` plus an
+  `APPLICATION_NOT_DETECTED` diagnostic, while the artifact stays playable.
 - To update the timeline after the external tool exports a new version:
   1. `project_maintain(action="compatibility", project_id=..., asset_id=...,
-     replacement_path="...")` if you want a standalone report.
+     replacement_path="...")` for a report (with `asset_id` it returns the same
+     dry-run shape as `replace_asset`; `asset_id` alone returns
+     `technical_verdict` + `project_compatibility`).
   2. `project_maintain(action="replace_asset", project_id=..., asset_id=...,
      replacement_path="...", dry_run=true, base_revision=...)`.
   3. Read `status`, `compatibility.conflicts`, `usages` and `clips_preserved`.
@@ -85,23 +90,31 @@ security boundaries in [Interoperability](../../../docs/INTEROPERABILITY.md).
      If `status="review_required"`, review warnings (aspect/alpha/audio/color/
      VFR) and commit with `dry_run=false` plus `allow_review_required=true`.
   4. Rerun `render_preview`/QA and `render_export`; to undo, call
-     `project_maintain(action="revert_asset", project_id=..., asset_id=...)`.
+     `project_maintain(action="revert_asset", project_id=..., asset_id=...,
+     dry_run=true)` first. Revert revalidates against current timeline usages
+     with the same conflict/review rules (including
+     `allow_review_required=true` after review).
 - Missing tool recovery: if the external application or source is gone, do
   not re-render or delete the artifact. The project reopens and exports from
   the rendered artifact. Relink a moved source with `link_source` (metadata
   only). Relink missing rendered media with `project_maintain(action="relink")`.
 - Portable handoff: `project_maintain(action="package", include_sources=true)`
   can bundle single referenced external source files outside the project
-  folder (never `node_modules`, virtual environments, `.env`, credentials,
-  model weights, symlinks or external directories). Source files already
-  inside the project folder are always part of the project archive (hash
-  checked); without `include_sources`, external references are recorded and
-  the recipient relinks them.
+  folder (up to 128 MiB each; never `node_modules`, virtual environments,
+  `.env*`/credential paths, model weights, symlinks or external directories).
+  Non-excluded source files already inside the project folder travel with the
+  project archive (they are not subject to the 128 MiB external cap; sha256 is
+  verified when a fingerprint was recorded). Without `include_sources`,
+  external references are recorded and the recipient relinks them. Missing
+  sources are warnings; a changed linked source fails packaging rather than
+  shipping stale bytes.
 
 ## Verification honesty
 
-Report how a workflow was verified: `VERIFIED_LIVE`/`VERIFIED_CLI`/`VERIFIED_MCP`
-for an actual external tool run, `VERIFIED_FILE_HANDOFF` for generic standard
-files, `MOCKED_ONLY`, `NOT_INSTALLED`, `NOT_CONFIGURED`, `NOT_TESTED` or
-`UNSUPPORTED`. Never claim an external tool ran when only a generic fixture or
-documentation was used.
+Report how a workflow was verified: `VERIFIED_CLI`/`VERIFIED_MCP`/`VERIFIED_LIVE`
+for an actual external tool run (state the transport; a local stdio smoke is
+not a host-orchestrated run), `VERIFIED_FILE_HANDOFF` for the handoff path,
+`VERIFIED_GENERIC_FIXTURE` when media came from a generic synthetic fixture
+rather than the target tool, `RESEARCH_ONLY` for docs-only work, `MOCKED_ONLY`,
+`NOT_INSTALLED`, `NOT_CONFIGURED`, `NOT_TESTED` or `UNSUPPORTED`. Never claim
+an external tool ran when only a generic fixture or documentation was used.

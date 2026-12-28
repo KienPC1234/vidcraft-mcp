@@ -7,8 +7,10 @@ manifest and timeline. This guide covers the shared handoff contracts, linked
 external sources, safe artifact replacement and image sequences.
 
 Video, audio, still-image, font, LUT and GLB asset operations are unchanged
-from [Capabilities](CAPABILITIES.md). No external application is installed,
-launched or embedded by VidCraft, and source files are treated as data only.
+from [Capabilities](CAPABILITIES.md). This phase installs, launches or embeds
+no new external creative application, dependency or MCP discovery; existing
+optional integrations (FFmpeg, browser runtime, Remotion adapter, whisper.cpp
+STT) are unchanged, and linked source files are treated as data only.
 
 ## Handoff model
 
@@ -94,12 +96,20 @@ or a candidate replacement before changing a project:
 {"action": "compatibility", "project_id": "<project_id>", "asset_id": "<asset_id>", "replacement_path": "/approved/.../v2.mov"}
 ```
 
-The report returns normalized `technical` fields, a `technical_verdict`
-object (`{"verdict": "supported_direct"|"supported_with_conversion"|
-"requires_review"|"unsupported", "checks": [...]}`) and a
-`project_compatibility` object (including `.verdict`) comparing dimensions,
-aspect ratio, project timebase and audio layout. Checks never transcode
-automatically; conversion decisions stay with existing render/QA rules.
+The report shape depends on the request:
+
+- `asset_id` only: returns normalized `technical` fields, a `technical_verdict`
+  object (`{"verdict": "supported_direct"|"supported_with_conversion"|
+  "requires_review"|"unsupported", "checks": [...]}`) and a
+  `project_compatibility` object (including `.verdict`) comparing dimensions,
+  aspect ratio, project timebase and audio layout.
+- `asset_id` + `replacement_path`: delegates to the `replace_asset` dry-run
+  report (`status`, `compatible`, `would_apply`, `usages`, `technical`,
+  `compatibility` containing `project_compatibility`).
+- `replacement_path` only: returns `technical` and `project_compatibility`.
+
+Checks never transcode automatically; conversion decisions stay with existing
+render/QA rules.
 
 ## Linked external sources
 
@@ -248,19 +258,23 @@ Portability expectations:
 
 ## External creative tool catalog
 
-All tools below stay **external and optional**: VidCraft ships zero tool
-integrations in its Python package, adds no mandatory dependency and runs no
-installation or MCP configuration. Integration methods follow the handoff
-levels above. "New production LOC" is VidCraft runtime code attributable to the
-tool in this phase (Phase 5A shared handoff code is listed in the Phase 5 PR,
-not duplicated per tool).
+All tools below stay **external and optional**: this phase adds zero new tool
+integrations or dependencies, and runs no installation or MCP configuration.
+Existing optional integrations (FFmpeg, browser runtime, Remotion adapter,
+whisper.cpp STT) are unchanged. Integration methods use these labels:
+`EXTERNAL_MCP`/`EXTERNAL_CLI` = host- or operator-invoked external server/CLI
+(levels 3–4), `FILE_ONLY`/`SKILL_ONLY` = handoff levels 1–2, `EXISTING_ADAPTER`
+= unchanged optional adapter, `EVALUATION_ONLY`/`RESEARCH_ONLY`/`DEFER` = no
+production integration. "New production LOC" is VidCraft runtime code
+attributable to the tool in this phase (Phase 5A shared handoff code is listed
+in the Phase 5 PR, not duplicated per tool).
 
 | Tool | Integration method | New production LOC | Dependencies | Installation | Verification |
 |---|---|---|---:|---|---|---|
-| **Sculta** (procedural 3D) | `EXTERNAL_MCP` + `EXTERNAL_CLI` + file handoff; source `.sculta`, outputs `.glb` + `.png` | 0 | None in VidCraft; external binary or `npx sculta-3d` | Operator installs Rust CLI/MCP or Node ≥18 WASM; isolated prebuilt v0.5.1 verified in `/tmp` (SHA-256 checked) | `VERIFIED_CLI` (`eval`/`inspect`/`render`/`export`) + `VERIFIED_MCP` (initialize, `tools/list` = eval/inspect/tx/export, eval→GLB, export→PNG + inline image) + `VERIFIED_FILE_HANDOFF` (GLB ingest, Product Orbit timeline/export) |
+| **Sculta** (procedural 3D) | `EXTERNAL_MCP` + `EXTERNAL_CLI` + file handoff; source `.sculta`, outputs `.glb` + `.png` | 0 | None in VidCraft; external binary or `npx sculta-3d` | Operator installs Rust CLI/MCP or Node ≥18 WASM; isolated prebuilt v0.5.1 verified in `/tmp` (SHA-256 checked) | `VERIFIED_CLI` (`eval` incl. `--render`/`--out`, `inspect`; `render` exists but was not separately exercised; no CLI `export` subcommand) + `VERIFIED_MCP` separately via local stdio JSON-RPC smoke, not a commercial MCP host (`initialize`, `tools/list` = eval/inspect/tx/export, `eval`→GLB, `export`→PNG + inline image) + `VERIFIED_FILE_HANDOFF` (GLB ingest, Product Orbit timeline/export) |
 | **Blender + official Blender Lab MCP** | `EXTERNAL_MCP`/`EXTERNAL_CLI`; render PNG sequence or MP4/MOV, ingest as file | 0 | None in VidCraft; Blender 5.1+ and `blender-mcp` installed by operator | User installs Blender add-on + Python MCP server; default bridge localhost:9876; background via `blender --background` | `NOT_INSTALLED` (no Blender on build host); `VERIFIED_FILE_HANDOFF` for transparent PNG-sequence overlay via generic fixture; MCP not run |
 | **VoxCPM2** (voice) | `EXTERNAL_CLI`/file handoff; 48 kHz WAV narration ingest | 0 | None in VidCraft; external PyTorch/CUDA runtime (~8 GB VRAM guidance; Apache-2.0) | Operator installs `voxcpm` in its own environment; `voxcpm design|clone ... --output out.wav` | `NOT_INSTALLED` / `NOT_CONFIGURED`; generic WAV handoff + revision/duration conflict `VERIFIED_FILE_HANDOFF` (local speech fixture, not VoxCPM2 audio) |
-| **ComfyUI** | `FILE_ONLY`/`SKILL_ONLY` (file-first); optional future `OPTIONAL_API` only if a concrete gap appears | 0 | None in VidCraft; external ComfyUI/PyTorch/CUDA | Operator installs ComfyUI Desktop/portable/`comfy-cli`; API JSON kept as source reference | `NOT_INSTALLED`; generated image/video file handoff `VERIFIED_FILE_HANDOFF`; no API adapter added |
+| **ComfyUI** | `FILE_ONLY`/`SKILL_ONLY` (file-first); optional future `OPTIONAL_API` only if a concrete gap appears | 0 | None in VidCraft; external ComfyUI/PyTorch/CUDA | Operator installs ComfyUI Desktop/portable/`comfy-cli`; API JSON kept as source reference | `NOT_INSTALLED`; generic generated PNG fixture file handoff `VERIFIED_FILE_HANDOFF` (fixture is not ComfyUI output); no API adapter added |
 | **Remotion** (existing adapter + external projects) | `EXISTING_ADAPTER` unchanged for optional `.vcm`; external TSX project uses `FILE_ONLY` handoff (render MP4 externally) | 0 (adapter untouched) | Existing optional `codevideo-render`; external project needs its own Node/toolchain | External project installed by user; VidCraft never runs `npm install`/`npx` | Existing adapter tests pass; external TSX retained as source reference only, not executed (`VERIFIED_FILE_HANDOFF`) |
 | **Manim Community** | `EXTERNAL_CLI` + file handoff | 0 | None in VidCraft | Operator installs Manim (Python/LaTeX/FFmpeg); renders MP4/PNG sequence | Research + skill workflow; not installed (`NOT_INSTALLED`) |
 | **Inkscape** | `EXTERNAL_CLI` + file handoff | 0 | None in VidCraft | Operator installs Inkscape; `--export-filename=out.png in.svg` | Research + skill workflow; not installed (`NOT_INSTALLED`); SVG kept as source, PNG ingested |
@@ -382,14 +396,26 @@ the adapter for external projects.
 
 ## Phase 5B verification states
 
+| State | Meaning |
+|---|---|
+| `VERIFIED_CLI` | The named external CLI was actually executed on this host |
+| `VERIFIED_MCP` | The named external MCP server was actually exercised (here: direct local stdio JSON-RPC smoke, not host-orchestrated) |
+| `VERIFIED_FILE_HANDOFF` | The VidCraft handoff path was executed with a file produced by the named/generic source |
+| `VERIFIED_GENERIC_FIXTURE` | Media came from a generic synthetic fixture (Pillow/FFmpeg/`espeak-ng`), not from the target external tool |
+| `RESEARCH_ONLY` | Researched/documented only; no execution and no code |
+| `NOT_INSTALLED` | External runtime absent on this host; not executed |
+| `NOT_CONFIGURED` | Runtime/account/MCP configuration absent; not executed |
+| `NOT_TESTED` | Available or documented but not exercised here |
+| `MOCKED_ONLY` / `UNSUPPORTED` | Only mocked coverage / not supported by VidCraft |
+
 | Demonstration | Actual tool | State |
 |---|---|---|
-| A — Sculta technical product | Sculta CLI (v0.5.1) for the demo; official Sculta MCP verified separately (`initialize`, `tools/list`, `eval`→GLB, `export`→PNG) | `VERIFIED_CLI` + `VERIFIED_FILE_HANDOFF` (Product Orbit export/revise/reopen); MCP `VERIFIED_MCP` separately |
-| B — External narration | `espeak-ng` speech WAV fixture; VoxCPM2 absent | `VERIFIED_FILE_HANDOFF` for generic narration; VoxCPM2 `NOT_INSTALLED` |
-| C — External animation | Generic transparent PNG-sequence fixture (FFmpeg); Blender absent | `VERIFIED_FILE_HANDOFF`; Blender `NOT_INSTALLED` |
-| D — External image revision | Generated PNG fixture + linked `workflow.json` metadata; `.tsx` file-only path covered by automated test | `VERIFIED_FILE_HANDOFF` |
+| A — Sculta technical product | Sculta CLI (v0.5.1) for the demo; official Sculta MCP verified separately via local stdio smoke (`initialize`, `tools/list`, `eval`→GLB, `export`→PNG) | `VERIFIED_CLI` + `VERIFIED_FILE_HANDOFF` (Product Orbit export/revise/reopen); MCP `VERIFIED_MCP` separately (not host-orchestrated) |
+| B — External narration | `espeak-ng` speech WAV fixture; VoxCPM2 absent | `VERIFIED_FILE_HANDOFF` + `VERIFIED_GENERIC_FIXTURE`; VoxCPM2 `NOT_INSTALLED` |
+| C — External animation | Generic transparent PNG-sequence fixture (FFmpeg); Blender absent | `VERIFIED_FILE_HANDOFF` + `VERIFIED_GENERIC_FIXTURE`; Blender `NOT_INSTALLED` |
+| D — External image revision | Generated PNG fixture + linked `workflow.json` metadata; `.tsx` file-only path covered by automated test; ComfyUI absent | `VERIFIED_FILE_HANDOFF` + `VERIFIED_GENERIC_FIXTURE`; ComfyUI `NOT_INSTALLED` |
 | E — Missing tool recovery | Copied rendered asset + missing source/app + real export/relink | `VERIFIED_FILE_HANDOFF` |
-| F — Combined showcase | Sculta CLI GLB + local speech WAV (`espeak-ng`) + local footage + captions + FFmpeg export | Mixed: Sculta part `VERIFIED_CLI`, rest `VERIFIED_FILE_HANDOFF` |
+| F — Combined showcase | Sculta CLI GLB + local speech WAV (`espeak-ng`) + local footage + captions + FFmpeg export | Mixed: Sculta part `VERIFIED_CLI`; rest `VERIFIED_FILE_HANDOFF`/`VERIFIED_GENERIC_FIXTURE` |
 
 No external application is required for the automated test suite; live Sculta
 tests are opt-in (`VIDCRAFT_LIVE_INTEROP_TESTS=1`, `VIDCRAFT_SCULTA_BIN=...`).
