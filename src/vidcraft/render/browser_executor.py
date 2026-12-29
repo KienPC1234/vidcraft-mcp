@@ -72,6 +72,7 @@ import asyncio
 import contextlib
 import importlib
 import io
+import math
 import os
 import signal
 import sys
@@ -119,6 +120,7 @@ __all__ = [
     "isolation_capabilities",
     "resolve_browser_sandbox",
     "sandbox_env",
+    "scale_sandbox_for_frames",
     "sandbox_prefix",
     "sandbox_status",
 ]
@@ -531,6 +533,70 @@ class FrameResult(BaseModel):
 # * the environment is cleared (``--clearenv`` + minimal ``PATH``): no API key,
 #   proxy setting or credential can cross, because none is passed at all,
 # * list argv only, no shell; limits are numeric and bounded.
+
+
+#: Wall-clock and CPU budget scaling for multi-frame browser render loops.
+#: Measured on the 1920x1080 Product Orbit render: ~0.24-0.30 CPU s/frame
+#: inside the sandboxed Chromium renderer and ~0.38 wall s/frame at 30 fps.
+#: Per-frame allowances carry ~2.5x headroom and never shrink a caller's
+#: explicit profile; all results stay clamped to the SandboxProfile ceiling
+#: (3600 s) so a long clip cannot buy an unbounded render window.
+VCM_SANDBOX_REFERENCE_PIXELS = 1920 * 1080
+VCM_SANDBOX_CPU_SEC_PER_FRAME = 0.75
+VCM_SANDBOX_WALL_SEC_PER_FRAME = 1.0
+VCM_SANDBOX_MAX_BUDGET_SEC = 3600
+
+
+def scale_sandbox_for_frames(
+    profile: SandboxProfile | None,
+    *,
+    frames: int,
+    width: int,
+    height: int,
+) -> SandboxProfile | None:
+    """Scale CPU/wall limits of ``profile`` for a multi-frame frame loop.
+
+    The default 120 s CPU / 300 s wall profile is sized for one-shot/short
+    previews. A long alpha or opaque VCM clip keeps one Chromium process alive
+    across every frame, so its renderer accumulates CPU time for the whole
+    loop. The budget grows with the number of frames and with pixel area above
+    1920x1080, but stays bounded by ``SandboxProfile``'s hard 3600 s ceiling:
+
+    * ``cpu_sec = min(3600, max(profile.cpu_sec,
+      ceil(frames * 0.75 * area_factor)))``
+    * ``wall_seconds = min(3600, max(profile.wall_seconds,
+      ceil(frames * 1.0 * area_factor)))``
+    * ``area_factor = max(1.0, width * height / (1920 * 1080))``
+
+    Isolation policy, helper, user, memory, process/file caps and network
+    posture are preserved verbatim.
+    """
+    if profile is None:
+        return None
+    frame_count = max(0, int(frames))
+    if frame_count == 0:
+        return profile
+    pixels = max(1, int(width) * int(height))
+    area_factor = max(1.0, pixels / VCM_SANDBOX_REFERENCE_PIXELS)
+    cpu_sec = min(
+        VCM_SANDBOX_MAX_BUDGET_SEC,
+        max(
+            profile.cpu_sec,
+            math.ceil(frame_count * VCM_SANDBOX_CPU_SEC_PER_FRAME * area_factor),
+        ),
+    )
+    wall_seconds = min(
+        VCM_SANDBOX_MAX_BUDGET_SEC,
+        max(
+            profile.wall_seconds,
+            math.ceil(frame_count * VCM_SANDBOX_WALL_SEC_PER_FRAME * area_factor),
+        ),
+    )
+    if cpu_sec == profile.cpu_sec and wall_seconds == profile.wall_seconds:
+        return profile
+    return profile.model_copy(
+        update={"cpu_sec": cpu_sec, "wall_seconds": wall_seconds}
+    )
 
 
 class SandboxProfile(BaseModel):

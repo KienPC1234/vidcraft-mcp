@@ -55,6 +55,7 @@ from vidcraft.render.browser_executor import (
     Rational,
     SandboxProfile,
     enforce_browser_sandbox,
+    scale_sandbox_for_frames,
 )
 
 __all__ = [
@@ -461,6 +462,7 @@ def frame_fx_sequence(width: int, height: int, fps: Rational, author_js: str,
                       *, seed: int = 0, timeout_ms: int = 30000,
                       sandbox: SandboxProfile | None = None,
                       settings: Any = None,
+                      duration_frames: int = 1,
                       cancel: Callable[[], bool] | None = None
                       ) -> Iterator[Callable[[tuple[bytes, ...], float], FrameResult]]:
     """Reuse Chromium while isolating author state in a fresh context per frame."""
@@ -470,6 +472,8 @@ def frame_fx_sequence(width: int, height: int, fps: Rational, author_js: str,
     _check_props(props)
     _check_timeout(timeout_ms)
     effective_sandbox, _ = _resolve_fx_sandbox(sandbox, settings)
+    effective_sandbox = scale_sandbox_for_frames(
+        effective_sandbox, frames=duration_frames, width=width, height=height)
     document = _entry_html(width, height, slots, author_js)
     with tempfile.TemporaryDirectory(prefix="vidcraft-framefx-") as tmp:
         stage = Path(tmp)

@@ -151,6 +151,7 @@ from vidcraft.render.browser_executor import (
     SandboxProfile,
     resolve_browser_sandbox as resolve_browser_sandbox,
     sandbox_status as sandbox_status,
+    scale_sandbox_for_frames as scale_sandbox_for_frames,
 )
 from vidcraft.render.cache_keys import hash_key as hash_key
 from vidcraft.render.codevideo_contract import (
@@ -264,6 +265,8 @@ def _render_alpha_overlay(
     """
     _check_cancelled(cancel)
     resolved_sandbox, _ = _resolve_isolation(s, sandbox)
+    resolved_sandbox = scale_sandbox_for_frames(
+        resolved_sandbox, frames=len(frames), width=width, height=height)
     _check_cancelled(cancel)
     frame_dir = out_dir / "frames"
     frame_dir.mkdir(parents=True, exist_ok=True)
