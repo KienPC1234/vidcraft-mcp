@@ -51,11 +51,6 @@ from vidcraft.codevideo.package import (
 from vidcraft.codevideo.runtime import probe_build
 from vidcraft.codevideo.trust import TrustStore
 from vidcraft.domain.errors import DomainError, err
-from vidcraft.render.browser_executor import (
-    BrowserExecutor,
-    Rational,
-    resolve_browser_sandbox,
-)
 from vidcraft.render.cache_store import CacheStore
 from vidcraft.settings import Settings, is_path_allowed
 
@@ -251,6 +246,12 @@ def _render_package_preview(
     props: dict | None = None,
     require_os_isolation: bool = False,
 ) -> dict:
+    from vidcraft.render.browser_executor import (
+        BrowserExecutor,
+        Rational,
+        resolve_browser_sandbox,
+    )
+
     info = inspect_package(package_path)
     manifest = info["manifest"]
     sha256 = info["sha256"]
