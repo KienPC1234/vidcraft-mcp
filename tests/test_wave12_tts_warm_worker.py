@@ -573,3 +573,24 @@ def test_real_vieneu_warm_reuse_and_determinism(tmp_path, monkeypatch):
 
     tts_vieneu.shutdown_warm_worker()
     assert tts_vieneu.warm_worker_status()["active"] is False
+
+
+def test_startup_cancel_still_pairs_proc_notification(tmp_path, patched_checkpoints, monkeypatch):
+    """A cancel during worker readiness must emit on_proc(None) after on_proc(proc)."""
+    _install_fake_worker(monkeypatch)
+    seen_procs: list[subprocess.Popen | None] = []
+
+    def cancel_on_ready(*args, **kwargs):
+        raise tts_vieneu._WorkerCancelled()
+
+    monkeypatch.setattr(tts_vieneu, "_read_json_line", cancel_on_ready)
+    with pytest.raises(DomainError) as exc:
+        synthesize_speech(
+            _request("Hủy khởi động"),
+            tmp_path / "cancelled_startup.wav",
+            backend="vieneu-turbo",
+            on_proc=seen_procs.append,
+        )
+    assert exc.value.payload["code"] == "INTERRUPTED"
+    assert seen_procs and seen_procs[0] is not None
+    assert seen_procs[-1] is None
