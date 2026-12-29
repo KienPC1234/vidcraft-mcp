@@ -6,6 +6,27 @@ from .common import fail, fail_code, load_edit_revision, ok
 _REVIEW_ACTIONS = ["render_storyboard", "render_preview", "qa_inspect"]
 
 
+def _text_preview_cut(text: str, limit: int = 120) -> int:
+    """Largest cut <= limit that does not split a grapheme-like cluster."""
+    import unicodedata
+
+    if len(text) <= limit:
+        return len(text)
+    cut = limit
+    def _is_extend(ch: str) -> bool:
+        return (unicodedata.combining(ch) != 0
+                or unicodedata.category(ch) in ("Mn", "Me", "Cf")
+                or ch in ("\u200d", "\ufe0f", "\ufe0e")
+                or 0x1F3FB <= ord(ch) <= 0x1F3FF
+                or 0xE0020 <= ord(ch) <= 0xE007F)
+    # Do not start the next chunk with an extending mark, and never cut right
+    # after a ZWJ (which would orphan it).
+    while cut > 0 and (_is_extend(text[cut])
+                       or text[cut - 1] == "\u200d"):
+        cut -= 1
+    return cut
+
+
 def timeline_get_impl(settings, project_id: str, summary: bool = True, *,
                       track_id: str = "", clip_offset: int = 0, clip_limit: int = 200,
                       revision: int | None = None, clip_id: str = "") -> dict:
@@ -52,6 +73,20 @@ def timeline_get_impl(settings, project_id: str, summary: bool = True, *,
                             "module_hash": c.vcm.module_hash,
                             "entrypoint": c.vcm.entrypoint,
                         }
+                    if t.type == "text":
+                        # Bounded inline preview lets agents audit/revise
+                        # captions from one summary call without fetching each
+                        # clip individually; clip_id still returns the full clip.
+                        # Truncate on a text-cluster boundary so combining marks
+                        # / ZWJ emoji sequences are never split mid-grapheme.
+                        text = str(c.text or "")
+                        cut = _text_preview_cut(text, 120)
+                        span["text"] = text[:cut]
+                        if cut < len(text):
+                            span["text_truncated"] = True
+                        if c.style_id:
+                            span["style_id"] = c.style_id
+                        span["lang"] = c.lang
                     spans.append(span)
                 next_offset = clip_offset + len(spans)
                 has_more = next_offset < len(t.clips)

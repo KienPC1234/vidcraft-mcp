@@ -949,7 +949,7 @@ def render_project_frame(
                             active_overlay_layers.append((clip, out_start))
                     else:
                         out_start, out_end = _overlay_window_for_clip(clip, applied_folds)
-                        if out_end > out_start and out_start <= frame_index <= out_end:
+                        if out_end > out_start and out_start <= frame_index < out_end:
                             validate_direct_overlay_clip(clip, assets, meta)
                             active_overlay_layers.append((clip, out_start))
             except DomainError as exc:

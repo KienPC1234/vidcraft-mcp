@@ -1196,6 +1196,7 @@ class _VieneuWarmWorker:
         job: Any = None
         reader: _PipeLineReader | None = None
         rx_buf = bytearray()
+        proc_notified = False
         try:
             if _is_windows() and WindowsJobObject is not None:
                 try:
@@ -1216,6 +1217,7 @@ class _VieneuWarmWorker:
             if on_proc is not None:
                 with contextlib.suppress(Exception):
                     on_proc(proc)
+                proc_notified = True
             ready_msg = _read_json_line(
                 proc, rx_buf, timeout=timeout, cancel=cancel, max_mb=max_mb, reader=reader,
             )
@@ -1237,6 +1239,9 @@ class _VieneuWarmWorker:
                         pipe.close()
             if reader is not None:
                 reader.join(timeout=0.2)
+            if proc_notified and on_proc is not None:
+                with contextlib.suppress(Exception):
+                    on_proc(None)
             staging.cleanup()
             raise
         except Exception as exc:
@@ -1250,6 +1255,9 @@ class _VieneuWarmWorker:
                         pipe.close()
             if reader is not None:
                 reader.join(timeout=0.2)
+            if proc_notified and on_proc is not None:
+                with contextlib.suppress(Exception):
+                    on_proc(None)
             staging.cleanup()
             if rc == 2:
                 raise err("NEEDS_EXTRA", "VieNeu requires SDK 3.8.3 and sea-g2p 0.10.0") from exc

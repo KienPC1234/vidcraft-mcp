@@ -300,7 +300,10 @@ class PreviewIn(BaseModel):
         description="Refuse anything that needs the v1 fallback")
     request_id: str = Field(
         default="", description="Idempotency/coalescing key for repeated seeks")
-    timeout_ms: int = Field(default=30_000, ge=100, le=600_000)
+    timeout_ms: int = Field(
+        default=120_000, ge=100, le=600_000,
+        description="Wait budget; cold v1 reference previews on long/complex "
+                    "timelines can take 30-90 s (raise up to 600000)")
 
 
 

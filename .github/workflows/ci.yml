@@ -154,7 +154,15 @@ jobs:
       - name: Run regression suite
         if: needs.changes.result != 'success' || needs.changes.outputs.heavy == 'true'
         timeout-minutes: 30
-        run: uv run --no-sync python .github/scripts/test_shard.py ${{ matrix.shard }} 4
+        shell: pwsh
+        run: |
+          # Native tools (OpenCV/Chromium) can write diagnostic lines to
+          # stderr while exiting 0; keep the real process exit code instead
+          # of letting PowerShell's stderr preference fail a green run.
+          $ErrorActionPreference = 'Continue'
+          $PSNativeCommandUseErrorActionPreference = $false
+          uv run --no-sync python .github/scripts/test_shard.py ${{ matrix.shard }} 4
+          exit $LASTEXITCODE
         env:
           UV_OFFLINE: "1"
       - name: Core parity on integration Python (shard 0)

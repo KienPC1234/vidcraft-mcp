@@ -86,13 +86,21 @@ class PreviewService:
         try:
             return future.result(timeout=timeout_sec)
         except FutureTimeout as exc:
-            if stream_key:
-                self.scheduler.cancel_stream(stream_key, reason="request timeout")
+            # Cancel THIS job even for stateless calls: otherwise the single
+            # preview worker stays busy with a timed-out render and the retry
+            # queues behind it. Session latest-wins additionally supersedes
+            # older pending/running work on submit.
+            self.scheduler.cancel_future(future, reason="request timeout")
             raise err("POLICY",
                       f"preview did not finish within {ctx.timeout_ms} ms; "
                       "retry after the active frame completes",
                       location={"frame": frame_index, "quality": quality},
-                      details={"timeout_ms": ctx.timeout_ms}) from exc
+                      details={"timeout_ms": ctx.timeout_ms},
+                      suggestions=[{
+                          "hint": "cold v1 reference previews on long or complex "
+                                  "timelines can take 30-90 s; retry after the "
+                                  "reference finishes or pass timeout_ms up to "
+                                  "600000"}]) from exc
         except PreviewCancelled as exc:
             raise err("POLICY",
                       f"preview request was superseded: {exc}",
@@ -105,7 +113,10 @@ class PreviewService:
             if isinstance(exc, JobCancelled):
                 raise err("POLICY",
                           "preview render was cancelled",
-                          location={"frame": frame_index}) from exc
+                          location={"frame": frame_index},
+                          suggestions=[{"hint": "if you were scrubbing or "
+                                                "closed a session, request the "
+                                                "latest frame again"}]) from exc
             raise
 
     def stats(self) -> dict[str, Any]:

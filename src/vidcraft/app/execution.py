@@ -367,7 +367,7 @@ def preview_action_core(
     allow_v1_fallback: bool = True,
     require_fast: bool = False,
     request_id: str = "",
-    timeout_ms: int = 30_000,
+    timeout_ms: int = 120_000,
 ) -> tuple[dict[str, Any], int, list[str], list[str]]:
     """Core interactive preview execution reused by Full MCP, Simple MCP, and review evidence."""
     from vidcraft.app.assets import asset_paths, get_assets_manifest

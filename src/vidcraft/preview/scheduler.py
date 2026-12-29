@@ -148,6 +148,19 @@ class PreviewScheduler:
         with self._cond:
             return self._cancel_stream_locked(stream_key, reason=reason)
 
+    def cancel_future(self, future: Future, *,
+                      reason: str = "cancelled") -> bool:
+        """Cancel the job that owns ``future`` (queued or running).
+
+        Used when a caller's wait budget expires so a stateless preview does
+        not leave its single-worker render running behind the timeout.
+        """
+        with self._cond:
+            for job in self._jobs.values():
+                if job.future is future:
+                    return self._cancel_job_locked(job, reason)
+            return False
+
     def stats(self) -> dict[str, Any]:
         with self._cond:
             now = time.time()

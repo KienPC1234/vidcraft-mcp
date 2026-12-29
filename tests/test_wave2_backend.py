@@ -320,7 +320,8 @@ def test_zero_transition_graphs_keep_authored_windows(monkeypatch, tmp_path):
     g = _render_capture(
         monkeypatch, tmp_path, _two_clip_project(with_audio=True), assets
     )
-    assert "between(t,0.000,2.000)" in g  # overlay: full 60f @30fps
+    # overlay: half-open frame-accurate window for full 60f @30fps
+    assert "gte(t,0.000000)*lt(t,1.999990)" in g
     assert "between(t,0.500,1.500)" in g  # adjustment: 15f..45f
     assert "adelay=1000|1000" in g  # audio at frame 30 -> 1000 ms
 
@@ -336,7 +337,8 @@ def test_xfade_shifts_adjustment_window(monkeypatch, tmp_path):
     )
     assert "between(t,0.500,1.300)" in g
     assert "between(t,0.500,1.500)" not in g
-    assert "between(t,0.000,1.800)" in g  # overlay spans the shrunk output
+    # overlay spans the shrunk output (half-open frame-accurate window)
+    assert "gte(t,0.000000)*lt(t,1.799990)" in g
 
 
 def test_xfade_shifts_audio_delay_and_gain_base(monkeypatch, tmp_path):

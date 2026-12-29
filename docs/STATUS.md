@@ -1,6 +1,76 @@
 # Current capabilities and release status
 
-## Phase 5B external tool workflows (`feat/phase5b-external-tool-workflows`, stacked on Phase 5A; draft PR)
+## Phase 6B editorial workflows & production validation
+
+- **Real MCP workflow validation:** creative acceptance projects were executed
+  end-to-end through the real MCP stdio server (no direct project-file edits):
+  vertical short with Vietnamese captions/narration/animated title and three
+  revisions; 5-minute 1080p long-form video with 24 cuts, lower thirds,
+  overlays, narration/music beds and iterative revisions; technical product
+  showcase with the external Sculta CLI (GLB/PNG handoff, linked source,
+  Product Orbit scene, source revision, dry-run/commit replacement, revert and
+  reopen); and a generic narration file-handoff workflow (espeak-ng WAV,
+  longer/shorter replacement handling). Evidence lives outside Git under the
+  Phase 6 evidence folder; synthetic footage and espeak-ng speech are labeled
+  as such.
+- **Acceptance results:** A (1080x1920, 43 s, 1290 frames) 4 exports across 3
+  revisions, animated title verified (dark card width grows ~852→1006 px over
+  frames 1→20). B (1920x1080, 30 fps, 24 cuts, 22 captions,
+  lower thirds, overlays, narration+music): v1 299.0 s / 8970 frames, v2 and
+  v3 final 299.2 s / 8976 frames after the 15→9 transition edit; B used the
+  explicit delivery override `preset=veryfast, crf=20` (A/C/D used defaults).
+  C (1920x1080, 30 s, 900 frames): Sculta source edit → SOURCE_CHANGED →
+  dry-run triangle_count diff → GLB/PNG replace → relink → revert → reopen,
+  3 exports. D (1920x1080, 20 s, 600 frames): longer narration replacement
+  keeps clips/captions, shorter is rejected with `ASSET_TOO_SHORT` and zero
+  mutation. All final exports A–D have `qa_inspect` `post_export.ok=true` with
+  no issues.
+- **Confirmed editorial fixes:**
+  - Keyframed overlay `scale` motion (`motion_add property=scale`) failed the
+    v1 FFmpeg graph with “Expressions with frame variables ... not valid in
+    init eval_mode”; still-image overlays also stayed frozen on the first
+    frame because the PNG input was a single frame. The overlay scale filter
+    now uses `eval=frame` when scale keyframes exist and animated stills are
+    looped/fps-normalized into a frame stream; covered by a preview regression
+    test that asserts the overlay actually grows across frames.
+  - `preview` default `timeout_ms` raised from 30 s to 120 s in `PreviewIn`,
+    `preview_action_core` and `PreviewContext` because a cold v1 reference
+    preview on a realistic 43 s 1080x1920 timeline needs ~24–64 s; timeout
+    errors now suggest retrying or raising `timeout_ms` (max 600000). Simple
+    Mode `video_preview(kind="frame")` now also accepts `timeout_ms`. A
+    5-minute v1-fallback preview (~197 s cold) needs an explicit larger budget.
+  - `timeline_get(summary=true)` includes a bounded `text` preview (120 chars,
+    `text_truncated` flag), `style_id` and `lang` for text clips, so caption
+    audits and revisions usually avoid a per-clip `timeline_get(clip_id=...)`
+    call; `clip_id` still returns the complete clip.
+  - Docs/skills now recommend `job_get(wait_ms=30000)` (blocks up to 30 s,
+    returns early on completion, repeat until terminal) instead of a tight
+    poll loop: naive polling baseline 26 calls / 23,800 bytes → 16 calls /
+    18,807 bytes with the same harness and `wait_ms`. The summary text preview
+    lets the caption revision workflow skip the per-clip fetch → 15 calls /
+    18,040 bytes. Versus the naive baseline that is -42% calls / -24% payload;
+    incremental vs the wait-only baseline is -1 call / -767 bytes (the summary
+    response grows 1,747→1,963 bytes, offset by dropping an 877-byte per-clip
+    read) at the same ~40 s wall time.
+- **Visual/audio QA:** contact sheets and representative preview frames were
+  inspected for Vietnamese diacritics, wrapping, safe margins, overlays and
+  alpha. `qa_inspect` post-export detected audio clipping on the initial 0 dB
+  narration take; acceptance scripts use -4 dB narration gain and the detector
+  is demonstrated in `audio-qa/audio_clipping_detection.json`.
+- **Documentation cleanup:** Phase 5 headings now reflect merged PR #16/#17;
+  MCP workflow/skill guidance updated for blocking job waits and compact text
+  summaries.
+- **Limitations:** VoxCPM2, Blender and ComfyUI are not installed on this host
+  (`NOT_INSTALLED`); the narration workflow is the generic espeak-ng file
+  handoff, not VoxCPM2 output. A 900-frame Product Orbit scene export hit
+  `BROWSER_RENDER_FAILED` at frame 398 in this environment; the acceptance
+  project uses a 300-frame Product Orbit scene followed by the Sculta PNG
+  artifact and exports successfully (VCM remains feature-frozen). Cold v1
+  reference previews on long/complex timelines remain slow (43 s vertical
+  ~64 s; 5-minute ~197 s; explicit `timeout_ms` up to 600000 documented). No
+  new MCP tools, dependencies, renderers or external adapters were added.
+
+## Phase 5B external tool workflows (merged in PR #17)
 
 - **Tool strategy:** external creative tools remain optional and external;
   this phase adds no new tool integrations, runtime dependencies, installer
@@ -39,7 +109,7 @@
   [Interoperability](INTEROPERABILITY.md). No new skill packages, tools,
   dependencies or plugin/catalog runtime.
 
-## Phase 5A external media handoff (`feat/phase5a-external-media-handoff`; draft PR)
+## Phase 5A external media handoff (merged in PR #16)
 
 - **Shared handoff:** existing `asset_ingest`/`asset_inspect` and project
   asset manifest remain authoritative. Added media compatibility reports

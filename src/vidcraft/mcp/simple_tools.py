@@ -1691,6 +1691,7 @@ class SimpleToolsService:
         resolution: str = "",
         wait_ms: int = 15000,
         revision: int | None = None,
+        timeout_ms: int | None = None,
         ctx: Any = None,
     ) -> dict[str, Any]:
         from vidcraft.mcp.tools.render import render_preview_impl, render_storyboard_impl
@@ -1714,6 +1715,7 @@ class SimpleToolsService:
                     quality=quality,
                     session_id="",
                     inline=False,
+                    timeout_ms=(120_000 if timeout_ms is None else int(timeout_ms)),
                 )
                 return _compact_ok(
                     session_id=sid,
@@ -2339,6 +2341,7 @@ def register_simple_tools(
         resolution: str = "",
         wait_ms: Annotated[int, Field(ge=0, le=30000)] = 15000,
         revision: Annotated[int | None, Field(ge=1)] = None,
+        timeout_ms: Annotated[int, Field(ge=100, le=600000)] | None = None,
         ctx: Context | None = None,
     ) -> dict:
         """Render a frame PNG (preferred), contact sheet storyboard, or low-res video preview."""
@@ -2346,7 +2349,7 @@ def register_simple_tools(
             session_id=session_id, project_id=project_id, kind=kind,
             frame=frame, timestamp_sec=timestamp_sec, quality=quality,
             n_frames=n_frames, resolution=resolution, wait_ms=wait_ms,
-            revision=revision, ctx=ctx,
+            revision=revision, timeout_ms=timeout_ms, ctx=ctx,
         )
 
     @server.tool()
