@@ -29,7 +29,7 @@ from typing import Any
 from vidcraft.domain.models import Clip, Project
 
 #: Bump when the composition semantics for a frame change.
-FRAME_SIGNATURE_VERSION = "preview-frame/5"
+FRAME_SIGNATURE_VERSION = "preview-frame/7"
 
 _AUDIO_ONLY_CLIP_KEYS = frozenset({
     "gain_db", "fade_in_frames", "fade_out_frames", "audio_layout", "eq",
@@ -65,6 +65,8 @@ def _asset_stamp(meta: dict, asset_id: str,
             try:
                 st = Path(path).stat()
                 stamp["stat"] = [int(st.st_size), int(st.st_mtime_ns),
+                                 int(st.st_ctime_ns),
+                                 int(getattr(st, "st_dev", 0)),
                                  int(getattr(st, "st_ino", 0))]
             except OSError:
                 stamp["stat"] = ["missing"]
@@ -160,6 +162,10 @@ def _timing_payload(project: Project) -> dict:
     )
     return {
         "version": FRAME_SIGNATURE_VERSION,
+        # Effective authored duration includes audio tracks; the v1 reference
+        # timeline (and frame validity) depends on it, so trimming an audio
+        # clip below/above the video end must invalidate cached frames.
+        "duration_frames": int(project.duration_frames()),
         "canvas": [int(project.canvas.width), int(project.canvas.height)],
         "timebase": [int(project.timebase.fps_num), int(project.timebase.fps_den)],
         "profile_id": project.profile_id,
@@ -232,7 +238,9 @@ def _sequences_payload(sequences: dict[str, Project] | None,
     out: dict = {}
     for pid, seq in sorted((sequences or {}).items()):
         out[pid] = {
-            "project": seq.model_dump(mode="json"),
+            # Revisions/audio-only parameters inside a mounted sequence cannot
+            # change parent pixels; keep visual content + audio timing only.
+            "project": _reference_project_payload(seq),
             "assets": {
                 aid: _asset_stamp(meta, aid, assets)
                 for aid in sorted(_referenced_assets(seq))
@@ -304,6 +312,40 @@ def project_content_signature(project: Project, meta: dict,
     return hashlib.sha256(_canonical(payload).encode("utf-8")).hexdigest()
 
 
+def _reference_project_payload(project: Project) -> dict:
+    """Project dump without audio-only *parameters* for the video reference key.
+
+    The v1 reference preview is rendered with ``include_audio=False``, so clip
+    gain/fades/EQ/space/cleanup and project duck/loudness cannot change its
+    pixels. Track/clip timing, captions, transitions and every visual field
+    stay in the key, so duration or layout edits still invalidate it.
+    """
+    data = project.model_dump(mode="json")
+    # Revisions advance on every committed edit (including audio-only ones);
+    # the reference key is content-addressed, so omit the revision counter.
+    data.pop("revision", None)
+    for track in data.get("tracks", []) or []:
+        is_audio_track = track.get("type") == "audio"
+        if is_audio_track:
+            # Muting an audio track cannot change video pixels.
+            track.pop("muted", None)
+        clips = track.get("clips", []) or []
+        for i, clip in enumerate(clips):
+            if is_audio_track:
+                # Audio clip timing can extend the project duration, so keep
+                # only timing/identity fields; gain/speed/src offsets do not
+                # affect the video-only reference pixels or length.
+                clips[i] = {k: clip[k] for k in
+                            ("id", "start_frame", "duration_frames", "enabled")
+                            if k in clip}
+                continue
+            for key in _AUDIO_ONLY_CLIP_KEYS:
+                clip.pop(key, None)
+    for key in ("audio_duck", "audio_loudness"):
+        data.pop(key, None)
+    return data
+
+
 def reference_preview_signature(project: Project, assets: dict[str, Path],
                                 meta: dict, *, delivery_tag: str = "",
                                 sequences: dict[str, Project] | None = None
@@ -314,7 +356,8 @@ def reference_preview_signature(project: Project, assets: dict[str, Path],
     per-asset content stamp. Manifest SHA-256 is trusted when present (ingest
     records it); otherwise size+mtime_ns is a bounded last resort. Nested
     mounted projects participate so a nested edit never reuses a stale
-    reference.
+    reference. Audio-only parameters are excluded because the reference video
+    is rendered without audio.
     """
     stamps: dict[str, dict] = {}
     for aid, path in sorted(assets.items()):
@@ -326,18 +369,20 @@ def reference_preview_signature(project: Project, assets: dict[str, Path],
                  "font_family": info.get("font_family", "")}
         try:
             st = Path(path).stat()
-            stamp["stat"] = [st.st_size, st.st_mtime_ns,
+            stamp["stat"] = [int(st.st_size), int(st.st_mtime_ns),
+                             int(st.st_ctime_ns),
+                             int(getattr(st, "st_dev", 0)),
                              int(getattr(st, "st_ino", 0))]
         except OSError:
             stamp["stat"] = ["missing"]
         stamps[aid] = stamp
     payload = {
-        "version": "preview-reference/2",
-        "project": project.model_dump(mode="json"),
+        "version": "preview-reference/4",
+        "project": _reference_project_payload(project),
         "assets": stamps,
         "delivery": delivery_tag,
         "sequences": {
-            pid: seq.model_dump(mode="json")
+            pid: _reference_project_payload(seq)
             for pid, seq in sorted((sequences or {}).items())
         },
     }

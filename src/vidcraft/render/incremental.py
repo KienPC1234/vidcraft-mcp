@@ -410,9 +410,14 @@ def verify_cached_artifact(
             if abs(dur - float(expect_duration)) > tol:
                 _drop()
                 return False
+        # Refresh the LRU mtime only after all validation succeeds, and only
+        # when older than a grace window: touching on every verify busted the
+        # ffprobe cache key (mtime/ctime/size), while a bounded refresh keeps
+        # the LRU fresh without invalidating every probe.
         try:
-            os.utime(path, None)
-            os.utime(meta_path, None)
+            if time.time() - st.st_mtime > 120.0:
+                os.utime(path, None)
+                os.utime(meta_path, None)
         except OSError:
             pass
         return True

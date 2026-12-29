@@ -46,6 +46,10 @@ per-effect proof).
 """
 from __future__ import annotations
 
+import os
+import threading
+from collections import OrderedDict
+
 import math
 from fractions import Fraction
 from pathlib import Path
@@ -104,14 +108,70 @@ def _unsup(feature: str, message: str, **location: Any) -> Any:
                                     "subset covers this feature"}])
 
 
-def _decode_native_image(path: str | Path) -> Image.Image:
-    try:
+#: Decoded still cache is bounded by both entries and pixel bytes (64 MiB),
+#: and disabled on Windows where st_ctime is creation time rather than a
+#: change timestamp (same-size rewrite + restored mtime would look unchanged).
+_NATIVE_IMAGE_CACHE: OrderedDict[tuple[str, int, int, int],
+                                 tuple[Image.Image, int]] = OrderedDict()
+_NATIVE_IMAGE_LOCK = threading.Lock()
+_NATIVE_IMAGE_MAX_ENTRIES = 32
+_NATIVE_IMAGE_MAX_BYTES = 64 * 1024 * 1024
+_NATIVE_IMAGE_CACHE_ENABLED = os.name != "nt"
+
+
+def _decode_native_image_cached(path: str, mtime_ns: int, ctime_ns: int,
+                                size: int) -> Image.Image:
+    key = (path, mtime_ns, ctime_ns, size)
+    if not _NATIVE_IMAGE_CACHE_ENABLED:
         with Image.open(path) as handle:
             return handle.convert("RGBA")
+    with _NATIVE_IMAGE_LOCK:
+        hit = _NATIVE_IMAGE_CACHE.get(key)
+        if hit is not None:
+            _NATIVE_IMAGE_CACHE.move_to_end(key)
+            return hit[0]
+    with Image.open(path) as handle:
+        image = handle.convert("RGBA")
+    nbytes = int(image.width) * int(image.height) * 4
+    if nbytes <= _NATIVE_IMAGE_MAX_BYTES:
+        with _NATIVE_IMAGE_LOCK:
+            _NATIVE_IMAGE_CACHE[key] = (image, nbytes)
+            _NATIVE_IMAGE_CACHE.move_to_end(key)
+            total = sum(v[1] for v in _NATIVE_IMAGE_CACHE.values())
+            while (_NATIVE_IMAGE_CACHE and
+                   (len(_NATIVE_IMAGE_CACHE) > _NATIVE_IMAGE_MAX_ENTRIES
+                    or total > _NATIVE_IMAGE_MAX_BYTES)):
+                _, (_img, dropped) = _NATIVE_IMAGE_CACHE.popitem(last=False)
+                total -= dropped
+    return image
+
+
+def _decode_native_image(path: str | Path) -> Image.Image:
+    """Decode an overlay/matte still with a stat-keyed bounded cache.
+
+    The returned image is a copy so callers may composite/transform freely;
+    any file change (mtime/ctime/size) is a cache miss. Windows skips the
+    cache because st_ctime there is creation time, not a change timestamp.
+    """
+    target = Path(path)
+    try:
+        st = target.stat()
     except FileNotFoundError:
         raise err("NOT_FOUND", f"overlay image not found: {path}",
                   location={"path": str(path)},
-                  suggestions=[{"hint": "ingest the asset first"}])
+                  suggestions=[{"hint": "ingest the asset first"}]) from None
+    except OSError as exc:
+        raise err("MEDIA", f"overlay image undecodable: {exc}",
+                  location={"path": str(path)},
+                  suggestions=[{"hint": "use a PNG/JPEG/WebP still"}]) from exc
+    try:
+        return _decode_native_image_cached(
+            str(target.resolve()), st.st_mtime_ns, st.st_ctime_ns,
+            st.st_size).copy()
+    except FileNotFoundError:
+        raise err("NOT_FOUND", f"overlay image not found: {path}",
+                  location={"path": str(path)},
+                  suggestions=[{"hint": "ingest the asset first"}]) from None
     except OSError as exc:
         raise err("MEDIA", f"overlay image undecodable: {exc}",
                   location={"path": str(path)},
@@ -133,14 +193,18 @@ def _check_speed(params: dict[str, Any], node_id: str) -> tuple[int, int]:
 
 
 def _attach_vfr_table(source: SliceSource, node_id: str,
-                      settings: Settings | None) -> SliceSource:
+                      settings: Settings | None,
+                      asset_id: str = "",
+                      infos: dict[str, Any] | None = None) -> SliceSource:
     """Attach an exact PTS table when the source is VFR (cached scan).
 
     The fast ``probe()`` only flags ``vfr_suspect``; the controlled
     ``media.pts`` scan runs once per content hash and caches the table, so a
     bridge render uses real presentation timestamps instead of the container
     average. A known-VFR source whose scan fails is refused, never
-    average-mapped.
+    average-mapped. When the ingest manifest already recorded ``vfr_suspect``
+    for this asset, use it instead of spawning ffprobe for every source during
+    a preview compile (legacy manifests without the field still probe).
     """
     if settings is None:
         return source
@@ -150,11 +214,34 @@ def _attach_vfr_table(source: SliceSource, node_id: str,
     from vidcraft.media import probe as _probe
     from vidcraft.media import pts as _pts
 
-    try:
-        info = _probe.probe(settings, Path(path))
-    except Exception:  # noqa: BLE001 - unprobeable falls back (v1 guard)
-        return source
-    if not bool(info.get("vfr_suspect")):
+    manifest_info = (infos or {}).get(asset_id) if asset_id else None
+    suspect: bool | None = None
+    if (isinstance(manifest_info, dict) and "vfr_suspect" in manifest_info
+            and os.name != "nt"):
+        # Trust recorded VFR metadata only when the live file still matches
+        # the full ingest stat identity (size+mtime+ctime+dev+ino; POSIX ctime
+        # advances on writes). Older manifests, Windows (st_ctime is creation
+        # time), or out-of-band replacements re-probe so a VFR source is never
+        # silently average-mapped.
+        fields = ("file_mtime_ns", "file_ctime_ns", "file_dev", "file_ino")
+        if all(manifest_info.get(k) is not None for k in fields):
+            try:
+                st = Path(path).stat()
+                if (st.st_mtime_ns == int(manifest_info["file_mtime_ns"])
+                        and st.st_ctime_ns == int(manifest_info["file_ctime_ns"])
+                        and st.st_size == int(manifest_info.get("size") or -1)
+                        and int(getattr(st, "st_dev", 0)) == int(manifest_info["file_dev"])
+                        and int(getattr(st, "st_ino", 0)) == int(manifest_info["file_ino"])):
+                    suspect = bool(manifest_info.get("vfr_suspect"))
+            except (OSError, TypeError, ValueError):
+                suspect = None
+    if suspect is None:
+        try:
+            info = _probe.probe(settings, Path(path))
+        except Exception:  # noqa: BLE001 - unprobeable falls back (v1 guard)
+            return source
+        suspect = bool(info.get("vfr_suspect"))
+    if not suspect:
         return source
     try:
         table = _pts.scan_frame_pts_cached(settings, Path(path))
@@ -170,7 +257,8 @@ def _attach_vfr_table(source: SliceSource, node_id: str,
 
 def _leaf_source(node: IRNodeV2, asset_paths: dict[str, Any],
                  fps_num: int, fps_den: int,
-                 settings: Settings | None = None) -> SliceSource:
+                 settings: Settings | None = None,
+                 asset_meta: dict[str, Any] | None = None) -> SliceSource:
     """Map one base-chain leaf to a slice source (no transitions yet)."""
     params = dict(node.params or {})
     duration = int(node.duration_frames)
@@ -221,7 +309,8 @@ def _leaf_source(node: IRNodeV2, asset_paths: dict[str, Any],
                                         or fps_num),
                     "src_rate_den": int(params.get("src_rate_den", fps_den)
                                         or fps_den)})
-        return _attach_vfr_table(source, node.id, settings)
+        return _attach_vfr_table(source, node.id, settings,
+                                 asset_id=asset_id, infos=asset_meta)
     _unsup("motion-masks-fx" if node.kind == "effect" else "unknown-source",
            f"base node {node.id} kind {node.kind!r} is not consumable",
            node=node.id)
@@ -719,7 +808,7 @@ def plan_to_slice(plan: RenderPlanV2, diagnostics: list[dict] | None,
     spec_durations: list[int] = []
     for i, leaf in enumerate(leaves):
         src = _leaf_source(leaf, asset_paths, fps_num, fps_den,
-                           settings=settings)
+                           settings=settings, asset_meta=asset_meta)
         if (i in bounds or (i - 1) in bounds) and src.kind == "video":
             # The slice blends full side windows (head and tail decode
             # from the same source window); constant speed under an
@@ -1016,7 +1105,7 @@ def compose_direct_overlay(
 
     blend = str(tf.get("blend", "normal") or "normal")
     opacity = float(tf.get("opacity", 1.0) if "opacity" in tf else 1.0)
-    out = canvas.convert("RGBA")
+    out = canvas if canvas.mode == "RGBA" else canvas.convert("RGBA")
     if blend != "normal":
         layer = v2v._cover_fit(pip, cw, ch)
         return compositing.composite_rgba(

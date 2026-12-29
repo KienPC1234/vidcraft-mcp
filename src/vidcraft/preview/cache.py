@@ -20,9 +20,11 @@ from __future__ import annotations
 import hashlib
 import io
 import os
+import struct
 import threading
 import time
 import uuid
+import zlib
 from collections import OrderedDict
 from pathlib import Path
 
@@ -46,6 +48,65 @@ def _env_int(name: str, default: int, lo: int, hi: int) -> int:
     except ValueError:
         value = default
     return max(lo, min(hi, value))
+
+
+class _InterlacedPng(Exception):
+    """Signal that the fast validator defers interlaced PNGs to Pillow."""
+
+
+def _validate_png_fast(png: bytes, width: int, height: int) -> None:
+    """Validate PNG framing, CRCs, IHDR, IDAT zlib stream and IEND without
+    decoding pixels through Pillow.
+
+    The fast ``put`` path trusts caller-supplied dimensions, so it must still
+    reject truncated/corrupt payloads: a PNG signature + IHDR alone is not a
+    valid image (it would be cached in memory and served as corrupt bytes).
+    """
+    if len(png) < 8 or png[:8] != b"\x89PNG\r\n\x1a\n":
+        raise ValueError("preview cache only accepts PNG payloads")
+    pos = 8
+    ihdr: tuple[int, int, int, int, int, int, int] | None = None
+    idat: list[bytes] = []
+    seen_iend = False
+    n = len(png)
+    while pos + 8 <= n:
+        length = struct.unpack(">I", png[pos:pos + 4])[0]
+        ctype = png[pos + 4:pos + 8]
+        end = pos + 8 + length
+        if end + 4 > n:
+            raise ValueError("truncated PNG chunk")
+        data = png[pos + 8:end]
+        crc = struct.unpack(">I", png[end:end + 4])[0]
+        if (zlib.crc32(ctype + data) & 0xFFFFFFFF) != crc:
+            raise ValueError("corrupt PNG chunk CRC")
+        if ihdr is None:
+            if ctype != b"IHDR" or length != 13:
+                raise ValueError("PNG missing IHDR")
+            ihdr = struct.unpack(">IIBBBBB", data)
+        elif ctype == b"IDAT":
+            idat.append(data)
+        elif ctype == b"IEND":
+            seen_iend = True
+            break
+        pos = end + 4
+    if ihdr is None or not seen_iend or not idat:
+        raise ValueError("incomplete PNG payload")
+    w, h, depth, color_type, comp, filt, interlace = ihdr
+    if (w, h) != (width, height) or comp != 0 or filt != 0:
+        raise ValueError("PNG header dimensions do not match supplied width/height")
+    if interlace != 0:
+        raise _InterlacedPng()
+    channels = {0: 1, 2: 3, 3: 1, 4: 2, 6: 4}.get(color_type)
+    if channels is None or depth not in (1, 2, 4, 8, 16):
+        raise ValueError("unsupported PNG color type/bit depth")
+    try:
+        raw = zlib.decompress(b"".join(idat))
+    except zlib.error as exc:
+        raise ValueError(f"corrupt PNG image data: {exc}") from exc
+    stride_bits = width * channels * depth
+    expected = height * (1 + (stride_bits + 7) // 8)
+    if len(raw) != expected:
+        raise ValueError("PNG image data size does not match dimensions")
 
 
 class PreviewFrameCache:
@@ -206,14 +267,30 @@ class PreviewFrameCache:
     # -- write -----------------------------------------------------------
     def put(self, key: str, png_bytes: bytes, *, project_id: str,
             revision: int, frame_index: int, quality: str,
-            render_backend: str, content_signature: str) -> FrameCacheEntry:
+            render_backend: str, content_signature: str,
+            width: int | None = None, height: int | None = None) -> FrameCacheEntry:
         if not png_bytes:
             raise ValueError("refusing to cache an empty preview PNG")
-        with Image.open(io.BytesIO(png_bytes)) as im:
-            if im.format != "PNG":
-                raise ValueError("preview cache only accepts PNG payloads")
-            width, height = im.size
-            im.load()
+        if width is not None and height is not None and int(width) > 0 and int(height) > 0:
+            # Internal callers (evaluator) already decoded/encoded the PNG and
+            # know its dimensions; skip the second full pixel decode in the
+            # cache hot path, but still verify framing/CRCs/IDAT/IEND so a
+            # corrupt or truncated payload can never be accepted or served
+            # from the in-memory tier.
+            width, height = int(width), int(height)
+            try:
+                _validate_png_fast(png_bytes, width, height)
+            except _InterlacedPng:
+                with Image.open(io.BytesIO(png_bytes)) as im:
+                    if im.format != "PNG" or im.size != (width, height):
+                        raise ValueError("preview cache only accepts PNG payloads")
+                    im.load()
+        else:
+            with Image.open(io.BytesIO(png_bytes)) as im:
+                if im.format != "PNG":
+                    raise ValueError("preview cache only accepts PNG payloads")
+                width, height = im.size
+                im.load()
         entry = FrameCacheEntry(
             key=key, project_id=project_id, revision=int(revision),
             frame_index=int(frame_index), quality=quality, width=width,
@@ -229,7 +306,7 @@ class PreviewFrameCache:
                     "entry": entry.model_dump(mode="json"),
                 })
                 self._remember(key, png_bytes, entry)
-                self._evict()
+                self._maintain()
         return entry.model_copy(deep=True)
 
     @staticmethod
@@ -319,13 +396,76 @@ class PreviewFrameCache:
                 continue
         return out
 
+    def _quick_scan(self) -> tuple[int, int]:
+        """Cheap directory scan for quota checks (caller holds publish lock).
+
+        Returns ``(sidecar_count, referenced_png_bytes)``; removes unreferenced
+        PNGs and interrupted ``.*.tmp`` files without parsing sidecars. This
+        keeps ``put()`` O(scandir) instead of parsing every sidecar JSON.
+        """
+        json_stems: set[str] = set()
+        pngs: dict[str, int] = {}
+        try:
+            with os.scandir(self._root) as entries:
+                for entry in entries:
+                    name = entry.name
+                    if name.startswith(".") and name.endswith(".tmp"):
+                        try:
+                            Path(entry.path).unlink(missing_ok=True)
+                        except OSError:
+                            pass
+                        continue
+                    if name.endswith(".json"):
+                        json_stems.add(name[:-5])
+                    elif name.endswith(".png"):
+                        try:
+                            pngs[name[:-4]] = int(entry.stat().st_size)
+                        except OSError:
+                            continue
+        except OSError:
+            return 0, 0
+        total = 0
+        for stem, size in pngs.items():
+            if stem in json_stems:
+                total += size
+            else:
+                try:
+                    (self._root / f"{stem}.png").unlink(missing_ok=True)
+                except OSError:
+                    pass
+        return len(json_stems), total
+
+    def _maintain(self) -> None:
+        """Enforce quotas when over budget; skip sidecar parsing otherwise."""
+        count, total = self._quick_scan()
+        if count > self._max_entries or total > self._max_bytes:
+            self._evict()
+
     def _evict(self) -> None:
-        """Evict under the caller's publish lock (see ``put``/invalidate)."""
+        """Evict under the caller's publish lock (see ``put``/invalidate).
+
+        Runs only when a quota is exceeded (or explicitly requested), so the
+        expensive sidecar parse/sort is amortized: once over budget the oldest
+        batch (10%, capped at 64 entries) is evicted, keeping subsequent puts
+        on the cheap scandir path until the cache fills again.
+        """
         metas = self._iter_meta()
         known = {path.stem for path, _raw in metas}
+        # Malformed sidecars are unreachable; remove them with their pairs.
+        for path in self._root.glob("*.json"):
+            if path.stem in known:
+                continue
+            key = path.stem
+            dropped = self._mem.pop(key, None)
+            if dropped is not None:
+                self._mem_bytes = max(0, self._mem_bytes - len(dropped[1]))
+            for target in (path, self.png_path(key)):
+                try:
+                    target.unlink(missing_ok=True)
+                except OSError:
+                    pass
         # A crash between the PNG and sidecar writes leaves an unreferenced
-        # PNG; it can never be served and must not grow forever. Publishers
-        # hold the publish lock, so no in-flight PNG is visible here.
+        # PNG; it can never be served and must not grow forever.
         for png in self._root.glob("*.png"):
             if png.stem in known:
                 continue
@@ -333,15 +473,32 @@ class PreviewFrameCache:
                 png.unlink(missing_ok=True)
             except OSError:
                 pass
-        total = sum(int(raw["entry"].get("bytes", 0)) for _, raw in metas)
+        # Quota accounting uses actual PNG file sizes (same measure as the
+        # quick scan), not self-reported sidecar bytes, so a forged/mismatched
+        # sidecar cannot hide disk usage or trigger repeated no-op evictions.
+        total = 0
+        for path, raw in metas:
+            key = path.stem
+            try:
+                actual = self.png_path(key).stat().st_size
+            except OSError:
+                actual = int(raw["entry"].get("bytes", 0))
+            raw["_actual_bytes"] = actual
+            total += actual
+        over = total > self._max_bytes or len(metas) > self._max_entries
+        if not over:
+            return
         # Oldest first by creation time, then path for determinism.
         metas.sort(key=lambda item: (float(item[1]["entry"].get("created_at", 0)),
                                      str(item[0])))
-        while metas and (total > self._max_bytes
+        batch = max(1, min(len(metas) // 10, 64))
+        evicted_now = 0
+        while metas and (evicted_now < batch
+                         or total > self._max_bytes
                          or len(metas) > self._max_entries):
             path, raw = metas.pop(0)
             key = path.stem
-            size = int(raw["entry"].get("bytes", 0))
+            size = int(raw.get("_actual_bytes", raw["entry"].get("bytes", 0)))
             dropped = self._mem.pop(key, None)
             if dropped is not None:
                 self._mem_bytes = max(0, self._mem_bytes - len(dropped[1]))
@@ -351,6 +508,7 @@ class PreviewFrameCache:
                 except OSError:
                     pass
             total -= size
+            evicted_now += 1
             self._evicted += 1
 
     def invalidate_project(self, project_id: str) -> int:
@@ -379,7 +537,12 @@ class PreviewFrameCache:
     def stats(self, project_id: str | None = None) -> FrameCacheStats:
         with self._lock:
             metas = self._iter_meta()
-            total = sum(int(raw["entry"].get("bytes", 0)) for _, raw in metas)
+            total = 0
+            for path, raw in metas:
+                try:
+                    total += self.png_path(path.stem).stat().st_size
+                except OSError:
+                    total += int(raw["entry"].get("bytes", 0))
             per_project = 0
             if project_id is not None:
                 per_project = sum(

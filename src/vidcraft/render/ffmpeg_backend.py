@@ -270,7 +270,8 @@ def extract_slot_frames(s: Settings, asset: Path, duration: int,
     return frames[:duration] + [frames[-1]] * max(0, duration - len(frames))
 
 
-def extract_numbered_frame(s: Settings, video: Path, frame: int, out: Path) -> None:
+def extract_numbered_frame(s: Settings, video: Path, frame: int, out: Path,
+                           *, is_cancelled=None) -> None:
     """Decode exactly one frame from a rendered video by its frame index.
 
     Uses input seeking to a half-frame before the target timestamp when the
@@ -295,11 +296,13 @@ def extract_numbered_frame(s: Settings, video: Path, frame: int, out: Path) -> N
         if seek:
             _run([s.ffmpeg_bin, "-y", "-hide_banner", "-loglevel", "error",
                   *seek, "-i", str(video), "-fps_mode", "passthrough",
-                  "-frames:v", "1", str(out)], timeout=180)
+                  "-frames:v", "1", str(out)], timeout=180,
+                 is_cancelled=is_cancelled)
         else:
             _run([s.ffmpeg_bin, "-y", "-hide_banner", "-loglevel", "error",
                   "-i", str(video), "-vf", f"select=eq(n\\,{frame})",
-                  "-fps_mode", "passthrough", "-frames:v", "1", str(out)], timeout=180)
+                  "-fps_mode", "passthrough", "-frames:v", "1", str(out)], timeout=180,
+                 is_cancelled=is_cancelled)
     except (OSError, RuntimeError) as exc:
         raise err("PREFLIGHT", f"v1 reference frame extraction failed: {str(exc)[-400:]}",
                   location={"frame": frame, "video": video.name}) from exc
@@ -307,7 +310,7 @@ def extract_numbered_frame(s: Settings, video: Path, frame: int, out: Path) -> N
 
 #: Bump when per-segment render semantics change. Part of every segment key
 #: so an upgrade never serves pixels produced by different code.
-SEG_RENDER_VERSION = "vidcraft-seg/2"
+SEG_RENDER_VERSION = "vidcraft-seg/3"
 VCM_OVERLAY_CLOCK_VERSION = "vcm-overlay-clock/2"
 
 
