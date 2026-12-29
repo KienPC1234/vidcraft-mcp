@@ -52,7 +52,7 @@ items that could not be executed on this host are labelled **N/A** or
 | **FFmpeg 8.0.1 + libass** | LGPL/GPL build (this Ubuntu build enables GPL + libx264); codec patent licensing is separate from software license | Native filter graph, timeline compositing, xfade, libass, audio mix | **Retain as primary.** Fastest, deterministic, already shipped, strongest for cut/overlay/caption/crossfade/audio. Weak for DOM/UI/3D authoring. |
 | **VCM (internal)** | First-party | Sandboxed browser (Three.js/R3F/GLB) scene renderer | **Keep feature-frozen (`DEPRECATION_CANDIDATE`).** Only evaluated path for GLB 3D scenes (W6); 300f output was bit-identical to Phase 6.5 evidence. |
 | **HyperFrames 0.10.81** | Apache-2.0 (per `package.json`); GSAP has its own license | HTML/CSS/SVG compositions + GSAP paused timelines (`window.__timelines`), Puppeteer + chrome-headless-shell + system FFmpeg, streaming encode | **Strongest bounded HTML/kinetic/data/motion pilot.** Offline-capable after vendoring GSAP/assets; fast; clean CLI; but **not bit-deterministic** in repeated runs (see §7) and requires adapter/determinism controls before production. |
-| **Remotion 4.0.551** | Source-available; free for individuals / organizations ≤3 employees / non-profits / evaluation; company license required above that | React components rendered frame-by-frame in Chromium, bundled by `@remotion/bundler`, encoded by `@remotion/renderer` | **Keep optional/experimental.** Rich React authoring and bit-identical in this POC, but 3–7× slower than HyperFrames here (especially with bundling) and highest memory; license gate required for commercial adoption. |
+| **Remotion 4.0.551** | Source-available; free for individuals / organizations ≤3 employees / non-profits / evaluation; company license required above that | React components rendered frame-by-frame in Chromium, bundled by `@remotion/bundler`, encoded by `@remotion/renderer` | **Keep optional/experimental.** Rich React authoring and bit-identical in this POC, but 1.2–3.1× slower than HyperFrames across shared workloads (1.3–17× slower than FFmpeg here, especially with bundling) and highest memory; license gate required for commercial adoption. |
 | vawe / bloodmotion / Cetus / havi / Revideo / Motion Canvas | Mixed OSS / early-stage (research notes) | Various motion-graphics / programmatic video frameworks | Weaker fit or higher integration/license risk than HyperFrames/Remotion; not benchmarked in this phase. |
 | Native DOM/canvas/GPU capture as primary engine | In-house | — | Rejected as engine replacement: duplicates FFmpeg/Chromium stack and maintenance cost; keep as implementation detail inside a browser adapter, not a new engine. |
 
@@ -218,8 +218,8 @@ bit-exact reference path.
 
 ## 8. Per-workload findings (measured + judgment)
 
-- **W0/W1 (startup, simple cut/overlay):** FFmpeg is 5–15× faster in wall time
-  and far lighter (63 MB vs 1.6–2.3 GB tree RSS for micro). Browser engines
+- **W0/W1 (startup, simple cut/overlay):** FFmpeg is 6–25× faster in wall time
+  (W0 21–25×, W1 6–15×) and far lighter (63 MB vs 1.6–2.3 GB tree RSS for micro). Browser engines
   spend most of their cost on Chromium startup/bundling even for 30 frames;
   for simple editorial timelines FFmpeg is clearly the right default. HTML
   authoring is still convenient for overlays/titles when already using a

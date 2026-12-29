@@ -20,8 +20,8 @@ render path.
    for installation, tests or normal exports.
 3. **Keep Remotion optional/experimental.** It produced bit-identical output
    in the W2/W7 repeats and offers the richest React authoring, but it was
-   0.35–0.73× realtime (3–7× slower than HyperFrames in this POC) with the
-   highest peak tree RSS (up to 7.7 GB) and has a source-available license that
+   0.19–0.73× realtime (1.2–3.1× slower than HyperFrames across shared
+   workloads) with the highest peak tree RSS (up to 7.7 GB) and has a source-available license that
    requires a paid company license for for-profit organizations above 3
    employees. It must not be promoted to default or bundled into core.
 4. **Select HyperFrames 0.10.81 as the bounded HTML/kinetic/data/motion
@@ -151,8 +151,9 @@ Weighted totals are robust to reasonable weight changes (all totals / 500):
   paid license and stays optional.
 - **If the product is React-centric with a small (≤3 employee) team:** Remotion
   becomes a reasonable optional authoring choice on ergonomics/determinism,
-  but its 3–7× wall time and 7.7 GB peak RSS still exclude it from default
-  long-form/caption workloads.
+  but its 1.2–3.1× wall time vs HyperFrames (1.3–17× vs FFmpeg on shared
+  workloads) and 7.7 GB peak RSS still exclude it from default long-form/caption
+  workloads.
 - **If HyperFrames determinism cannot be fixed cheaply:** it does not become
   default; keep FFmpeg primary, limit any pilot to previews/offline authoring
   or QA-tolerant non-critical overlays, and retain Remotion as the
