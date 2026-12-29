@@ -126,3 +126,52 @@ def test_direct_overlay_window_end_is_exclusive(tmp_path, monkeypatch):
         assert int(yellow.sum()) == 0
     finally:
         reset_services()
+
+
+def test_v2_slice_with_stripped_audio_matches_v1_reference_around_crossfade(tmp_path, monkeypatch):
+    """Visual output of the audio-stripped V2 path matches the V1 full render."""
+    try:
+        s, p, _trust = _fixture(tmp_path, monkeypatch)
+        # Build a second minimal project without captions/overlay so the V1
+        # reference encode and V2 direct compose can be compared pixel-wise.
+        from vidcraft.app.assets import asset_paths, get_assets_manifest
+        from vidcraft.render import ffmpeg_backend
+        from vidcraft.storage.store import load_project
+
+        p2 = create_project(s, "Phase65 parity", profile="short_vertical")
+        p2.canvas.width, p2.canvas.height = 192, 108
+        p2.timebase.fps_num, p2.timebase.fps_den = 30, 1
+        save_revision(s, p2)
+        media = tmp_path / "media"
+        v = [ingest_local(s, p2.project_id, media / f"v{i}.mp4")["asset_id"]
+             for i in range(2)]
+        trust = TrustStore(tmp_path / "trust2.json")
+        res = timeline_patch_impl(s, trust, PatchIn(
+            project_id=p2.project_id, base_revision=p2.revision, ops=[
+                {"op": "insert_clip", "track_id": "V1", "clip_id": "a",
+                 "asset_id": v[0], "at_frame": 0, "duration_frames": 30},
+                {"op": "insert_clip", "track_id": "V1", "clip_id": "b",
+                 "asset_id": v[1], "at_frame": 30, "duration_frames": 30},
+                {"op": "set_transition", "left_clip_id": "a",
+                 "right_clip_id": "b", "duration_frames": 10},
+                {"op": "set_fade", "clip_id": "a", "fade_in_frames": 5},
+            ]))
+        assert res["ok"], res
+        reset_services()
+        proj = load_project(s, p2.project_id)
+        assets = asset_paths(s, p2.project_id)
+        meta = get_assets_manifest(s, p2.project_id)
+        out = tmp_path / "ref.mp4"
+        ffmpeg_backend.render_project(s, proj, assets, out, crf=30,
+                                      preset="veryfast", asset_meta=meta,
+                                      include_audio=False)
+        for frame in (0, 9, 19, 20, 24, 25, 29, 30, 40, 49):
+            data = _preview(p2.project_id, frame)
+            assert data["render_backend"] == "v2-slice", data
+            a = np.asarray(Image.open(data["path"]).convert("RGB"), dtype=np.int16)
+            png = tmp_path / f"ref_{frame}.png"
+            ffmpeg_backend.extract_numbered_frame(s, out, frame, png)
+            b = np.asarray(Image.open(png).convert("RGB"), dtype=np.int16)
+            assert int(np.abs(a - b).max()) <= 2, frame
+    finally:
+        reset_services()
