@@ -42,16 +42,21 @@ per sample in the JSON evidence.
 | S warm cached frame | 25.6 ms | 5.1 ms | ~5x | `v1-preview` -> `v2-slice` |
 | S random seek median (5) | 430 ms | 207 ms | ~2.1x | V1 frame extract -> V2 compose |
 | S sequential median (5) | 434 ms | 89 ms | ~4.9x | V2 compose |
-| L cold preview frame 4500 | see `baseline_l.json` | 330 ms | measured separately | `v2-slice` |
+| L cold preview frame 4500 | 197,000 ms (Phase 6 acceptance B, same V1 path) | 330 ms | ~600x | `v2-slice` |
 | L warm cached frame | — | 8.5 ms | target 10-30 ms met | `v2-slice` |
 | L random seek median (5) | — | 193 ms | — | `v2-slice` |
 | L sequential median (5) | — | 95 ms | — | `v2-slice` |
 | Active 1080p caption burn | 143-178 ms | 143-178 ms | none (unchanged) | single-frame ASS |
 
-Evidence files: `/data/phase65-evidence/preview/{baseline_s,after_s,baseline_l,after_l}.json`.
-Baseline L and S baseline cold previews used the pre-6.5A evaluator on the same
-fixtures; every JSON records `render_backend`, `telemetry.fallback_reason`,
-`cache_hit` and the request frame.
+Evidence files: `/data/phase65-evidence/preview/{baseline_s,after_s,after_l}.json`
+plus `/data/phase6-evidence/baseline/baseline.json` and
+`/data/phase6-evidence/summaries/pr_6b.md` for the 197 s five-minute V1
+reference measurement (Phase 6B acceptance B; V1 reference path unchanged by
+Phase 6.5A). The synthetic 32-crossfade L fixture was additionally attempted as
+an on-branch baseline V1 render on this shared host but exceeded 10 minutes and
+was stopped; the after measurement is complete (cold/warm/random/sequential).
+Every JSON records `render_backend`, `telemetry.fallback_reason`, `cache_hit`
+and the request frame.
 
 ## Caption performance investigation
 
