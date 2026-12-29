@@ -28,7 +28,9 @@ items that could not be executed on this host are labelled **N/A** or
   espeak-ng, Python-generated JSON); no network/CDN access is required at
   render time. HyperFrames templates normally reference the GSAP CDN; the POC
   vendors `gsap.min.js` (3.15.0) locally. HyperFrames telemetry is disabled
-  with `HYPERFRAMES_NO_TELEMETRY=1`.
+  with `HYPERFRAMES_NO_TELEMETRY=1`. **Network isolation was not enforced
+  around the Node/browser POCs** (no `no_net`/`bwrap` wrapper was applied);
+  offline sandbox isolation is therefore **NOT_VERIFIED** here.
 
 ## 2. Host and tool versions (measured)
 
@@ -42,7 +44,7 @@ items that could not be executed on this host are labelled **N/A** or
 | HyperFrames | 0.10.81 (Apache-2.0), local `node_modules` install, CLI binary invoked directly |
 | Remotion | 4.0.551 (`@remotion/bundler`, `@remotion/renderer`), React 19.3.1 |
 | GSAP | 3.15.0, Standard "no charge" license, vendored locally for offline POCs |
-| Browser | Playwright Chromium headless shell build 1260 (`HYPERFRAMES_BROWSER_PATH` / `REMOTION_BROWSER_EXECUTABLE`) |
+| Browser | HyperFrames/Remotion POCs: Playwright Chromium headless shell build 1260; VCM W6: sandbox Chromium build 1255 (Phase 6.5B default) |
 | Fonts | DejaVu Sans / DejaVu Sans Mono / Noto Sans (system fontconfig) |
 
 ## 3. Candidate research summary (docs/research, not benchmarked here)
@@ -52,7 +54,7 @@ items that could not be executed on this host are labelled **N/A** or
 | **FFmpeg 8.0.1 + libass** | LGPL/GPL build (this Ubuntu build enables GPL + libx264); codec patent licensing is separate from software license | Native filter graph, timeline compositing, xfade, libass, audio mix | **Retain as primary.** Fastest, deterministic, already shipped, strongest for cut/overlay/caption/crossfade/audio. Weak for DOM/UI/3D authoring. |
 | **VCM (internal)** | First-party | Sandboxed browser (Three.js/R3F/GLB) scene renderer | **Keep feature-frozen (`DEPRECATION_CANDIDATE`).** Only evaluated path for GLB 3D scenes (W6); 300f output was bit-identical to Phase 6.5 evidence. |
 | **HyperFrames 0.10.81** | Apache-2.0 (per `package.json`); GSAP has its own license | HTML/CSS/SVG compositions + GSAP paused timelines (`window.__timelines`), Puppeteer + chrome-headless-shell + system FFmpeg, streaming encode | **Strongest bounded HTML/kinetic/data/motion pilot.** Offline-capable after vendoring GSAP/assets; fast; clean CLI; but **not bit-deterministic** in repeated runs (see §7) and requires adapter/determinism controls before production. |
-| **Remotion 4.0.551** | Source-available; free for individuals / organizations ≤3 employees / non-profits / evaluation; company license required above that | React components rendered frame-by-frame in Chromium, bundled by `@remotion/bundler`, encoded by `@remotion/renderer` | **Keep optional/experimental.** Rich React authoring and bit-identical in this POC, but 1.2–3.1× slower than HyperFrames across shared workloads (1.3–17× slower than FFmpeg here, especially with bundling) and highest memory; license gate required for commercial adoption. |
+| **Remotion 4.0.551** | Source-available; free for individuals / organizations ≤3 employees / non-profits / evaluation; company license required above that | React components rendered frame-by-frame in Chromium, bundled by `@remotion/bundler`, encoded by `@remotion/renderer` | **Keep optional/experimental.** Rich React authoring and decoded-frame bit-identical in W2/W7 repeats (container hash not compared), but 1.17–3.10× slower than HyperFrames across shared workloads (1.3–17× slower than FFmpeg here, especially with bundling) and highest memory; license gate required for commercial adoption. |
 | vawe / bloodmotion / Cetus / havi / Revideo / Motion Canvas | Mixed OSS / early-stage (research notes) | Various motion-graphics / programmatic video frameworks | Weaker fit or higher integration/license risk than HyperFrames/Remotion; not benchmarked in this phase. |
 | Native DOM/canvas/GPU capture as primary engine | In-house | — | Rejected as engine replacement: duplicates FFmpeg/Chromium stack and maintenance cost; keep as implementation detail inside a browser adapter, not a new engine. |
 
@@ -116,6 +118,12 @@ wall seconds`. Peak RSS includes all browser child processes for browser
 engines. Full precision is in
 `/data/phase7a-evaluation/reports/phase7a_summary.json`.
 
+VCM W6 provenance note: the VCM run used the combined Phase 6.5 verification
+tree `9b4d847`, which differs from merged master `69a3826` only in
+`docs/STATUS.md` and a one-line comment change in `preview/signature.py` (no VCM
+code changes), and the sandbox Chromium build 1255 rather than the Playwright
+headless shell 1260 used by the HyperFrames/Remotion POCs.
+
 | Workload | Engine | Wall (s) | RTF | eff. fps | Peak tree RSS (MB) | Size (KB) | Frames | Audio | Non-blank samples |
 |---|---|---:|---:|---:|---:|---:|---:|---|---|
 | W0 micro | FFmpeg | 0.21 | 4.74 | 142.2 | 62.5 | 5.0 | 30 | no | 6/6 |
@@ -175,8 +183,8 @@ Additional measured details:
   tolerated by a future adapter's QA contract.
 - **Audio levels** (`volumedetect`): W2 narration mean -22.1 dB (FFmpeg) vs
   -22.0 dB (HyperFrames/Remotion); music-bed workloads reflect the POC volume
-  settings (FFmpeg bed unattenuated ≈ -48.5 dB mean, HTML/React POCs 0.65/0.55
-  volume ≈ -51.9…-53.5 dB mean). No loudness normalization was applied in
+  settings (FFmpeg bed unattenuated ≈ -48.2…-48.6 dB mean, HTML/React POCs
+  0.65/0.55 volume ≈ -51.9…-53.5 dB mean). No loudness normalization was applied in
   Phase 7A POCs, so these are not loudness-compliance tests. HyperFrames'
   `doctor` notes loudness parity is only claimed on FFmpeg 8.1.2; this host has
   8.0.1, so cross-tool loudness parity is **NOT_VERIFIED** here.
@@ -219,8 +227,9 @@ bit-exact reference path.
 ## 8. Per-workload findings (measured + judgment)
 
 - **W0/W1 (startup, simple cut/overlay):** FFmpeg is 6–25× faster in wall time
-  (W0 21–25×, W1 6–15×) and far lighter (63 MB vs 1.6–2.3 GB tree RSS for micro). Browser engines
-  spend most of their cost on Chromium startup/bundling even for 30 frames;
+  (W0 21–25×, W1 6–15×) and far lighter (63 MB vs 1.6–2.3 GB tree RSS for
+  micro). Browser engines spend most of their cost on Chromium
+  startup/bundling even for 30 frames;
   for simple editorial timelines FFmpeg is clearly the right default. HTML
   authoring is still convenient for overlays/titles when already using a
   browser engine.
@@ -295,6 +304,14 @@ bit-exact reference path.
   outside render timing.
 - **VCM W6** is a single fresh 300f run plus reused Phase 6.5B 300/450/600/900f
   evidence; no new 900f run was performed in Phase 7A.
+- **VCM W6 duplicate run note:** an accidental duplicate background invocation
+  against the same workdir failed at frame 199 (job `job_9b2b950d`); its log is
+  preserved as `evidence/vcm/W6_duplicate_concurrent_failed.log` and its numbers
+  are not used. The successful measured run is `job_e6c87ee7`.
+- **Color range/VUI parity NOT_ANALYZED:** Remotion POC outputs report
+  `yuvj420p` (full range) while FFmpeg, HyperFrames and VCM outputs report
+  `yuv420p` (limited/tv range); no color-range/VUI parity test was run, so a
+  production adapter must normalize pixel format/color tags.
 
 ## 10. Evidence layout and reproduction
 
@@ -353,9 +370,10 @@ The measured evidence supports a **two-track decision**, recorded formally in
    adapter, but only behind determinism/licensing/QA gates (it is Apache-2.0;
    GSAP licensing must be checked; non-bit-deterministic output must be
    resolved or accepted with QA tolerance).
-3. **Remotion remains optional/experimental** (React ergonomics + bit-identical
-   output in this POC, but slower and much heavier; commercial company license
-   required above 3 employees).
+3. **Remotion remains optional/experimental** (React ergonomics +
+   decoded-frame bit-identical in W2/W7 repeats, container hash not compared;
+   slower and much heavier; commercial company license required above 3
+   employees).
 4. **VCM stays feature-frozen (`DEPRECATION_CANDIDATE`)** and is not removed;
    it is still the only evaluated path for GLB 3D scenes. No Phase 7B
    implementation is included.

@@ -18,24 +18,29 @@ render path.
 2. **Do not add any new mandatory runtime dependency.** Optional integrations
    remain isolated behind explicit opt-in configuration and are not required
    for installation, tests or normal exports.
-3. **Keep Remotion optional/experimental.** It produced bit-identical output
-   in the W2/W7 repeats and offers the richest React authoring, but it was
-   0.19–0.73× realtime (1.2–3.1× slower than HyperFrames across shared
-   workloads) with the highest peak tree RSS (up to 7.7 GB) and has a source-available license that
+3. **Keep Remotion optional/experimental.** It produced decoded-frame
+   bit-identical output in the W2/W7 repeats (container hash not compared) and
+   offers the richest React authoring, but it was 0.19–0.73× realtime
+   (1.17–3.10× slower than HyperFrames across shared workloads) with the
+   highest peak tree RSS (up to 7.7 GB) and has a source-available license that
    requires a paid company license for for-profit organizations above 3
    employees. It must not be promoted to default or bundled into core.
 4. **Select HyperFrames 0.10.81 as the bounded HTML/kinetic/data/motion
    pilot candidate** for a future optional adapter (thin VCM→HyperFrames
    translation of a documented timeline subset). It was the fastest browser
-   engine on every shared workload, is Apache-2.0, ran fully offline with
-   vendored GSAP and local browser, and covered W8 (live HTML dashboard)
-   natively. This is a **pilot candidate only**: it was **not bit-deterministic**
-   (see §5) and requires determinism, QA, security/offline and GSAP-license
-   gates before any production enablement.
+   engine on every shared workload, is Apache-2.0, required no CDN (GSAP
+   vendored locally) and covered W8 (live HTML dashboard) natively. It was
+   **not bit-deterministic** (see §5); network isolation around the Node/browser
+   POCs was **not enforced (NOT_VERIFIED)**. This is a **pilot candidate only**
+   and requires determinism, QA, security/offline and GSAP-license gates before
+   any production enablement.
 5. **Keep VCM feature-frozen as `DEPRECATION_CANDIDATE`.** No VCM removal and
    no runtime deprecation warning in Phase 6.5/7A. VCM remains the only
-   evaluated GLB/Three.js scene path (W6) and its 300f output was bit-identical
-   to Phase 6.5 evidence. Replacement/migration remains gated (see
+   evaluated GLB/Three.js scene path (W6); its 300f container SHA-256 was
+   identical to Phase 6.5B evidence. The Phase 7A VCM run used combined tree
+   `9b4d847` (only `docs/STATUS.md` + a one-line comment in
+   `preview/signature.py` differ from merged `69a3826`; no VCM code changes)
+   and sandbox Chromium 1255. Replacement/migration remains gated (see
    `VCM_DEPRECATION_ASSESSMENT.md` G0–G6).
 6. **No Phase 7B implementation in this change.** No renderer adapter, MCP
    tool, timeline schema change, packaging change or production route is
@@ -54,23 +59,23 @@ are given beside them. Higher is better; weight sum = 100.
 | Core editorial coverage (25) | **5** — cuts/overlays/captions/xfade/audio | 4 — subset via HTML/GSAP; adapter needed | 4 — full React authoring; adapter needed | 3 — GLB/3D scenes/overlays |
 | Speed on shared workloads (15) | **5** — 0.2–13.3 s; 0.9–5.9× RTF | 4 — 4.5–25.2 s; 0.22–1.43× RTF | 2 — 5.3–78.2 s; 0.19–0.73× RTF | 1 — W6 99 s for 300f (0.10× RTF) |
 | Memory footprint (10) | **5** — 63–3091 MB tree peak | 3 — 2.3–4.4 GB | 2 — 1.7–7.7 GB | 4 — 1.9 GB |
-| Determinism / reproducibility (15) | **5** — W2/W7 bit-identical | 2 — 362/450 & 56/300 frames varied | **5** — W2/W7 bit-identical | **5** — 300f SHA-256 identical to Phase 6.5 |
+| Determinism / reproducibility (15) | **5** — W2/W7 bit-identical | 2 — 362/450 & 56/300 frames varied | **5** — W2/W7 decoded frames identical (container hash not compared) | **5** — 300f SHA-256 identical to Phase 6.5 |
 | Authoring expressiveness for DOM/data/3D (10) | 1 — filter scripting is brittle | **5** — HTML/CSS/SVG/GSAP | **5** — React/CSS/SVG | 3 — GLB/3D via VCM modules |
 | Licensing / commercial fit (10) | 4 — GPL build + codec patents separate | **5** — Apache-2.0 (GSAP license review) | 2 — paid company license >3 employees | 5 — first-party |
 | Maintenance / integration cost (10) | **5** — already shipped | 3 — needs adapter + browser isolation + determinism work | 3 — exists as optional integration, heavier stack | 2 — feature-frozen, large bespoke surface |
-| Offline/local operation (5) | **5** — no network | 4 — offline after vendoring GSAP/assets | 4 — offline with local browser/bundle | **5** — sandboxed local browser |
-| **Weighted total / 500** | **450** | **360** | **335** | **315** |
+| Offline/local operation (5) | **5** — no network | 4 — local assets after vendoring GSAP; isolation NOT_VERIFIED | 4 — local browser/bundle; isolation NOT_VERIFIED | **5** — sandboxed local browser |
+| **Weighted total / 500** | **450** | **370** | **345** | **330** |
 
 Reading the matrix:
 
 - FFmpeg wins on the weighted total (450/500); the decision does not replace
   it or introduce a new mandatory engine.
-- HyperFrames leads the non-primary engines (360/500) because speed,
+- HyperFrames leads the non-primary engines (370/500) because speed,
   expressiveness and license outweigh its determinism weakness; it is the
   preferred pilot candidate **if** determinism/QA gates are met.
-- Remotion (335/500) remains optional/experimental: strong authoring and
+- Remotion (345/500) remains optional/experimental: strong authoring and
   determinism, but speed, memory and license cost block default status.
-- VCM (315/500) is retained for its unique GLB capability but remains
+- VCM (330/500) is retained for its unique GLB capability but remains
   feature-frozen/deprecation-candidate.
 
 ## 3. Per-workload recommendation
@@ -135,23 +140,25 @@ If Phase 7B is approved, preserve these boundaries:
 
 Weighted totals are robust to reasonable weight changes (all totals / 500):
 
-- **Baseline weights (above):** FFmpeg 450, HyperFrames 360, Remotion 335,
-  VCM 315.
-- **Speed+memory heavy (speed 30, memory 20, core 20; other weights scaled
-  proportionally):** FFmpeg remains clearly first; Remotion drops relative to
-  HyperFrames and VCM (browser wall/RSS penalties, W6 99 s still slow).
+- **Baseline weights (above):** FFmpeg 450, HyperFrames 370, Remotion 345,
+  VCM 330.
+- **Speed+memory heavy (speed 30, memory 20, core 20; others scaled
+  proportionally):** FFmpeg remains clearly first (~470); HyperFrames stays
+  second (~368); Remotion narrows its margin over VCM (~297 vs ~290) under
+  browser wall/RSS penalties and W6's slow 99 s, but remains below
+  HyperFrames. Remotion does not drop below VCM in this scenario.
 - **Expressiveness+determinism heavy (expressiveness 20, determinism 25,
-  license 5):** FFmpeg ≥ HyperFrames (FFmpeg determinism + coverage still
-  wins); Remotion rises toward HyperFrames because of bit-exact repeats but
-  remains below FFmpeg; HyperFrames falls due to determinism gate. If
-  HyperFrames determinism is fixed, HyperFrames overtakes Remotion on
-  speed/license/authoring, reinforcing it as pilot candidate.
+  license 5; others scaled proportionally):** FFmpeg still first (~415);
+  Remotion rises to second (~389); HyperFrames falls to third (~360) because of
+  its determinism score; VCM fourth (~345). If HyperFrames determinism were
+  fixed, it would gain ~75 points and overtake the non-primary engines
+  (~435), reinforcing determinism as its key gate.
 - **License-first for a large commercial team:** HyperFrames (Apache-2.0,
   GSAP review) becomes the clear non-primary winner; Remotion would require a
   paid license and stays optional.
 - **If the product is React-centric with a small (≤3 employee) team:** Remotion
   becomes a reasonable optional authoring choice on ergonomics/determinism,
-  but its 1.2–3.1× wall time vs HyperFrames (1.3–17× vs FFmpeg on shared
+  but its 1.17–3.10× wall time vs HyperFrames (1.3–17× vs FFmpeg on shared
   workloads) and 7.7 GB peak RSS still exclude it from default long-form/caption
   workloads.
 - **If HyperFrames determinism cannot be fixed cheaply:** it does not become
