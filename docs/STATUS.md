@@ -1,5 +1,26 @@
 # Current capabilities and release status
 
+## Phase 6.5A preview routing optimization
+
+- Single-frame previews are silent, so audio-only features (fades, EQ, gain,
+  ducking, loudness, audio beds under video crossfades) no longer force the
+  full-timeline V1 reference fallback: audio tracks are stripped from the V2
+  compile graph when they do not define timeline length; audio longer than the
+  visual timeline explicitly keeps the V1 fallback (V1 repeats the last frame,
+  V2 lowering would pad black). Deterministic
+  fixtures: 23 s vertical S cold preview 29.3 s -> 0.54 s; ~5 min 1080p L
+  cold preview >600 s timeout baseline -> 0.31 s (V2-slice); warm cached
+  frames 6-10 ms. Evidence under `/data/phase65-evidence/preview/`; details in
+  [PHASE65A_PREVIEW_OPTIMIZATION.md](engineering/PHASE65A_PREVIEW_OPTIMIZATION.md).
+- Verified in base `9c787fa` (no change in this PR): V2 direct overlay windows
+  are half-open, matching the frame-accurate V1 `gte(t,start)*lt(t,end)`
+  window; covered by a regression test.
+- Active 1080p caption burn remains ~140-180 ms per new frame (libass +
+  per-frame FFmpeg/raw pipe); no persistent daemon or custom typography engine
+  was added. Visual-only V1 fallbacks (dynamic motion, blend modes,
+  adjustment grades, VCM transitions) remain full reference renders and are
+  documented as a known limitation.
+
 ## Phase 6.5B browser render reliability & VCM maintenance
 
 - **Confirmed root cause (reproduced through real MCP stdio):** a fresh
@@ -46,9 +67,11 @@
   failure/success, and staging cleanup after a mid-loop failure (no long
   render in the test suite).
 - **VCM maintenance assessment:** [VCM maintenance assessment](VCM_MAINTENANCE.md)
+  and [deprecation readiness assessment](engineering/VCM_DEPRECATION_ASSESSMENT.md)
   — measured ~10.7k VCM-specific production LOC and ~8.2k dedicated test LOC;
-  recommendation **FEATURE_FREEZE** (keep exact-hash trust, isolation and
-  reliability fixes; no new VCM feature scope).
+  the historical Phase 6.5B **FEATURE_FREEZE** recommendation remains recorded,
+  current policy classification is **DEPRECATION_CANDIDATE** (feature-frozen,
+  no VCM removal or runtime warning in Phase 6.5).
 - **Known preview-pool note:** pooled `_PooledBrowserSession` preview sessions
   still use the default 120 CPU-s/300 s sandbox lifetime per pooled browser
   (pre-existing; long continuous preview sessions recycle only on idle TTL or
