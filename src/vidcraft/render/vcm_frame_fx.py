@@ -41,7 +41,7 @@ import tempfile
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Literal, cast
 
 from PIL import Image
 from pydantic import BaseModel, Field
@@ -52,6 +52,7 @@ from vidcraft.render import code_effects as _code_fx
 from vidcraft.render.browser_executor import (
     BrowserExecutor,
     FrameResult,
+    IsolationPolicy,
     Rational,
     SandboxProfile,
     enforce_browser_sandbox,
@@ -482,7 +483,8 @@ def frame_fx_sequence(width: int, height: int, fps: Rational, author_js: str,
                           "TRUSTED_LOCAL_ONLY"):
             policy = getattr(settings, "browser_isolation",
                              "ISOLATION_BEST_EFFORT")
-        effective_sandbox = SandboxProfile(helper="none", policy=policy)
+        effective_sandbox = SandboxProfile(
+            helper="none", policy=cast(IsolationPolicy, policy))
     effective_sandbox = scale_sandbox_for_frames(
         effective_sandbox, frames=duration_frames, width=width, height=height)
     document = _entry_html(width, height, slots, author_js)

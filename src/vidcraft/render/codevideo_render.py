@@ -123,7 +123,7 @@ from collections import OrderedDict
 from collections.abc import Callable
 from fractions import Fraction
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 from PIL import Image
 
@@ -147,6 +147,7 @@ from vidcraft.domain.models import Clip, Project
 from vidcraft.render import ffmpeg_backend
 from vidcraft.render.browser_executor import (
     BrowserExecutor,
+    IsolationPolicy,
     Rational,
     SandboxProfile,
     resolve_browser_sandbox as resolve_browser_sandbox,
@@ -258,7 +259,7 @@ def _materialize_unisolated(
     if policy not in ("ISOLATION_REQUIRED", "ISOLATION_BEST_EFFORT",
                       "TRUSTED_LOCAL_ONLY"):
         policy = getattr(settings, "browser_isolation", "ISOLATION_BEST_EFFORT")
-    return SandboxProfile(helper="none", policy=policy)
+    return SandboxProfile(helper="none", policy=cast(IsolationPolicy, policy))
 
 
 def _render_alpha_overlay(
