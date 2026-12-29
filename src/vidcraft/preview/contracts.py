@@ -53,8 +53,8 @@ class PreviewContext(BaseModel):
     #: Refuse the (correct but potentially slow) full-v1-preview fallback.
     require_fast: bool = False
     #: Wait budget for one preview request (the service returns POLICY on
-    #: timeout and cancels the stream; 120 s covers cold v1 reference renders
-    #: on long/complex timelines).
+    #: timeout and cancels that request's job/worker operation; 120 s covers
+    #: cold v1 reference renders on long/complex timelines).
     timeout_ms: int = Field(default=120_000, ge=100, le=600_000)
 
 

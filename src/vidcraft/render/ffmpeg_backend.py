@@ -566,15 +566,17 @@ def _picture(v: Any, W: int, H: int, plan_fps: str, effects: list[dict],
     return v.filter("setsar", 1).filter("fps", fps=plan_fps).filter("format", pix)
 
 
-def _apply_video_grade(v: Any, motion: dict, fps: float) -> Any:
+def _apply_video_grade(v: Any, motion: dict, fps: float,
+                       offset_sec: float = 0.0) -> Any:
     """Keyframed eq grade (brightness/contrast/saturation) at clip-local time.
 
-    Per-frame expression evaluation: `eq(..., eval="frame")` reads the
-    segment-local `t` (clip keyframes are clip-local, and each rendered
-    segment starts at t=0), matching motion.x/y/fades. Unkeyed components are
-    left out of the filter so eq keeps its neutral defaults (a brightness-only
-    ramp never resets contrast/saturation). Runs after the look/LUT chain and
-    before the fade stage, so a fade-out still ends on black.
+    Per-frame expression evaluation: `eq(..., eval="frame")` reads `t`, which
+    is segment-local for timeline clips (each rendered segment starts at t=0)
+    and absolute timeline time for overlays (their PTS was shifted by the
+    overlay start), so callers pass ``offset_sec`` accordingly. Unkeyed
+    components are left out of the filter so eq keeps its neutral defaults (a
+    brightness-only ramp never resets contrast/saturation). Runs after the
+    look/LUT chain and before the fade stage, so a fade-out still ends on black.
     """
     from vidcraft.render import motion as _motion
 
@@ -585,7 +587,7 @@ def _apply_video_grade(v: Any, motion: dict, fps: float) -> Any:
         keys = motion.get(prop, []) or []
         if not keys:
             continue
-        ks = sorted(({"t": round(k["frame"] / fps, 4),
+        ks = sorted(({"t": round(offset_sec + k["frame"] / fps, 4),
                       "value": float(k["value"]),
                       "interp": k.get("interp", "linear")} for k in keys),
                     key=lambda k: k["t"])
@@ -969,6 +971,77 @@ def _overlay_xy(motion: dict, start: float, end: float, fps: float,
     x = _overlay_motion_expr(motion, "x", start, fps, dx)
     y = _overlay_motion_expr(motion, "y", start, fps, dy)
     return x, y
+
+
+def _apply_overlay_matte(pip: Any, *, matte_cfg: dict, assets: dict,
+                         meta: dict, plan: Any, plan_fps: str, fps: float, dur: float,
+                         skip_sec: float, start: float, loc_start_frame: int,
+                         full_frame_vcm: bool, alpha: bool,
+                         overlay_pix: str,
+                         video_input: Any) -> tuple[Any, bool, str]:
+    """Apply a clip matte to an overlay stream (shared by static/dynamic scale).
+
+    ``scale2ref`` fixes its output size at init from the reference input, so
+    a frame-varying ``scale=...:eval=frame`` overlay must be merged with the
+    matte BEFORE dynamic scaling; the static path keeps the historical
+    post-scale matte resolution/feather behavior.
+    """
+    assert isinstance(matte_cfg, dict)
+    m_aid = str(matte_cfg.get("asset_id") or "")
+    msrc = assets.get(m_aid)
+    if msrc is None or not Path(msrc).exists():
+        raise RuntimeError(f"Missing matte asset {m_aid}")
+    m_info = meta.get(m_aid, {}) or {}
+    m_mode = str(matte_cfg.get("mode", "luma") or "luma")
+    if m_mode not in ("alpha", "alpha_inv", "luma", "luma_inv"):
+        raise RuntimeError(f"Unsupported matte mode {m_mode!r}")
+    m_src_in = int(matte_cfg.get("src_in", 0) or 0)
+    m_feather = float(matte_cfg.get("feather_px", 0.0) or 0.0)
+    if _is_image(Path(msrc)):
+        m_stream = (video_input(Path(msrc), loop=1, t=f"{max(0.04, dur):.3f}")
+                    .filter("fps", fps=plan_fps))
+    else:
+        mrn, mrd = _stamped_src_rate(
+            {"src_rate_num": m_info.get("fps_num"), "src_rate_den": m_info.get("fps_den")},
+            plan.fps_num, plan.fps_den,
+        )
+        m_seek_base = _seek_sec(m_src_in, mrn, mrd)
+        mopts: dict[str, Any] = {"t": f"{max(0.04, dur):.3f}"}
+        m_ss_total = (float(m_seek_base) if m_src_in > 0 else 0.0) + skip_sec
+        if m_ss_total > 0:
+            mopts["ss"] = f"{m_ss_total:.3f}"
+        m_stream = (video_input(Path(msrc), **mopts)
+                    .filter("setpts", "PTS-STARTPTS")
+                    .filter("fps", fps=plan_fps))
+    if full_frame_vcm:
+        if loc_start_frame > 0:
+            m_stream = m_stream.filter("setpts", f"PTS+{loc_start_frame}")
+    elif start > 0:
+        m_stream = m_stream.filter("setpts", f"PTS+{start:.6f}/TB")
+    if m_mode == "luma":
+        m_stream = m_stream.filter("format", "gray")
+    elif m_mode == "luma_inv":
+        m_stream = m_stream.filter("format", "gray").filter("negate")
+    elif m_mode == "alpha":
+        m_stream = m_stream.filter("format", "rgba").filter("alphaextract")
+    else:
+        m_stream = m_stream.filter("format", "rgba").filter("alphaextract").filter("negate")
+    scaled_matte = ffmpeg.filter_multi_output([m_stream, pip], "scale2ref", w="rw", h="rh")
+    m_mask = scaled_matte.stream(0).filter("format", "gray")
+    pip = scaled_matte.stream(1)
+    if m_feather > 0.0:
+        m_mask = m_mask.filter("gblur", sigma=f"{m_feather:.4f}").filter("format", "gray")
+    if alpha:
+        pip_split = pip.filter("format", "rgba").filter_multi_output("split")
+        pip_rgb = pip_split.stream(0)
+        pip_alpha = pip_split.stream(1).filter("alphaextract").filter("format", "gray")
+        combined_alpha = ffmpeg.filter([pip_alpha, m_mask], "blend", all_mode="multiply").filter("format", "gray")
+        pip = ffmpeg.filter([pip_rgb, combined_alpha], "alphamerge").filter("format", "rgba")
+    else:
+        pip = ffmpeg.filter([pip.filter("format", "rgba"), m_mask], "alphamerge").filter("format", "rgba")
+        alpha = True
+        overlay_pix = "rgba"
+    return pip, alpha, overlay_pix
 
 
 def _apply_overlay_opacity(pip: Any, motion: dict, start: float, end: float, fps: float):
@@ -2161,6 +2234,19 @@ def _apply_overlays_to_stream(
         elif start > 0:
             pip = pip.filter("setpts", f"PTS+{start:.6f}/TB")
 
+        dynamic_scale = len((om or {}).get("scale", []) or []) >= 2
+        if has_matte and dynamic_scale:
+            assert isinstance(matte_cfg, dict)
+            # scale2ref freezes its output size from the first reference
+            # frame, so merge the matte at native overlay resolution before
+            # the frame-varying scale; scaling then carries the merged alpha.
+            pip, alpha, overlay_pix = _apply_overlay_matte(
+                pip, matte_cfg=matte_cfg, assets=assets, meta=meta, plan=plan,
+                plan_fps=plan_fps, fps=fps, dur=dur, skip_sec=skip_sec, start=start,
+                loc_start_frame=loc_start_frame,
+                full_frame_vcm=full_frame_vcm, alpha=alpha,
+                overlay_pix=overlay_pix, video_input=_ov_video_input)
+
         authored_scale = ("scale" in tf) or bool(om.get("scale"))
         width_base = float(W) if full_frame_vcm else 480.0
         if full_frame_vcm and not authored_scale:
@@ -2169,7 +2255,7 @@ def _apply_overlays_to_stream(
             pw = _overlay_width(om, start, end, fps,
                                 float(tf.get("scale", 1.0) or 1.0),
                                 base_width=width_base)
-        if len((om or {}).get("scale", []) or []) >= 2:
+        if dynamic_scale:
             # Keyframed overlay scale uses time-dependent width expressions;
             # the scale filter defaults to eval=init, where t/n/pos are invalid
             # (rendering failed with "Expressions with frame variables ... not
@@ -2183,63 +2269,15 @@ def _apply_overlays_to_stream(
             pip = pip.filter("hflip")
         if str(tf.get("flip", "none")) in ("v", "hv"):
             pip = pip.filter("vflip")
-        pip = _apply_video_grade(pip, om, fps)
-        if has_matte:
+        pip = _apply_video_grade(pip, om, fps, offset_sec=start)
+        if has_matte and not dynamic_scale:
             assert isinstance(matte_cfg, dict)
-            m_aid = str(matte_cfg.get("asset_id") or "")
-            msrc = assets.get(m_aid)
-            if msrc is None or not Path(msrc).exists():
-                raise RuntimeError(f"Missing matte asset {m_aid}")
-            m_info = meta.get(m_aid, {}) or {}
-            m_mode = str(matte_cfg.get("mode", "luma") or "luma")
-            if m_mode not in ("alpha", "alpha_inv", "luma", "luma_inv"):
-                raise RuntimeError(f"Unsupported matte mode {m_mode!r}")
-            m_src_in = int(matte_cfg.get("src_in", 0) or 0)
-            m_feather = float(matte_cfg.get("feather_px", 0.0) or 0.0)
-            if _is_image(Path(msrc)):
-                m_stream = (_ov_video_input(Path(msrc), loop=1, t=f"{max(0.04, dur):.3f}")
-                            .filter("fps", fps=plan_fps))
-            else:
-                mrn, mrd = _stamped_src_rate(
-                    {"src_rate_num": m_info.get("fps_num"), "src_rate_den": m_info.get("fps_den")},
-                    plan.fps_num, plan.fps_den,
-                )
-                m_seek_base = _seek_sec(m_src_in, mrn, mrd)
-                mopts: dict[str, Any] = {"t": f"{max(0.04, dur):.3f}"}
-                m_ss_total = (float(m_seek_base) if m_src_in > 0 else 0.0) + skip_sec
-                if m_ss_total > 0:
-                    mopts["ss"] = f"{m_ss_total:.3f}"
-                m_stream = (_ov_video_input(Path(msrc), **mopts)
-                            .filter("setpts", "PTS-STARTPTS")
-                            .filter("fps", fps=plan_fps))
-            if full_frame_vcm:
-                if loc_start_frame > 0:
-                    m_stream = m_stream.filter("setpts", f"PTS+{loc_start_frame}")
-            elif start > 0:
-                m_stream = m_stream.filter("setpts", f"PTS+{start:.6f}/TB")
-            if m_mode == "luma":
-                m_stream = m_stream.filter("format", "gray")
-            elif m_mode == "luma_inv":
-                m_stream = m_stream.filter("format", "gray").filter("negate")
-            elif m_mode == "alpha":
-                m_stream = m_stream.filter("format", "rgba").filter("alphaextract")
-            else:
-                m_stream = m_stream.filter("format", "rgba").filter("alphaextract").filter("negate")
-            scaled_matte = ffmpeg.filter_multi_output([m_stream, pip], "scale2ref", w="rw", h="rh")
-            m_mask = scaled_matte.stream(0).filter("format", "gray")
-            pip = scaled_matte.stream(1)
-            if m_feather > 0.0:
-                m_mask = m_mask.filter("gblur", sigma=f"{m_feather:.4f}").filter("format", "gray")
-            if alpha:
-                pip_split = pip.filter("format", "rgba").filter_multi_output("split")
-                pip_rgb = pip_split.stream(0)
-                pip_alpha = pip_split.stream(1).filter("alphaextract").filter("format", "gray")
-                combined_alpha = ffmpeg.filter([pip_alpha, m_mask], "blend", all_mode="multiply").filter("format", "gray")
-                pip = ffmpeg.filter([pip_rgb, combined_alpha], "alphamerge").filter("format", "rgba")
-            else:
-                pip = ffmpeg.filter([pip.filter("format", "rgba"), m_mask], "alphamerge").filter("format", "rgba")
-                alpha = True
-                overlay_pix = "rgba"
+            pip, alpha, overlay_pix = _apply_overlay_matte(
+                pip, matte_cfg=matte_cfg, assets=assets, meta=meta, plan=plan,
+                plan_fps=plan_fps, fps=fps, dur=dur, skip_sec=skip_sec, start=start,
+                loc_start_frame=loc_start_frame,
+                full_frame_vcm=full_frame_vcm, alpha=alpha,
+                overlay_pix=overlay_pix, video_input=_ov_video_input)
         pip = _apply_overlay_opacity(pip, om, start, end, fps)
         if full_frame_vcm:
             vcm_tf = {"x": 0, "y": 0, **tf}
@@ -2249,7 +2287,10 @@ def _apply_overlays_to_stream(
         if full_frame_vcm:
             en = f"between(n,{loc_start_frame},{loc_end_frame - 1})"
         else:
-            en = f"between(t,{start:.3f},{end:.3f})"
+            # Frame-accurate half-open window: 3-decimal ``between`` rounding
+            # shifted the first/last visible frame (e.g. 0.1667 -> 0.167).
+            en = (f"gte(t,{max(0.0, start - 1e-5):.6f})*"
+                  f"lt(t,{max(0.0, end - 1e-5):.6f})")
         if blend == "normal":
             if alpha:
                 v = ffmpeg.overlay(v, pip, x=ox, y=oy, enable=en, format="auto")

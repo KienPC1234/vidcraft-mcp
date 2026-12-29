@@ -36,6 +36,13 @@ def test_timeline_get_summary_includes_bounded_text_preview(tmp_path):
             {"op": "add_text", "track_id": "T1", "clip_id": "cap_short",
              "text": "Câu ngắn", "start_frame": 70, "duration_frames": 40,
              "lang": "vi", "style_id": "caption.clean"},
+            {"op": "add_text", "track_id": "T1", "clip_id": "cap_empty",
+             "text": "", "start_frame": 120, "duration_frames": 20,
+             "lang": "vi", "style_id": "caption.clean"},
+            {"op": "add_text", "track_id": "T1", "clip_id": "cap_emoji",
+             "text": "a" * 118 + "\U0001f468\u200d\U0001f469\u200d\U0001f467\u200d\U0001f466" + "B",
+             "start_frame": 150, "duration_frames": 30,
+             "lang": "vi", "style_id": "caption.clean"},
         ]))
     assert res["ok"], res
     summary = timeline_get_impl(s, pid, summary=True)
@@ -51,6 +58,15 @@ def test_timeline_get_summary_includes_bounded_text_preview(tmp_path):
     assert short_span["text"] == "Câu ngắn"
     assert "text_truncated" not in short_span
     assert short_span["style_id"] == "caption.clean"
+    empty_span = spans["cap_empty"]
+    assert empty_span["text"] == ""
+    assert empty_span["style_id"] == "caption.clean"
+    assert empty_span["lang"] == "vi"
+    emoji_span = spans["cap_emoji"]
+    assert emoji_span["text_truncated"] is True
+    assert len(emoji_span["text"]) <= 120
+    assert not emoji_span["text"].endswith("\u200d")
+    assert not emoji_span["text"].endswith("\u200d\ufe0f")
     # The summary stays far smaller than fetching each full clip individually.
     full_one = timeline_get_impl(s, pid, summary=True, clip_id="cap_long")
     assert full_one["ok"]
@@ -130,3 +146,194 @@ def test_overlay_scale_motion_previews_without_filter_mode_error(tmp_path, monke
     assert w_end > w_start * 1.2, (w_start, w_end)
     assert h_end > h_start * 1.2, (h_start, h_end)
     reset_services()
+
+
+def _overlay_fixture(tmp_path, monkeypatch, ops_extra, *, overlay_start=0,
+                     overlay_duration=20):
+    import shutil
+
+    import pytest
+    from PIL import Image
+
+    from vidcraft.app.assets import ingest_local
+    from vidcraft.mcp import server
+    from vidcraft.preview.service import reset_services
+    from vidcraft.storage.store import save_revision
+
+    if shutil.which("ffmpeg") is None or shutil.which("ffprobe") is None:
+        pytest.skip("FFmpeg required for preview fixture")
+    s = _settings(tmp_path)
+    monkeypatch.setattr(server, "SETTINGS", s)
+    p = create_project(s, "Overlay motion", profile="square_social")
+    p.canvas.width, p.canvas.height = 192, 108
+    p.timebase.fps_num, p.timebase.fps_den = 30, 1
+    save_revision(s, p)
+    bg_path = tmp_path / "bg.png"
+    ov_path = tmp_path / "ov.png"
+    Image.new("RGB", (192, 108), (30, 50, 80)).save(bg_path)
+    Image.new("RGBA", (96, 54), (240, 200, 40, 255)).save(ov_path)
+    bg = ingest_local(s, p.project_id, bg_path, mode="copy")
+    ov = ingest_local(s, p.project_id, ov_path, mode="copy")
+    ops = [
+        {"op": "add_track", "track_id": "O1", "type": "overlay"},
+        {"op": "insert_clip", "track_id": "V1", "clip_id": "bg",
+         "asset_id": bg["asset_id"], "at_frame": 0,
+         "duration_frames": max(40, overlay_start + overlay_duration)},
+        {"op": "insert_clip", "track_id": "O1", "clip_id": "ov",
+         "asset_id": ov["asset_id"], "at_frame": overlay_start,
+         "duration_frames": overlay_duration},
+    ]
+    ops.extend(ops_extra(s, p, tmp_path))
+    res = timeline_patch_impl(s, TrustStore(tmp_path / "trust.json"),
+                             PatchIn(project_id=p.project_id,
+                                     base_revision=p.revision, ops=ops))
+    assert res["ok"], res
+    reset_services()
+    return s, p
+
+
+def _preview_array(server, pid, frame):
+    import numpy as np
+    from PIL import Image
+
+    from vidcraft.mcp.contracts import PreviewIn
+
+    env = server.preview(PreviewIn(project_id=pid, frame=frame,
+                                   quality="full", timeout_ms=60000))
+    assert env["ok"], env
+    from pathlib import Path
+
+    return np.asarray(Image.open(Path(env["data"]["path"])).convert("RGB"),
+                      dtype=np.int16)
+
+
+def _yellow_visible(arr) -> bool:
+    return bool(((arr[..., 0] > 150) & (arr[..., 1] > 120)
+                 & (arr[..., 2] < 150)).any())
+
+
+def _changed_from_bg(arr) -> bool:
+    bg = arr[0, 0]
+    return bool((abs(arr - bg).max() > 60) or bg[0] > 200)
+
+
+def test_overlay_enable_window_is_frame_accurate(tmp_path, monkeypatch):
+    from vidcraft.mcp import server
+    from vidcraft.preview.service import reset_services
+
+    def extra(s, p, tmp_path):
+        from PIL import Image
+
+        from vidcraft.app.assets import ingest_local
+
+        matte_path = tmp_path / "matte.png"
+        Image.new("L", (96, 54), 255).save(matte_path)
+        matte = ingest_local(s, p.project_id, matte_path, mode="copy")
+        return [
+            {"op": "set_transform", "clip_id": "ov",
+             "transform": {"blend": "screen"}},
+            {"op": "set_clip_matte", "clip_id": "ov",
+             "asset_id": matte["asset_id"], "mode": "luma"},
+        ]
+
+    try:
+        s, p = _overlay_fixture(tmp_path, monkeypatch, extra,
+                                overlay_start=5, overlay_duration=10)
+        for frame, expected in ((4, False), (5, True), (14, True), (15, False)):
+            assert _changed_from_bg(_preview_array(server, p.project_id, frame)) is expected, frame
+    finally:
+        reset_services()
+
+
+def test_overlay_matte_with_keyframed_scale_renders(tmp_path, monkeypatch):
+    from PIL import Image
+
+    from vidcraft.mcp import server
+    from vidcraft.preview.service import reset_services
+
+    def extra(s, p, tmp_path):
+        matte_path = tmp_path / "matte.png"
+        Image.new("L", (96, 54), 255).save(matte_path)
+        from vidcraft.app.assets import ingest_local
+
+        matte = ingest_local(s, p.project_id, matte_path, mode="copy")
+        return [
+            {"op": "set_transform", "clip_id": "ov",
+             "transform": {"x": 10, "y": 10, "scale": 0.25}},
+            {"op": "motion_add", "clip_id": "ov", "property": "scale",
+             "keyframes": [{"frame": 0, "value": 0.5},
+                           {"frame": 10, "value": 1.5}]},
+            {"op": "set_clip_matte", "clip_id": "ov",
+             "asset_id": matte["asset_id"], "mode": "luma"},
+        ]
+
+    try:
+        s, p = _overlay_fixture(tmp_path, monkeypatch, extra)
+        arr = _preview_array(server, p.project_id, 10)
+        assert _yellow_visible(arr)
+    finally:
+        reset_services()
+
+
+def test_overlay_grade_keyframes_respect_clip_start_offset(tmp_path, monkeypatch):
+    from vidcraft.mcp import server
+    from vidcraft.preview.service import reset_services
+
+    def extra(s, p, tmp_path):
+        return [{"op": "motion_add", "clip_id": "ov", "property": "brightness",
+                 "keyframes": [{"frame": 0, "value": -1.0},
+                               {"frame": 10, "value": 0.0}]}]
+
+    try:
+        s, p = _overlay_fixture(tmp_path, monkeypatch, extra,
+                                overlay_start=10, overlay_duration=20)
+        dark = _preview_array(server, p.project_id, 10).mean()
+        bright = _preview_array(server, p.project_id, 19).mean()
+        assert bright > dark + 30, (dark, bright)
+    finally:
+        reset_services()
+
+
+def test_stateless_preview_timeout_cancels_running_job(tmp_path, monkeypatch):
+    import threading
+    import time
+
+    import pytest
+
+    from vidcraft.domain.errors import DomainError
+    from vidcraft.preview import service as service_mod
+    from vidcraft.preview.contracts import PreviewContext
+    from vidcraft.preview.service import PreviewService
+
+    s = _settings(tmp_path)
+    p = create_project(s, "Timeout cancel")
+    started = threading.Event()
+    cancelled = threading.Event()
+
+    def slow(*args, **kwargs):
+        cancel = kwargs.get("cancel")
+        started.set()
+        deadline = time.time() + 5.0
+        while time.time() < deadline:
+            if cancel is not None and cancel():
+                cancelled.set()
+                raise RuntimeError("cancelled")
+            time.sleep(0.01)
+
+    monkeypatch.setattr(service_mod, "render_project_frame", slow)
+    svc = PreviewService(s)
+    try:
+        with pytest.raises(DomainError) as excinfo:
+            svc.frame(p, {}, {}, 0, quality="standard",
+                      context=PreviewContext(timeout_ms=150))
+        assert excinfo.value.payload["code"] == "POLICY"
+        assert started.wait(2.0)
+        assert cancelled.wait(2.0)
+        deadline = time.time() + 3.0
+        while time.time() < deadline:
+            if svc.scheduler.stats()["running"] is None:
+                break
+            time.sleep(0.02)
+        assert svc.scheduler.stats()["running"] is None
+    finally:
+        svc.close()

@@ -86,8 +86,11 @@ class PreviewService:
         try:
             return future.result(timeout=timeout_sec)
         except FutureTimeout as exc:
-            if stream_key:
-                self.scheduler.cancel_stream(stream_key, reason="request timeout")
+            # Cancel THIS job even for stateless calls: otherwise the single
+            # preview worker stays busy with a timed-out render and the retry
+            # queues behind it. Session latest-wins additionally supersedes
+            # older pending/running work on submit.
+            self.scheduler.cancel_future(future, reason="request timeout")
             raise err("POLICY",
                       f"preview did not finish within {ctx.timeout_ms} ms; "
                       "retry after the active frame completes",
