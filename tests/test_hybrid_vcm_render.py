@@ -5,6 +5,7 @@ module resolution and preflight gates stay pure and run everywhere.
 """
 from __future__ import annotations
 
+import io
 import json
 import shutil
 import subprocess
@@ -12,11 +13,12 @@ from fractions import Fraction
 
 import cv2
 import pytest
+from PIL import Image
 
 from vidcraft.codevideo.package import build_package, inspect_package
 from vidcraft.codevideo.runtime import probe_render
 from vidcraft.codevideo.trust import TrustStore
-from vidcraft.domain.errors import DomainError
+from vidcraft.domain.errors import DomainError, err
 from vidcraft.domain.models import (
     Canvas,
     Clip,
@@ -609,3 +611,79 @@ def test_preflight_blocks_clip_features_the_overlay_path_ignores(
                    "clip EQ", "grade motion (brightness)",
                    "blend mode 'screen'", "transform rotation_deg"):
         assert needle in block
+
+
+_png_io = io.BytesIO()
+Image.new("RGBA", (16, 16), (10, 20, 30, 128)).save(_png_io, format="PNG")
+_PNG_BYTES = _png_io.getvalue()
+
+
+def test_long_render_failure_scales_budget_closes_browser_and_cleans_staging(
+        tmp_path, monkeypatch):
+    """Phase 6.5B: a long clip gets a scaled budget; mid-loop failure still
+    closes the executor and leaves no staging directory behind (no browser
+    launch: the fake executor fails deterministically on frame 1)."""
+    from types import SimpleNamespace
+
+    from vidcraft.render.browser_executor import SandboxProfile
+
+    s = Settings(
+        data_dir=tmp_path / "workspace",
+        allowed_roots=(tmp_path.resolve(),),
+    )
+    manifest = _manifest()
+    manifest["canvas"]["duration_frames"] = 900
+    sha, store = _install_variant(s, "prj_hybrid", tmp_path, manifest, "long900")
+    _prepared_gate(monkeypatch)
+    profile = SandboxProfile(helper="bwrap", policy="ISOLATION_BEST_EFFORT")
+
+    info = {
+        "policy": "ISOLATION_BEST_EFFORT",
+        "enforced": True,
+        "helper": "bwrap",
+        "limits": "prlimit",
+    }
+
+    def fake_isolation(settings_arg, sandbox_arg):
+        return (sandbox_arg or profile), info
+
+    seen = {"closed": 0}
+
+    class _FakeExecutor:
+        def __init__(self, composition, entry, **kwargs):
+            seen["sandbox"] = kwargs["sandbox"]
+            seen["closed"] = 0
+
+        def start(self):
+            seen["started"] = True
+
+        def render(self, frame, props=None, media=None):
+            if frame == 0:
+                return SimpleNamespace(png=_PNG_BYTES)
+            raise err("BROWSER_RENDER_FAILED", "fake mid-loop failure",
+                      location={"frame": frame})
+
+        def close(self):
+            seen["closed"] += 1
+
+    monkeypatch.setattr(codevideo_render, "_resolve_isolation", fake_isolation)
+    monkeypatch.setattr(codevideo_render, "BrowserExecutor", _FakeExecutor)
+    project = _project(f"sha256:{sha}")
+    project.canvas.width = 1920
+    project.canvas.height = 1080
+    for track in project.tracks:
+        for clip in track.clips:
+            clip.duration_frames = 900
+            clip.src_out = 900
+    with pytest.raises(DomainError) as exc:
+        codevideo_render.prepare_codevideo_project(
+            s, project, {}, {}, trust_store=store)
+    assert exc.value.payload["code"] == "BROWSER_RENDER_FAILED"
+    assert seen["started"] is True
+    assert seen["closed"] == 1
+    passed = seen["sandbox"]
+    assert passed.cpu_sec == 675
+    assert passed.wall_seconds == 900
+    assert passed.memory_mb == profile.memory_mb
+    assert passed.no_net is True
+    assert not list((s.data_dir).rglob(".overlay-*"))
