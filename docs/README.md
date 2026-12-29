@@ -24,6 +24,7 @@
 - [VCM media slots](VCM_MEDIA_SLOTS.md)
 - [Optional experimental Remotion adapter](REMOTION_OPTIONAL.md) and [its engineering evaluation](engineering/REMOTION_EVALUATION.md)
 - [Phase 7A renderer evaluation](engineering/PHASE7A_RENDERER_EVALUATION.md) and [renderer architecture decision](engineering/PHASE7A_RENDERER_ARCHITECTURE_DECISION.md) (FFmpeg primary, HyperFrames pilot candidate, Remotion optional, VCM frozen)
+- [Phase 7B.1 HyperFrames validation](engineering/PHASE7B_HYPERFRAMES_VALIDATION.md) (determinism root cause, offline isolation, audio parity, licensing status)
 - [Speech cleanup](AUDIO_CLEAN.md) and [optional local ML backends](GPU_SETUP.md)
 - [Error envelopes](ERROR_CODES.md) and [performance measurements](BENCHMARKS.md)
 - [VidCraft Studio Web UI](STUDIO.md): local loopback review player, timeline, frame comments, approval, export profiles
