@@ -177,3 +177,27 @@ def test_v2_slice_with_stripped_audio_matches_v1_reference_around_crossfade(tmp_
             assert int(np.abs(a - b).max()) <= 2, frame
     finally:
         reset_services()
+
+
+def test_audio_transition_params_do_not_invalidate_visual_frame_signature(tmp_path, monkeypatch):
+    from vidcraft.preview.signature import frame_dependency_signature
+    from vidcraft.storage.store import load_project
+
+    try:
+        s, p, trust = _fixture(tmp_path, monkeypatch)
+        from vidcraft.preview.signature import frame_dependency_signature
+        from vidcraft.storage.store import load_project
+        from vidcraft.app.assets import asset_paths, get_assets_manifest
+
+        current = load_project(s, p.project_id)
+        meta = get_assets_manifest(s, p.project_id)
+        assets = asset_paths(s, p.project_id)
+        base_sig = frame_dependency_signature(current, meta, 20, assets=assets)
+        changed = current.model_copy(deep=True)
+        for tr in changed.transitions:
+            tr.params = {"audio_crossfade": True,
+                         "audio_crossfade_tracks": ["A1"]}
+        sig = frame_dependency_signature(changed, meta, 20, assets=assets)
+        assert sig == base_sig
+    finally:
+        reset_services()

@@ -6,9 +6,9 @@
   ducking, loudness, audio beds under video crossfades) no longer force the
   full-timeline V1 reference fallback: audio tracks are stripped from the V2
   compile graph when they do not define timeline length. Deterministic
-  fixtures: 23 s vertical S cold preview 27.8 s -> 0.51 s; ~5 min 1080p L
-  cold preview measured after routing at 0.33 s (V2-slice); warm cached
-  frames 5-9 ms. Evidence under `/data/phase65-evidence/preview/`; details in
+  fixtures: 23 s vertical S cold preview 29.3 s -> 0.54 s; ~5 min 1080p L
+  cold preview >600 s timeout baseline -> 0.31 s (V2-slice); warm cached
+  frames 6-10 ms. Evidence under `/data/phase65-evidence/preview/`; details in
   [PHASE65A_PREVIEW_OPTIMIZATION.md](engineering/PHASE65A_PREVIEW_OPTIMIZATION.md).
 - Fixed a V1/V2 overlay boundary mismatch: V2 direct overlay windows are now
   half-open, matching the frame-accurate V1 `gte(t,start)*lt(t,end)` window.

@@ -42,8 +42,8 @@ per sample in the JSON evidence.
 |---|---:|---:|---:|---|
 | S cold preview frame 120 | 29,292 ms | 537 ms | ~54x | `v1-preview` -> `v2-slice` |
 | S warm cached frame | 25.6 ms | 6.2 ms | ~4.1x | `v1-preview` -> `v2-slice` |
-| S random seek median (5) | 430 ms | 263 ms | ~1.6x | V1 frame extract -> V2 compose |
-| S sequential median (5) | 434 ms | 74 ms | ~5.9x | V2 compose |
+| S random seek median (5) | 427 ms | 263 ms | ~1.6x | V1 frame extract -> V2 compose |
+| S sequential median (5) | 427 ms | 74 ms | ~5.8x | V2 compose |
 | L cold preview frame 4500 | >600,000 ms (V1 timeout at 600 s) | 313 ms | >1,900x | `v1-preview` timeout -> `v2-slice` |
 | L warm cached frame | — | 10.3 ms | target 10-30 ms met | `v2-slice` |
 | L random seek median (5) | — | 196 ms | — | `v2-slice` |
