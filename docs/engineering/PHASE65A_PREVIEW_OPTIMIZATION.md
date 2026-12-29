@@ -38,25 +38,28 @@ per sample in the JSON evidence.
 
 | Workload / metric | Baseline | After | Improvement | Actual path |
 |---|---:|---:|---:|---|
-| S cold preview frame 120 | 27,755 ms | 510 ms | ~54x | `v1-preview` -> `v2-slice` |
-| S warm cached frame | 25.6 ms | 5.1 ms | ~5x | `v1-preview` -> `v2-slice` |
-| S random seek median (5) | 430 ms | 207 ms | ~2.1x | V1 frame extract -> V2 compose |
-| S sequential median (5) | 434 ms | 89 ms | ~4.9x | V2 compose |
-| L cold preview frame 4500 | 197,000 ms (Phase 6 acceptance B, same V1 path) | 330 ms | ~600x | `v2-slice` |
-| L warm cached frame | — | 8.5 ms | target 10-30 ms met | `v2-slice` |
-| L random seek median (5) | — | 193 ms | — | `v2-slice` |
-| L sequential median (5) | — | 95 ms | — | `v2-slice` |
+| S cold preview frame 120 | 29,292 ms | 537 ms | ~54x | `v1-preview` -> `v2-slice` |
+| S warm cached frame | 25.6 ms | 6.2 ms | ~4.1x | `v1-preview` -> `v2-slice` |
+| S random seek median (5) | 430 ms | 263 ms | ~1.6x | V1 frame extract -> V2 compose |
+| S sequential median (5) | 434 ms | 74 ms | ~5.9x | V2 compose |
+| L cold preview frame 4500 | >600,000 ms (V1 timeout at 600 s) | 313 ms | >1,900x | `v1-preview` timeout -> `v2-slice` |
+| L warm cached frame | — | 10.3 ms | target 10-30 ms met | `v2-slice` |
+| L random seek median (5) | — | 196 ms | — | `v2-slice` |
+| L sequential median (5) | — | 94 ms | — | `v2-slice` |
 | Active 1080p caption burn | 143-178 ms | 143-178 ms | none (unchanged) | single-frame ASS |
 
-Evidence files: `/data/phase65-evidence/preview/{baseline_s,after_s,after_l}.json`
-plus `/data/phase6-evidence/baseline/baseline.json` and
-`/data/phase6-evidence/summaries/pr_6b.md` for the 197 s five-minute V1
-reference measurement (Phase 6B acceptance B; V1 reference path unchanged by
-Phase 6.5A). The synthetic 32-crossfade L fixture was additionally attempted as
-an on-branch baseline V1 render on this shared host but exceeded 10 minutes and
-was stopped; the after measurement is complete (cold/warm/random/sequential).
-Every JSON records `render_backend`, `telemetry.fallback_reason`, `cache_hit`
-and the request frame.
+Evidence files (all after/baseline JSON record the exact commit):
+`/data/phase65-evidence/preview/{baseline_s,after_s,after_l}.json` plus
+`baseline_l_timeout_600s.log`. Baseline S/L ran on merged Phase 6 master
+`9c787fa`; after S/L ran on Phase 6.5A commit `a864187`. Cold/warm samples
+record `render_backend`, `telemetry.fallback_reason`, `cache_hit`, and the
+request frame; random/sequential blocks record wall-time medians and the set of
+actual backends/cache hits (all baseline samples `v1-preview`; all after
+samples `v2-slice`). The earlier Phase 6B acceptance B 5-minute V1 cold
+reference (~197 s, project B fixture) is context only and is NOT used as the
+same-fixture baseline above. The same fixture L baseline render exceeded the
+600 s preview wait budget on this host, so its baseline row is a lower bound
+(`>600,000 ms`).
 
 ## Caption performance investigation
 
