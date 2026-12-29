@@ -1,5 +1,13 @@
 # VCM maintenance assessment (Phase 6.5B)
 
+> **Current policy classification (Phase 6.5): `DEPRECATION_CANDIDATE`.**
+> VCM remains feature-frozen: security, trust, reliability and documentation
+> fixes only. The Phase 6.5B `FEATURE_FREEZE` recommendation below is
+> preserved as historical evidence; the formal deprecation readiness
+> assessment, refined ownership map, removal scenarios and gates are in
+> [`docs/engineering/VCM_DEPRECATION_ASSESSMENT.md`](engineering/VCM_DEPRECATION_ASSESSMENT.md).
+> No VCM removal or public deprecation warning is included in Phase 6.5.
+
 VCM (Video Composition Modules, `.vcm` browser-html packages) is the
 browser-rendered code-video subsystem. This assessment records its measured
 footprint, its shared infrastructure and overlap with FFmpeg/Remotion, the
@@ -93,11 +101,11 @@ normal test suite, not a CI test.
 | Option | Meaning | Fit with current evidence | Verdict |
 |---|---|---|---|
 | **KEEP** | Continue investing in new VCM features and expansion | Weak: VCM is ~10.7k production LOC plus ~10.1k dedicated test LOC, is security-sensitive (browser execution + exact-hash trust), and only one acceptance project uses it. | Reject for now |
-| **FEATURE_FREEZE** | Keep existing capabilities; accept only security, trust, reliability and documentation fixes; no new VCM feature scope | Strong: the 900-frame failure was a bounded budget bug, now fixed and covered by deterministic tests; current feature set meets the acceptance use case; preserving trust/isolation avoids regression risk. | **Recommended** |
+| **FEATURE_FREEZE** | Keep existing capabilities; accept only security, trust, reliability and documentation fixes; no new VCM feature scope | Strong: the 900-frame failure was a bounded budget bug, now fixed and covered by deterministic tests; current feature set meets the acceptance use case; preserving trust/isolation avoids regression risk. | **Historical Phase 6.5B recommendation** (now folded into `DEPRECATION_CANDIDATE` / feature-freeze policy) |
 | **ISOLATE** | Split VCM into an optional installable extra/subpackage with separate release cadence | Plausible later: `codevideo/` and `render/codevideo*.py` are already mostly separated, but packaging/skill/CLI churn is not justified while the module is still used by the default Product Orbit workflow. | Defer; revisit if optional-extra packaging becomes a goal |
 | **FUTURE_DEPRECATION_EVALUATION** | Plan removal/replacement (FFmpeg/Remotion/external handoff) | Premature: Product Orbit 900-frame export is a working differentiator and Remotion is not a drop-in replacement for the accepted workflow. | Keep as a formal review trigger, not a decision |
 
-**Recommendation: FEATURE_FREEZE.** Keep the exact-hash trust gate, sandbox
+**Historical recommendation (Phase 6.5B): FEATURE_FREEZE.** Keep the exact-hash trust gate, sandbox
 isolation and long-render reliability fixes; do not add new VCM roles, media
 slot types or renderers. Re-open the decision if (a) no production or
 acceptance workflow uses VCM for two consecutive phases, (b) the managed
@@ -106,3 +114,9 @@ host, or (c) maintenance of the shared browser + two code-video backends
 exceeds the value of the Product Orbit workflow. In that case run a
 FUTURE_DEPRECATION_EVALUATION with a concrete migration path (Remotion or
 pre-rendered external handoff).
+
+**Current classification (Phase 6.5): `DEPRECATION_CANDIDATE`.** The
+FUTURE_DEPRECATION_EVALUATION has been performed in
+[`docs/engineering/VCM_DEPRECATION_ASSESSMENT.md`](engineering/VCM_DEPRECATION_ASSESSMENT.md);
+feature freeze continues and removal is gated on replacement and migration
+evidence.
