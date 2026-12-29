@@ -917,13 +917,14 @@ def render_project_frame(
         # duck/loudness, audio under video crossfades) no longer force the
         # slow full-timeline V1 reference fallback. Visual timing remains
         # checked against the full project duration.
+        if base.audio_duck or base.audio_loudness:
+            # Single-frame preview is silent: project audio policies cannot
+            # affect pixels and must not trigger audio lowering block
+            # diagnostics that force the slow V1 reference fallback.
+            base = base.model_copy(update={"audio_duck": {}, "audio_loudness": {}})
         if any(track.type == "audio" for track in base.tracks):
             visual_tracks = [track for track in base.tracks if track.type != "audio"]
-            visual_base = base.model_copy(update={
-                "tracks": visual_tracks,
-                "audio_duck": {},
-                "audio_loudness": {},
-            })
+            visual_base = base.model_copy(update={"tracks": visual_tracks})
             if visual_base.duration_frames() == base.duration_frames():
                 base = visual_base
 
