@@ -15,10 +15,10 @@ outside Git.
 | Area | Files | LOC |
 |---|---|---:|
 | Package/build/trust/manifest/drafts/model scene/worker compiler (`src/vidcraft/codevideo/*.py`, `worker/*.py`) | 13 | 5,098 |
-| VCM runtime and hybrid render pipeline (`render/codevideo_{contract,fx,prepare,render}.py`, `render/vcm_frame_fx.py`, `render/model_slots.py`, `render/videoslot.py`) | 7 | 4,514 |
+| VCM runtime and hybrid render pipeline (`render/codevideo_{contract,fx,prepare,render}.py`, `render/vcm_frame_fx.py`, `render/model_slots.py`, `render/videoslot.py`) | 7 | 4,521 |
 | Code Video app service and MCP tool (`app/codevideo.py`, `mcp/tools/codevideo.py`) | 2 | 931 |
 | Product Orbit first-party template (`resources/model_scene/orbit.js`, `entry.html`) | 2 | 119 |
-| **Total VCM-specific production** (excludes 3,840-line vendored `three-gltf.min.js`) | **24** | **10,662** |
+| **Total VCM-specific production** (excludes 3,840-line vendored `three-gltf.min.js`) | **24** | **10,669** |
 
 The render pipeline includes the Phase 6.5B budget-scaling helper
 (`scale_sandbox_for_frames` in `render/browser_executor.py`), which is shared
@@ -48,7 +48,7 @@ browser infrastructure.
 
 | Suite | Files | LOC |
 |---|---:|---:|
-| Dedicated VCM / Code Video / model-3D regression tests (including `test_vcm_*`, `test_codevideo_*`, `test_model_3d.py`, `test_hybrid_vcm_render.py`, `test_wave5_hybrid_export.py`, `test_wave6_fx_roles.py`, `test_wave7_vcm_neighbor.py`, `test_wave8_vcm_*.py`, `test_phase65b_browser_budget.py`) | 25 | 10,220 |
+| Dedicated VCM / Code Video / model-3D regression tests (including `test_vcm_*`, `test_codevideo_*`, `test_model_3d.py`, `test_hybrid_vcm_render.py`, `test_wave5_hybrid_export.py`, `test_wave6_fx_roles.py`, `test_wave7_vcm_neighbor.py`, `test_wave8_vcm_*.py`, `test_phase65b_browser_budget.py`) | 18 | 8,230 |
 | Shared browser/sandbox/isolation/security tests (`test_browser_executor.py`, `test_sandbox.py`, `test_wave12_isolation.py`, `test_wave13_security.py`) | 4 | 1,949 |
 | Remotion adapter tests (separate backend) | 2 | 1,468 |
 

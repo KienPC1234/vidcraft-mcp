@@ -536,11 +536,12 @@ class FrameResult(BaseModel):
 
 
 #: Wall-clock and CPU budget scaling for multi-frame browser render loops.
-#: Measured on the 1920x1080 Product Orbit render: ~0.24-0.30 CPU s/frame
-#: inside the sandboxed Chromium renderer and ~0.38 wall s/frame at 30 fps.
-#: Per-frame allowances carry ~2.5x headroom and never shrink a caller's
-#: explicit profile; all results stay clamped to the SandboxProfile ceiling
-#: (3600 s) so a long clip cannot buy an unbounded render window.
+#: Measured on the 1920x1080 Product Orbit acceptance renders: ~0.27-0.28
+#: wall s/frame; the pre-fix 120 CPU-s cutoff around frame 510 implies
+#: ~0.24-0.30 CPU s/frame. Per-frame allowances carry generous headroom.
+#: Explicit caller-supplied CPU/wall values act as floors (never shrunk);
+#: all results stay clamped to the SandboxProfile ceiling (3600 s) so a long
+#: clip cannot buy an unbounded render window.
 VCM_SANDBOX_REFERENCE_PIXELS = 1920 * 1080
 VCM_SANDBOX_CPU_SEC_PER_FRAME = 0.75
 VCM_SANDBOX_WALL_SEC_PER_FRAME = 1.0

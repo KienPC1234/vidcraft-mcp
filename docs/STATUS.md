@@ -24,8 +24,11 @@
   Isolation helper/policy, `no_net`, bwrap/prlimit/cgroup caps, user/memory/
   process/file limits and exact-hash trust are unchanged. At 1080p the computed
   budgets are: 300f 225 CPU/300 wall, 450f 338/450, 600f 450/600, 900f
-  675/900 seconds (measured pre-fix consumption was ~0.24–0.30 CPU s/frame
-  and ~0.38 wall s/frame).
+  675/900 seconds (measured post-fix wall consumption was ~0.27–0.28 s/frame;
+  inferring the pre-fix 120 s CPU limit from the failure frame 510 gives
+  ~0.24 CPU s/frame, and historical frame ~398 gives ~0.30). Explicit
+  caller-supplied CPU/wall values act as floors, not caps; scaled values are
+  clamped to the SandboxProfile 3600 s ceiling.
 - **Acceptance verification (real MCP stdio, fresh workspace per run,
   1920x1080 @30 fps, trusted `product-orbit` module):** 300f succeeded in
   84.2 s (300 frames/10 s), 450f in 121.0 s (450/15 s), 600f in 170.4 s
@@ -38,13 +41,18 @@
   runs no orphan browser/driver processes, temp dirs or staging dirs remained.
   Evidence is under `/data/phase65-evidence/{browser,product-orbit,rendered-videos,contact-sheets}/`.
 - **Regression tests:** deterministic tests cover the budget formula/bounds/
-  explicit-profile preservation, alpha and H3 path wiring, executor close on
+  explicit-profile floor behavior, alpha path wiring, direct
+  `frame_fx_sequence(duration_frames=...)` scaling, executor close on
   failure/success, and staging cleanup after a mid-loop failure (no long
   render in the test suite).
 - **VCM maintenance assessment:** [VCM maintenance assessment](VCM_MAINTENANCE.md)
-  — measured ~10.7k VCM-specific production LOC and ~10.2k dedicated test LOC;
+  — measured ~10.7k VCM-specific production LOC and ~8.2k dedicated test LOC;
   recommendation **FEATURE_FREEZE** (keep exact-hash trust, isolation and
   reliability fixes; no new VCM feature scope).
+- **Known preview-pool note:** pooled `_PooledBrowserSession` preview sessions
+  still use the default 120 CPU-s/300 s sandbox lifetime per pooled browser
+  (pre-existing; long continuous preview sessions recycle only on idle TTL or
+  process exit).
 - **Limitations:** the 900-frame acceptance exercised the H1/H2 alpha path
   with the Product Orbit module; H3 frame-fx long-clip budget scaling is
   covered by deterministic unit tests, not a 900-frame real export. Timings
