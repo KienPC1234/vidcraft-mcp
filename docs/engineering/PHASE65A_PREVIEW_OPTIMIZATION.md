@@ -11,6 +11,8 @@ is silent.
 |---|---|---|---|
 | Audio bed under video crossfade | `v1-preview` (full reference) | `v2-slice` | Audio tracks stripped from the single-frame V2 graph when they do not define timeline length |
 | Audio fades / EQ / space / clean / gain / ducking / loudness | `v1-preview` | `v2-slice` | Same; audio is not rendered on a frame request |
+| Audio-only transition params (`audio_crossfade`, `audio_crossfade_tracks`) | `v1-preview` (parameterized transition refusal) | `v2-slice` for otherwise-supported visuals | Audio-only params stripped from the silent V2 compile copy |
+| Project `audio_duck` / `audio_loudness` policy (with or without audio tracks) | `v1-preview` | `v2-slice` | Cleared on the silent V2 compile copy; cannot affect pixels |
 | Static captions (incl. Vietnamese) | `v2-slice` + single-frame ASS burn | unchanged | Captions are burned after compose |
 | Static image overlays / mattes | `v2-slice`/`v2-vcm-overlay` | unchanged | Direct overlay compose; end boundary fixed to exclusive |
 | Dynamic motion, blend != normal, adjustment grades, VFR+VCM, transitions+VCM, >6 VCM layers | `v1-preview` | unchanged (correct fallback) | V2 cannot yet evaluate these without changing pixels |
