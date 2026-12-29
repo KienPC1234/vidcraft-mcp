@@ -911,6 +911,21 @@ def render_project_frame(
             })
             if base.duration_frames() != current.duration_frames():
                 raise _V2Refusal("overlay or caption extends the base timeline")
+        # Single-frame previews carry no audio. Strip audio tracks (and their
+        # project policies) from the V2 compile graph when they do not define
+        # the timeline length, so audio-only features (fades/EQ/space/clean,
+        # duck/loudness, audio under video crossfades) no longer force the
+        # slow full-timeline V1 reference fallback. Visual timing remains
+        # checked against the full project duration.
+        if any(track.type == "audio" for track in base.tracks):
+            visual_tracks = [track for track in base.tracks if track.type != "audio"]
+            visual_base = base.model_copy(update={
+                "tracks": visual_tracks,
+                "audio_duck": {},
+                "audio_loudness": {},
+            })
+            if visual_base.duration_frames() == base.duration_frames():
+                base = visual_base
 
         overlay_sandbox: SandboxProfile | None = None
         overlay_isolation: dict[str, Any] | None = None
