@@ -563,7 +563,7 @@ def test_hybrid_overlay_export_end_to_end(tmp_path):
 
     # NOTE (fixed 2026-12-03, architect-verified): the v1 compositor used to
     # feed overlay inputs with native 0-based timestamps while
-    # ``enable=between(t,start,end)`` sat at the authored start, so overlays
+    # ``enable=between(t,start,end)`` once sat at the authored start, so overlays
     # starting after 0 froze on the input's last frame (framesync
     # EOF-repeat). ``ffmpeg_backend`` now offsets the secondary clock
     # (``setpts=PTS+start/TB``); the assertions below cover the 0..60

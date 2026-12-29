@@ -439,7 +439,7 @@ def test_differential_adapter_crossfade(tmp_path: Path) -> None:
 
 
 def test_overlay_window_matches_v1_inclusive_end(tmp_path: Path) -> None:
-    # v1 enables overlays with enable=between(t,start,end): the end frame is
+    # v1 enables overlays with enable=gte(t,start)*lt(t,end): the end frame is
     # inclusive. The adapter hands the slice a half-open window extended by
     # one frame, so the visible interval matches (review finding #11).
     a = _png(tmp_path / "a.png")
