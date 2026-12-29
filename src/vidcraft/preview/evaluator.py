@@ -39,7 +39,7 @@ import uuid
 from collections import OrderedDict
 from fractions import Fraction
 from pathlib import Path
-from typing import Any, Callable
+from typing import TYPE_CHECKING, Any, Callable
 
 from PIL import Image
 
@@ -59,11 +59,10 @@ from vidcraft.preview.signature import (
     project_content_signature,
     reference_preview_signature,
 )
-from vidcraft.render.browser_executor import (
-    FRAME_CONTEXT_VERSION,
-    SandboxProfile,
-    resolve_browser_sandbox,
-)
+from vidcraft.render.frame_contract import FRAME_CONTEXT_VERSION
+
+if TYPE_CHECKING:
+    from vidcraft.render.browser_executor import SandboxProfile
 from vidcraft.render.ffmpeg_backend import VCM_OVERLAY_CLOCK_VERSION
 from vidcraft.render.executor_v2_video import (
     RENDERER_VERSION as V2_RENDERER_VERSION,
@@ -454,6 +453,8 @@ def _ensure_reference_preview(
                         for h in vcm_hashes)
         delivery_tag += f"|vcmtrust:{tags}"
         if resolved_isolation is None:
+            from vidcraft.render.browser_executor import resolve_browser_sandbox
+
             resolved_sandbox, resolved_isolation = resolve_browser_sandbox(settings)
         delivery_tag += _isolation_tag(resolved_isolation)
     signature = reference_preview_signature(
@@ -968,6 +969,8 @@ def render_project_frame(
         overlay_sandbox: SandboxProfile | None = None
         overlay_isolation: dict[str, Any] | None = None
         if overlays:
+            from vidcraft.render.browser_executor import resolve_browser_sandbox
+
             overlay_sandbox, overlay_isolation = resolve_browser_sandbox(settings)
             limitations.append(_isolation_limitation(overlay_isolation, backend))
         spec, total, refusal = _compiled_v2(settings, base, assets, meta, sequences)
@@ -1146,6 +1149,8 @@ def render_project_frame(
     v1_sandbox: SandboxProfile | None = None
     v1_isolation: dict[str, Any] | None = None
     if vcm_hashes:
+        from vidcraft.render.browser_executor import resolve_browser_sandbox
+
         v1_sandbox, v1_isolation = resolve_browser_sandbox(settings)
         limitations = [
             item for item in limitations

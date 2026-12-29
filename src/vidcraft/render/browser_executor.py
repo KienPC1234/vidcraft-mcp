@@ -92,6 +92,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from vidcraft.codevideo import runtime
 from vidcraft.domain.errors import DomainError, err
+from vidcraft.render.frame_contract import FRAME_CONTEXT_VERSION
 from vidcraft.platforms.chromium_linux import (
     NAMESPACE_COMPOSITION,
     cgroup_available,
@@ -125,7 +126,6 @@ __all__ = [
     "sandbox_status",
 ]
 
-FRAME_CONTEXT_VERSION = 1
 _MAX_REASON = 400
 
 #: Chromium flags favouring stable, non-adaptive rasterization.  Best effort:

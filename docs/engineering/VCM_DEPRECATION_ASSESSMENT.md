@@ -305,3 +305,81 @@ historical evidence, and make **no removal changes** in Phase 6.5.
   macOS runtime is `NOT_VERIFIED`).
 - Effort estimates in §5 are engineering estimates, not measured patches;
   line ranges inside mixed files must be re-checked when G5 runs.
+
+---
+
+## 10. Phase 7B.2 addendum — isolation record and updated gate status
+
+**Date:** 2026-12-29 · **Baseline:** `master` at `5605536` (Phase 7A merged)
+**Branch:** `refactor/phase7b-vcm-runtime-isolation`
+**Gate naming:** the gates in §7 are referenced as **VCM-G0–VCM-G6** to keep
+them distinct from the renderer gates `RENDERER-G0–RENDERER-G6` in
+`PHASE7A_RENDERER_ARCHITECTURE_DECISION.md`.
+
+### 10.1 Confirmed coupling and change
+
+A subprocess that blocks the optional execution modules
+(`sys.modules[name] = None`) and then runs ordinary editing showed two eager
+import edges on `5605536`:
+
+| Coupling | Chain | Change |
+|---|---|---|
+| `app.service` imported the VCM browser executor | `app/service.py` → `app/maintain.py` → `app/codevideo.py` → `render/browser_executor.py` | `app/codevideo.py` now imports `BrowserExecutor`/`Rational`/`resolve_browser_sandbox` inside `_render_package_preview` (its only user) |
+| Ordinary preview imported the VCM browser executor | `preview/service.py` → `preview/evaluator.py` → `render/browser_executor.py` | `render/frame_contract.py` now owns `FRAME_CONTEXT_VERSION` (re-exported by `browser_executor`); `preview/evaluator.py` imports it from there, uses a `TYPE_CHECKING` import for `SandboxProfile`, and imports `resolve_browser_sandbox` only inside the VCM-only branches |
+
+Verified independent (no change needed): Playwright is lazy; MCP server
+startup loads 70 vidcraft modules and no VCM/Remotion/browser modules;
+`vidcraft.remotion.{timeline,service,worker}` import successfully with
+`browser_executor`, `codevideo_render`, `codevideo_prepare`, `codevideo_fx`
+and `vcm_frame_fx` blocked; Remotion imports only shared `codevideo`
+infrastructure.
+
+No VCM renderer, template, trust rule, MCP schema or dependency changed.
+
+### 10.2 Before/after (single-run, fresh interpreters, warm cache)
+
+| Metric | Before | After |
+|---|---:|---:|
+| `import vidcraft.preview.service` | 0.495 s / 49 vidcraft modules | 0.389 s / 44 modules |
+| `browser_executor` loaded by preview service | yes | **no** |
+| `import vidcraft.app.service` | 0.347 s | 0.303 s |
+| `browser_executor` loaded by app service | yes | **no** |
+| Production LOC | 98,898 | 98,904 (+6 net: the change is isolation, not deletion) |
+| Mandatory deps / optional groups | 13 / 9 | 13 / 9 |
+| MCP tools (full / simple) | 42 / 10 | 42 / 10 |
+
+### 10.3 Tests
+
+`tests/core/test_core_runtime_independence.py` (new):
+- Scenario A — Playwright/torch/open_clip/faster_whisper/onnxruntime blocked:
+  MCP server boots (full 42, simple 10 tools).
+- Scenario B — VCM execution modules + all `remotion.*` + Playwright blocked:
+  project create, ingest, clip insert, Vietnamese text add, preview frame,
+  strict preflight, FFmpeg export, reopen, package + validate all pass.
+- Scenario C — Remotion timeline/service/worker import without VCM execution.
+
+Scenario B fails on `5605536` (reproduction of the coupling).
+
+### 10.4 Updated VCM gates
+
+| Gate | Requirement | Status |
+|---|---|---|
+| **VCM-G0 — Assessment** | Ownership map, dependencies, removal scenarios, risks, classification | **PASS** — §1–§9 above |
+| **VCM-G1 — Replacement decision** | Approved replacement/handoff for code-video workloads, or explicit long-term frozen island | **OPEN** — Phase 7B.1 validation does not select a production replacement |
+| **VCM-G2 — Migration path** | Verified offline migration tool/path with source preservation and unmigratable reporting | **OPEN** — Phase 7B.3 feasibility POC only; no production migration tool |
+| **VCM-G3 — Acceptance migration** | Project C / Product Orbit migrated with updated evidence | **OPEN** — Phase 7B.3 POC classification only |
+| **VCM-G4 — Compatibility window** | `.vcm` schema/reader/CLI/MCP error paths kept for a documented deprecation window; warning policy announced | **OPEN** — no runtime warning emitted (policy) |
+| **VCM-G5 — Removal readiness review** | Fresh audit vs §3.3 protected list; tests/docs/wheel/security review | **NOT STARTED** |
+| **VCM-G6 — Removal PR** | Separate PR deletes exclusive files/branches, keeps shared code, updates docs/STATUS/CAPABILITIES | **NOT STARTED** |
+
+Additional core-independence verification recorded for this addendum
+(complements the gates): ordinary editing, preview, export and packaging work
+with VCM execution unavailable (Scenario B). Live Remotion runtime verification
+is **NOT_TESTED** on this host (no operator-approved Remotion runtime
+installed); contract-level Remotion and shared `.vcm` tests pass.
+
+Remaining coupling: `preview/evaluator.py` and `app/codevideo.py` still import
+`browser_executor` lazily when VCM content is actually present (that is the
+execution path); `render/model_slots.py`, `render/vcm_frame_fx.py`,
+`render/codevideo_*` and `render/browser_thumbnail.py` remain VCM/browser
+modules. Future removable surface is unchanged from §3.2.
