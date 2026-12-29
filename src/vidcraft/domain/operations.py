@@ -126,9 +126,10 @@ class SetText(BaseModel):
     Clip id, track, timing, style/lang, transform, effects, motion and
     metadata are preserved. Unicode, Vietnamese and explicit newlines pass
     through verbatim; text is bounded to 6000 characters. Empty or
-    whitespace-only text clears the visible caption while keeping the clip.
-    Karaoke clips with ``words`` are refused when the text changes (word
-    timings pin the rendered tokens; use ``caption_words`` to retime them).
+    whitespace-only text clears the visible caption (dropping karaoke word
+    timings) while keeping the clip. Non-empty karaoke edits with ``words``
+    are refused when the text changes (word timings pin the rendered tokens;
+    use ``caption_words`` to retime them and update the text together).
     """
     op: Literal["set_text"] = "set_text"
     clip_id: str
@@ -374,7 +375,8 @@ class MotionClear(BaseModel):
 
 class CaptionWords(BaseModel):
     """Manual karaoke timings for a text clip. Word timestamps are supplied
-    (transcript alignment is P3), never guessed by the backend."""
+    (transcript alignment is P3), never guessed by the backend. The clip's
+    ``text`` is updated to the visible joined word tokens so SRT and ASS agree."""
     op: Literal["caption_words"] = "caption_words"
     clip_id: str
     words: list[dict]  # [{text, start_ms, end_ms}] relative to clip start

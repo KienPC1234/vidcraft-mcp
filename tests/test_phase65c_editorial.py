@@ -1263,3 +1263,273 @@ def test_crossfade_predicate_ignores_non_video_tracks():
     assert applied_crossfade_transitions(p) == []
     assert not [f for f in creative_qa.detect_caption_timing(p)
                 if f.measurements.get("reason") == "same_track_overlap"]
+
+
+# ---------------------------------------------------------------------------
+# 4) Audit regressions (per-transition scoping, karaoke text sync, partial
+#    embedded overlap, mount transitions, ignored extra video tracks, preview
+#    cache keys)
+# ---------------------------------------------------------------------------
+
+def test_audio_crossfade_tracks_scoped_per_transition(tmp_path):
+    s = _settings(tmp_path)
+    a1 = _tone_wav(tmp_path / "p1.wav", 440)
+    a3 = _tone_wav(tmp_path / "p3.wav", 990)
+    proj = Project(
+        project_id="scope", timebase=Timebase(fps_num=30, fps_den=1),
+        canvas=Canvas(width=64, height=64),
+        tracks=[
+            Track(id="V1", type="video", clips=[
+                Clip(id=f"c{i}", asset_id=f"i{i}", track_id="V1",
+                     start_frame=i * 60, duration_frames=60) for i in range(4)
+            ]),
+            Track(id="A1", type="audio", clips=[
+                Clip(id="a1", asset_id="s1", track_id="A1",
+                     start_frame=0, duration_frames=60),
+                Clip(id="a3", asset_id="s3", track_id="A1",
+                     start_frame=120, duration_frames=60),
+            ]),
+        ],
+        transitions=[
+            Transition(id="transition.crossfade", left_clip_id="c0",
+                       right_clip_id="c1", duration_frames=12,
+                       params={"audio_crossfade": True}),
+            Transition(id="transition.crossfade", left_clip_id="c2",
+                       right_clip_id="c3", duration_frames=12,
+                       params={"audio_crossfade": True,
+                               "audio_crossfade_tracks": ["A1"]}),
+        ],
+    )
+    plan = compiler.compile_project(proj)
+    by_id = {n.id: n for n in plan.audio_nodes}
+    assert "audio_crossfade_linked" not in (by_id["a1"].params or {})
+    assert "audio_crossfade_links" not in (by_id["a1"].params or {})
+    assert by_id["a3"].params.get("audio_crossfade_linked") is True
+    assert by_id["a3"].params.get("audio_crossfade_links") == [["c2", "c3"]]
+    spans = [("c0", "c1", 0.4), ("c2", "c3", 0.4)]
+    assert be._audio_xfade_spans(proj, spans) == spans
+    graph = _graph(s, plan, {"s1": a1, "s3": a3}, tmp_path,
+                   xfade_spans=spans, audio_xfade_spans=spans, out_dur=7.2)
+    # Only a3 (matched to c2->c3) fades; a1 is untouched.
+    assert graph.count("afade") == 1
+
+
+def test_caption_words_syncs_clip_text_srt_and_ass(tmp_path):
+    import re
+
+    from vidcraft.render.subtitle_ass import write_ass
+    from vidcraft.render.subtitles import collect_cues, to_srt
+
+    s, trust, p = _cap_project(tmp_path)
+    pid = p.project_id
+    res = _patch(s, trust, pid, p.revision, [
+        {"op": "add_text", "track_id": "T1", "clip_id": "kara",
+         "text": "bản cũ", "start_frame": 0, "duration_frames": 60},
+        {"op": "set_text", "clip_id": "kara", "text": "Xin chào bạn"},
+        {"op": "caption_words", "clip_id": "kara",
+         "words": [{"text": "Xin", "start_ms": 0, "end_ms": 300},
+                   {"text": "chào", "start_ms": 300, "end_ms": 600}]},
+    ])
+    assert res["ok"], res
+    proj = load_project(s, pid)
+    _t, clip = proj.find_clip("kara")
+    assert clip.text == "Xin chào"
+    assert collect_cues(proj, 30)[0]["text"] == "Xin chào"
+    assert "Xin chào" in to_srt(proj, 30)
+    assert "bản cũ" not in to_srt(proj, 30)
+
+    # Append keeps word order/spacing and refreshes clip.text as well.
+    rev = _patch(s, trust, pid, proj.revision, [
+        {"op": "caption_words", "clip_id": "kara", "mode": "append",
+         "words": [{"text": ",", "start_ms": 600, "end_ms": 700},
+                   {"text": "bạn", "start_ms": 700, "end_ms": 1000}]},
+    ])
+    assert rev["ok"], rev
+    proj = load_project(s, pid)
+    _t, clip = proj.find_clip("kara")
+    assert clip.text == "Xin chào, bạn"
+    srt = to_srt(proj, 30)
+    assert "Xin chào, bạn" in srt
+    ass_path = write_ass(proj, tmp_path / "kara.ass")
+    ass = ass_path.read_text(encoding="utf-8")
+    dialogue = next(line for line in ass.splitlines()
+                    if line.startswith("Dialogue:"))
+    body = dialogue.split(",", 9)[9]
+    plain_ass = re.sub(r"\{[^}]*\}", "", body).replace("\\N", "\n")
+    assert plain_ass == "Xin chào, bạn"
+    assert plain_ass == collect_cues(proj, 30)[0]["text"]
+
+    # Same-text set_text is a no-op; changed non-empty text still refuses;
+    # whitespace clear drops stale words so SRT/ASS disappear together.
+    same = _patch(s, trust, pid, proj.revision, [
+        {"op": "set_text", "clip_id": "kara", "text": "Xin chào, bạn"}])
+    assert same["ok"], same
+    bad = _patch(s, trust, pid, same["revision"], [
+        {"op": "set_text", "clip_id": "kara", "text": "khác"}])
+    assert bad["ok"] is False and bad["error"]["code"] == "SCHEMA"
+    clear = _patch(s, trust, pid, same["revision"], [
+        {"op": "set_text", "clip_id": "kara", "text": "  "}])
+    assert clear["ok"], clear
+    cleared = load_project(s, pid)
+    _t, clip = cleared.find_clip("kara")
+    assert clip.text == "  " and clip.words == []
+    assert collect_cues(cleared, 30) == []
+    assert to_srt(cleared, 30) == ""
+    assert write_ass(cleared, tmp_path / "cleared.ass") is None
+
+
+def test_audio_crossfade_partial_explicit_overlap_keeps_nonoverlapped_embedded(tmp_path):
+    s = _settings(tmp_path)
+    v1 = _tone_wav(tmp_path / "v1.wav", 440)
+    v2 = _tone_wav(tmp_path / "v2.wav", 880)
+    proj = Project(
+        project_id="partial", timebase=Timebase(fps_num=30, fps_den=1),
+        canvas=Canvas(width=64, height=64),
+        tracks=[
+            Track(id="V1", type="video", clips=[
+                Clip(id="c1", asset_id="v1", track_id="V1",
+                     start_frame=0, duration_frames=60),
+                Clip(id="c2", asset_id="v2", track_id="V1",
+                     start_frame=60, duration_frames=60),
+            ]),
+            Track(id="A2", type="audio", clips=[
+                Clip(id="dup", asset_id="v1", track_id="A2",
+                     start_frame=0, duration_frames=20, src_in=0),
+            ]),
+        ],
+        transitions=[Transition(
+            id="transition.crossfade", left_clip_id="c1",
+            right_clip_id="c2", duration_frames=12,
+            params={"audio_crossfade": True})],
+    )
+    meta = {"v1": {"kind": "video", "has_audio": True},
+            "v2": {"kind": "video", "has_audio": True}}
+    plan = compiler.compile_project(proj, asset_meta=meta)
+    nodes = {n.id: n for n in plan.audio_nodes}
+    # Embedded c1 audio survives for the non-overlapped tail [20, 60) from
+    # source frame 20, so the left side still has crossfade source.
+    frag = nodes["c1~audio"]
+    assert (frag.start_frame, frag.duration_frames) == (20, 40)
+    assert frag.params["src_in"] == 20
+    assert frag.params.get("source_clip_id") == "c1"
+    # No embedded node doubles the explicit 0-20 window; c2 audio stays whole.
+    assert not [n for n in plan.audio_nodes
+                if n.id.startswith("c1~audio")
+                and n.start_frame < 20 and n.start_frame + n.duration_frames > 0]
+    assert "c2~audio" in nodes
+    # Left embedded fragment still receives the crossfade fade-out.
+    graph = _graph(s, plan, {"v1": v1, "v2": v2}, tmp_path,
+                   xfade_spans=[("c1", "c2", 0.4)],
+                   audio_xfade_spans=[("c1", "c2", 0.4)], out_dur=3.6)
+    assert graph.count("afade") >= 2
+
+
+def test_nested_mount_transition_not_reported_as_applied(tmp_path):
+    from vidcraft.render.transitions import applied_audio_crossfade_pairs, applied_crossfade_transitions
+
+    child = Project(
+        project_id="child", timebase=Timebase(fps_num=30, fps_den=1),
+        canvas=Canvas(width=64, height=64),
+        tracks=[Track(id="V1", type="video", clips=[
+            Clip(id="nv", asset_id="img", track_id="V1",
+                 start_frame=0, duration_frames=120)])],
+    )
+    parent = Project(
+        project_id="parent", timebase=Timebase(fps_num=30, fps_den=1),
+        canvas=Canvas(width=64, height=64),
+        tracks=[
+            Track(id="V1", type="video", clips=[
+                Clip(id="m1", asset_id="", track_id="V1", sequence_id="child",
+                     start_frame=0, duration_frames=60, src_in=0),
+                Clip(id="m2", asset_id="", track_id="V1", sequence_id="child",
+                     start_frame=60, duration_frames=60, src_in=60),
+            ]),
+            Track(id="T1", type="text", clips=[
+                Clip(id="a", asset_id="", track_id="T1",
+                     start_frame=0, duration_frames=60, text="A"),
+                Clip(id="b", asset_id="", track_id="T1",
+                     start_frame=60, duration_frames=60, text="B"),
+            ]),
+        ],
+        transitions=[Transition(
+            id="transition.crossfade", left_clip_id="m1",
+            right_clip_id="m2", duration_frames=12,
+            params={"audio_crossfade": True})],
+    )
+    assert applied_crossfade_transitions(parent) == []
+    assert applied_audio_crossfade_pairs(parent) == set()
+    findings = creative_qa.detect_caption_timing(parent)
+    assert not [f for f in findings
+                if f.measurements.get("reason") == "same_track_overlap"]
+    asset = str(tmp_path / "img.png")
+    _png(tmp_path / "img.png")
+    meta = {"img": {"kind": "image"}}
+    pre = qa.preflight(
+        parent, {"img": asset}, meta,
+        seq={"projects": {"child": child}, "assets": {"img": asset},
+             "meta": meta})
+    assert pre["ok"] is True
+    assert not any(w.startswith("TRANSITION_AUDIO_XFADE:") for w in pre["warns"])
+    assert not any(w.startswith("CAPTION_OVERLAP:") for w in pre["warns"])
+
+
+def test_caption_boundary_ignores_ignored_extra_video_tracks(tmp_path):
+    proj = Project(
+        project_id="v2ignore", timebase=Timebase(fps_num=30, fps_den=1),
+        canvas=Canvas(width=64, height=64),
+        tracks=[
+            Track(id="V1", type="video", clips=[
+                Clip(id="v1", asset_id="img", track_id="V1",
+                     start_frame=0, duration_frames=60)]),
+            Track(id="V2", type="video", clips=[
+                Clip(id="v2", asset_id="img", track_id="V2",
+                     start_frame=60, duration_frames=60)]),
+            Track(id="T1", type="text", clips=[
+                Clip(id="cap", asset_id="", track_id="T1",
+                     start_frame=60, duration_frames=60, text="Xin chào")]),
+        ],
+    )
+    findings = creative_qa.detect_caption_timing(proj)
+    boundary = [f for f in findings
+                if f.measurements.get("reason") == "caption_beyond_visual_boundary"]
+    assert len(boundary) == 1
+    assert boundary[0].code == "CREATIVE_CAPTION_BOUNDARY"
+    assert boundary[0].measurements["visual_range"] == [0, 60]
+    asset = str(tmp_path / "img.png")
+    _png(tmp_path / "img.png")
+    pre = qa.preflight(proj, {"img": asset}, {"img": {"kind": "image"}})
+    assert any(w.startswith("CAPTION_BOUNDARY:") for w in pre["warns"])
+
+
+def test_audio_only_transition_params_do_not_change_preview_signatures():
+    from vidcraft.preview.signature import (
+        frame_dependency_signature,
+        reference_preview_signature,
+    )
+
+    def build(params):
+        return Project(
+            project_id="sig", timebase=Timebase(fps_num=30, fps_den=1),
+            canvas=Canvas(width=64, height=64),
+            tracks=[Track(id="V1", type="video", clips=[
+                Clip(id="c1", asset_id="img", track_id="V1",
+                     start_frame=0, duration_frames=60),
+                Clip(id="c2", asset_id="img", track_id="V1",
+                     start_frame=60, duration_frames=60),
+            ])],
+            transitions=[Transition(
+                id="transition.crossfade", left_clip_id="c1",
+                right_clip_id="c2", duration_frames=12, params=params)],
+        )
+
+    base_params = {}
+    opt_in = {"audio_crossfade": True}
+    tracks = {"audio_crossfade": True, "audio_crossfade_tracks": ["A1"]}
+    meta = {"img": {"kind": "image"}}
+    base = build(base_params)
+    ref0 = reference_preview_signature(base, {}, meta)
+    frame0 = frame_dependency_signature(base, meta, 10)
+    for params in (opt_in, tracks):
+        changed = build(params)
+        assert reference_preview_signature(changed, {}, meta) == ref0
+        assert frame_dependency_signature(changed, meta, 10) == frame0

@@ -534,11 +534,17 @@ def detect_caption_timing(project: Project) -> list[CreativeFinding]:
                 ))
             active_rows.append((end, track, clip))
 
-    # 3) Captions beyond the enabled visual (video/overlay) content boundary.
+    # 3) Captions beyond the enabled visual (first video track + overlays)
+    # content boundary. Extra video tracks are ignored by both v1 and v2
+    # renderers, so they must not extend the visible range.
     visual_start: int | None = None
     visual_end: int | None = None
-    for track in project.tracks:
-        if track.type not in ("video", "overlay") or track.muted:
+    base_video = next((t for t in project.tracks if t.type == "video"), None)
+    visual_tracks = ([base_video] if base_video is not None else []) + [
+        t for t in project.tracks if t.type == "overlay"
+    ]
+    for track in visual_tracks:
+        if track.muted:
             continue
         for clip in track.clips:
             if not clip.enabled or clip.duration_frames <= 0:

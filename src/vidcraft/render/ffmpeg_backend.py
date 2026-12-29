@@ -2787,9 +2787,17 @@ def _mix_audio_bed(s: Settings, plan, assets: dict[str, Path],
                         a.id == f"{cid}~audio"
                         or ap.get("source_clip_id") == cid
                     )
+                    links = ap.get("audio_crossfade_links") or []
+                    span_linked = any(
+                        isinstance(pair, (list, tuple))
+                        and len(pair) == 2
+                        and str(pair[0]) == _lid and str(pair[1]) == _rid
+                        for pair in links
+                    )
                     linked = (
                         not ap.get("overlay_audio", False)
                         and bool(ap.get("audio_crossfade_linked", False))
+                        and span_linked
                         and cw is not None
                         and (a.start_frame, a.duration_frames) == cw
                     )

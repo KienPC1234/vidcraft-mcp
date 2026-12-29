@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from vidcraft.domain import errors as E
+from vidcraft.domain.captions import karaoke_plain_text
 from vidcraft.domain.language import DEFAULT_LANG
 from vidcraft.domain.models import Clip, Track
 
@@ -65,17 +66,22 @@ def handle_set_text(ctx: OpCtx, op) -> None:
             details={"limit_chars": 6000},
         )
     if c.words and text != c.text:
-        raise E.err(
-            "SCHEMA",
-            "set_text cannot change a karaoke clip that has word timings; "
-            "update words with caption_words",
-            location={"clip_id": c.id, "track_id": track.id},
-            suggestions=[{
-                "op": "caption_words",
-                "clip_id": c.id,
-                "hint": "supply word timings matching the new caption text",
-            }],
-        )
+        if not text.strip():
+            # Clearing the caption also drops stale karaoke word timings so
+            # ASS and the SRT sidecar stay in agreement.
+            c.words = []
+        else:
+            raise E.err(
+                "SCHEMA",
+                "set_text cannot change a karaoke clip that has word timings; "
+                "update words with caption_words",
+                location={"clip_id": c.id, "track_id": track.id},
+                suggestions=[{
+                    "op": "caption_words",
+                    "clip_id": c.id,
+                    "hint": "supply word timings matching the new caption text",
+                }],
+            )
     c.text = text
     ctx.touched.append(c.id)
 
@@ -112,6 +118,9 @@ def handle_caption_words(ctx: OpCtx, op) -> None:
     words = validate_words(raw, c.id)
     c.words = words if mode == "replace" else sorted(
         (c.words or []) + words, key=lambda w: w["start_ms"])
+    # Keep the clip text authoritative for SRT/subtitles in sync with the
+    # word tokens burnt as ASS karaoke (same spacing rules as _karaoke_text).
+    c.text = karaoke_plain_text(c.words, c.text)
     ctx.touched.append(c.id)
 
 

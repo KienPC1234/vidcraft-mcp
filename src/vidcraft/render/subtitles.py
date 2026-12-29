@@ -17,6 +17,7 @@ from fractions import Fraction
 from pathlib import Path
 from typing import Any, Union
 
+from vidcraft.domain.captions import karaoke_plain_text
 from vidcraft.domain.errors import err
 from vidcraft.domain.models import Project
 
@@ -169,7 +170,9 @@ def collect_cues(project: Project, fps: FpsLike, *,
         for clip in track.clips:
             if not clip.enabled:
                 continue
-            body = _clean_text(clip.text)
+            text = (karaoke_plain_text(clip.words, clip.text)
+                    if clip.words else clip.text)
+            body = _clean_text(text)
             if not body:
                 continue  # empty/whitespace-only captions are not cues
             start_frame, duration = (clip.start_frame, clip.duration_frames) if windows is None else (

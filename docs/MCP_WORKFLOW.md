@@ -47,9 +47,11 @@ The examples below use names from the Full Mode MCP server. Clients that show a 
 Use `set_text` to correct a caption without removing/re-adding the clip. It
 keeps the clip ID, track, timing, style, language, transform, effects, motion
 and template metadata, works in atomic multi-op batches, and clears the visible
-caption when the text is empty/whitespace-only (Unicode, Vietnamese and
-explicit newlines pass through; max 6000 characters). Karaoke clips with
-`words` refuse text changes with `SCHEMA` and a `caption_words` suggestion.
+caption when the text is empty/whitespace-only, dropping stale karaoke word
+timings (Unicode, Vietnamese and explicit newlines pass through; max 6000
+characters). Non-empty karaoke clips with `words` refuse text changes with
+`SCHEMA` and a `caption_words` suggestion. `caption_words` updates the clip
+`text` to the joined word tokens so SRT and burned ASS agree.
 
 ```json
 {
@@ -93,9 +95,11 @@ two clips and explicit audio clips whose timeline windows match those sides);
 unrelated narration is untouched and existing user fades combine by max (no
 double application). Default `params={}` keeps byte-identical video-only
 crossfade behavior and the `TRANSITION_XFADE` preflight warning; opt-in emits
-`TRANSITION_AUDIO_XFADE`. The v2 preview/export path explicitly refuses
-parameterized transitions and falls back to v1 rather than silently dropping
-the audio crossfade. Caption overlap/duplicate/boundary diagnostics are
+`TRANSITION_AUDIO_XFADE`. The silent v2 single-frame preview strips these
+audio-only transition parameters and serves `v2-slice` (video pixels are
+unaffected); the v2 export lowering still refuses parameterized transitions
+and falls back to v1 rather than silently dropping the audio crossfade.
+Caption overlap/duplicate/boundary diagnostics are
 advisory warnings (`CAPTION_OVERLAP` / `CAPTION_DUPLICATE` /
 `CAPTION_BOUNDARY` in preflight and `caption_timing` findings in
 `creative_qa`); they never block or edit clips.

@@ -156,9 +156,18 @@ def _timing_payload(project: Project) -> dict:
                 key=lambda item: (item["start"], item["id"]),
             ),
         })
-    transitions = sorted(
-        (t.model_dump(mode="json") for t in project.transitions),
-        key=lambda t: (t.get("left_clip_id", ""), t.get("right_clip_id", "")),
+    transitions = []
+    for t in project.transitions:
+        body = t.model_dump(mode="json")
+        params = body.get("params") or {}
+        if params:
+            body["params"] = {
+                k: v for k, v in params.items()
+                if k not in ("audio_crossfade", "audio_crossfade_tracks")
+            }
+        transitions.append(body)
+    transitions.sort(
+        key=lambda t: (t.get("left_clip_id", ""), t.get("right_clip_id", ""))
     )
     return {
         "version": FRAME_SIGNATURE_VERSION,
@@ -343,6 +352,14 @@ def _reference_project_payload(project: Project) -> dict:
                 clip.pop(key, None)
     for key in ("audio_duck", "audio_loudness"):
         data.pop(key, None)
+    # Audio-only transition parameters never affect video reference pixels.
+    for tr in data.get("transitions", []) or []:
+        params = tr.get("params") or {}
+        if params:
+            tr["params"] = {
+                k: v for k, v in params.items()
+                if k not in ("audio_crossfade", "audio_crossfade_tracks")
+            }
     return data
 
 

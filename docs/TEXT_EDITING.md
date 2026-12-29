@@ -49,10 +49,12 @@ string without removing/re-adding the clip:
 - Text is bounded to 6000 characters and passes Unicode/Vietnamese/multiline
   newlines through verbatim (the existing ASS/SRT sanitizers handle render).
 - Empty or whitespace-only text clears the visible caption while keeping the
-  clip on the timeline.
-- Karaoke clips with non-empty `words` refuse text changes with a structured
-  `SCHEMA` error suggesting `caption_words` (word timings pin the rendered
-  tokens); sending the same text is a no-op.
+  clip on the timeline; for karaoke clips it also drops stale `words` so ASS
+  and the SRT sidecar agree.
+- Karaoke clips with non-empty `words` refuse non-empty text changes with a
+  structured `SCHEMA` error suggesting `caption_words` (word timings pin the
+  rendered tokens); sending the same text is a no-op. `caption_words` updates
+  the clip `text` to the joined word tokens so SRT and burned ASS agree.
 - Uses the normal transaction path: atomic batch, `base_revision`, `request_id`
   idempotency, `dry_run`, revision bump, preview cache invalidation and export.
   Multiple `set_text` ops commit in one patch.
