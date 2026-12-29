@@ -163,6 +163,152 @@ def compile_project(p: Project, sequences: dict[str, Project] | None = None,
         elif t.type == "text":
             has_text = any(c.enabled and c.text.strip() for c in t.clips)
 
+    # Opt-in audio crossfade: V1 video embedded audio is normally picture-only
+    # (preflight warns AUDIO_OF_VIDEO_IGNORED). When a transition explicitly
+    # opts into params.audio_crossfade, mix the embedded audio of its V1
+    # endpoint clips so the backend can fade it across the video overlap.
+    # Default timelines emit nothing new (byte-identical plans).
+    from vidcraft.render.transitions import (
+        applied_audio_crossfade_pairs,
+        applied_audio_crossfade_track_links,
+    )
+
+    opted_pairs = applied_audio_crossfade_pairs(p)
+    opted_ids = {cid for pair in opted_pairs for cid in pair}
+    if opted_ids:
+        for c in vclips:
+            if c.id not in opted_ids or c.sequence_id or c.vcm is not None:
+                continue
+            if not c.asset_id:
+                continue
+            info = (asset_meta or {}).get(c.asset_id, {}) or {}
+            if info.get("kind") != "video" or not info.get("has_audio"):
+                continue
+            if any(node.id in (c.id, f"{c.id}~audio") for node in audio):
+                continue
+            # Avoid doubling the same source audio when an explicit audio
+            # clip already mixes the same asset/window (overlap check). Only
+            # the overlapped timeline windows are removed from the embedded
+            # bed; non-overlapped portions (and crossfade handles) stay.
+            c_start = int(c.start_frame)
+            c_end = c_start + int(c.duration_frames)
+            overlaps: list[tuple[int, int]] = []
+            for anode in audio:
+                ap = anode.params or {}
+                if ap.get("overlay_audio", False) or ap.get("asset_id") != c.asset_id:
+                    continue
+                if int(ap.get("src_in", 0) or 0) != int(c.src_in or 0):
+                    continue
+                a_start = int(anode.start_frame)
+                a_end = a_start + int(anode.duration_frames)
+                ov_start, ov_end = max(c_start, a_start), min(c_end, a_end)
+                if ov_end > ov_start:
+                    overlaps.append((ov_start, ov_end))
+            merged: list[tuple[int, int]] = []
+            for ov_start, ov_end in sorted(overlaps):
+                if merged and ov_start <= merged[-1][1]:
+                    merged[-1] = (merged[-1][0], max(merged[-1][1], ov_end))
+                else:
+                    merged.append((ov_start, ov_end))
+            pieces: list[tuple[int, int]] = []
+            cursor = c_start
+            for ov_start, ov_end in merged:
+                if ov_start > cursor:
+                    pieces.append((cursor, ov_start))
+                cursor = max(cursor, ov_end)
+            if cursor < c_end:
+                pieces.append((cursor, c_end))
+            for frag_idx, (frag_start, frag_end) in enumerate(pieces):
+                delta = frag_start - c_start
+                frag_dur = frag_end - frag_start
+                frag_clip = c
+                curve = [dict(k) for k in (c.speed_curve or [])]
+                if curve and (delta or frag_dur != int(c.duration_frames)):
+                    curve = _remap_curve(
+                        curve, getattr(c, "speed_interp", "linear") or "linear",
+                        0, delta, delta + frag_dur,
+                        delta, delta + frag_dur,
+                        Fraction(1, 1), Fraction(1, 1), Fraction(0, 1))
+                src_in = int(c.src_in)
+                if delta:
+                    src_rate = timemap.clip_src_rate(c)
+                    proj_rate = _fps(p)
+                    if src_rate is not None:
+                        consumed = timemap.consumed_src_frames(
+                            delta, float(c.speed or 1.0), proj_rate, src_rate,
+                            list(c.speed_curve or []),
+                            getattr(c, "speed_interp", "linear") or "linear")
+                        src_in += int(consumed)
+                    else:
+                        src_in += int(round(delta * float(c.speed or 1.0)))
+                    frag_clip = c.model_copy(update={
+                        "src_in": src_in,
+                        "duration_frames": frag_dur,
+                        "speed_curve": curve,
+                    })
+                motion = dict(c.motion or {})
+                if delta and isinstance(motion.get("gain"), list):
+                    gain = []
+                    for key in motion["gain"]:
+                        if isinstance(key, dict):
+                            item = dict(key)
+                            item["frame"] = int(item.get("frame", 0)) - delta
+                            gain.append(item)
+                    motion["gain"] = gain
+                source_rate = direct_audio_source_rate(frag_clip, info)
+                seek = (timemap.seek_for_node(frag_clip, _fps(p))
+                        if source_rate is not None else {})
+                node_id = (f"{c.id}~audio" if frag_idx == 0
+                           else f"{c.id}~audio~{frag_idx + 1}")
+                audio.append(IRNode(
+                    id=node_id, kind="audio",
+                    params={
+                        "asset_id": c.asset_id, "gain_db": c.gain_db,
+                        "speed": c.speed, "track_id": c.track_id,
+                        "src_in": src_in,
+                        "speed_curve": curve,
+                        "speed_interp": getattr(c, "speed_interp", "linear") or "linear",
+                        "motion": motion,
+                        "eq": dict(c.eq or {}), "layout": c.audio_layout,
+                        "audio_space": dict(c.audio_space or {}),
+                        "audio_clean": dict(c.audio_clean or {}),
+                        # Edge fades only apply where the fragment touches the
+                        # original clip edge.
+                        "fade_in_frames": (c.fade_in_frames if frag_start == c_start else 0),
+                        "fade_out_frames": (c.fade_out_frames if frag_end == c_end else 0),
+                        "source_clip_id": c.id,
+                        **seek,
+                    },
+                    start_frame=frag_start, duration_frames=frag_dur,
+                ))
+
+    # Explicit audio-track opt-in: link clips only to the applied transitions
+    # that explicitly list their track and whose side window they match. The
+    # backend then crossfades only the audio tied to that transition span.
+    audio_xfade_links = applied_audio_crossfade_track_links(p)
+    if audio_xfade_links:
+        vclip_by_id = {c.id: c for c in vclips}
+        for anode in audio:
+            ap = anode.params or {}
+            if ap.get("overlay_audio"):
+                continue
+            tid = ap.get("track_id")
+            node_window = (int(anode.start_frame), int(anode.duration_frames))
+            matched: list[list[str]] = []
+            for (left_id, right_id), tracks in audio_xfade_links.items():
+                if tid not in tracks:
+                    continue
+                side_windows = []
+                for cid in (left_id, right_id):
+                    vc = vclip_by_id.get(cid)
+                    if vc is not None:
+                        side_windows.append((int(vc.start_frame), int(vc.duration_frames)))
+                if node_window in side_windows:
+                    matched.append([left_id, right_id])
+            if matched:
+                ap["audio_crossfade_linked"] = True
+                ap["audio_crossfade_links"] = sorted(matched)
+
     return RenderPlan(
         revision=p.revision, width=p.canvas.width, height=p.canvas.height,
         fps_num=p.timebase.fps_num, fps_den=p.timebase.fps_den,

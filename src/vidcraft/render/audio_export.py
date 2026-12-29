@@ -35,14 +35,15 @@ def validate_options(bitrate: str = "192k", channels: int = 0) -> None:
 
 
 def usable_audio_nodes(project: Project, assets: dict[str, Path],
-                       sequences: dict[str, Project] | None = None) -> list:
+                       sequences: dict[str, Project] | None = None,
+                       asset_meta: dict | None = None) -> list:
     """Compiled audio nodes whose source file is present.
 
     Overlay video bed nodes need manifest proof of an audio stream (the same
     rule ``render_project`` applies); without a manifest here they stay
     picture-only instead of failing on an image input.
     """
-    plan = compiler.compile_project(project, sequences)
+    plan = compiler.compile_project(project, sequences, asset_meta=asset_meta)
     usable = []
     for node in plan.audio_nodes:
         if node.params.get("overlay_audio", False):
@@ -114,7 +115,7 @@ def render_audio_only(s: Settings, project: Project, assets: dict[str, Path],
                   location={"project_id": project.project_id},
                   suggestions=[{"op": "insert_clip", "track_id": "A1"},
                                {"audio_only": False}])
-    if not usable_audio_nodes(project, assets, sequences):
+    if not usable_audio_nodes(project, assets, sequences, asset_meta=asset_meta):
         raise err("MEDIA", "audio clips reference missing source files; "
                   "relink the project before exporting sound",
                   location={"project_id": project.project_id},
@@ -131,13 +132,24 @@ def render_audio_only(s: Settings, project: Project, assets: dict[str, Path],
     tmp.mkdir(parents=True, exist_ok=True)
     target.parent.mkdir(parents=True, exist_ok=True)
 
+    from vidcraft.render.transitions import applied_audio_crossfade_pairs
+
+    applied_pairs = applied_audio_crossfade_pairs(project)
+    opt_spans = [
+        (tr.left_clip_id, tr.right_clip_id,
+         int(tr.duration_frames) / fps)
+        for tr in project.transitions
+        if (tr.left_clip_id, tr.right_clip_id) in applied_pairs
+    ]
     mixed = ffmpeg_backend._mix_audio_bed(
         s, plan, assets, fps, out_dur,
         duck=duck if duck is not None else (getattr(project, "audio_duck", None) or None),
         loudness=(loudness if loudness is not None
                   else (getattr(project, "audio_loudness", None) or None)),
         tmp=tmp, cache=cache, on_proc=on_proc, is_cancelled=is_cancelled,
-        asset_meta=asset_meta)
+        asset_meta=asset_meta,
+        xfade_spans=opt_spans or None,
+        audio_xfade_spans=opt_spans or None)
     if mixed is None:
         raise err("MEDIA", "the audio bed mixed down to nothing; check clip "
                   "assets, mute/solo state and ducking voice/music tracks",

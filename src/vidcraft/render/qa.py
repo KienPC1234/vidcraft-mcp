@@ -51,6 +51,12 @@ def preflight(project: Project, assets: dict, asset_meta: dict | None = None,
     if not project.duration_frames():
         blocks.append("EMPTY_PROJECT: no enabled clips with a positive duration")
     fps = project.timebase.fps_num / max(project.timebase.fps_den, 1)
+    from vidcraft.render.transitions import applied_audio_crossfade_pairs
+
+    applied_audio_xfade_pairs = applied_audio_crossfade_pairs(project)
+    audio_xfade_clip_ids = {
+        cid for pair in applied_audio_xfade_pairs for cid in pair
+    }
     for t in project.tracks:
         if t.muted and t.type in ("audio", "overlay", "adjustment"):
             continue
@@ -111,7 +117,10 @@ def preflight(project: Project, assets: dict, asset_meta: dict | None = None,
             # kind gate: only media kinds render on a track; fonts/LUTs/captions
             # never decode as picture or sound (fail fast, suggest the fix).
             if c.asset_id and t.type in ("video", "overlay", "audio"):
-                _check_asset_kind(t, c, meta.get(c.asset_id, {}), blocks, warns)
+                _check_asset_kind(
+                    t, c, meta.get(c.asset_id, {}), blocks, warns,
+                    mixed_video_audio=(t.type == "video"
+                                       and c.id in audio_xfade_clip_ids))
             matte = getattr(c, "matte", None)
             if matte is not None and getattr(matte, "enabled", True):
                 _check_clip_matte(t, c, matte, assets, meta, settings, blocks, fps=fps)
@@ -180,7 +189,7 @@ def preflight(project: Project, assets: dict, asset_meta: dict | None = None,
                 _l_track, left = project.find_clip(tr.left_clip_id)
                 _r_track, right = project.find_clip(tr.right_clip_id)
                 need = tr.duration_frames
-                if left.duration_frames < need or right.duration_frames < need:
+                if left.duration_frames <= need or right.duration_frames <= need:
                     warns.append(
                         f"TRANSITION_HANDLE_SHORT_AS_CUT: {tr.left_clip_id}->{tr.right_clip_id} "
                         f"needs {need}f handles"
@@ -203,14 +212,38 @@ def preflight(project: Project, assets: dict, asset_meta: dict | None = None,
                                 f"UNSUPPORTED: overlapping sequential transitions exceed shared clip duration "
                                 f"({tr.left_clip_id}->{tr.right_clip_id})"
                             )
-                    warns.append(
-                        f"TRANSITION_XFADE: {tr.left_clip_id}->{tr.right_clip_id} "
-                        "video crossfades; audio bed mixes without crossfade (P1)"
-                    )
+                    audio_xfade = (tr.left_clip_id, tr.right_clip_id) in applied_audio_xfade_pairs
+                    if audio_xfade:
+                        warns.append(
+                            f"TRANSITION_AUDIO_XFADE: {tr.left_clip_id}->{tr.right_clip_id} "
+                            f"video and affected source audio crossfade over {need}f "
+                            "(opt-in audio_crossfade)"
+                        )
+                    else:
+                        warns.append(
+                            f"TRANSITION_XFADE: {tr.left_clip_id}->{tr.right_clip_id} "
+                            "video crossfades; audio bed mixes without crossfade (P1)"
+                        )
             except KeyError:
                 blocks.append(f"BAD_TRANSITION_REF: {tr.left_clip_id}->{tr.right_clip_id}")
     if project.duration_frames() <= 0:
         blocks.append("EMPTY_TIMELINE: duration is 0")
+    # Caption timing diagnostics are advisory warnings only in preflight
+    # (detailed structured findings live in creative_qa.detect_caption_timing).
+    try:
+        from vidcraft.render.creative_qa import detect_caption_timing
+
+        for finding in detect_caption_timing(project):
+            reason = str((finding.measurements or {}).get("reason", ""))
+            code = {
+                "same_track_overlap": "CAPTION_OVERLAP",
+                "duplicate_simultaneous_caption": "CAPTION_DUPLICATE",
+                "caption_beyond_visual_boundary": "CAPTION_BOUNDARY",
+                "caption_before_visual_start": "CAPTION_BOUNDARY",
+            }.get(reason, "CAPTION_TIMING")
+            warns.append(f"{code}: {finding.evidence}")
+    except Exception as exc:  # noqa: BLE001 — advisory diagnostics never block preflight
+        warns.append(f"CAPTION_TIMING_UNAVAILABLE: {type(exc).__name__}")
     _check_multicam(project, blocks, warns)
     _check_sequences(project, seq, blocks, warns)
     _check_vcm(project, seq, blocks, warns, settings, trust_store,
@@ -691,10 +724,12 @@ def _check_clip_matte(track, clip, matte, assets: dict, meta: dict,
             )
 
 
-def _check_asset_kind(track, clip, info: dict, blocks: list[str], warns: list[str]) -> None:
+def _check_asset_kind(track, clip, info: dict, blocks: list[str], warns: list[str],
+                      *, mixed_video_audio: bool = False) -> None:
     """Only media kinds render on a track. Fonts/LUTs never decode as picture
     or sound; unverified/probe-failed media blocks; video overlays and V1
-    embedded audio are honest silent-skips (warned, P2)."""
+    embedded audio are honest silent-skips (warned, P2) unless an opt-in
+    audio_crossfade transition mixes that endpoint's embedded audio."""
     if info and (info.get("probe_error") or info.get("status") == "unverified" or info.get("ready") is False):
         code = info.get("probe_error_code") or "PROBE_ERROR"
         blocks.append(f"UNVERIFIED_ASSET: {clip.id} -> {clip.asset_id} ({code})")
@@ -707,7 +742,7 @@ def _check_asset_kind(track, clip, info: dict, blocks: list[str], warns: list[st
         if kind not in ("video", "image"):
             blocks.append(f"ASSET_KIND_MISMATCH: {cid} on video track {tid} "
                           f"references {kind} {clip.asset_id} (need video|image)")
-        elif kind == "video" and info.get("has_audio"):
+        elif kind == "video" and info.get("has_audio") and not mixed_video_audio:
             warns.append(f"AUDIO_OF_VIDEO_IGNORED: {cid} carries audio but the video "
                          "track renders picture only; put the asset on an audio "
                          "track to mix its sound")

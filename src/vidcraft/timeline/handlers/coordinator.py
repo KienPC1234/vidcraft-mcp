@@ -71,6 +71,7 @@ from .text import (
     handle_caption_words,
     handle_import_srt,
     handle_set_caption_font,
+    handle_set_text,
 )
 
 
@@ -108,6 +109,8 @@ def apply_ops(project: Project, ops: list) -> tuple[Project, dict]:
                 handle_set_transition(ctx, op)
             elif kind == "add_text":
                 handle_add_text(ctx, op)
+            elif kind == "set_text":
+                handle_set_text(ctx, op)
             elif kind == "replace_clip":
                 handle_replace_clip(ctx, op)
             elif kind == "duplicate_clip":

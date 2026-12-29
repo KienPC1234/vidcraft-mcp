@@ -24,7 +24,7 @@ Every prompt below maps to workflows that exist and run in VidCraft today. Promp
 - **Required capabilities**: Core offline (`project_create`, `asset_ingest`, `timeline_patch` with `insert_clip` + `set_transition`, `render_storyboard`).
 - **Expected result**: Sequential V1 timeline with folded crossfade transitions and a 6-frame contact sheet.
 - **Optional dependencies**: None.
-- **Limitations**: Video crossfades fold timeline duration; audio tracks remain mixed without crossfade.
+- **Limitations**: Video crossfades fold timeline duration; by default audio tracks remain mixed without crossfade. Opt in with `set_transition(..., params={"audio_crossfade": true})` for complementary source-audio fades across the video overlap on the V1 render path (silent v2 preview strips the audio-only params and serves `v2-slice`; v2 export lowering refuses it explicitly).
 
 ### 3. Remove Silence
 

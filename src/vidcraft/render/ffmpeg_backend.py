@@ -2033,7 +2033,9 @@ def render_project(s: Settings, project: Project, assets: dict[str, Path], out: 
                                loudness=getattr(project, "audio_loudness", None) or None,
                                tmp=tmp, cache=cache,
                                on_proc=on_proc, is_cancelled=cancel,
-                               asset_meta=meta, xfade_spans=xfade_spans)
+                               asset_meta=meta, xfade_spans=xfade_spans,
+                               audio_xfade_spans=_audio_xfade_spans(
+                                   project, xfade_spans))
     graph_kwargs: dict[str, Any] = {"cwd": tmp, "on_proc": on_proc, "is_cancelled": cancel}
     if hdr is None:
         # JPEG/PNG stills can carry a full-range (yuvj420p) signal through the
@@ -2723,12 +2725,27 @@ def _bus_mix(streams: list):
     return ffmpeg.filter(streams, "amix", inputs=len(streams), normalize=0)
 
 
+def _audio_xfade_spans(project, xfade_spans):
+    """Applied transition spans whose params opt into audio_crossfade."""
+    if not xfade_spans:
+        return None
+    from vidcraft.render.transitions import applied_audio_crossfade_pairs
+
+    opted = applied_audio_crossfade_pairs(project)
+    if not opted:
+        return None
+    out = [span for span in xfade_spans
+           if (span[0], span[1]) in opted and span[2] > 0]
+    return out or None
+
+
 def _mix_audio_bed(s: Settings, plan, assets: dict[str, Path],
                    fps: float, out_dur: float, duck: dict | None = None,
                    loudness: dict | None = None, tmp: Path | None = None,
                    cache: Path | None = None, on_proc=None, is_cancelled=None,
                    asset_meta: dict | None = None,
-                   xfade_spans: list[tuple[str, str, float]] | None = None):
+                   xfade_spans: list[tuple[str, str, float]] | None = None,
+                   audio_xfade_spans: list[tuple[str, str, float]] | None = None):
     """Mix enabled audio clips: atempo -> EQ -> gain -> per-clip fades ->
     timeline delay -> (optional sidechain duck) -> amix -> limiter ->
     (optional single-pass loudnorm). Returns None when no usable audio
@@ -2746,6 +2763,48 @@ def _mix_audio_bed(s: Settings, plan, assets: dict[str, Path],
     _bend = {n.id: n.start_frame + n.duration_frames
              for n in (getattr(plan, "nodes", []) or [])}
     audio_inputs = count()
+    # Opt-in source-audio crossfade: complementary fades across the folded
+    # video overlap. Only audio nodes tied to a transition side are touched:
+    # embedded audio nodes (`<clip_id>~audio` / source_clip_id) and explicit
+    # audio clips whose timeline window matches the side exactly. Unrelated
+    # narration/other beds keep their authored fades unchanged.
+    _audio_fade_in: dict[str, float] = {}
+    _audio_fade_out: dict[str, float] = {}
+    if audio_xfade_spans:
+        _clip_windows = {
+            n.id: (n.start_frame, n.duration_frames)
+            for n in (getattr(plan, "nodes", []) or [])
+            if n.kind in ("video", "gap")
+        }
+        for _lid, _rid, _dsec in audio_xfade_spans:
+            if _dsec <= 0:
+                continue
+            for side, cid in (("left", _lid), ("right", _rid)):
+                cw = _clip_windows.get(cid)
+                for a in plan.audio_nodes:
+                    ap = a.params or {}
+                    embedded = (
+                        a.id == f"{cid}~audio"
+                        or ap.get("source_clip_id") == cid
+                    )
+                    links = ap.get("audio_crossfade_links") or []
+                    span_linked = any(
+                        isinstance(pair, (list, tuple))
+                        and len(pair) == 2
+                        and str(pair[0]) == _lid and str(pair[1]) == _rid
+                        for pair in links
+                    )
+                    linked = (
+                        not ap.get("overlay_audio", False)
+                        and bool(ap.get("audio_crossfade_linked", False))
+                        and span_linked
+                        and cw is not None
+                        and (a.start_frame, a.duration_frames) == cw
+                    )
+                    if not (embedded or linked):
+                        continue
+                    target = _audio_fade_out if side == "left" else _audio_fade_in
+                    target[a.id] = max(float(target.get(a.id, 0.0)), float(_dsec))
 
     def _ashift(frame: int) -> float:
         return _xfade_shift(frame, _bend, xfade_spans)
@@ -2853,13 +2912,28 @@ def _mix_audio_bed(s: Settings, plan, assets: dict[str, Path],
                                  base_shift_sec=_ashift(a.start_frame))
         fi = int(a.params.get("fade_in_frames", 0) or 0) / fps
         fo = int(a.params.get("fade_out_frames", 0) or 0) / fps
+        fi_fmt, fo_fmt = f"{fi:.3f}", f"{fo:.3f}"
+        fo_start_fmt: str | None = None
+        # Combine with crossfade fades by max (never stacking two fades on
+        # the same edge): an explicit fade >= the overlap is preserved as-is.
+        cxf_in = _audio_fade_in.get(a.id)
+        if cxf_in is not None and cxf_in > fi:
+            fi = cxf_in
+            fi_fmt = f"{fi:.6f}"
+        cxf_out = _audio_fade_out.get(a.id)
+        if cxf_out is not None and cxf_out > fo:
+            fo = cxf_out
+            fo_fmt = f"{fo:.6f}"
+            fo_start_fmt = f"{max(0.0, a.duration_frames / fps - fo):.6f}"
         if fi > 0:
-            au = au.filter("afade", t="in", st=0, d=f"{fi:.3f}")
+            au = au.filter("afade", t="in", st=0, d=fi_fmt)
         if fo > 0:
             # Clip-local fade-out (pre-delay stream): unaffected by the
             # output-clock shrink, no shift needed.
             start = max(0.0, a.duration_frames / fps - fo)
-            au = au.filter("afade", t="out", st=f"{start:.3f}", d=f"{fo:.3f}")
+            if fo_start_fmt is None:
+                fo_start_fmt = f"{start:.3f}"
+            au = au.filter("afade", t="out", st=fo_start_fmt, d=fo_fmt)
         # Timeline delay on the post-shrink clock: content after a folded
         # xfade sits earlier in the output (same _xshift as overlays).
         delay = int(max(0.0, a.start_frame / fps - _ashift(a.start_frame)) * 1000)
@@ -2902,7 +2976,9 @@ def _mix_audio_bed(s: Settings, plan, assets: dict[str, Path],
         # dirs); the casts only guide the type checker (runtime no-ops).
         mixed = _apply_loudness(s, plan, assets, fps, mixed, loudness, duck,
                                 cast(Path, tmp), cast(Path, cache),
-                                on_proc=on_proc, is_cancelled=is_cancelled)
+                                on_proc=on_proc, is_cancelled=is_cancelled,
+                                audio_xfade_spans=audio_xfade_spans,
+                                xfade_spans=xfade_spans)
     # Deterministic bed length: pad silence to the joint output duration.
     # Without this, a bed shorter than the picture relies on muxer padding,
     # which differs across ffmpeg builds (Linux pads, some Windows builds
@@ -2918,17 +2994,26 @@ def _mix_audio_bed(s: Settings, plan, assets: dict[str, Path],
     return mixed
 
 
-def _audio_key(plan, duck: dict | None, loudness: dict) -> str:
+def _audio_key(plan, duck: dict | None, loudness: dict,
+               audio_xfade_spans=None, xfade_spans=None) -> str:
     import json as _json
 
-    return _json.dumps({"audio": [n.params for n in plan.audio_nodes],
-                        "duck": duck or {}, "loud": loudness},
+    nodes = [
+        {"params": n.params, "start_frame": int(n.start_frame),
+         "duration_frames": int(n.duration_frames)}
+        for n in plan.audio_nodes
+    ]
+    return _json.dumps({"audio": nodes,
+                        "duck": duck or {}, "loud": loudness,
+                        "xfade_spans": [list(s) for s in (xfade_spans or [])],
+                        "audio_xfade_spans": list(audio_xfade_spans or [])},
                        sort_keys=True, ensure_ascii=False, default=str)
 
 
 def _apply_loudness(s: Settings, plan, assets: dict[str, Path], fps: float,
                     mixed: Any, loudness: dict, duck: dict | None, tmp: Path,
-                    cache: Path, on_proc=None, is_cancelled=None) -> Any:
+                    cache: Path, on_proc=None, is_cancelled=None,
+                    audio_xfade_spans=None, xfade_spans=None) -> Any:
     """Master loudness target. Single-pass by default (documented
     approximation); two_pass measures the rendered bed first, then applies
     linear gain. Exact within meter tolerance at the cost of one extra pass.
@@ -2939,7 +3024,8 @@ def _apply_loudness(s: Settings, plan, assets: dict[str, Path], fps: float,
         return mixed.filter("loudnorm", I=target, TP=peak, LRA=11)
     import hashlib as _hl
 
-    key = _hl.sha1(_audio_key(plan, duck, loudness).encode()).hexdigest()[:16]
+    key = _hl.sha1(_audio_key(plan, duck, loudness,
+                              audio_xfade_spans, xfade_spans).encode()).hexdigest()[:16]
     bed = cache / f"bed_{key}.wav"
     if not _seg_usable(s, bed):
         with _atomic_path(bed) as _bed_tmp:

@@ -15,6 +15,10 @@ from typing import Any, Literal, cast
 
 from pydantic import BaseModel, Field
 
+from vidcraft.domain.captions import (
+    needs_leading_space as _needs_leading_space,
+)
+from vidcraft.domain.captions import valid_karaoke_words
 from vidcraft.domain.models import Project
 from vidcraft.render.design_tokens import (
     CanvasSpec,
@@ -67,21 +71,6 @@ def _motion_tags(motion: dict, dur_frames: int, fps: float,
     return ("{" + tags + "}") if tags else ""
 
 
-_CLOSING_PUNCT = frozenset(",.!?:;)]}»”’…%")
-_OPENING_PUNCT = frozenset("([{«“‘")
-
-
-def _needs_leading_space(prev_raw: str, curr_raw: str) -> bool:
-    """Return True when two adjacent karaoke tokens need a single space separator."""
-    if not prev_raw or not curr_raw:
-        return False
-    if prev_raw[-1].isspace() or curr_raw[0].isspace():
-        return False
-    if curr_raw[0] in _CLOSING_PUNCT or prev_raw[-1] in _OPENING_PUNCT:
-        return False
-    return True
-
-
 def _karaoke_text(words: list, fallback: str, *, highlight: str = "sweep") -> str:
     """Word-by-word sweep (\\kf) or instant (\\k) from word timings.
 
@@ -91,22 +80,9 @@ def _karaoke_text(words: list, fallback: str, *, highlight: str = "sweep") -> st
     inter-word spacing when word tokens were stripped upstream.
     """
     tag = "\\k" if highlight == "instant" else "\\kf"
-    valid: list[tuple[float, float, str]] = []
-    for w in words:
-        if not isinstance(w, dict):
-            continue
-        try:
-            ws = max(0.0, float(w["start_ms"]))
-            we = float(w["end_ms"])
-        except (KeyError, TypeError, ValueError):
-            continue
-        raw = str(w.get("text", ""))
-        if not raw.strip() or we <= ws:
-            continue
-        valid.append((ws, we, raw))
+    valid = valid_karaoke_words(words)
     if not valid:
         return fallback
-    valid.sort(key=lambda item: (item[0], item[1]))
 
     parts: list[str] = []
     cursor_cs = 0

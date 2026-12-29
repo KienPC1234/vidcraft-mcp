@@ -86,12 +86,22 @@ class RemoveEffect(BaseModel):
 
 
 class SetTransition(BaseModel):
-    """Blend between two clips (crossfade/dip/wipe; cut = duration 0)."""
+    """Blend between two clips (crossfade/dip/wipe; cut = duration 0).
+
+    Optional ``params`` supports ``{"audio_crossfade": true}`` plus an
+    optional ``"audio_crossfade_tracks": ["A1"]`` list of explicit audio-track
+    ids whose clips matching the transition side window should crossfade too:
+    opt-in complementary fades across the same overlap window as the folded
+    video crossfade (v1 render path). Embedded audio of the V1 endpoint clips
+    is always linked when opted in; unrelated audio clips are untouched.
+    Default ``{}`` keeps the existing video-only crossfade/audio-bed behavior.
+    """
     op: Literal["set_transition"] = "set_transition"
     left_clip_id: str
     right_clip_id: str
     effect_id: str = "transition.crossfade"
     duration_frames: int = 12
+    params: dict = Field(default_factory=dict)
 
 
 class AddText(BaseModel):
@@ -108,6 +118,22 @@ class AddText(BaseModel):
     text_style: dict = Field(default_factory=dict)
     template_instance_id: str = ""
     template_role: str = ""
+
+
+class SetText(BaseModel):
+    """Replace a text clip's caption string in place.
+
+    Clip id, track, timing, style/lang, transform, effects, motion and
+    metadata are preserved. Unicode, Vietnamese and explicit newlines pass
+    through verbatim; text is bounded to 6000 characters. Empty or
+    whitespace-only text clears the visible caption (dropping karaoke word
+    timings) while keeping the clip. Non-empty karaoke edits with ``words``
+    are refused when the text changes (word timings pin the rendered tokens;
+    use ``caption_words`` to retime them and update the text together).
+    """
+    op: Literal["set_text"] = "set_text"
+    clip_id: str
+    text: str = Field(max_length=6000)
 
 
 class ReplaceClip(BaseModel):
@@ -349,7 +375,8 @@ class MotionClear(BaseModel):
 
 class CaptionWords(BaseModel):
     """Manual karaoke timings for a text clip. Word timestamps are supplied
-    (transcript alignment is P3), never guessed by the backend."""
+    (transcript alignment is P3), never guessed by the backend. The clip's
+    ``text`` is updated to the visible joined word tokens so SRT and ASS agree."""
     op: Literal["caption_words"] = "caption_words"
     clip_id: str
     words: list[dict]  # [{text, start_ms, end_ms}] relative to clip start
@@ -559,7 +586,7 @@ class ClearClipMatte(BaseModel):
 
 
 Op = Annotated[
-    InsertClip | RemoveClip | SplitAt | TrimClip | MoveClip | SetGain | SetEffect | RemoveEffect | SetTransition | AddText
+    InsertClip | RemoveClip | SplitAt | TrimClip | MoveClip | SetGain | SetEffect | RemoveEffect | SetTransition | AddText | SetText
     | ReplaceClip | DuplicateClip | AddMarker | SetSpeed | SetFade | SetTransform | SetLock | ImageAdjust | ImportSrt
     | RippleDelete | RemoveSilence | Slip | Slide | Roll | SetEq | SetDucking | SetLoudness | MotionAdd | MotionClear | AddTrack | SetChannels | CaptionWords | JCut | MountSequence | MulticamGroup | MulticamCut | MaskTrackAdd | MaskTrackClear | SetCaptionFont | SetAudioSpace | SetAudioClean | SetSpeedCurve | SetLayout
     | AddVcmClip | SetVcmProps | SetVcmBinding | SetVcmModule | RemoveTrack | MoveTrack | SetTrackMute | SetClipMatte | ClearClipMatte

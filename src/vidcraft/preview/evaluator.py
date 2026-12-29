@@ -952,6 +952,19 @@ def render_project_frame(
                 cleaned.append(tr.model_copy(update={"params": params}))
             base = base.model_copy(update={"transitions": cleaned})
 
+        # Audio-only transition parameters (opt-in audio_crossfade/tracks) do
+        # not change any video pixel; strip them from the silent compile copy
+        # so V2 does not refuse a parameterized transition for audio-only data.
+        audio_transition_keys = ("audio_crossfade", "audio_crossfade_tracks")
+        if any(any(k in (tr.params or {}) for k in audio_transition_keys)
+               for tr in base.transitions):
+            cleaned = []
+            for tr in base.transitions:
+                params = {k: v for k, v in (tr.params or {}).items()
+                          if k not in audio_transition_keys}
+                cleaned.append(tr.model_copy(update={"params": params}))
+            base = base.model_copy(update={"transitions": cleaned})
+
         overlay_sandbox: SandboxProfile | None = None
         overlay_isolation: dict[str, Any] | None = None
         if overlays:

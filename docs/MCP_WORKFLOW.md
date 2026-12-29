@@ -42,6 +42,68 @@ The examples below use names from the Full Mode MCP server. Clients that show a 
    rebase before a new dry run. With `IDEMPOTENCY_CONFLICT`, reconcile the existing
    request and use a fresh ID only for a genuinely new edit.
 
+### Edit captions in place and opt into audio crossfades
+
+Use `set_text` to correct a caption without removing/re-adding the clip. It
+keeps the clip ID, track, timing, style, language, transform, effects, motion
+and template metadata, works in atomic multi-op batches, and clears the visible
+caption when the text is empty/whitespace-only, dropping stale karaoke word
+timings (Unicode, Vietnamese and explicit newlines pass through; max 6000
+characters). Non-empty karaoke clips with `words` refuse text changes with
+`SCHEMA` and a `caption_words` suggestion. `caption_words` updates the clip
+`text` to the joined word tokens so SRT and burned ASS agree.
+
+```json
+{
+  "project_id": "my_project",
+  "base_revision": 3,
+  "request_id": "fix-caption-1",
+  "dry_run": false,
+  "ops": [
+    {"op": "set_text", "clip_id": "cap_01", "text": "Xin chào Việt Nam\nBản sửa"},
+    {"op": "set_text", "clip_id": "cap_02", "text": "Câu thứ hai"}
+  ]
+}
+```
+
+A single `timeline_patch` with ten `set_text` ops replaces ten
+`remove_clip`+`add_text` pairs. In measured in-process MCP runs (7 repeats,
+summary read + one commit) this reduced ten-caption update payload from
+4,534 to 3,141 bytes (-30.7%, 20→10 ops); a single caption edit dropped from
+2,542 to 2,396 bytes (-5.7%, 2→1 ops). Evidence:
+`/data/phase65-evidence/mcp-workflows/phase65c_caption_edits.json`.
+For caption audits, `timeline_get(summary=true)` already returns bounded text,
+`style_id` and `lang`.
+
+Audio crossfades are opt-in on the existing transition op and stored in
+`transitions[].params`:
+
+```json
+{
+  "op": "set_transition",
+  "left_clip_id": "clip_a",
+  "right_clip_id": "clip_b",
+  "effect_id": "transition.crossfade",
+  "duration_frames": 12,
+  "params": {"audio_crossfade": true, "audio_crossfade_tracks": ["A1"]}
+}
+```
+
+With the flag, the V1 render applies complementary fades over the folded video
+overlap to source audio tied to the transition sides (embedded audio of the
+two clips and explicit audio clips whose timeline windows match those sides);
+unrelated narration is untouched and existing user fades combine by max (no
+double application). Default `params={}` keeps byte-identical video-only
+crossfade behavior and the `TRANSITION_XFADE` preflight warning; opt-in emits
+`TRANSITION_AUDIO_XFADE`. The silent v2 single-frame preview strips these
+audio-only transition parameters and serves `v2-slice` (video pixels are
+unaffected); the v2 export lowering still refuses parameterized transitions
+and falls back to v1 rather than silently dropping the audio crossfade.
+Caption overlap/duplicate/boundary diagnostics are
+advisory warnings (`CAPTION_OVERLAP` / `CAPTION_DUPLICATE` /
+`CAPTION_BOUNDARY` in preflight and `caption_timing` findings in
+`creative_qa`); they never block or edit clips.
+
 Use `timeline_history` for named snapshots and revert. For branch and revert,
 pass the current `base_revision`. Revert reads the target from `revision`,
 creates a new revision, and restores revisioned image edits while preserving

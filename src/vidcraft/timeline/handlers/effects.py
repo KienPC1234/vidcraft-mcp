@@ -45,11 +45,50 @@ def handle_set_transition(ctx: OpCtx, op) -> None:
                     location={"left": left_id, "right": right_id})
     must_find_unlocked(nxt, left_id, "set_transition")
     must_find_unlocked(nxt, right_id, "set_transition")
+    raw_params = op_get(op, "params", {})
+    if raw_params is None:
+        raw_params = {}
+    if not isinstance(raw_params, dict):
+        raise E.err("SCHEMA", "transition params must be an object",
+                    location={"left": left_id, "right": right_id})
+    unknown = sorted(set(raw_params) - {"audio_crossfade", "audio_crossfade_tracks"})
+    if unknown:
+        raise E.err(
+            "SCHEMA",
+            f"unsupported transition params: {', '.join(unknown)}",
+            location={"left": left_id, "right": right_id, "unknown": unknown},
+            suggestions=[{"params": {"audio_crossfade": True}}],
+        )
+    if "audio_crossfade" in raw_params and not isinstance(
+            raw_params["audio_crossfade"], bool):
+        raise E.err(
+            "SCHEMA",
+            "transition params.audio_crossfade must be a boolean",
+            location={"left": left_id, "right": right_id},
+        )
+    if "audio_crossfade_tracks" in raw_params:
+        tracks = raw_params["audio_crossfade_tracks"]
+        if (not isinstance(tracks, list) or len(tracks) > 32
+                or any(not isinstance(tid, str) or not tid.strip() or len(tid) > 64
+                       for tid in tracks)):
+            raise E.err(
+                "SCHEMA",
+                "transition params.audio_crossfade_tracks must be a list of up to 32 track ids",
+                location={"left": left_id, "right": right_id},
+            )
+        if len(set(tracks)) != len(tracks):
+            raise E.err(
+                "SCHEMA",
+                "transition params.audio_crossfade_tracks contains duplicate track ids",
+                location={"left": left_id, "right": right_id},
+            )
+    params = dict(raw_params)
     nxt.transitions = [
         t for t in nxt.transitions if not (t.left_clip_id == left_id and t.right_clip_id == right_id)
     ]
     nxt.transitions.append(
-        Transition(id=eid, left_clip_id=left_id, right_clip_id=right_id, duration_frames=dur)
+        Transition(id=eid, left_clip_id=left_id, right_clip_id=right_id,
+                   duration_frames=dur, params=params)
     )
     ctx.touched.append(f"{left_id}->{right_id}")
 
