@@ -522,18 +522,29 @@ def test_archive_invalid_chars_case_collisions_and_cap_short_circuit(env, monkey
     root = s.project_dir(pid)
     exports = root / "exports"
     exports.mkdir(parents=True, exist_ok=True)
-    (exports / "bad?name*here.txt").write_text("x", encoding="utf-8")
-    with pytest.raises(DomainError) as exc:
-        package_project(s, pid, str(tmp / "reject1.zip"))
-    assert exc.value.payload["code"] == "MEDIA"
-    assert not (tmp / "reject1.zip").exists()
-    (exports / "bad?name*here.txt").unlink()
-    (exports / "A.txt").write_text("x", encoding="utf-8")
-    (exports / "a.txt").write_text("y", encoding="utf-8")
-    with pytest.raises(DomainError) as exc2:
-        package_project(s, pid, str(tmp / "reject2.zip"))
-    assert exc2.value.payload["code"] == "MEDIA"
-    assert not (tmp / "reject2.zip").exists()
+    if os.name == "nt":
+        # Windows filesystems cannot create '?' filenames or two files that
+        # differ only by case; assert the pure portability validator directly
+        # so the cross-platform rule is still covered on Windows.
+        from vidcraft.app.maintain import _portable_archive_part
+
+        assert not _portable_archive_part("bad?name*here.txt")
+        assert not _portable_archive_part("tab\tname.txt")
+        assert not _portable_archive_part("CON")
+        assert not _portable_archive_part("trailing.")
+    else:
+        (exports / "bad?name*here.txt").write_text("x", encoding="utf-8")
+        with pytest.raises(DomainError) as exc:
+            package_project(s, pid, str(tmp / "reject1.zip"))
+        assert exc.value.payload["code"] == "MEDIA"
+        assert not (tmp / "reject1.zip").exists()
+        (exports / "bad?name*here.txt").unlink()
+        (exports / "A.txt").write_text("x", encoding="utf-8")
+        (exports / "a.txt").write_text("y", encoding="utf-8")
+        with pytest.raises(DomainError) as exc2:
+            package_project(s, pid, str(tmp / "reject2.zip"))
+        assert exc2.value.payload["code"] == "MEDIA"
+        assert not (tmp / "reject2.zip").exists()
     # Oversized archives return immediately without testzip/hash scans.
     monkeypatch.setattr(maintain, "MAX_PACKAGE_UNCOMPRESSED_BYTES", 4)
     calls: list[str] = []
