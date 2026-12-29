@@ -507,7 +507,8 @@ def queue_audio_export(settings, project_id: str, p, assets: dict, seq: dict,
 
     audio_export.validate_options(audio_bitrate, channels)
     sequences = seq["projects"] if seq else None
-    if not audio_export.usable_audio_nodes(p, assets, sequences):
+    if not audio_export.usable_audio_nodes(p, assets, sequences,
+                                           asset_meta=asset_meta):
         raise err("MEDIA", "no usable audio in this project; audio-only export "
                   "needs at least one enabled audio clip with a present source",
                   location={"project_id": project_id},

@@ -103,3 +103,6 @@ audio bed duck/loudness changes.
   (motion/transforms beyond the verified subset, VCM non-overlay stacks, >6
   overlapping VCM layers, nested sequences, etc.); telemetry names the reason.
 * Verified on Linux; Windows/macOS follow repository-wide `P11` status.
+
+
+Caption duplicate identity includes `style_id`, `font_family`, `text_style`, `transform`, `template_role` and `template_instance_id`; caption timing diagnostics remap windows across applied crossfade folds to match rendered output.

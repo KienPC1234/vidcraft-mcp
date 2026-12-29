@@ -35,7 +35,7 @@
   `tests/test_phase6b_editorial.py::test_overlay_enable_window_is_frame_accurate`;
   two stale graph-string assertions in `tests/test_wave2_backend.py` were
   updated to the half-open expression.
-- **Verification/evidence**: `tests/test_phase65c_editorial.py` (21 tests) plus
+- **Verification/evidence**: `tests/test_phase65c_editorial.py` (27 tests) plus
   focused op-catalog/editorial/audio/QA/parity/incremental suites pass; ruff and
   mypy pass. Real in-process MCP measurements (7 repeats, timeline_get summary
   + one timeline_patch commit): ten-caption update 4,534 → 3,141 bytes
@@ -566,3 +566,5 @@ the sharded integration suite on both systems. [CI workflow](../.github/workflow
 - [Acquisition and the commercial-policy production demo](engineering/WAVE10_KEYLESS_ASSETS.md#production-library)
 - [VCM media slot contract](VCM_MEDIA_SLOTS.md) and [speech cleanup evidence](AUDIO_CLEAN.md)
 - [Outstanding engineering work](engineering/NEXT_ACTIONS.md) and [checkpoint history](engineering/HISTORY.md)
+
+- Audio-only export keeps the authored project duration; with opt-in `audio_crossfade` it applies the fade/shift and leaves trailing silence equal to the folded overlap.

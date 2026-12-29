@@ -31,13 +31,19 @@ def applied_crossfade_transitions(project) -> list[tuple[str, str, int, int]]:
     transition per clip side) without rendering. Shared by caption timing QA
     and opt-in audio crossfade so diagnostics match the rendered clock.
     """
-    from vidcraft.render.transitions import NATIVE_XFADE  # local self-import safe
-
-    clips = {c.id: c for t in project.tracks for c in t.clips}
+    vtrack = next((t for t in project.tracks if t.type == "video"), None)
+    # Backend folds only the first video track's enabled clips; transitions
+    # referencing overlay/audio/text clips are hard cuts and must not alter
+    # the rendered caption clock or opt-in audio decisions.
+    clips = {
+        c.id: c for c in (vtrack.clips if vtrack is not None else [])
+        if getattr(c, "enabled", True)
+    }
     ordered = sorted(
         enumerate(project.transitions),
         key=lambda pair: (
-            int(clips.get(pair[1].left_clip_id, type("x", (), {"start_frame": 0})()).start_frame),
+            int(clips[pair[1].left_clip_id].start_frame)
+            if pair[1].left_clip_id in clips else 10**12,
             pair[0],
         ),
     )

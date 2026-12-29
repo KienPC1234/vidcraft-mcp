@@ -1226,3 +1226,40 @@ def test_audio_only_export_handles_opt_in_embedded_crossfade(tmp_path):
     audio_export.render_audio_only(s, proj, asset_paths(s, p.project_id), out,
                                    asset_meta=meta)
     assert out.is_file() and out.stat().st_size > 1000
+    assert audio_export.usable_audio_nodes(
+        proj, asset_paths(s, p.project_id), None, asset_meta=meta)
+    dur = subprocess.run(
+        [s.ffprobe, "-v", "error", "-show_entries", "format=duration",
+         "-of", "default=noprint_wrappers=1:nokey=1", str(out)],
+        capture_output=True, text=True, timeout=30, check=True)
+    # Authored project duration is preserved (4.0 s) with trailing silence.
+    assert abs(float(dur.stdout.strip()) - 4.0) < 0.25
+
+
+
+def test_crossfade_predicate_ignores_non_video_tracks():
+    from vidcraft.render.transitions import applied_crossfade_transitions
+
+    p = Project(project_id="ovtr", canvas=Canvas(width=64, height=64),
+                timebase=Timebase(fps_num=30, fps_den=1), tracks=[
+                    Track(id="V1", type="video", clips=[
+                        Clip(id="v1", asset_id="", track_id="V1",
+                             start_frame=0, duration_frames=120)]),
+                    Track(id="O1", type="overlay", clips=[
+                        Clip(id="o1", asset_id="", track_id="O1",
+                             start_frame=0, duration_frames=60),
+                        Clip(id="o2", asset_id="", track_id="O1",
+                             start_frame=60, duration_frames=60)]),
+                    Track(id="T1", type="text", clips=[
+                        Clip(id="a", asset_id="", track_id="T1",
+                             start_frame=0, duration_frames=60, text="A"),
+                        Clip(id="b", asset_id="", track_id="T1",
+                             start_frame=60, duration_frames=60, text="B"),
+                    ]),
+                ], transitions=[Transition(
+                    id="transition.crossfade", left_clip_id="o1",
+                    right_clip_id="o2", duration_frames=12,
+                    params={"audio_crossfade": True})])
+    assert applied_crossfade_transitions(p) == []
+    assert not [f for f in creative_qa.detect_caption_timing(p)
+                if f.measurements.get("reason") == "same_track_overlap"]
