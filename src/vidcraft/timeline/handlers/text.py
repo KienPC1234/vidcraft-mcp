@@ -41,6 +41,45 @@ def handle_add_text(ctx: OpCtx, op) -> None:
     ctx.touched.append(clip.id)
 
 
+def handle_set_text(ctx: OpCtx, op) -> None:
+    """In-place caption text edit; keeps clip identity/timing/style intact."""
+    nxt = ctx.nxt
+    track, c = must_find_unlocked(nxt, cid(op), "set_text")
+    if track.type != "text":
+        raise E.err(
+            "SCHEMA",
+            "set_text needs a text-track clip",
+            location={"clip_id": c.id, "track_id": track.id},
+            suggestions=[{"op": "add_text",
+                          "hint": "captions live on text tracks"}],
+        )
+    text = op_get(op, "text")
+    if not isinstance(text, str):
+        raise E.err("SCHEMA", "set_text text must be a string",
+                    location={"clip_id": c.id})
+    if len(text) > 6000:
+        raise E.err(
+            "SCHEMA",
+            "set_text text must be at most 6000 characters",
+            location={"clip_id": c.id, "length": len(text)},
+            details={"limit_chars": 6000},
+        )
+    if c.words and text != c.text:
+        raise E.err(
+            "SCHEMA",
+            "set_text cannot change a karaoke clip that has word timings; "
+            "update words with caption_words",
+            location={"clip_id": c.id, "track_id": track.id},
+            suggestions=[{
+                "op": "caption_words",
+                "clip_id": c.id,
+                "hint": "supply word timings matching the new caption text",
+            }],
+        )
+    c.text = text
+    ctx.touched.append(c.id)
+
+
 def handle_add_marker(ctx: OpCtx, op) -> None:
     nxt = ctx.nxt
     frame = int(op_get(op, "frame"))

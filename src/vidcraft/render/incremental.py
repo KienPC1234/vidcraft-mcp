@@ -1114,11 +1114,14 @@ def try_render_incremental(
 
         audio_cache_path: Path | None = None
         audio_reused = False
+        audio_xfade_spans = ffmpeg_backend._audio_xfade_spans(
+            project, xfade_spans)
         if audio_nodes_payload and include_audio:
             akey = audio_bed_key(
                 audio_nodes=audio_nodes_payload,
                 xfade_spans=xfade_spans,
                 node_ends=node_end,
+                audio_xfade_spans=audio_xfade_spans or (),
                 duck=duck_cfg,
                 loudness=loud_cfg,
                 out_dur_sec=f"{out_dur:.6f}",
@@ -1157,6 +1160,7 @@ def try_render_incremental(
                     is_cancelled=cancel,
                     asset_meta=meta,
                     xfade_spans=xfade_spans,
+                    audio_xfade_spans=audio_xfade_spans,
                 )
                 if mixed is not None:
                     with ffmpeg_backend._atomic_path(candidate_audio) as staged_audio:

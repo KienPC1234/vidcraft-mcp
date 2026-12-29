@@ -327,6 +327,7 @@ def audio_bed_key(
     fps_den: int,
     audio_options: dict[str, Any],
     ffmpeg_major: int,
+    audio_xfade_spans: Sequence[Any] = (),
 ) -> str:
     """Key the mixed, normalized project audio bed."""
     return hash_key(*key_payload(
@@ -334,6 +335,7 @@ def audio_bed_key(
         audio_version,
         list(audio_nodes),
         list(xfade_spans),
+        list(audio_xfade_spans),
         node_ends,
         duck,
         loudness,

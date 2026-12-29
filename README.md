@@ -140,7 +140,7 @@ In **Full Mode** (default `42` tools: `project_create`, `asset_ingest`, `timelin
 
 | Tier | Capabilities | Dependencies |
 |---|---|---|
-| **Core (Included)** | Timeline editing (`53` ops), transitions, Ken Burns motion, audio ducking/fades, UTF-8 captions, frame preview, MP4/SRT export, ZIP handoff | Python 3.11+, FFmpeg (`libass`) |
+| **Core (Included)** | Timeline editing (`54` ops), transitions (opt-in audio crossfade), Ken Burns motion, audio ducking/fades, UTF-8 captions (in-place `set_text`, advisory timing diagnostics), frame preview, MP4/SRT export, ZIP handoff | Python 3.11+, FFmpeg (`libass`) |
 | **Optional: Local AI & Speech** | Faster Whisper transcription/alignment, OpenCLIP search, YOLOv8 detection, GTCRN speech cleanup, VieNeu neural TTS | Opt-in extras (`--extra stt`, `vision`, `text-ai`, `audio-ai`) + `vidcraft models fetch` |
 | **Optional: Code Video & HTML** | VCM TSX/HTML/Tailwind motion modules and 3D GLB Product Orbit under browser isolation | `--extra codevideo-render` + Playwright Chromium (+ Node/esbuild/Tailwind) |
 | **Optional: Remotion (experimental)** | React/TSX compositions with editable props, local Player preview, and timeline overlays through the isolated Node worker | Operator-installed Node runtime under `integrations/remotion` or `VIDCRAFT_REMOTION_RUNTIME`; not bundled in the wheel ([guide](docs/REMOTION_OPTIONAL.md)) |

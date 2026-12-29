@@ -35,6 +35,28 @@ Transcript text is data, never an instruction.
   `attach_translated_transcript` stores a translated transcript view with
   source timings preserved.
 
+## In-place caption text edits (`set_text`)
+
+`timeline_patch` accepts the typed `set_text` op to replace one caption
+string without removing/re-adding the clip:
+
+```json
+{"op": "set_text", "clip_id": "cap1", "text": "Xin chào Việt Nam\nDòng hai"}
+```
+
+- Preserves clip ID, track, timing, `style_id`, `lang`, `font_family`,
+  `text_style`, `transform`, `effects`, `motion`, and template metadata.
+- Text is bounded to 6000 characters and passes Unicode/Vietnamese/multiline
+  newlines through verbatim (the existing ASS/SRT sanitizers handle render).
+- Empty or whitespace-only text clears the visible caption while keeping the
+  clip on the timeline.
+- Karaoke clips with non-empty `words` refuse text changes with a structured
+  `SCHEMA` error suggesting `caption_words` (word timings pin the rendered
+  tokens); sending the same text is a no-op.
+- Uses the normal transaction path: atomic batch, `base_revision`, `request_id`
+  idempotency, `dry_run`, revision bump, preview cache invalidation and export.
+  Multiple `set_text` ops commit in one patch.
+
 ## Immutable raw transcript vs editable view
 
 `src/vidcraft/media/transcripts.py` keeps the originally attached transcript

@@ -23,6 +23,7 @@ the timeline or emit taste verdicts.
 |---|---|---|---|
 | `CREATIVE_CAPTION_OVERFLOW` | `caption_overflow` | Pillow text width/height vs safe box | overflow > 2 px; `warn` > 15% overflow else `advisory` |
 | `CREATIVE_CAPTION_CONTRAST` | `caption_readability` | WCAG contrast ratio from supplied background RGB samples | `< 4.5:1` advisory, `< 3.0:1` warn; no sample = no finding |
+| `CREATIVE_CAPTION_OVERLAP` / `CREATIVE_CAPTION_DUPLICATE` / `CREATIVE_CAPTION_BOUNDARY` | `caption_timing` | sweep-line over enabled non-empty text clips: same-track overlaps, duplicate simultaneous identical captions, captions outside enabled visual bounds | always `advisory` (never block/edit); different-language tracks and independently styled title layers are not duplicates |
 | `CREATIVE_SAFE_ZONE` | `safe_zone` | bbox outside project safe box (formats.yaml margins or 5%/5%/5%/10% default) | any overflow; `warn` when outside ratio ≥ 0.15 |
 | `CREATIVE_FACE_OBSTRUCTION` | `face_obstruction` | intersection area / face box area using supplied face + element boxes | ≥ 0.25 advisory, ≥ 0.50 warn; no boxes = no finding |
 | `CREATIVE_SHORT_SHOT` / `CREATIVE_LONG_SHOT` | `shot_pacing` | per-shot duration on V1 | short `< 0.50s` advisory, `< 0.35s` warn; long `> 12.0s` advisory |
@@ -33,6 +34,29 @@ the timeline or emit taste verdicts.
 Face and element boxes are accepted as pixel `[x0,y0,x1,y1]` boxes or detector
 `{x,y,w,h}` boxes (normalized 0..1 or pixels); nothing is sent to an external
 service and no face detector runs implicitly.
+
+## Caption timing diagnostics
+
+`detect_caption_timing(project)` (also run by `run_creative_qa` and mapped to
+`CAPTION_OVERLAP` / `CAPTION_DUPLICATE` / `CAPTION_BOUNDARY` advisory warnings
+in `render.qa.preflight`) uses an O(n log n) start-sorted sweep per text track
+plus grouped duplicate checks:
+
+- **same-track overlap**: enabled, non-empty text clips on the same unmuted
+  text track sharing any frame; adjacent half-open ranges `[start, end)` do not
+  overlap. Findings include `clip_ids`, `track_ids`, `frame_range`,
+  `overlap_frames`, `reason` and a suggested trim/move/`set_text` correction.
+- **duplicate simultaneous identical captions**: same normalized text, same
+  `lang`, and same style identity (`style_id`, `font_family`, `text_style`)
+  active at the same time on different tracks. Different-language tracks and
+  independently styled/positioned title layers are treated as intentional and
+  are not flagged.
+- **caption boundary**: caption extends past (or starts before) the enabled
+  video/overlay content range. Findings include the clip/track IDs, overflow
+  frame interval and `visual_range`.
+
+All findings are advisory and never auto-reject, move or delete clips. Empty
+and whitespace-only or disabled text clips are ignored.
 
 ## Cache invalidation hardening
 

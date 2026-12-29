@@ -20,7 +20,7 @@ VidCraft separates MCP tool discovery, transactional timeline state, rendering b
 
 ## Timeline Operations and Rendering
 
-- **Typed operations (`53` ops)**: Defined in [operations.py](../src/vidcraft/domain/operations.py), introspected via `op_catalog` and `op_inspect`.
+- **Typed operations (`54` ops)**: Defined in [operations.py](../src/vidcraft/domain/operations.py), introspected via `op_catalog` and `op_inspect`.
 - **Effects and formats**: [effects.yaml](../src/vidcraft/resources/effects.yaml) (`22` entries, `19` tested) and [formats.yaml](../src/vidcraft/resources/formats.yaml). `src/vidcraft/resources/` is the single packaged copy; the legacy `presets/` mirror was removed to prevent drift.
 - **V1 vs V2 rendering**:
   - Production exports and complex scenes use the V1 FFmpeg pipeline (`src/vidcraft/render/ffmpeg_backend.py`) and incremental chunk cache (`src/vidcraft/render/incremental.py`).

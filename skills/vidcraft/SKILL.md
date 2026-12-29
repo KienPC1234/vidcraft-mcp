@@ -29,7 +29,7 @@ Read only the specialist package matching the request when Simple Mode is insuff
 
 | Request scope | Specialist skill |
 |---|---|
-| Direct 53-op framing/masks/tracks/multicam in Full Mode | [Core Editing](../vidcraft-core-editing/SKILL.md) |
+| Direct 54-op framing/masks/tracks/multicam in Full Mode | [Core Editing](../vidcraft-core-editing/SKILL.md) |
 | Brief -> EDL compilation or stock candidate planning | [Video Director](../vidcraft-video-director/SKILL.md) |
 | Discover local/licensed footage, rights and attribution | [Asset Finder](../vidcraft-asset-finder/SKILL.md) |
 | End-to-end Full Mode project packaging | [Project Workflow](../vidcraft-project-workflow/SKILL.md) |

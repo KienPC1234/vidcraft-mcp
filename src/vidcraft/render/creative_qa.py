@@ -21,6 +21,9 @@ without being mixed into technical preflight blocks.
 """
 from __future__ import annotations
 
+import json
+import re
+import unicodedata
 from fractions import Fraction
 from functools import lru_cache
 from typing import Any, Literal
@@ -53,6 +56,7 @@ AUDIO_BALANCE_ADVISORY_DB = 3.0
 CreativeCategory = Literal[
     "caption_overflow",
     "caption_readability",
+    "caption_timing",
     "safe_zone",
     "face_obstruction",
     "shot_pacing",
@@ -348,6 +352,219 @@ def detect_caption_overflow(
                         "Shorten text or split the caption; adjust style_id/line breaks "
                         "so measured lines fit the safe area."
                     ),
+                ))
+    return findings
+
+
+def _normalize_caption_text(text: str) -> str:
+    body = unicodedata.normalize("NFC", str(text or ""))
+    return re.sub(r"\s+", " ", body).strip()
+
+
+def _caption_style_identity(clip: Clip) -> str:
+    style = getattr(clip, "text_style", None) or {}
+    return json.dumps({
+        "style_id": clip.style_id or "",
+        "font_family": getattr(clip, "font_family", "") or "",
+        "text_style": style,
+    }, sort_keys=True, ensure_ascii=False, default=str)
+
+
+def detect_caption_timing(project: Project) -> list[CreativeFinding]:
+    """Advisory caption timing diagnostics (never blocks or edits).
+
+    * same-track overlaps between enabled, non-empty text clips;
+    * duplicate simultaneous identical captions across tracks (same language
+      and style identity; different-language tracks and independently styled
+      title layers are treated as intentional);
+    * captions extending past the enabled video/overlay content boundary.
+
+    Sweep-line over start-sorted clips: O(n log n) plus reported overlaps.
+    """
+    findings: list[CreativeFinding] = []
+    text_tracks = [t for t in project.tracks if t.type == "text" and not t.muted]
+    clips_by_track: list[tuple[Any, list[Clip]]] = []
+    for track in text_tracks:
+        clips = sorted(
+            (c for c in track.clips
+             if c.enabled and c.duration_frames > 0
+             and (c.text or "").strip()),
+            key=lambda c: (c.start_frame, c.id),
+        )
+        if clips:
+            clips_by_track.append((track, clips))
+
+    # 1) Same-track overlaps (sweep line; active clips pruned by end frame).
+    for track, clips in clips_by_track:
+        active: list[tuple[int, Clip]] = []
+        for clip in clips:
+            start = int(clip.start_frame)
+            end = start + int(clip.duration_frames)
+            active = [(ae, ac) for ae, ac in active if ae > start]
+            for prev_end, prev in active:
+                ov_start = start
+                ov_end = min(prev_end, end)
+                if ov_end <= ov_start:
+                    continue
+                overlap = ov_end - ov_start
+                findings.append(CreativeFinding(
+                    code="CREATIVE_CAPTION_OVERLAP",
+                    category="caption_timing",
+                    severity="advisory",
+                    revision=int(project.revision),
+                    frame=ov_start,
+                    timestamp_sec=frame_to_sec(ov_start, project),
+                    frame_range=[ov_start, ov_end],
+                    time_range_sec=_frame_range_sec(project, ov_start, ov_end),
+                    target_id=f"{track.id}/{prev.id}+{clip.id}",
+                    evidence=(
+                        f"Captions {prev.id} and {clip.id} overlap on track "
+                        f"{track.id} for {overlap} frame(s) [{ov_start}, {ov_end})."
+                    ),
+                    measurements={
+                        "reason": "same_track_overlap",
+                        "clip_ids": [prev.id, clip.id],
+                        "track_ids": [track.id],
+                        "frame_range": [ov_start, ov_end],
+                        "overlap_frames": overlap,
+                        "suggested_correction": (
+                            "Trim, move, or split one caption, or clear it "
+                            "with set_text"
+                        ),
+                    },
+                    suggested_op=(
+                        f"Trim/move {clip.id} or {prev.id} so their frame ranges "
+                        "do not overlap, or clear one with set_text."
+                    ),
+                ))
+            active.append((end, clip))
+
+    # 2) Duplicate simultaneous identical captions across tracks. Different
+    # languages and different style identities (independent title layers /
+    # intentional positioning) are not duplicates.
+    groups: dict[tuple[str, str, str], list[tuple[Any, Clip]]] = {}
+    for track, clips in clips_by_track:
+        for clip in clips:
+            norm = _normalize_caption_text(clip.text)
+            if not norm:
+                continue
+            key = (norm, str(clip.lang or ""), _caption_style_identity(clip))
+            groups.setdefault(key, []).append((track, clip))
+    for (_norm, _lang, _style), rows in groups.items():
+        if len(rows) < 2:
+            continue
+        rows.sort(key=lambda pair: (pair[1].start_frame, pair[1].track_id, pair[1].id))
+        active_rows: list[tuple[int, Any, Clip]] = []
+        for track, clip in rows:
+            start = int(clip.start_frame)
+            end = start + int(clip.duration_frames)
+            active_rows = [(ae, at, ac) for ae, at, ac in active_rows if ae > start]
+            for prev_end, prev_track, prev in active_rows:
+                if prev_track.id == track.id:
+                    continue  # same-track pair already reported above
+                ov_start = start
+                ov_end = min(prev_end, end)
+                if ov_end <= ov_start:
+                    continue
+                overlap = ov_end - ov_start
+                findings.append(CreativeFinding(
+                    code="CREATIVE_CAPTION_DUPLICATE",
+                    category="caption_timing",
+                    severity="advisory",
+                    revision=int(project.revision),
+                    frame=ov_start,
+                    timestamp_sec=frame_to_sec(ov_start, project),
+                    frame_range=[ov_start, ov_end],
+                    time_range_sec=_frame_range_sec(project, ov_start, ov_end),
+                    target_id=f"{prev_track.id}/{prev.id}+{track.id}/{clip.id}",
+                    evidence=(
+                        f"Identical caption text is active simultaneously on "
+                        f"{prev_track.id}/{prev.id} and {track.id}/{clip.id} "
+                        f"for {overlap} frame(s) [{ov_start}, {ov_end})."
+                    ),
+                    measurements={
+                        "reason": "duplicate_simultaneous_caption",
+                        "clip_ids": [prev.id, clip.id],
+                        "track_ids": [prev_track.id, track.id],
+                        "frame_range": [ov_start, ov_end],
+                        "overlap_frames": overlap,
+                        "lang": _lang,
+                        "suggested_correction": (
+                            "Keep one caption or change one layer's text/lang/"
+                            "style if both were intentional"
+                        ),
+                    },
+                    suggested_op=(
+                        "Clear one duplicate with set_text, or give the two "
+                        "layers different text/lang/style if intentional."
+                    ),
+                ))
+            active_rows.append((end, track, clip))
+
+    # 3) Captions beyond the enabled visual (video/overlay) content boundary.
+    visual_start: int | None = None
+    visual_end: int | None = None
+    for track in project.tracks:
+        if track.type not in ("video", "overlay") or track.muted:
+            continue
+        for clip in track.clips:
+            if not clip.enabled or clip.duration_frames <= 0:
+                continue
+            start = int(clip.start_frame)
+            end = start + int(clip.duration_frames)
+            visual_start = start if visual_start is None else min(visual_start, start)
+            visual_end = end if visual_end is None else max(visual_end, end)
+    if visual_start is not None and visual_end is not None:
+        for track, clips in clips_by_track:
+            for clip in clips:
+                start = int(clip.start_frame)
+                end = start + int(clip.duration_frames)
+                if end <= visual_end and start >= visual_start:
+                    continue
+                if end > visual_end:
+                    ov_start, ov_end = max(start, visual_end), end
+                    reason = "caption_beyond_visual_boundary"
+                    excess = end - visual_end
+                    suggested = (
+                        f"Trim {clip.id} to end by frame {visual_end} or extend "
+                        "the visual track."
+                    )
+                else:
+                    ov_start, ov_end = start, min(end, visual_start)
+                    reason = "caption_before_visual_start"
+                    excess = visual_start - start
+                    suggested = (
+                        f"Move {clip.id} to start at frame {visual_start} or "
+                        "add visual content before it."
+                    )
+                if ov_end <= ov_start:
+                    continue
+                findings.append(CreativeFinding(
+                    code="CREATIVE_CAPTION_BOUNDARY",
+                    category="caption_timing",
+                    severity="advisory",
+                    revision=int(project.revision),
+                    frame=ov_start,
+                    timestamp_sec=frame_to_sec(ov_start, project),
+                    frame_range=[ov_start, ov_end],
+                    time_range_sec=_frame_range_sec(project, ov_start, ov_end),
+                    target_id=f"{track.id}/{clip.id}",
+                    evidence=(
+                        f"Caption {clip.id} on {track.id} spans [{start}, {end}) "
+                        f"outside enabled visual content [{visual_start}, "
+                        f"{visual_end}) by {excess} frame(s)."
+                    ),
+                    measurements={
+                        "reason": reason,
+                        "clip_ids": [clip.id],
+                        "track_ids": [track.id],
+                        "frame_range": [ov_start, ov_end],
+                        "clip_range": [start, end],
+                        "visual_range": [visual_start, visual_end],
+                        "excess_frames": excess,
+                        "suggested_correction": suggested,
+                    },
+                    suggested_op=suggested,
                 ))
     return findings
 
@@ -932,6 +1149,7 @@ def run_creative_qa(
     findings: list[CreativeFinding] = []
     findings.extend(detect_caption_overflow(project))
     findings.extend(detect_caption_contrast(project, background_samples=background_samples))
+    findings.extend(detect_caption_timing(project))
     findings.extend(detect_safe_zone(project, element_boxes=element_boxes, meta=meta))
     findings.extend(detect_face_obstruction(project, face_boxes=face_boxes,
                                             element_boxes=element_boxes, meta=meta))
@@ -1025,6 +1243,7 @@ __all__ = [
     "detect_audio_clipping",
     "detect_caption_contrast",
     "detect_caption_overflow",
+    "detect_caption_timing",
     "detect_face_obstruction",
     "detect_safe_zone",
     "detect_shot_pacing",

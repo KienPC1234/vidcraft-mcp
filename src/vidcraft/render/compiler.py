@@ -163,6 +163,49 @@ def compile_project(p: Project, sequences: dict[str, Project] | None = None,
         elif t.type == "text":
             has_text = any(c.enabled and c.text.strip() for c in t.clips)
 
+    # Opt-in audio crossfade: V1 video embedded audio is normally picture-only
+    # (preflight warns AUDIO_OF_VIDEO_IGNORED). When a transition explicitly
+    # opts into params.audio_crossfade, mix the embedded audio of its V1
+    # endpoint clips so the backend can fade it across the video overlap.
+    # Default timelines emit nothing new (byte-identical plans).
+    opted_ids = {
+        cid for tr in p.transitions
+        if bool((tr.params or {}).get("audio_crossfade"))
+        for cid in (tr.left_clip_id, tr.right_clip_id)
+    }
+    if opted_ids:
+        for c in vclips:
+            if c.id not in opted_ids or c.sequence_id or c.vcm is not None:
+                continue
+            if not c.asset_id:
+                continue
+            info = (asset_meta or {}).get(c.asset_id, {}) or {}
+            if info.get("kind") != "video" or not info.get("has_audio"):
+                continue
+            if any(a.id in (c.id, f"{c.id}~audio") for a in audio):
+                continue
+            source_rate = direct_audio_source_rate(c, info)
+            seek = timemap.seek_for_node(c, _fps(p)) if source_rate is not None else {}
+            audio.append(IRNode(
+                id=f"{c.id}~audio", kind="audio",
+                params={
+                    "asset_id": c.asset_id, "gain_db": c.gain_db,
+                    "speed": c.speed, "track_id": c.track_id,
+                    "src_in": c.src_in,
+                    "speed_curve": [dict(k) for k in (c.speed_curve or [])],
+                    "speed_interp": getattr(c, "speed_interp", "linear") or "linear",
+                    "motion": dict(c.motion or {}),
+                    "eq": dict(c.eq or {}), "layout": c.audio_layout,
+                    "audio_space": dict(c.audio_space or {}),
+                    "audio_clean": dict(c.audio_clean or {}),
+                    "fade_in_frames": c.fade_in_frames,
+                    "fade_out_frames": c.fade_out_frames,
+                    "source_clip_id": c.id,
+                    **seek,
+                },
+                start_frame=c.start_frame, duration_frames=c.duration_frames,
+            ))
+
     return RenderPlan(
         revision=p.revision, width=p.canvas.width, height=p.canvas.height,
         fps_num=p.timebase.fps_num, fps_den=p.timebase.fps_den,

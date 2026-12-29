@@ -13,7 +13,13 @@ description: Apply explicit clip edits to a VIDCraft timeline, including cuts, t
 2. Resolve operation parameters through `op_inspect` and effect requirements
    through `effect_inspect`. Use integer frames in the project timebase. Pass
    a unique `clip_id` on new asset, caption, and Code Video clips to refer to
-   them from later operations in the same patch.
+   them from later operations in the same patch. Correct captions in place with
+   `set_text` (batch many edits in one patch; do not remove/re-add clips; empty
+   text clears the visible caption; karaoke clips with `words` require
+   `caption_words`). Opt into audio fades across a crossfade with
+   `set_transition` `params={"audio_crossfade": true}`; default keeps video-only
+   crossfade behavior. Caption overlap/boundary warnings from preflight and
+   `creative_qa` are advisory and never require auto-editing.
 3. Preview the intended ops with `timeline_patch`, `dry_run=true` and the current
    `base_revision`. Review the impact, then submit the same ops and revision
    with `dry_run=false` and a request ID for this commit.

@@ -1,5 +1,56 @@
 # Current capabilities and release status
 
+## Phase 6.5C editorial captions, diagnostics and audio crossfade
+
+- **In-place caption edits (`set_text`)**: new typed `timeline_patch` op
+  (`clip_id`, `text` ≤ 6000 chars) updates a text clip without remove/re-add.
+  Preserves clip ID, track, timing, style/lang, transform, effects, motion and
+  template metadata; Unicode/Vietnamese/newlines pass verbatim; empty or
+  whitespace-only text clears the visible caption. Karaoke clips with `words`
+  refuse text changes with `SCHEMA` pointing at `caption_words`. Uses the
+  existing atomic batch/base_revision/request_id/dry_run/idempotency/preview
+  cache invalidation flow. `op_catalog` now lists 54 ops.
+- **Caption overlap diagnostics**: `creative_qa.detect_caption_timing` runs an
+  O(n log n) sweep for same-track caption overlaps, duplicate simultaneous
+  identical captions (same lang/style only; different-language tracks and
+  independent title layers are intentional) and captions outside enabled
+  visual content bounds. Findings are advisory (`caption_timing`) with clip
+  IDs, track IDs, frame intervals, reason and suggested correction; preflight
+  emits `CAPTION_OVERLAP` / `CAPTION_DUPLICATE` / `CAPTION_BOUNDARY` warnings,
+  never blocks or auto-edits.
+- **Opt-in audio crossfade**: `set_transition` accepts optional
+  `params={"audio_crossfade": true}` persisted on `Transition.params`. On the
+  v1 render path, affected source audio (embedded audio of the two V1 clips
+  when manifest-proven, and explicit audio clips whose windows match the two
+  sides) gets complementary `afade` curves across the folded video overlap;
+  unrelated narration is untouched and explicit user fades combine by max (no
+  double apply). Source offsets, 44.1/48 kHz, mono/stereo, multiple transitions
+  and fractional fps are covered by sine-tone RMS/amplitude tests. Default
+  `params={}` remains unchanged (V1 embedded audio still ignored, existing
+  `TRANSITION_XFADE` warning); opt-in emits `TRANSITION_AUDIO_XFADE`, and v2
+  preview/export explicitly refuses parameterized transitions (v1 fallback, no
+  silent drop).
+- **Overlay timing regression**: Phase 6 finalization's frame-accurate half-open
+  overlay window (`gte/lt`) was already covered by
+  `tests/test_phase6b_editorial.py::test_overlay_enable_window_is_frame_accurate`;
+  two stale graph-string assertions in `tests/test_wave2_backend.py` were
+  updated to the half-open expression.
+- **Verification/evidence**: `tests/test_phase65c_editorial.py` (21 tests) plus
+  focused op-catalog/editorial/audio/QA/parity/incremental suites pass; ruff and
+  mypy pass. Real in-process MCP measurements (7 repeats, timeline_get summary
+  + one timeline_patch commit): ten-caption update 4,534 → 3,141 bytes
+  (-30.7%, 20 → 10 ops); single caption edit 2,542 → 2,396 bytes (-5.7%,
+  2 → 1 ops); wall-time medians are machine-local and not claimed as speedups.
+  Evidence: `/data/phase65-evidence/mcp-workflows/phase65c_caption_edits.json`,
+  `/data/phase65-evidence/editorial/caption_editing_and_diagnostics.json`,
+  `/data/phase65-evidence/editorial/audio_crossfade_measurements.json`.
+- **Limitations**: audio crossfade applies to the v1 render path only and is
+  linear (`afade` tri) over the applied overlap; v2 keeps a typed block until
+  it models audio-under-transition; audio-only export does not fold video
+  transitions (existing behavior); cross-track caption overlaps of different
+  text are treated as intentional layers and are not flagged. No new MCP
+  tools, dependencies, renderers or caption formats were added.
+
 ## Phase 6B editorial workflows & production validation
 
 - **Real MCP workflow validation:** creative acceptance projects were executed
