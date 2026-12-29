@@ -1109,6 +1109,18 @@ def _replace_with_snapshot(
         raise
 
 
+def _refresh_file_stat(info: dict[str, Any], path: Path) -> None:
+    """Replace stale ingest stat identity after replace/revert with the final artifact stat."""
+    try:
+        st = Path(path).stat()
+    except OSError:
+        return
+    info["file_mtime_ns"] = int(st.st_mtime_ns)
+    info["file_ctime_ns"] = int(st.st_ctime_ns)
+    info["file_dev"] = int(getattr(st, "st_dev", 0))
+    info["file_ino"] = int(getattr(st, "st_ino", 0))
+
+
 def _asset_change_report(
     *,
     project,
@@ -1356,6 +1368,7 @@ def replace_asset(
             "asset_revision": new_rev,
             "asset_history": history + [snapshot],
         })
+        _refresh_file_stat(new_info, Path(new_path))
         if new_info.get("kind") == "audio" or new_info.get("has_audio"):
             new_info["waves"] = _wave_path(s, project_id, asset_id)
         else:
@@ -1585,6 +1598,7 @@ def revert_asset(
         new_info["asset_history"] = new_history
         new_info["status"] = "ready"
         new_info["ready"] = True
+        _refresh_file_stat(new_info, restored_path)
         if new_info.get("kind") == "audio" or new_info.get("has_audio"):
             new_info["waves"] = _wave_path(s, project_id, asset_id)
         else:

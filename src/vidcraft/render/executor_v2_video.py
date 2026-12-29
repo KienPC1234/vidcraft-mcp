@@ -167,6 +167,7 @@ __all__ = [
     "decode_image",
     "decode_video_frame",
     "ensure_supported",
+    "frame_plan_entry",
     "frame_timestamp",
     "get_decoder",
     "map_source_frame",
@@ -1031,6 +1032,10 @@ def decode_image(path: str | Path, width: int, height: int) -> Image.Image:
 
 def _cover_fit(frame: Image.Image, width: int, height: int) -> Image.Image:
     """Cover-fit an RGBA image to ``(width, height)`` (crop, never distort)."""
+    if frame.width == width and frame.height == height:
+        # Exact-size source: ratio 1.0 and centered crop are pixel-identical,
+        # so skip the LANCZOS resize/crop copy on the per-frame hot path.
+        return frame
     ratio = max(width / frame.width, height / frame.height)
     resized = frame.resize((max(1, int(frame.width * ratio)),
                             max(1, int(frame.height * ratio))),
@@ -1394,15 +1399,22 @@ def _composite_overlays(base: Image.Image,
     from PIL import ImageOps
     from vidcraft.render import compositing
 
-    canvas = base.convert("RGBA")
+    def _active(ov: SliceOverlay) -> bool:
+        if out_frame < ov.start_frame:
+            return False
+        return not (ov.duration_frames is not None
+                    and out_frame >= ov.start_frame + ov.duration_frames)
+
+    if not any(_active(ov) for ov in overlays):
+        # No overlay contributes at this frame: avoid the full-canvas copy,
+        # but keep the historical RGBA output mode for RGB callers.
+        return base if base.mode == "RGBA" else base.convert("RGBA")
+    canvas = base if base.mode == "RGBA" else base.convert("RGBA")
     cw, ch = canvas.size
     for ov in overlays:
-        if out_frame < ov.start_frame:
+        if not _active(ov):
             continue
-        if (ov.duration_frames is not None
-                and out_frame >= ov.start_frame + ov.duration_frames):
-            continue
-        over = ov.image.convert("RGBA")
+        over = ov.image if ov.image.mode == "RGBA" else ov.image.convert("RGBA")
         flip = str(getattr(ov, "flip", "none") or "none")
         if flip in ("h", "hv"):
             over = ImageOps.mirror(over)
@@ -1573,9 +1585,48 @@ def slice_frame_plan(spec: VideoSliceSpec) -> list[tuple[Any, ...]]:
     return _frame_plan(spec)
 
 
+def frame_plan_entry(spec: VideoSliceSpec, out_frame: int) -> tuple[Any, ...]:
+    """Compute the plan entry for ONE output frame without materializing the
+    whole schedule (O(#sources) instead of O(#output_frames)).
+
+    Mathematically identical to ``slice_frame_plan(spec)[out_frame]``; used by
+    interactive single-frame preview so long timelines do not allocate/lookup
+    a per-frame table on every compile.
+    """
+    total = ensure_supported(spec)
+    frame = int(out_frame)
+    if frame < 0 or frame >= total:
+        raise err("SCHEMA",
+                  f"frame {frame} outside rendered timeline [0,{total})",
+                  location={"frame": frame, "frames": total})
+    windows = _boundary_windows(spec)
+    is_xfade = [tid in _CROSSFADE_IDS and d > 0 for tid, d in windows]
+    head = [0] * len(spec.sources)
+    for i in range(1, len(spec.sources)):
+        head[i] = windows[i - 1][1] if is_xfade[i - 1] else 0
+    pos = 0
+    for i, src in enumerate(spec.sources):
+        tail = windows[i][1] if i < len(windows) and is_xfade[i] else 0
+        singles = max(0, int(src.duration_frames) - tail - head[i])
+        width = singles + (tail if tail else 0)
+        if frame < pos + width:
+            offset = frame - pos
+            if offset < singles:
+                return ("single", i, head[i] + offset)
+            k = offset - singles
+            return ("xfade", i, i + 1, int(src.duration_frames) - tail + k,
+                    k, tail)
+        pos += width
+    raise err("SCHEMA",
+              f"frame {frame} outside rendered timeline [0,{total})",
+              location={"frame": frame, "frames": total})
+
+
 def compose_slice_frame(spec: VideoSliceSpec, out_frame: int, *,
                         settings: Settings | None = None,
-                        plan: list[tuple[Any, ...]] | None = None) -> Image.Image:
+                        plan: list[tuple[Any, ...]] | None = None,
+                        entry: tuple[Any, ...] | None = None,
+                        cancel: Callable[[], bool] | None = None) -> Image.Image:
     """Compose exactly one output frame of a supported slice (no encode).
 
     Reuses the production per-frame compositor (base decode, grades,
@@ -1602,8 +1653,15 @@ def compose_slice_frame(spec: VideoSliceSpec, out_frame: int, *,
         raise err("SCHEMA",
                   f"frame {out_frame} outside rendered timeline [0,{total})",
                   location={"frame": out_frame, "frames": total})
-    schedule = plan if plan is not None else _frame_plan(spec)
-    return _compose_output_frame(spec, out_frame, schedule[out_frame])
+    if cancel is not None and cancel():
+        raise Cancelled("cancel requested before single-frame compose")
+    if entry is None:
+        schedule = plan if plan is not None else _frame_plan(spec)
+        entry = schedule[out_frame]
+    image = _compose_output_frame(spec, out_frame, entry)
+    if cancel is not None and cancel():
+        raise Cancelled("cancel requested after single-frame compose")
+    return image
 
 
 def compose_frame(base: Image.Image, spec: VideoSliceSpec,

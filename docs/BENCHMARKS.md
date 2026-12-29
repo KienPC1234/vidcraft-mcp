@@ -1,5 +1,7 @@
 # Benchmarks — reproducible inputs, real hardware
 
+> Phase 6A preview/rendering measurements, before/after tables and correctness
+> parity are in [Phase 6 preview performance](engineering/PHASE6_PREVIEW_PERFORMANCE.md).
 > Wave 8 adds decoder, streaming-render and GTCRN measurements plus scripts:
 > see [Wave 8 benchmarks](engineering/WAVE8_BENCHMARKS.md). For interactive
 > latency see [preview benchmarks](engineering/WAVE9_PREVIEW_BENCHMARKS.md).

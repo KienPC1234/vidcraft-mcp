@@ -474,6 +474,18 @@ def _probe_failure_error(
     )
 
 
+def _artifact_stat_fields(path: Path) -> dict:
+    """Stat identity recorded at ingest so preview can trust manifest metadata
+    only while the live file still matches (mtime+ctime+size+dev+ino)."""
+    st = path.stat()
+    return {
+        "file_mtime_ns": int(st.st_mtime_ns),
+        "file_ctime_ns": int(st.st_ctime_ns),
+        "file_dev": int(getattr(st, "st_dev", 0)),
+        "file_ino": int(getattr(st, "st_ino", 0)),
+    }
+
+
 def _ingest_image_sequence(
     s: Settings,
     project_id: str,
@@ -539,7 +551,9 @@ def _ingest_image_sequence(
             "asset_id": aid, "path": str(dest), "rel": f"source/{aid}",
             "kind": "video", "sha256": digest, "origin": "local_sequence",
             "media_mode": "copy", "source_path": str(directory),
-            "size": dest.stat().st_size, "status": "ready", "ready": True,
+            "size": dest.stat().st_size,
+            **_artifact_stat_fields(dest),
+            "status": "ready", "ready": True,
             **probed,
             "source_sequence": {
                 k: info[k] for k in (
@@ -720,6 +734,7 @@ def ingest_local(s: Settings, project_id: str, src: Path,
         "asset_id": aid, "path": record_path, "rel": rel, "kind": kind,
         "sha256": digest, "origin": f"local_{mode}", "media_mode": mode,
         "source_path": str(rp.resolve()), "size": dest.stat().st_size,
+        **_artifact_stat_fields(dest),
         "status": asset_status, "ready": asset_ready,
     }
     if verified is not None:
