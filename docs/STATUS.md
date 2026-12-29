@@ -1,5 +1,87 @@
 # Current capabilities and release status
 
+## Phase 6.5A preview routing optimization
+
+- Single-frame previews are silent, so audio-only features (fades, EQ, gain,
+  ducking, loudness, audio beds under video crossfades) no longer force the
+  full-timeline V1 reference fallback: audio tracks are stripped from the V2
+  compile graph when they do not define timeline length; audio longer than the
+  visual timeline explicitly keeps the V1 fallback (V1 repeats the last frame,
+  V2 lowering would pad black). Deterministic
+  fixtures: 23 s vertical S cold preview 29.3 s -> 0.54 s; ~5 min 1080p L
+  cold preview >600 s timeout baseline -> 0.31 s (V2-slice); warm cached
+  frames 6-10 ms. Evidence under `/data/phase65-evidence/preview/`; details in
+  [PHASE65A_PREVIEW_OPTIMIZATION.md](engineering/PHASE65A_PREVIEW_OPTIMIZATION.md).
+- Verified in base `9c787fa` (no change in this PR): V2 direct overlay windows
+  are half-open, matching the frame-accurate V1 `gte(t,start)*lt(t,end)`
+  window; covered by a regression test.
+- Active 1080p caption burn remains ~140-180 ms per new frame (libass +
+  per-frame FFmpeg/raw pipe); no persistent daemon or custom typography engine
+  was added. Visual-only V1 fallbacks (dynamic motion, blend modes,
+  adjustment grades, VCM transitions) remain full reference renders and are
+  documented as a known limitation.
+
+## Phase 6.5B browser render reliability & VCM maintenance
+
+- **Confirmed root cause (reproduced through real MCP stdio):** a fresh
+  1920x1080 @30 fps project with the trusted bundled 900-frame Product Orbit
+  module failed with `BROWSER_RENDER_FAILED` at frame 510 after 115.6 s wall
+  time (the earlier acceptance failure was around frame 398). The default
+  `SandboxProfile` (`cpu_sec=120`, `wall_seconds=300`) puts
+  `prlimit --cpu=120` around the managed Chromium process tree; one long
+  frame loop exhausted the renderer's 120 CPU-seconds around frame 400–510
+  while wall time was still below 300 s. Failure cleanup left no orphan
+  browser/driver processes, no leftover temp directories and no staging cache
+  directories.
+- **Fix:** `scale_sandbox_for_frames()` in `render/browser_executor.py`
+  scales sandbox CPU/wall budgets for multi-frame VCM loops by frame count and
+  pixel area above 1080p, never shrinks an explicit profile, and clamps to the
+  `SandboxProfile` hard ceiling of 3600 s:
+  `area = max(1.0, width*height / (1920*1080))`;
+  `cpu_sec = min(3600, max(profile.cpu_sec, ceil(frames * 0.75 * area)))`;
+  `wall_seconds = min(3600, max(profile.wall_seconds, ceil(frames * 1.0 * area)))`.
+  It applies to H1/H2 alpha overlay loops (`_render_alpha_overlay`) and H3
+  opaque frame-fx loops (`frame_fx_sequence` with `duration_frames`).
+  Isolation helper/policy, `no_net`, bwrap/prlimit/cgroup caps, user/memory/
+  process/file limits and exact-hash trust are unchanged. At 1080p the computed
+  budgets are: 300f 225 CPU/300 wall, 450f 338/450, 600f 450/600, 900f
+  675/900 seconds (measured post-fix wall consumption was ~0.27–0.28 s/frame;
+  inferring the pre-fix 120 s CPU limit from the failure frame 510 gives
+  ~0.24 CPU s/frame, and historical frame ~398 gives ~0.30). Explicit
+  caller-supplied CPU/wall values act as floors, not caps; scaled values are
+  clamped to the SandboxProfile 3600 s ceiling.
+- **Acceptance verification (real MCP stdio, fresh workspace per run,
+  1920x1080 @30 fps, trusted `product-orbit` module):** 300f succeeded in
+  84.2 s (300 frames/10 s), 450f in 121.0 s (450/15 s), 600f in 170.4 s
+  (600/20 s). 900f succeeded **3/3 attempts**: 241.5 s, 249.3 s and 250.4 s
+  (900 frames/30 s each; identical MP4 SHA-256 across attempts). ffprobe
+  confirmed exact frame counts and duration; frame analysis found no black
+  or identical frozen frames (900f min changed-pixel fraction 0.00073, min
+  luma 32.23, max 32.84) and frames around historical failures 398/510 plus
+  first/last frames were inspected in the contact sheets. After the 900f
+  runs no orphan browser/driver processes, temp dirs or staging dirs remained.
+  Evidence is under `/data/phase65-evidence/{browser,product-orbit,rendered-videos,contact-sheets}/`.
+- **Regression tests:** deterministic tests cover the budget formula/bounds/
+  explicit-profile floor behavior, alpha path wiring, direct
+  `frame_fx_sequence(duration_frames=...)` scaling, executor close on
+  failure/success, and staging cleanup after a mid-loop failure (no long
+  render in the test suite).
+- **VCM maintenance assessment:** [VCM maintenance assessment](VCM_MAINTENANCE.md)
+  and [deprecation readiness assessment](engineering/VCM_DEPRECATION_ASSESSMENT.md)
+  — measured ~10.7k VCM-specific production LOC and ~8.2k dedicated test LOC;
+  the historical Phase 6.5B **FEATURE_FREEZE** recommendation remains recorded,
+  current policy classification is **DEPRECATION_CANDIDATE** (feature-frozen,
+  no VCM removal or runtime warning in Phase 6.5).
+- **Known preview-pool note:** pooled `_PooledBrowserSession` preview sessions
+  still use the default 120 CPU-s/300 s sandbox lifetime per pooled browser
+  (pre-existing; long continuous preview sessions recycle only on idle TTL or
+  process exit).
+- **Limitations:** the 900-frame acceptance exercised the H1/H2 alpha path
+  with the Product Orbit module; H3 frame-fx long-clip budget scaling is
+  covered by deterministic unit tests, not a 900-frame real export. Timings
+  are from one Linux host without GPU acceleration; the acceptance project
+  used a backdrop plus the VCM overlay, not the full Project C title/audio mix.
+
 ## Phase 6.5C editorial captions, diagnostics and audio crossfade
 
 - **In-place caption edits (`set_text`)**: new typed `timeline_patch` op
@@ -120,10 +202,11 @@
   summaries.
 - **Limitations:** VoxCPM2, Blender and ComfyUI are not installed on this host
   (`NOT_INSTALLED`); the narration workflow is the generic espeak-ng file
-  handoff, not VoxCPM2 output. A 900-frame Product Orbit scene export hit
-  `BROWSER_RENDER_FAILED` at frame 398 in this environment; the acceptance
-  project uses a 300-frame Product Orbit scene followed by the Sculta PNG
-  artifact and exports successfully (VCM remains feature-frozen). Cold v1
+  handoff, not VoxCPM2 output. The 900-frame Product Orbit scene export that
+  hit `BROWSER_RENDER_FAILED` at frame 398 in this environment was fixed in
+  Phase 6.5B (see above; VCM remains feature-frozen). The Phase 6 acceptance
+  project used a 300-frame Product Orbit scene followed by the Sculta PNG
+  artifact and exports successfully. Cold v1
   reference previews on long/complex timelines remain slow (43 s vertical
   ~64 s; 5-minute ~197 s; explicit `timeout_ms` up to 600000 documented). No
   new MCP tools, dependencies, renderers or external adapters were added.
@@ -571,7 +654,7 @@ the sharded integration suite on both systems. [CI workflow](../.github/workflow
   [Asset provider guide](ASSET_PROVIDERS.md#google-fonts)
 - [Preview parity and latency](engineering/WAVE9_PREVIEW_BENCHMARKS.md)
 - [Acquisition and the commercial-policy production demo](engineering/WAVE10_KEYLESS_ASSETS.md#production-library)
-- [VCM media slot contract](VCM_MEDIA_SLOTS.md) and [speech cleanup evidence](AUDIO_CLEAN.md)
+- [VCM media slot contract](VCM_MEDIA_SLOTS.md), [VCM maintenance assessment](VCM_MAINTENANCE.md) and [speech cleanup evidence](AUDIO_CLEAN.md)
 - [Outstanding engineering work](engineering/NEXT_ACTIONS.md) and [checkpoint history](engineering/HISTORY.md)
 
 - Audio-only export keeps the authored project duration; with opt-in `audio_crossfade` it applies the fade/shift and leaves trailing silence equal to the folded overlap.

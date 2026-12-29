@@ -651,7 +651,8 @@ def _prepare_frame_fx(
         sequence = getattr(facade, "frame_fx_sequence", frame_fx_sequence)
         with sequence(
             width, height, fps, author_js, slots, props,
-            sandbox=resolved_sandbox, cancel=cancel,
+            sandbox=resolved_sandbox, settings=s,
+            duration_frames=duration, cancel=cancel,
         ) as render:
             for index, frame_inputs in enumerate(zip(*(inputs[port] for port in frame_ports), strict=True)):
                 _check_cancelled(cancel)

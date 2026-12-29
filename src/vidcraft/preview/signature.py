@@ -29,14 +29,22 @@ from typing import Any
 from vidcraft.domain.models import Clip, Project
 
 #: Bump when the composition semantics for a frame change.
-FRAME_SIGNATURE_VERSION = "preview-frame/7"
+FRAME_SIGNATURE_VERSION = "preview-frame/8"
 
 _AUDIO_ONLY_CLIP_KEYS = frozenset({
     "gain_db", "fade_in_frames", "fade_out_frames", "audio_layout", "eq",
     "audio_space", "audio_clean",
 })
+_AUDIO_ONLY_TRANSITION_KEYS = frozenset({
+    "audio_crossfade", "audio_crossfade_tracks",
+})
 _VISUAL_TRACK_TYPES = frozenset({"video", "overlay", "text", "adjustment"})
 _TIMING_TRACK_TYPES = frozenset({"video", "overlay", "adjustment"})
+
+
+def _is_audio_only_asset(meta: dict, asset_id: str) -> bool:
+    info = meta.get(asset_id, {}) if asset_id else {}
+    return isinstance(info, dict) and str(info.get("kind") or "") == "audio"
 
 
 def _canonical(value: Any) -> str:
@@ -163,7 +171,7 @@ def _timing_payload(project: Project) -> dict:
         if params:
             body["params"] = {
                 k: v for k, v in params.items()
-                if k not in ("audio_crossfade", "audio_crossfade_tracks")
+                if k not in _AUDIO_ONLY_TRANSITION_KEYS
             }
         transitions.append(body)
     transitions.sort(
@@ -253,6 +261,7 @@ def _sequences_payload(sequences: dict[str, Project] | None,
             "assets": {
                 aid: _asset_stamp(meta, aid, assets)
                 for aid in sorted(_referenced_assets(seq))
+                if not _is_audio_only_asset(meta, aid)
             },
         }
     return out
@@ -294,27 +303,31 @@ def project_content_signature(project: Project, meta: dict,
                               sequences: dict[str, Project] | None = None) -> str:
     """Cheap identity of the compiled project graph for the spec cache.
 
-    Includes the full canonical project, the referenced asset stamps and the
-    resolved paths, so reloading the same content reuses a compiled v2 spec
-    while a moved/replaced source or a nested edit recompiles. This is a
-    performance key only; frame cache correctness still rides
-    :func:`frame_dependency_signature`.
+    Includes the canonical visual project (revision and audio-only parameters,
+    policies and transition params normalized away), the referenced visual
+    asset stamps and the resolved paths, so reloading the same content reuses a
+    compiled v2 spec while a moved/replaced visual source or a nested visual
+    edit recompiles. This is a performance key only; frame cache correctness
+    still rides :func:`frame_dependency_signature`.
     """
     ids = set(_referenced_assets(project))
     for seq in (sequences or {}).values():
         ids.update(_referenced_assets(seq))
     if any(t.type == "text" and c.enabled for t in project.tracks for c in t.clips):
         ids.update(_font_stamps(meta).keys())
+    visual_ids = sorted(aid for aid in ids if not _is_audio_only_asset(meta, aid))
     payload = {
-        "version": "preview-project/3",
-        "project": project.model_dump(mode="json"),
-        "assets": {aid: _asset_stamp(meta, aid, assets) for aid in sorted(ids)},
+        "version": "preview-project/4",
+        # Normalize away revision bumps and audio-only parameters/policies so
+        # silent single-frame spec compilation is not re-keyed by audio edits.
+        "project": _reference_project_payload(project),
+        "assets": {aid: _asset_stamp(meta, aid, assets) for aid in visual_ids},
         "paths": {
             aid: str((assets or {}).get(aid, ""))
-            for aid in sorted(ids)
+            for aid in visual_ids
         },
         "sequences": {
-            pid: seq.model_dump(mode="json")
+            pid: _reference_project_payload(seq)
             for pid, seq in sorted((sequences or {}).items())
         },
     }
@@ -325,9 +338,10 @@ def _reference_project_payload(project: Project) -> dict:
     """Project dump without audio-only *parameters* for the video reference key.
 
     The v1 reference preview is rendered with ``include_audio=False``, so clip
-    gain/fades/EQ/space/cleanup and project duck/loudness cannot change its
-    pixels. Track/clip timing, captions, transitions and every visual field
-    stay in the key, so duration or layout edits still invalidate it.
+    gain/fades/EQ/space/cleanup, project duck/loudness and audio-only transition
+    params cannot change its pixels. Track/clip timing, captions, visual
+    transition fields and every visual field stay in the key, so duration or
+    layout edits still invalidate it.
     """
     data = project.model_dump(mode="json")
     # Revisions advance on every committed edit (including audio-only ones);
@@ -352,13 +366,12 @@ def _reference_project_payload(project: Project) -> dict:
                 clip.pop(key, None)
     for key in ("audio_duck", "audio_loudness"):
         data.pop(key, None)
-    # Audio-only transition parameters never affect video reference pixels.
     for tr in data.get("transitions", []) or []:
-        params = tr.get("params") or {}
-        if params:
+        params = tr.get("params")
+        if isinstance(params, dict) and params:
             tr["params"] = {
                 k: v for k, v in params.items()
-                if k not in ("audio_crossfade", "audio_crossfade_tracks")
+                if k not in _AUDIO_ONLY_TRANSITION_KEYS
             }
     return data
 
@@ -378,6 +391,10 @@ def reference_preview_signature(project: Project, assets: dict[str, Path],
     """
     stamps: dict[str, dict] = {}
     for aid, path in sorted(assets.items()):
+        if _is_audio_only_asset(meta, aid):
+            # The reference preview is rendered with include_audio=False, so
+            # audio-only asset bytes/replacements cannot change its pixels.
+            continue
         info = meta.get(aid, {}) or {}
         stamp = {"sha256": info.get("sha256", ""),
                  "edit_stack": info.get("edit_stack", []),
