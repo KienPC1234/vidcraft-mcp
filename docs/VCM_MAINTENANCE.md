@@ -26,7 +26,7 @@ browser infrastructure.
 
 ### Shared infrastructure (not VCM-only)
 
-- `src/vidcraft/render/browser_executor.py` (2,104 LOC) and
+- `src/vidcraft/render/browser_executor.py` (2,105 LOC) and
   `src/vidcraft/platforms/chromium_linux.py` (493 LOC): managed Chromium
   lifecycle, deterministic shims, request guard, bwrap/prlimit/cgroup
   sandbox, process-group cleanup. Used by VCM rendering, VCM preview frames,

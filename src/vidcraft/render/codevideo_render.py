@@ -239,6 +239,28 @@ __all__ = [
 ]
 
 
+def _materialize_unisolated(
+    sandbox: SandboxProfile | None,
+    isolation_info: dict | None,
+    settings: Settings | None = None,
+) -> SandboxProfile | None:
+    """Preserve a resolved no-sandbox policy as an explicit profile.
+
+    ``BrowserExecutor`` re-resolves ``sandbox=None`` from environment defaults,
+    so passing a resolved ``None`` could silently re-enable bwrap under
+    ``TRUSTED_LOCAL_ONLY`` or an explicit ``helper="none"`` request. Only
+    actual unisolated resolutions are materialized here; a real sandbox
+    profile is returned unchanged.
+    """
+    if sandbox is not None:
+        return sandbox
+    policy = (isolation_info or {}).get("policy")
+    if policy not in ("ISOLATION_REQUIRED", "ISOLATION_BEST_EFFORT",
+                      "TRUSTED_LOCAL_ONLY"):
+        policy = getattr(settings, "browser_isolation", "ISOLATION_BEST_EFFORT")
+    return SandboxProfile(helper="none", policy=policy)
+
+
 def _render_alpha_overlay(
     s: Settings,
     composition: Path,
@@ -264,7 +286,9 @@ def _render_alpha_overlay(
     as ``window.__VCM_MEDIA__`` / ``<img data-vc-slot="port">``.
     """
     _check_cancelled(cancel)
-    resolved_sandbox, _ = _resolve_isolation(s, sandbox)
+    resolved_sandbox, isolation_info = _resolve_isolation(s, sandbox)
+    resolved_sandbox = _materialize_unisolated(
+        resolved_sandbox, isolation_info, s)
     resolved_sandbox = scale_sandbox_for_frames(
         resolved_sandbox, frames=len(frames), width=width, height=height)
     _check_cancelled(cancel)
@@ -648,6 +672,8 @@ def capture_overlay_frame(
     ):
         _check_cancelled(cancel)
         resolved_sandbox, isolation_info = _resolve_isolation(s, sandbox)
+        resolved_sandbox = _materialize_unisolated(
+            resolved_sandbox, isolation_info, s)
         if (role in FRAME_FX_ROLES
                 or any(slot.type not in ("model_slot", "image_slot", "video_slot")
                        for slot in manifest.media_bindings)
@@ -885,6 +911,8 @@ def prepare_codevideo_project(
         ):
             if isolation_info is None:
                 resolved_sandbox, isolation_info = _resolve_isolation(s, sandbox)
+                resolved_sandbox = _materialize_unisolated(
+                    resolved_sandbox, isolation_info, s)
                 report["isolation"] = _sanitize_isolation_meta(isolation_info)
             iso_tag = _isolation_tag(resolved_sandbox, isolation_info)
             require_isolated = _is_info_enforced(isolation_info)

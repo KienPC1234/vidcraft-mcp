@@ -272,3 +272,150 @@ def test_frame_fx_sequence_single_frame_keeps_profile(
     assert isinstance(passed, SandboxProfile)
     assert passed.cpu_sec == profile.cpu_sec
     assert passed.wall_seconds == profile.wall_seconds
+
+
+def test_frame_fx_sequence_trusted_local_only_materializes_no_sandbox(
+        monkeypatch: pytest.MonkeyPatch):
+    """An explicitly resolved unisolated policy must not re-enable bwrap."""
+    from vidcraft.settings import Settings
+
+    captured: dict[str, object] = {}
+
+    class _FakeExecutor:
+        def __init__(self, *args, **kwargs):
+            captured["sandbox"] = kwargs["sandbox"]
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, exc_type, exc, tb):
+            return False
+
+    monkeypatch.setattr(vcm_frame_fx, "BrowserExecutor", _FakeExecutor)
+    s = Settings(data_dir="/tmp/opencode/phase65b-trusted-ws",
+                 browser_isolation="TRUSTED_LOCAL_ONLY")
+    with vcm_frame_fx.frame_fx_sequence(
+        width=64, height=64, fps=Rational(num=30, den=1),
+        author_js="window.VidCraftFx = { render() {} };",
+        slots=("a",), props={}, settings=s, duration_frames=4,
+    ):
+        pass
+    passed = captured["sandbox"]
+    assert isinstance(passed, SandboxProfile)
+    assert passed.helper == "none"
+    assert passed.policy == "TRUSTED_LOCAL_ONLY"
+
+
+def test_frame_fx_prepare_forwards_settings(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """H3 preparation must forward Settings so TRUSTED_LOCAL_ONLY is honored.
+
+    ``_resolve_isolation`` returns ``None`` for TRUSTED_LOCAL_ONLY; the
+    sequence entrypoint materializes that policy (covered by the test above).
+    Without ``settings`` being forwarded, it would re-resolve env defaults.
+    """
+    from types import SimpleNamespace
+
+    from vidcraft.render import codevideo_fx
+
+    s = Settings(data_dir=tmp_path / "ws", allowed_roots=(tmp_path.resolve(),),
+                 browser_isolation="TRUSTED_LOCAL_ONLY")
+    comp = tmp_path / "composition"
+    comp.mkdir()
+    (comp / "fx.html").write_text(
+        "<!doctype html><script>window.VidCraftFx={render(){}};</script>",
+        encoding="utf-8")
+    asset = tmp_path / "frame.png"
+    asset.write_bytes(_png_bytes())
+
+    manifest = SimpleNamespace(media_bindings=[])
+    entrypoint = SimpleNamespace(
+        id="fx", entry="fx.html",
+        input_ports=[SimpleNamespace(name="a", required=True,
+                                     type="video_frame")],
+    )
+    ref = SimpleNamespace(bindings={"a": "blue"}, props={},
+                          local_offset_frames=0)
+    original = SimpleNamespace(id="fx1", duration_frames=2, src_in=0,
+                               vcm=ref, enabled=True, track_id=None)
+    fake_project = SimpleNamespace(transitions=[], tracks=[])
+
+    seen: dict[str, object] = {}
+    sentinel = RuntimeError("stop after sequence capture")
+
+    class _FakeSequence:
+        def __init__(self, *args, **kwargs):
+            seen.update(kwargs)
+
+        def __enter__(self):
+            def _render(*_a, **_kw):
+                raise sentinel
+            return _render
+
+        def __exit__(self, *args):
+            return False
+
+    monkeypatch.setattr(codevideo_fx, "_composition_dir",
+                        lambda *_a, **_kw: comp)
+    monkeypatch.setattr(codevideo_fx, "_decode_fx_inputs",
+                        lambda *_a, **_kw: iter([b""]))
+    monkeypatch.setattr(codevideo_render, "frame_fx_sequence", _FakeSequence)
+
+    with pytest.raises(RuntimeError, match="stop after sequence capture"):
+        codevideo_fx._prepare_frame_fx(
+            s,
+            project=fake_project,
+            original=original,
+            ref=ref,
+            manifest=manifest,
+            entrypoint=entrypoint,
+            role="effect",
+            package=tmp_path / "pkg.vcm",
+            package_sha="0" * 64,
+            assets={"blue": asset},
+            meta={"blue": {"kind": "image", "sha256": "a" * 64}},
+            project_fps_frac=codevideo_render.Fraction(30, 1),
+            width=64, height=64,
+        )
+    assert seen.get("settings") is s
+    assert seen["sandbox"] is None
+
+
+def test_render_alpha_overlay_materializes_resolved_no_sandbox(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """H1/H2 export under TRUSTED_LOCAL_ONLY must pass helper=none explicitly."""
+    from vidcraft.render import codevideo_render
+    from vidcraft.settings import Settings
+
+    captured: dict[str, object] = {}
+    comp = tmp_path / "composition"
+    comp.mkdir()
+    (comp / "index.html").write_text("<!doctype html>", encoding="utf-8")
+    out_dir = tmp_path / "out"
+
+    class _FakeExecutor:
+        def __init__(self, *args, **kwargs):
+            captured["sandbox"] = kwargs["sandbox"]
+
+        def start(self):
+            raise RuntimeError("stop after sandbox capture")
+
+        def close(self):
+            return None
+
+    monkeypatch.setattr(codevideo_render, "BrowserExecutor", _FakeExecutor)
+    monkeypatch.setattr(codevideo_render, "scale_sandbox_for_frames",
+                        lambda sb, **kw: sb)
+    s = Settings(data_dir=tmp_path / "ws", allowed_roots=(tmp_path.resolve(),),
+                 browser_isolation="TRUSTED_LOCAL_ONLY")
+    with pytest.raises(RuntimeError, match="stop after sandbox capture"):
+        codevideo_render._render_alpha_overlay(
+            s, comp, "index.html", width=64, height=64,
+            project_fps=codevideo_render.Rational(num=30, den=1),
+            composition_fps=codevideo_render.Rational(num=30, den=1),
+            frames=[0], props={}, out_dir=out_dir,
+        )
+    passed = captured["sandbox"]
+    assert isinstance(passed, SandboxProfile)
+    assert passed.helper == "none"
+    assert passed.policy == "TRUSTED_LOCAL_ONLY"

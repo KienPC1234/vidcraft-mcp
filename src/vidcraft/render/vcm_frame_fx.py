@@ -471,7 +471,18 @@ def frame_fx_sequence(width: int, height: int, fps: Rational, author_js: str,
     _check_author(author_js)
     _check_props(props)
     _check_timeout(timeout_ms)
-    effective_sandbox, _ = _resolve_fx_sandbox(sandbox, settings)
+    effective_sandbox, isolation_info = _resolve_fx_sandbox(sandbox, settings)
+    if effective_sandbox is None:
+        # ``None`` previously meant "re-resolve defaults" inside BrowserExecutor,
+        # which could silently re-enable a sandbox under TRUSTED_LOCAL_ONLY or
+        # an explicit helper="none" profile. Materialize the resolved
+        # unisolated policy so the executor preserves it.
+        policy = (isolation_info or {}).get("policy")
+        if policy not in ("ISOLATION_REQUIRED", "ISOLATION_BEST_EFFORT",
+                          "TRUSTED_LOCAL_ONLY"):
+            policy = getattr(settings, "browser_isolation",
+                             "ISOLATION_BEST_EFFORT")
+        effective_sandbox = SandboxProfile(helper="none", policy=policy)
     effective_sandbox = scale_sandbox_for_frames(
         effective_sandbox, frames=duration_frames, width=width, height=height)
     document = _entry_html(width, height, slots, author_js)
