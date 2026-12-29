@@ -377,17 +377,6 @@ def verify_cached_artifact(
         if st.st_size <= 0 or int(meta.get("bytes", -1)) != int(st.st_size):
             _drop()
             return False
-        # Refresh the LRU mtime only when it is older than a grace window.
-        # Touching on every verify changed mtime each time, which busted the
-        # ffprobe cache key (mtime/ctime/size) and forced a fresh probe per
-        # reuse. Within the window the stable mtime keeps probe-cache hits;
-        # the SHA-256 below still validates the bytes on every reuse.
-        try:
-            if time.time() - st.st_mtime > 120.0:
-                os.utime(path, None)
-                os.utime(meta_path, None)
-        except OSError:
-            pass
         actual_sha = sha256_file_cached(path, {})
         if str(meta.get("sha256", "")) != actual_sha:
             _drop()
@@ -421,6 +410,16 @@ def verify_cached_artifact(
             if abs(dur - float(expect_duration)) > tol:
                 _drop()
                 return False
+        # Refresh the LRU mtime only after all validation succeeds, and only
+        # when older than a grace window: touching on every verify busted the
+        # ffprobe cache key (mtime/ctime/size), while a bounded refresh keeps
+        # the LRU fresh without invalidating every probe.
+        try:
+            if time.time() - st.st_mtime > 120.0:
+                os.utime(path, None)
+                os.utime(meta_path, None)
+        except OSError:
+            pass
         return True
     except Exception:  # noqa: BLE001 — any corrupt/unprobable cache entry is purged
         _drop()

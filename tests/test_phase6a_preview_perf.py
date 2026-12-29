@@ -366,3 +366,78 @@ def test_frame_signature_tracks_effective_duration_but_not_audio_mute():
     muted.tracks[1].clips[0].gain_db = -12.0
     muted.tracks[1].clips[0].speed = 1.25
     assert frame_dependency_signature(muted, {}, 75) == base
+
+
+def test_cache_fast_path_rejects_corrupt_truncated_png(tmp_path):
+    cache = PreviewFrameCache(None, root=tmp_path / "frames", max_entries=10,
+                              max_bytes=10 * 1024 * 1024)  # type: ignore[arg-type]
+    good = _png_bytes()
+    for bad in (good[:24], good[:-8], good[:len(good) // 2],
+                good[:30] + bytes([good[30] ^ 0xFF]) + good[31:]):
+        with pytest.raises(ValueError):
+            cache.put("bad", bad, project_id="p", revision=1, frame_index=0,
+                      quality="standard", render_backend="v2-slice",
+                      content_signature="sig", width=64, height=36)
+    assert cache.get("bad", expected_signature="sig") is None
+    cache.put("ok", good, project_id="p", revision=1, frame_index=0,
+              quality="standard", render_backend="v2-slice",
+              content_signature="sig", width=64, height=36)
+    assert cache.get("ok", expected_signature="sig") is not None
+
+
+def test_cache_stats_uses_actual_png_bytes(tmp_path):
+    cache = PreviewFrameCache(None, root=tmp_path / "frames", max_entries=10,
+                              max_bytes=10 * 1024 * 1024)  # type: ignore[arg-type]
+    _seed_entry(cache, "forged", _png_bytes(), 0)
+    meta_path = cache.meta_path("forged")
+    raw = json.loads(meta_path.read_text(encoding="utf-8"))
+    raw["entry"]["bytes"] = 1
+    meta_path.write_text(json.dumps(raw), encoding="utf-8")
+    stats = cache.stats()
+    assert stats.bytes >= cache.png_path("forged").stat().st_size > 1
+
+
+def test_asset_stamp_detects_same_size_mtime_restored_rewrite(tmp_path):
+    if os.name == "nt":
+        pytest.skip("POSIX ctime semantics required")
+    from vidcraft.preview.signature import frame_dependency_signature
+
+    path = tmp_path / "asset.bin"
+    path.write_bytes(b"A" * 64)
+    st = path.stat()
+    meta = {"a1": {"sha256": "declared", "kind": "video"}}
+    assets = {"a1": path}
+    project = Project(project_id="p", tracks=[
+        Track(id="V1", type="video", clips=[Clip(
+            id="c1", asset_id="a1", track_id="V1", start_frame=0,
+            duration_frames=10)])])
+    sig_before = frame_dependency_signature(project, meta, 0, assets=assets)
+    # Same-size in-place rewrite with restored mtime leaves size/mtime/inode
+    # unchanged; ctime must still invalidate the cached frame.
+    path.write_bytes(b"B" * 64)
+    os.utime(path, ns=(st.st_atime_ns, st.st_mtime_ns))
+    sig_after = frame_dependency_signature(project, meta, 0, assets=assets)
+    assert sig_after != sig_before
+
+
+def test_nested_audio_only_edit_does_not_invalidate_parent_frame(tmp_path):
+    from vidcraft.preview.signature import frame_dependency_signature
+
+    path = tmp_path / "a.bin"
+    path.write_bytes(b"x" * 16)
+    meta = {"a1": {"sha256": "declared", "kind": "audio"}}
+    assets = {"a1": path}
+    parent = Project(project_id="p", tracks=[
+        Track(id="V1", type="video", clips=[Clip(
+            id="v1", asset_id="", track_id="V1", start_frame=0,
+            duration_frames=30)])])
+    def seq(rev: int, gain: float):
+        return Project(project_id="s", revision=rev, tracks=[
+            Track(id="A1", type="audio", clips=[Clip(
+                id="a", asset_id="a1", track_id="A1", start_frame=0,
+                duration_frames=30, gain_db=gain)])])
+    sig1 = frame_dependency_signature(parent, meta, 0, sequences={"s": seq(1, 0.0)},
+                                      assets=assets)
+    sig2 = frame_dependency_signature(parent, meta, 0, sequences={"s": seq(2, -9.0)},
+                                      assets=assets)
+    assert sig1 == sig2

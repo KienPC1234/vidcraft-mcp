@@ -84,7 +84,7 @@ from vidcraft.storage.store import timeline_path
 
 #: Bump when the v1 reference preview semantics change.
 V1_REFERENCE_VERSION = (
-    f"preview-reference-render/5|frame-context/{FRAME_CONTEXT_VERSION}|{VCM_OVERLAY_CLOCK_VERSION}"
+    f"preview-reference-render/6|frame-context/{FRAME_CONTEXT_VERSION}|{VCM_OVERLAY_CLOCK_VERSION}"
 )
 CACHE_HASH_LEN = 40
 # Each layer has its own Chromium capture. Bound the interactive path to 6
@@ -435,9 +435,11 @@ def _ensure_reference_preview(
 
     fps_num = int(project.timebase.fps_num)
     fps_den = max(int(project.timebase.fps_den), 1)
+    caption_fonts_tag = repr(tuple(settings.caption_fonts))
     delivery_tag = (f"{V1_REFERENCE_VERSION}|crf=30|preset=veryfast|"
                     f"{project.canvas.width}x{project.canvas.height}|"
-                    f"{fps_num}/{fps_den}|{V2_RENDERER_VERSION}")
+                    f"{fps_num}/{fps_den}|{V2_RENDERER_VERSION}|"
+                    f"fonts:{caption_fonts_tag}")
     vcm_hashes = _collect_vcm_hashes(project, sequences)
     resolved_sandbox = sandbox
     resolved_isolation = isolation_info
@@ -1099,7 +1101,8 @@ def render_project_frame(
         limitations.append(_isolation_limitation(v1_isolation, "v1-preview"))
     content_signature = (
         f"{current.project_id}|{base_signature}|v1|{quality}|"
-        f"{V1_REFERENCE_VERSION}{_isolation_tag(v1_isolation)}")
+        f"{V1_REFERENCE_VERSION}|fonts:{repr(tuple(settings.caption_fonts))}"
+        f"{_isolation_tag(v1_isolation)}")
     key = _cache_key(content_signature, quality)
     hit = cache.get(key, expected_signature=content_signature,
                     expected_quality=quality, project_id=current.project_id)

@@ -64,8 +64,11 @@ Warm cache hits on repeated frames remain 10–29 ms (S `warm_repeat` 28.7 ms;
 localized-edit `edited_frame_warm` M 10.7 ms / L 13.7 ms), well below the
 250 ms target. The raw JSON's `warm_4` blocks request *new* frames, so their
 `cache_hits: 0` samples are cold-cache renders, not warm-cache results; they
-are not used for the warm-cache claim. The cache key already invalidated only
-frames whose visible clips changed.
+are not used for the warm-cache claim. Frame cache keys exclude audio-only
+clip parameters (gain/fades/EQ/space/clean, project duck/loudness) while
+including effective duration and live asset stat identity; timing edits to any
+visual clip still invalidate all frames conservatively (correctness over hit
+rate), so only content edits are localized.
 
 Cancellation: a cold v1 request superseded inside a preview session is
 cancelled and the replacement frame completes in 200 ms (after) vs 324 ms
@@ -77,14 +80,17 @@ cancelled and the replacement frame completes in 200 ms (after) vs 324 ms
    Under quota it does one cheap `os.scandir` pass (quota count/bytes, orphan
    PNG and temp cleanup); only when over budget does it parse/sort sidecars and
    evict the oldest 10% batch (cap 64). It also accepts known width/height
-   from internal callers and skips a redundant PNG decode.
+   from internal callers and skips a redundant PNG pixel decode, while still
+   validating PNG framing, chunk CRCs, the IDAT zlib stream and IEND so a
+   corrupt/truncated payload is never cached or served from memory.
 2. **Lazy single-frame schedule.** V2 preview compiles no longer materialize
    `slice_frame_plan()` for every output frame (`O(timeline)`); the requested
    frame's entry is computed in `O(#sources)` by `frame_plan_entry()` and is
    covered by an exact parity test against the full schedule.
 3. **Manifest-driven VFR metadata.** `plan_to_slice` reuses ingest-recorded
    `vfr_suspect` flags instead of spawning ffprobe for every source on a cold
-   compile (legacy manifests without the key still probe).
+   compile (legacy manifests without the key, or Windows where `st_ctime` is
+   creation time, still probe).
 4. **Static overlay/matte decode cache.** `_decode_native_image` caches RGBA
    decodes by path+mtime+ctime+size and returns copies; file changes are misses.
 5. **Exact-size cover-fit fast path and copy-free compositing.** `_cover_fit`
@@ -114,8 +120,9 @@ hot-path algorithms or cache layout. Child-process peak RSS was unchanged
 `workload_M_v1_fallback` / `workload_L_v1_fallback` entries did not actually
 enter the v1 fallback (their sampled frames missed the blend-mode overlay
 window; backend `v2-slice`); they are not used in the tables above. `bench/bench_phase6_preview.py` is a
-small reproducible smoke benchmark added to the branch; the full S/M/L/L10/X
-evidence scripts remain outside Git in `/data/phase6-evidence/`.
+small reproducible smoke benchmark added to the branch (including an
+over-quota eviction sample); the full S/M/L/L10/X evidence scripts remain
+outside Git in `/data/phase6-evidence/`.
 
 ## Correctness evidence
 
@@ -151,3 +158,12 @@ evidence scripts remain outside Git in `/data/phase6-evidence/`.
   software decoding is not the dominant V2 cost (captions, downscale/PNG and
   long-GOP seeks are), and no GPU path was benchmarked or enabled. The default
   renderer remains FFmpeg software x264.
+
+## Final-head verification
+
+`bench/bench_phase6_preview.py` was re-run on the final Phase 6A head (after
+cache PNG validation, asset `ctime` stamps, V1 font-stack keys and version
+bumps): V2-slice cold first frame, warm cache hit and sequential/random seeks
+remain in the ranges above; `PreviewFrameCache.put` measured ~8 ms at 2000
+entries and ~276 ms at 4100 entries (over the 4000-entry quota, exercising the
+batch-eviction path). Output JSON: `/data/phase6-evidence/benchmarks/final_phase6a_head_bench.json`.

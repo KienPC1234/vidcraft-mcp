@@ -20,9 +20,11 @@ from __future__ import annotations
 import hashlib
 import io
 import os
+import struct
 import threading
 import time
 import uuid
+import zlib
 from collections import OrderedDict
 from pathlib import Path
 
@@ -46,6 +48,65 @@ def _env_int(name: str, default: int, lo: int, hi: int) -> int:
     except ValueError:
         value = default
     return max(lo, min(hi, value))
+
+
+class _InterlacedPng(Exception):
+    """Signal that the fast validator defers interlaced PNGs to Pillow."""
+
+
+def _validate_png_fast(png: bytes, width: int, height: int) -> None:
+    """Validate PNG framing, CRCs, IHDR, IDAT zlib stream and IEND without
+    decoding pixels through Pillow.
+
+    The fast ``put`` path trusts caller-supplied dimensions, so it must still
+    reject truncated/corrupt payloads: a PNG signature + IHDR alone is not a
+    valid image (it would be cached in memory and served as corrupt bytes).
+    """
+    if len(png) < 8 or png[:8] != b"\x89PNG\r\n\x1a\n":
+        raise ValueError("preview cache only accepts PNG payloads")
+    pos = 8
+    ihdr: tuple[int, int, int, int, int, int, int] | None = None
+    idat: list[bytes] = []
+    seen_iend = False
+    n = len(png)
+    while pos + 8 <= n:
+        length = struct.unpack(">I", png[pos:pos + 4])[0]
+        ctype = png[pos + 4:pos + 8]
+        end = pos + 8 + length
+        if end + 4 > n:
+            raise ValueError("truncated PNG chunk")
+        data = png[pos + 8:end]
+        crc = struct.unpack(">I", png[end:end + 4])[0]
+        if (zlib.crc32(ctype + data) & 0xFFFFFFFF) != crc:
+            raise ValueError("corrupt PNG chunk CRC")
+        if ihdr is None:
+            if ctype != b"IHDR" or length != 13:
+                raise ValueError("PNG missing IHDR")
+            ihdr = struct.unpack(">IIBBBBB", data)
+        elif ctype == b"IDAT":
+            idat.append(data)
+        elif ctype == b"IEND":
+            seen_iend = True
+            break
+        pos = end + 4
+    if ihdr is None or not seen_iend or not idat:
+        raise ValueError("incomplete PNG payload")
+    w, h, depth, color_type, comp, filt, interlace = ihdr
+    if (w, h) != (width, height) or comp != 0 or filt != 0:
+        raise ValueError("PNG header dimensions do not match supplied width/height")
+    if interlace != 0:
+        raise _InterlacedPng()
+    channels = {0: 1, 2: 3, 3: 1, 4: 2, 6: 4}.get(color_type)
+    if channels is None or depth not in (1, 2, 4, 8, 16):
+        raise ValueError("unsupported PNG color type/bit depth")
+    try:
+        raw = zlib.decompress(b"".join(idat))
+    except zlib.error as exc:
+        raise ValueError(f"corrupt PNG image data: {exc}") from exc
+    stride_bits = width * channels * depth
+    expected = height * (1 + (stride_bits + 7) // 8)
+    if len(raw) != expected:
+        raise ValueError("PNG image data size does not match dimensions")
 
 
 class PreviewFrameCache:
@@ -212,16 +273,18 @@ class PreviewFrameCache:
             raise ValueError("refusing to cache an empty preview PNG")
         if width is not None and height is not None and int(width) > 0 and int(height) > 0:
             # Internal callers (evaluator) already decoded/encoded the PNG and
-            # know its dimensions; skip the full second decode in the cache hot
-            # path, but still validate the PNG signature + IHDR dimensions.
+            # know its dimensions; skip the second full pixel decode in the
+            # cache hot path, but still verify framing/CRCs/IDAT/IEND so a
+            # corrupt or truncated payload can never be accepted or served
+            # from the in-memory tier.
             width, height = int(width), int(height)
-            if (len(png_bytes) < 24 or png_bytes[:8] != b"\x89PNG\r\n\x1a\n"
-                    or png_bytes[12:16] != b"IHDR"):
-                raise ValueError("preview cache only accepts PNG payloads")
-            hdr_w = int.from_bytes(png_bytes[16:20], "big")
-            hdr_h = int.from_bytes(png_bytes[20:24], "big")
-            if (hdr_w, hdr_h) != (width, height):
-                raise ValueError("PNG header dimensions do not match supplied width/height")
+            try:
+                _validate_png_fast(png_bytes, width, height)
+            except _InterlacedPng:
+                with Image.open(io.BytesIO(png_bytes)) as im:
+                    if im.format != "PNG" or im.size != (width, height):
+                        raise ValueError("preview cache only accepts PNG payloads")
+                    im.load()
         else:
             with Image.open(io.BytesIO(png_bytes)) as im:
                 if im.format != "PNG":
@@ -474,7 +537,12 @@ class PreviewFrameCache:
     def stats(self, project_id: str | None = None) -> FrameCacheStats:
         with self._lock:
             metas = self._iter_meta()
-            total = sum(int(raw["entry"].get("bytes", 0)) for _, raw in metas)
+            total = 0
+            for path, raw in metas:
+                try:
+                    total += self.png_path(path.stem).stat().st_size
+                except OSError:
+                    total += int(raw["entry"].get("bytes", 0))
             per_project = 0
             if project_id is not None:
                 per_project = sum(

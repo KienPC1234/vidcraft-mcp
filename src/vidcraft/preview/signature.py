@@ -29,7 +29,7 @@ from typing import Any
 from vidcraft.domain.models import Clip, Project
 
 #: Bump when the composition semantics for a frame change.
-FRAME_SIGNATURE_VERSION = "preview-frame/6"
+FRAME_SIGNATURE_VERSION = "preview-frame/7"
 
 _AUDIO_ONLY_CLIP_KEYS = frozenset({
     "gain_db", "fade_in_frames", "fade_out_frames", "audio_layout", "eq",
@@ -65,6 +65,8 @@ def _asset_stamp(meta: dict, asset_id: str,
             try:
                 st = Path(path).stat()
                 stamp["stat"] = [int(st.st_size), int(st.st_mtime_ns),
+                                 int(st.st_ctime_ns),
+                                 int(getattr(st, "st_dev", 0)),
                                  int(getattr(st, "st_ino", 0))]
             except OSError:
                 stamp["stat"] = ["missing"]
@@ -236,7 +238,9 @@ def _sequences_payload(sequences: dict[str, Project] | None,
     out: dict = {}
     for pid, seq in sorted((sequences or {}).items()):
         out[pid] = {
-            "project": seq.model_dump(mode="json"),
+            # Revisions/audio-only parameters inside a mounted sequence cannot
+            # change parent pixels; keep visual content + audio timing only.
+            "project": _reference_project_payload(seq),
             "assets": {
                 aid: _asset_stamp(meta, aid, assets)
                 for aid in sorted(_referenced_assets(seq))
@@ -365,13 +369,15 @@ def reference_preview_signature(project: Project, assets: dict[str, Path],
                  "font_family": info.get("font_family", "")}
         try:
             st = Path(path).stat()
-            stamp["stat"] = [st.st_size, st.st_mtime_ns,
+            stamp["stat"] = [int(st.st_size), int(st.st_mtime_ns),
+                             int(st.st_ctime_ns),
+                             int(getattr(st, "st_dev", 0)),
                              int(getattr(st, "st_ino", 0))]
         except OSError:
             stamp["stat"] = ["missing"]
         stamps[aid] = stamp
     payload = {
-        "version": "preview-reference/3",
+        "version": "preview-reference/4",
         "project": _reference_project_payload(project),
         "assets": stamps,
         "delivery": delivery_tag,

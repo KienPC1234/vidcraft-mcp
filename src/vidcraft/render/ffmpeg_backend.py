@@ -310,7 +310,7 @@ def extract_numbered_frame(s: Settings, video: Path, frame: int, out: Path,
 
 #: Bump when per-segment render semantics change. Part of every segment key
 #: so an upgrade never serves pixels produced by different code.
-SEG_RENDER_VERSION = "vidcraft-seg/2"
+SEG_RENDER_VERSION = "vidcraft-seg/3"
 VCM_OVERLAY_CLOCK_VERSION = "vcm-overlay-clock/2"
 
 

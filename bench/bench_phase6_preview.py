@@ -62,7 +62,7 @@ def _ms(values: list[float]) -> dict[str, float]:
             "p95_ms": round(ordered[idx], 2)}
 
 
-def _cache_put_bench(root: Path, sizes=(0, 500, 1000, 2000)) -> dict:
+def _cache_put_bench(root: Path, sizes=(0, 500, 1000, 2000, 4100)) -> dict:
     cache = PreviewFrameCache(None, root=root, max_entries=4000,
                               max_bytes=8 * 1024 * 1024 * 1024)  # type: ignore[arg-type]
     buf = io.BytesIO()
