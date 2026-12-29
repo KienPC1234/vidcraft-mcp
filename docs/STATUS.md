@@ -35,7 +35,7 @@
   `tests/test_phase6b_editorial.py::test_overlay_enable_window_is_frame_accurate`;
   two stale graph-string assertions in `tests/test_wave2_backend.py` were
   updated to the half-open expression.
-- **Verification/evidence**: `tests/test_phase65c_editorial.py` (27 tests) plus
+- **Verification/evidence**: `tests/test_phase65c_editorial.py` (28 tests) plus
   focused op-catalog/editorial/audio/QA/parity/incremental suites pass; ruff and
   mypy pass. Real in-process MCP measurements (7 repeats, timeline_get summary
   + one timeline_patch commit): ten-caption update 4,534 → 3,141 bytes
