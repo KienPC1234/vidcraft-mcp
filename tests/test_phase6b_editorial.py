@@ -337,3 +337,69 @@ def test_stateless_preview_timeout_cancels_running_job(tmp_path, monkeypatch):
         assert svc.scheduler.stats()["running"] is None
     finally:
         svc.close()
+
+
+def test_v2_direct_overlay_window_end_is_exclusive(tmp_path, monkeypatch):
+    import shutil
+
+    import numpy as np
+    import pytest
+    from PIL import Image
+
+    from vidcraft.app.assets import ingest_local
+    from vidcraft.mcp import server
+    from vidcraft.mcp.contracts import PreviewIn
+    from vidcraft.preview.service import reset_services
+    from vidcraft.storage.store import save_revision
+
+    if shutil.which("ffmpeg") is None or shutil.which("ffprobe") is None:
+        pytest.skip("FFmpeg required for preview fixture")
+    s = _settings(tmp_path)
+    monkeypatch.setattr(server, "SETTINGS", s)
+    p = create_project(s, "Overlay end", profile="short_vertical")
+    p.canvas.width, p.canvas.height = 192, 108
+    p.timebase.fps_num, p.timebase.fps_den = 30, 1
+    save_revision(s, p)
+    media = tmp_path / "media"
+    media.mkdir()
+    import subprocess
+
+    for i, color in enumerate(("red", "blue")):
+        subprocess.run([
+            "ffmpeg", "-y", "-v", "error", "-f", "lavfi",
+            "-i", f"color=c={color}:s=192x108:r=30:d=2",
+            "-c:v", "libx264", "-pix_fmt", "yuv420p",
+            str(media / f"v{i}.mp4"),
+        ], check=True)
+    Image.new("RGBA", (48, 27), (250, 200, 40, 255)).save(media / "ov.png")
+    v = [ingest_local(s, p.project_id, media / f"v{i}.mp4")["asset_id"]
+         for i in range(2)]
+    ov = ingest_local(s, p.project_id, media / "ov.png")["asset_id"]
+    res = timeline_patch_impl(s, TrustStore(tmp_path / "trust.json"), PatchIn(
+        project_id=p.project_id, base_revision=p.revision, ops=[
+            {"op": "add_track", "track_id": "O1", "type": "overlay"},
+            {"op": "insert_clip", "track_id": "V1", "clip_id": "a",
+             "asset_id": v[0], "at_frame": 0, "duration_frames": 30},
+            {"op": "insert_clip", "track_id": "V1", "clip_id": "b",
+             "asset_id": v[1], "at_frame": 30, "duration_frames": 30},
+            {"op": "set_transition", "left_clip_id": "a",
+             "right_clip_id": "b", "duration_frames": 10},
+            {"op": "insert_clip", "track_id": "O1", "clip_id": "lo",
+             "asset_id": ov, "at_frame": 10, "duration_frames": 40},
+            {"op": "set_transform", "clip_id": "lo",
+             "transform": {"x": 20, "y": 20, "scale": 0.5}},
+        ]))
+    assert res["ok"], res
+    reset_services()
+    try:
+        from pathlib import Path
+
+        env = server.preview(PreviewIn(project_id=p.project_id, frame=40,
+                                       quality="standard", timeout_ms=120000))
+        assert env["ok"], env
+        assert env["data"]["render_backend"] == "v2-slice"
+        arr = np.asarray(Image.open(Path(env["data"]["path"])).convert("RGB"))
+        yellow = (arr[..., 0] > 200) & (arr[..., 1] > 150) & (arr[..., 2] < 120)
+        assert int(yellow.sum()) == 0
+    finally:
+        reset_services()
