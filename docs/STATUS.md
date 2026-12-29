@@ -5,13 +5,16 @@
 - Single-frame previews are silent, so audio-only features (fades, EQ, gain,
   ducking, loudness, audio beds under video crossfades) no longer force the
   full-timeline V1 reference fallback: audio tracks are stripped from the V2
-  compile graph when they do not define timeline length. Deterministic
+  compile graph when they do not define timeline length; audio longer than the
+  visual timeline explicitly keeps the V1 fallback (V1 repeats the last frame,
+  V2 lowering would pad black). Deterministic
   fixtures: 23 s vertical S cold preview 29.3 s -> 0.54 s; ~5 min 1080p L
   cold preview >600 s timeout baseline -> 0.31 s (V2-slice); warm cached
   frames 6-10 ms. Evidence under `/data/phase65-evidence/preview/`; details in
   [PHASE65A_PREVIEW_OPTIMIZATION.md](engineering/PHASE65A_PREVIEW_OPTIMIZATION.md).
-- Fixed a V1/V2 overlay boundary mismatch: V2 direct overlay windows are now
-  half-open, matching the frame-accurate V1 `gte(t,start)*lt(t,end)` window.
+- Verified in base `9c787fa` (no change in this PR): V2 direct overlay windows
+  are half-open, matching the frame-accurate V1 `gte(t,start)*lt(t,end)`
+  window; covered by a regression test.
 - Active 1080p caption burn remains ~140-180 ms per new frame (libass +
   per-frame FFmpeg/raw pipe); no persistent daemon or custom typography engine
   was added. Visual-only V1 fallbacks (dynamic motion, blend modes,

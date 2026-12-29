@@ -14,19 +14,23 @@ is silent.
 | Audio-only transition params (`audio_crossfade`, `audio_crossfade_tracks`) | `v1-preview` (parameterized transition refusal) | `v2-slice` for otherwise-supported visuals | Audio-only params stripped from the silent V2 compile copy |
 | Project `audio_duck` / `audio_loudness` policy (with or without audio tracks) | `v1-preview` | `v2-slice` | Cleared on the silent V2 compile copy; cannot affect pixels |
 | Static captions (incl. Vietnamese) | `v2-slice` + single-frame ASS burn | unchanged | Captions are burned after compose |
-| Static image overlays / mattes | `v2-slice`/`v2-vcm-overlay` | unchanged | Direct overlay compose; end boundary fixed to exclusive |
+| Static image overlays / mattes | `v2-slice`/`v2-vcm-overlay` | unchanged | Direct overlay compose; half-open end boundary (pre-existing in base `9c787fa`, verified here) |
 | Dynamic motion, blend != normal, adjustment grades, VFR+VCM, transitions+VCM, >6 VCM layers | `v1-preview` | unchanged (correct fallback) | V2 cannot yet evaluate these without changing pixels |
-| Audio track longer than visual content | `v1-preview` | unchanged | Stripping audio would change timeline length; fallback retained |
+| Audio track longer than visual content | `v1-preview` | `v1-preview` (explicit V2 refusal) | V1 repeats the last video frame (`tpad` clone) while V2 lowering pads the tail with black, so V2 is refused when audio extends the visual timeline |
 
 The visual project duration is still checked against the full project; audio
 tracks are only dropped when removing them leaves the rendered duration
-identical. Project audio policies (`audio_duck`, `audio_loudness`) are cleared
-on the visual-only compile copy so lowering emits no audio-refusal diagnostics;
-the real export/preview reference paths are untouched.
+identical. When audio tracks extend beyond the visual content, V2 is refused
+explicitly and the preview uses the V1 reference/export last-frame clone
+semantics instead of V2's black tail. Project audio policies (`audio_duck`,
+`audio_loudness`) are cleared on the visual-only compile copy so lowering
+emits no audio-refusal diagnostics; the real export/preview reference paths are
+untouched.
 
-Also fixed: V2 direct overlay windows are now half-open (`start <= frame <
-end`), matching V1's frame-accurate `gte/lt` enable window (previously the last
-frame stayed visible in V2 preview but not in V1 export).
+Not changed in this PR: V2 direct overlay windows are already half-open
+(`start <= frame < end`), matching V1's frame-accurate `gte/lt` enable window.
+This behavior was verified against base `9c787fa` and is covered by a
+regression test; it is not a Phase 6.5A fix.
 
 ## Benchmarks (same host, deterministic synthetic fixtures)
 
@@ -92,6 +96,8 @@ semantics), not a custom rasterizer.
   implemented because trimming a timeline changes absolute animation,
   transition-handle and caption semantics; an unsafe partial render was
   rejected in favour of keeping the correct fallback.
-- Audio tracks longer than the visual timeline keep the V1 fallback.
+- Audio tracks longer than the visual timeline explicitly force the V1
+  reference preview: V1 repeats the last video frame whereas V2 lowering pads a
+  black tail, so refusing V2 preserves V1/export parity.
 - Caption-heavy 1080p single-frame processing remains ~140-180 ms per new
   frame; repeated frames are served from the warm frame cache (~5-10 ms).

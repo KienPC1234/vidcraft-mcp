@@ -733,7 +733,12 @@ def _apply_ass_captions_single_frame(
         ass_path = tmp / "subs.ass"
         if write_ass(captions_proj, ass_path, fonts=settings.caption_fonts) is None:
             return image
-        vf = f"setpts=({int(frame_index)}*{fps_den}/{fps_num})/TB,ass=subs.ass"
+        # Pin the exact frame time without floating-point division rounding:
+        # (frame*den/num)/TB can evaluate to N-epsilon at NTSC rates and
+        # truncate to N-1 ticks, keeping a half-open caption active one extra
+        # frame. setpts in an exact den/num timebase uses integer N ticks.
+        vf = (f"settb=expr={fps_den}/{fps_num},"
+              f"setpts={int(frame_index)},ass=subs.ass")
         if fonts_dir:
             vf += f":fontsdir={fonts_dir}"
         proc = subprocess.run(
@@ -925,8 +930,15 @@ def render_project_frame(
         if any(track.type == "audio" for track in base.tracks):
             visual_tracks = [track for track in base.tracks if track.type != "audio"]
             visual_base = base.model_copy(update={"tracks": visual_tracks})
-            if visual_base.duration_frames() == base.duration_frames():
-                base = visual_base
+            if visual_base.duration_frames() != base.duration_frames():
+                # V1 repeats the last video frame (tpad stop_mode=clone) while
+                # V2 lowering pads the tail with black; refuse V2 so the
+                # preview matches the V1/export frame past the visual end.
+                raise _V2Refusal(
+                    "audio tracks extend beyond the visual timeline; "
+                    "v2 would pad the tail with black instead of repeating "
+                    "the last video frame")
+            base = visual_base
         # Audio-only transition parameters (opt-in audio_crossfade/tracks) do
         # not change any video pixel; strip them from the silent compile copy
         # so V2 does not refuse a parameterized transition for audio-only data.
