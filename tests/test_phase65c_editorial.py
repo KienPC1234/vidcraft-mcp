@@ -605,7 +605,8 @@ def test_audio_crossfade_fade_combination_max_no_double_apply(tmp_path):
             transitions=[Transition(
                 id="transition.crossfade", left_clip_id="c1",
                 right_clip_id="c2", duration_frames=12,
-                params={"audio_crossfade": True})],
+                params={"audio_crossfade": True,
+                        "audio_crossfade_tracks": ["A1"]})],
         )
 
     # Explicit fades shorter than overlap: crossfade extends to max (12f).
@@ -663,10 +664,12 @@ def test_audio_crossfade_multiple_transitions_mapping_and_cache_key(tmp_path):
         transitions=[
             Transition(id="transition.crossfade", left_clip_id="c1",
                        right_clip_id="c2", duration_frames=12,
-                       params={"audio_crossfade": True}),
+                       params={"audio_crossfade": True,
+                               "audio_crossfade_tracks": ["A1"]}),
             Transition(id="transition.crossfade", left_clip_id="c2",
                        right_clip_id="c3", duration_frames=12,
-                       params={"audio_crossfade": True}),
+                       params={"audio_crossfade": True,
+                               "audio_crossfade_tracks": ["A1"]}),
         ],
     )
     spans = be._audio_xfade_spans(proj, [("c1", "c2", 0.4), ("c2", "c3", 0.4)])
@@ -880,7 +883,8 @@ def test_audio_crossfade_separate_audio_narration_and_explicit_fades(tmp_path):
         transitions=[Transition(
             id="transition.crossfade", left_clip_id="c1",
             right_clip_id="c2", duration_frames=12,
-            params={"audio_crossfade": True})],
+            params={"audio_crossfade": True,
+                    "audio_crossfade_tracks": ["A1"]})],
     )
     out = s.project_dir(p.project_id) / "renders" / "sep.mp4"
     _render(s, proj, out)
@@ -942,7 +946,8 @@ def test_audio_crossfade_multiple_transitions_render(tmp_path):
         transitions=[
             Transition(id="transition.crossfade", left_clip_id=f"c{i}",
                        right_clip_id=f"c{i+1}", duration_frames=12,
-                       params={"audio_crossfade": True})
+                       params={"audio_crossfade": True,
+                               "audio_crossfade_tracks": ["A1"]})
             for i in range(2)
         ],
     )
@@ -1043,7 +1048,8 @@ def test_audio_crossfade_silent_clip_fractional_fps_and_offsets(tmp_path):
         transitions=[Transition(
             id="transition.crossfade", left_clip_id="c1",
             right_clip_id="c2", duration_frames=8,
-            params={"audio_crossfade": True})],
+            params={"audio_crossfade": True,
+                    "audio_crossfade_tracks": ["A1"]})],
     )
     out2 = s.project_dir(p2.project_id) / "renders" / "offset.mp4"
     _render(s, proj2, out2)
@@ -1056,3 +1062,167 @@ def test_audio_crossfade_silent_clip_fractional_fps_and_offsets(tmp_path):
             < _tone_amp(data2, sr2, 550, ov_s + 0.02, ov_s + 0.07))
     assert (_tone_amp(data2, sr2, 880, ov_e - 0.07, ov_e - 0.02)
             > _tone_amp(data2, sr2, 880, ov_s + 0.02, ov_s + 0.07))
+
+
+def test_set_text_oversized_error_is_bounded(tmp_path):
+    import json as _json
+
+    s, trust, p = _cap_project(tmp_path)
+    res = _patch(s, trust, p.project_id, p.revision, [
+        {"op": "add_text", "track_id": "T1", "clip_id": "c1",
+         "text": "ok", "start_frame": 0, "duration_frames": 20}])
+    assert res["ok"]
+    proj = load_project(s, p.project_id)
+    res = _patch(s, trust, p.project_id, proj.revision, [
+        {"op": "set_text", "clip_id": "c1", "text": "x" * 100_000}])
+    assert not res["ok"] and res["error"]["code"] == "SCHEMA"
+    assert len(_json.dumps(res, ensure_ascii=False).encode()) < 5000
+
+
+@needs_ffmpeg
+def test_audio_crossfade_ignored_when_transition_is_not_applied(tmp_path):
+    s = _settings(tmp_path)
+    p = create_project(s, "Unapplied xfade", profile="square_social")
+    p.canvas.width, p.canvas.height = 48, 48
+    p.timebase.fps_num, p.timebase.fps_den = 30, 1
+    save_revision(s, p)
+    v1 = _av_video(s, tmp_path / "u1.mp4", color="red", freq=440, dur=1.0)
+    v2 = _av_video(s, tmp_path / "u2.mp4", color="blue", freq=880, dur=1.0)
+    a1 = ingest_local(s, p.project_id, v1)["asset_id"]
+    a2 = ingest_local(s, p.project_id, v2)["asset_id"]
+    meta = get_assets_manifest(s, p.project_id)
+    for gap, dur in ((10, 12), (0, 30), (0, 0)):
+        proj = Project(
+            project_id=p.project_id, timebase=p.timebase, canvas=p.canvas,
+            tracks=[Track(id="V1", type="video", clips=[
+                Clip(id="c1", asset_id=a1, track_id="V1", start_frame=0,
+                     duration_frames=30, src_out=30),
+                Clip(id="c2", asset_id=a2, track_id="V1",
+                     start_frame=30 + gap, duration_frames=30, src_out=30),
+            ])],
+            transitions=[Transition(
+                id="transition.crossfade", left_clip_id="c1",
+                right_clip_id="c2", duration_frames=dur,
+                params={"audio_crossfade": True})],
+        )
+        plan = compiler.compile_project(proj, asset_meta=meta)
+        assert not any("~audio" in n.id for n in plan.audio_nodes), (gap, dur)
+        pre = qa.preflight(proj, asset_paths(s, p.project_id), meta)
+        assert any(w.startswith("AUDIO_OF_VIDEO_IGNORED:") for w in pre["warns"])
+        assert not any(w.startswith("TRANSITION_AUDIO_XFADE:") for w in pre["warns"])
+
+
+@needs_ffmpeg
+def test_audio_crossfade_does_not_touch_unlisted_same_window_narration(tmp_path):
+    s = _settings(tmp_path)
+    p = create_project(s, "Narration guard", profile="square_social")
+    p.canvas.width, p.canvas.height = 48, 48
+    p.timebase.fps_num, p.timebase.fps_den = 30, 1
+    save_revision(s, p)
+    img = ingest_local(s, p.project_id, _png(tmp_path / "n.png", size=(48, 48)))["asset_id"]
+    narr = ingest_local(s, p.project_id, _tone_wav(
+        tmp_path / "n.wav", 220, dur=2.0))["asset_id"]
+    proj = Project(
+        project_id=p.project_id, timebase=p.timebase, canvas=p.canvas,
+        tracks=[
+            Track(id="V1", type="video", clips=[
+                Clip(id="c1", asset_id=img, track_id="V1", start_frame=0,
+                     duration_frames=30),
+                Clip(id="c2", asset_id=img, track_id="V1", start_frame=30,
+                     duration_frames=30),
+            ]),
+            Track(id="A1", type="audio", clips=[Clip(
+                id="nar", asset_id=narr, track_id="A1", start_frame=0,
+                duration_frames=30)]),
+        ],
+        transitions=[Transition(
+            id="transition.crossfade", left_clip_id="c1",
+            right_clip_id="c2", duration_frames=12,
+            params={"audio_crossfade": True})],
+    )
+    plan = compiler.compile_project(proj, asset_meta=get_assets_manifest(s, p.project_id))
+    assert "audio_crossfade_linked" not in (plan.audio_nodes[0].params or {})
+    # Explicit opt-in crossfade tracks still marks the clip.
+    proj.transitions[0].params["audio_crossfade_tracks"] = ["A1"]
+    plan2 = compiler.compile_project(proj, asset_meta=get_assets_manifest(s, p.project_id))
+    assert plan2.audio_nodes[0].params.get("audio_crossfade_linked") is True
+
+
+def test_caption_overlap_detects_transition_fold_overlap():
+    p = Project(project_id="cx", canvas=Canvas(width=64, height=64),
+                timebase=Timebase(fps_num=30, fps_den=1), tracks=[
+                    Track(id="V1", type="video", clips=[
+                        Clip(id="v1", asset_id="", track_id="V1", start_frame=0,
+                             duration_frames=60),
+                        Clip(id="v2", asset_id="", track_id="V1", start_frame=60,
+                             duration_frames=60),
+                    ]),
+                    Track(id="T1", type="text", clips=[
+                        Clip(id="a", asset_id="", track_id="T1", start_frame=0,
+                             duration_frames=60, text="A"),
+                        Clip(id="b", asset_id="", track_id="T1", start_frame=60,
+                             duration_frames=60, text="B"),
+                    ]),
+                ], transitions=[Transition(
+                    id="transition.crossfade", left_clip_id="v1",
+                    right_clip_id="v2", duration_frames=12)])
+    findings = [f for f in creative_qa.detect_caption_timing(p)
+                if f.measurements.get("reason") == "same_track_overlap"]
+    assert findings, "adjacent captions overlap after a crossfade fold"
+    assert findings[0].frame_range == [48, 60]
+
+
+def test_timeline_summary_exposes_transition_params(tmp_path):
+    s, trust, p = _cap_project(tmp_path)
+    res = _patch(s, trust, p.project_id, p.revision, [
+        {"op": "add_text", "track_id": "T1", "clip_id": "c1",
+         "text": "a", "start_frame": 0, "duration_frames": 20}])
+    assert res["ok"]
+    proj = load_project(s, p.project_id)
+    # Build two minimal clips with transition params via repository API.
+    from vidcraft.domain.models import Clip, Track, Transition
+    proj.tracks.extend([
+        Track(id="V1", type="video", clips=[
+            Clip(id="v1", asset_id="", track_id="V1", start_frame=0, duration_frames=30),
+            Clip(id="v2", asset_id="", track_id="V1", start_frame=30, duration_frames=30)]),
+    ])
+    proj.transitions = [Transition(
+        id="transition.crossfade", left_clip_id="v1", right_clip_id="v2",
+        duration_frames=12, params={"audio_crossfade": True})]
+    save_revision(s, proj)
+    summary = timeline_get_impl(s, p.project_id, summary=True)
+    assert summary["ok"]
+    tr = summary["data"]["transitions"][0]
+    assert tr["params"] == {"audio_crossfade": True}
+
+
+@needs_ffmpeg
+def test_audio_only_export_handles_opt_in_embedded_crossfade(tmp_path):
+    from vidcraft.render import audio_export
+
+    s = _settings(tmp_path)
+    p = create_project(s, "Audio only xfade", profile="square_social")
+    p.canvas.width, p.canvas.height = 48, 48
+    p.timebase.fps_num, p.timebase.fps_den = 30, 1
+    save_revision(s, p)
+    v1 = _av_video(s, tmp_path / "ao1.mp4", color="red", freq=440, dur=2.0)
+    v2 = _av_video(s, tmp_path / "ao2.mp4", color="blue", freq=880, dur=2.0)
+    a1 = ingest_local(s, p.project_id, v1)["asset_id"]
+    a2 = ingest_local(s, p.project_id, v2)["asset_id"]
+    meta = get_assets_manifest(s, p.project_id)
+    proj = Project(
+        project_id=p.project_id, timebase=p.timebase, canvas=p.canvas,
+        tracks=[Track(id="V1", type="video", clips=[
+            Clip(id="c1", asset_id=a1, track_id="V1", start_frame=0,
+                 duration_frames=60, src_out=60),
+            Clip(id="c2", asset_id=a2, track_id="V1", start_frame=60,
+                 duration_frames=60, src_out=60)])],
+        transitions=[Transition(
+            id="transition.crossfade", left_clip_id="c1",
+            right_clip_id="c2", duration_frames=12,
+            params={"audio_crossfade": True})],
+    )
+    out = s.project_dir(p.project_id) / "renders" / "audio.m4a"
+    audio_export.render_audio_only(s, proj, asset_paths(s, p.project_id), out,
+                                   asset_meta=meta)
+    assert out.is_file() and out.stat().st_size > 1000

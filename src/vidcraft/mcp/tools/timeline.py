@@ -99,10 +99,12 @@ def timeline_get_impl(settings, project_id: str, summary: bool = True, *,
                         "canvas": p.canvas.model_dump(), "profile": p.profile_id,
                         "timebase": p.timebase.model_dump(),
                         "tracks": tracks,
-                        "transitions": [{"id": tr.id, "left": tr.left_clip_id,
-                                         "right": tr.right_clip_id,
-                                         "dur": tr.duration_frames}
-                                        for tr in p.transitions[:100]],
+                        "transitions": [
+                            {"id": tr.id, "left": tr.left_clip_id,
+                             "right": tr.right_clip_id,
+                             "dur": tr.duration_frames,
+                             **({"params": tr.params} if tr.params else {})}
+                            for tr in p.transitions[:100]],
                         "transition_count": len(p.transitions),
                         "markers": (p.markers or [])[:50],
                         "marker_count": len(p.markers),

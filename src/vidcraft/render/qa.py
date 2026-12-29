@@ -51,10 +51,11 @@ def preflight(project: Project, assets: dict, asset_meta: dict | None = None,
     if not project.duration_frames():
         blocks.append("EMPTY_PROJECT: no enabled clips with a positive duration")
     fps = project.timebase.fps_num / max(project.timebase.fps_den, 1)
+    from vidcraft.render.transitions import applied_audio_crossfade_pairs
+
+    applied_audio_xfade_pairs = applied_audio_crossfade_pairs(project)
     audio_xfade_clip_ids = {
-        cid for tr in project.transitions
-        if bool((tr.params or {}).get("audio_crossfade"))
-        for cid in (tr.left_clip_id, tr.right_clip_id)
+        cid for pair in applied_audio_xfade_pairs for cid in pair
     }
     for t in project.tracks:
         if t.muted and t.type in ("audio", "overlay", "adjustment"):
@@ -188,7 +189,7 @@ def preflight(project: Project, assets: dict, asset_meta: dict | None = None,
                 _l_track, left = project.find_clip(tr.left_clip_id)
                 _r_track, right = project.find_clip(tr.right_clip_id)
                 need = tr.duration_frames
-                if left.duration_frames < need or right.duration_frames < need:
+                if left.duration_frames <= need or right.duration_frames <= need:
                     warns.append(
                         f"TRANSITION_HANDLE_SHORT_AS_CUT: {tr.left_clip_id}->{tr.right_clip_id} "
                         f"needs {need}f handles"
@@ -211,7 +212,7 @@ def preflight(project: Project, assets: dict, asset_meta: dict | None = None,
                                 f"UNSUPPORTED: overlapping sequential transitions exceed shared clip duration "
                                 f"({tr.left_clip_id}->{tr.right_clip_id})"
                             )
-                    audio_xfade = bool((tr.params or {}).get("audio_crossfade"))
+                    audio_xfade = (tr.left_clip_id, tr.right_clip_id) in applied_audio_xfade_pairs
                     if audio_xfade:
                         warns.append(
                             f"TRANSITION_AUDIO_XFADE: {tr.left_clip_id}->{tr.right_clip_id} "
@@ -241,8 +242,8 @@ def preflight(project: Project, assets: dict, asset_meta: dict | None = None,
                 "caption_before_visual_start": "CAPTION_BOUNDARY",
             }.get(reason, "CAPTION_TIMING")
             warns.append(f"{code}: {finding.evidence}")
-    except Exception:  # noqa: BLE001 — advisory diagnostics never block preflight
-        pass
+    except Exception as exc:  # noqa: BLE001 — advisory diagnostics never block preflight
+        warns.append(f"CAPTION_TIMING_UNAVAILABLE: {type(exc).__name__}")
     _check_multicam(project, blocks, warns)
     _check_sequences(project, seq, blocks, warns)
     _check_vcm(project, seq, blocks, warns, settings, trust_store,

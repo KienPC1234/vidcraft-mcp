@@ -95,7 +95,15 @@ def _legacy_typed_ops_hash(ops: list[Any]) -> str | None:
         from vidcraft.domain.operations import Op
 
         typed = TypeAdapter(list[Op]).validate_python(ops)
-        return _idem.canonical_ops_hash(typed)
+        # Compatibility with journals written before SetTransition gained the
+        # optional ``params`` field: old typed dumps omitted default params.
+        legacy_ops = []
+        for op in typed:
+            dumped = op.model_dump(mode="json")
+            if dumped.get("op") == "set_transition" and not dumped.get("params"):
+                dumped.pop("params", None)
+            legacy_ops.append(dumped)
+        return _idem.canonical_ops_hash(legacy_ops)
     except Exception:  # noqa: BLE001 - unvalidatable input has no legacy record
         return None
 
@@ -244,7 +252,7 @@ def execute_timeline_transaction(
         except ValidationError as ve:
             raise err(
                 "SCHEMA",
-                f"Invalid ops: {ve.errors(include_url=False)[:3]}",
+                f"Invalid ops: {ve.errors(include_url=False, include_input=False)[:3]}",
                 location={"project_id": project_id},
                 suggestions=[{"action": "fix op fields per timeline_patch schema"}],
             ) from None

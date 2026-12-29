@@ -2729,11 +2729,9 @@ def _audio_xfade_spans(project, xfade_spans):
     """Applied transition spans whose params opt into audio_crossfade."""
     if not xfade_spans:
         return None
-    opted = {
-        (tr.left_clip_id, tr.right_clip_id)
-        for tr in project.transitions
-        if bool((tr.params or {}).get("audio_crossfade"))
-    }
+    from vidcraft.render.transitions import applied_audio_crossfade_pairs
+
+    opted = applied_audio_crossfade_pairs(project)
     if not opted:
         return None
     out = [span for span in xfade_spans
@@ -2791,6 +2789,7 @@ def _mix_audio_bed(s: Settings, plan, assets: dict[str, Path],
                     )
                     linked = (
                         not ap.get("overlay_audio", False)
+                        and bool(ap.get("audio_crossfade_linked", False))
                         and cw is not None
                         and (a.start_frame, a.duration_frames) == cw
                     )
@@ -2970,7 +2969,8 @@ def _mix_audio_bed(s: Settings, plan, assets: dict[str, Path],
         mixed = _apply_loudness(s, plan, assets, fps, mixed, loudness, duck,
                                 cast(Path, tmp), cast(Path, cache),
                                 on_proc=on_proc, is_cancelled=is_cancelled,
-                                audio_xfade_spans=audio_xfade_spans)
+                                audio_xfade_spans=audio_xfade_spans,
+                                xfade_spans=xfade_spans)
     # Deterministic bed length: pad silence to the joint output duration.
     # Without this, a bed shorter than the picture relies on muxer padding,
     # which differs across ffmpeg builds (Linux pads, some Windows builds
@@ -2987,11 +2987,17 @@ def _mix_audio_bed(s: Settings, plan, assets: dict[str, Path],
 
 
 def _audio_key(plan, duck: dict | None, loudness: dict,
-               audio_xfade_spans=None) -> str:
+               audio_xfade_spans=None, xfade_spans=None) -> str:
     import json as _json
 
-    return _json.dumps({"audio": [n.params for n in plan.audio_nodes],
+    nodes = [
+        {"params": n.params, "start_frame": int(n.start_frame),
+         "duration_frames": int(n.duration_frames)}
+        for n in plan.audio_nodes
+    ]
+    return _json.dumps({"audio": nodes,
                         "duck": duck or {}, "loud": loudness,
+                        "xfade_spans": [list(s) for s in (xfade_spans or [])],
                         "audio_xfade_spans": list(audio_xfade_spans or [])},
                        sort_keys=True, ensure_ascii=False, default=str)
 
@@ -2999,7 +3005,7 @@ def _audio_key(plan, duck: dict | None, loudness: dict,
 def _apply_loudness(s: Settings, plan, assets: dict[str, Path], fps: float,
                     mixed: Any, loudness: dict, duck: dict | None, tmp: Path,
                     cache: Path, on_proc=None, is_cancelled=None,
-                    audio_xfade_spans=None) -> Any:
+                    audio_xfade_spans=None, xfade_spans=None) -> Any:
     """Master loudness target. Single-pass by default (documented
     approximation); two_pass measures the rendered bed first, then applies
     linear gain. Exact within meter tolerance at the cost of one extra pass.
@@ -3011,7 +3017,7 @@ def _apply_loudness(s: Settings, plan, assets: dict[str, Path], fps: float,
     import hashlib as _hl
 
     key = _hl.sha1(_audio_key(plan, duck, loudness,
-                              audio_xfade_spans).encode()).hexdigest()[:16]
+                              audio_xfade_spans, xfade_spans).encode()).hexdigest()[:16]
     bed = cache / f"bed_{key}.wav"
     if not _seg_usable(s, bed):
         with _atomic_path(bed) as _bed_tmp:

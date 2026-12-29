@@ -19,3 +19,61 @@ NATIVE_XFADE: dict[str, str] = {
 
 def natives() -> set[str]:
     return set(NATIVE_XFADE) | {"transition.cut"}
+
+
+
+def applied_crossfade_transitions(project) -> list[tuple[str, str, int, int]]:
+    """Crossfade transitions the v1 backend will fold, in application order.
+
+    Returns ``(left_id, right_id, duration_frames, left_boundary_frame)``.
+    Mirrors ``_apply_transitions`` core checks (native id, positive duration,
+    enabled adjacent clips, strict handles ``duration > overlap``, one
+    transition per clip side) without rendering. Shared by caption timing QA
+    and opt-in audio crossfade so diagnostics match the rendered clock.
+    """
+    from vidcraft.render.transitions import NATIVE_XFADE  # local self-import safe
+
+    clips = {c.id: c for t in project.tracks for c in t.clips}
+    ordered = sorted(
+        enumerate(project.transitions),
+        key=lambda pair: (
+            int(clips.get(pair[1].left_clip_id, type("x", (), {"start_frame": 0})()).start_frame),
+            pair[0],
+        ),
+    )
+    out: list[tuple[str, str, int, int]] = []
+    used_tail: set[str] = set()
+    used_head: set[str] = set()
+    for _idx, tr in ordered:
+        if getattr(tr, "id", "") not in NATIVE_XFADE:
+            continue
+        d = int(getattr(tr, "duration_frames", 0) or 0)
+        if d <= 0:
+            continue
+        if tr.left_clip_id in used_tail or tr.right_clip_id in used_head:
+            continue
+        left = clips.get(tr.left_clip_id)
+        right = clips.get(tr.right_clip_id)
+        if left is None or right is None:
+            continue
+        if not getattr(left, "enabled", True) or not getattr(right, "enabled", True):
+            continue
+        if int(right.start_frame) != int(left.start_frame) + int(left.duration_frames):
+            continue
+        if int(left.duration_frames) <= d or int(right.duration_frames) <= d:
+            continue
+        out.append((left.id, right.id, d,
+                    int(left.start_frame) + int(left.duration_frames)))
+        used_tail.add(left.id)
+        used_head.add(right.id)
+    return out
+
+
+def applied_audio_crossfade_pairs(project) -> set[tuple[str, str]]:
+    """Pairs whose opt-in audio_crossfade transition will actually fold."""
+    return {
+        (left, right) for left, right, _d, _b in applied_crossfade_transitions(project)
+        if bool((next((tr.params or {} for tr in project.transitions
+                       if tr.left_clip_id == left and tr.right_clip_id == right), {})
+                 .get("audio_crossfade")))
+    }

@@ -330,12 +330,11 @@ def audio_bed_key(
     audio_xfade_spans: Sequence[Any] = (),
 ) -> str:
     """Key the mixed, normalized project audio bed."""
-    return hash_key(*key_payload(
+    payload = key_payload(
         "incremental_audio_bed",
         audio_version,
         list(audio_nodes),
         list(xfade_spans),
-        list(audio_xfade_spans),
         node_ends,
         duck,
         loudness,
@@ -344,7 +343,11 @@ def audio_bed_key(
         int(fps_den),
         audio_options,
         int(ffmpeg_major),
-    ))
+    )
+    if audio_xfade_spans:
+        # Opt-in audio crossfade only: default plans keep their pre-6.5C key.
+        payload.append(list(audio_xfade_spans))
+    return hash_key(*payload)
 
 
 # ---------------------------------------------------------------------------

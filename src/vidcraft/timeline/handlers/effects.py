@@ -51,7 +51,7 @@ def handle_set_transition(ctx: OpCtx, op) -> None:
     if not isinstance(raw_params, dict):
         raise E.err("SCHEMA", "transition params must be an object",
                     location={"left": left_id, "right": right_id})
-    unknown = sorted(set(raw_params) - {"audio_crossfade"})
+    unknown = sorted(set(raw_params) - {"audio_crossfade", "audio_crossfade_tracks"})
     if unknown:
         raise E.err(
             "SCHEMA",
@@ -66,6 +66,22 @@ def handle_set_transition(ctx: OpCtx, op) -> None:
             "transition params.audio_crossfade must be a boolean",
             location={"left": left_id, "right": right_id},
         )
+    if "audio_crossfade_tracks" in raw_params:
+        tracks = raw_params["audio_crossfade_tracks"]
+        if (not isinstance(tracks, list) or len(tracks) > 32
+                or any(not isinstance(tid, str) or not tid.strip() or len(tid) > 64
+                       for tid in tracks)):
+            raise E.err(
+                "SCHEMA",
+                "transition params.audio_crossfade_tracks must be a list of up to 32 track ids",
+                location={"left": left_id, "right": right_id},
+            )
+        if len(set(tracks)) != len(tracks):
+            raise E.err(
+                "SCHEMA",
+                "transition params.audio_crossfade_tracks contains duplicate track ids",
+                location={"left": left_id, "right": right_id},
+            )
     params = dict(raw_params)
     nxt.transitions = [
         t for t in nxt.transitions if not (t.left_clip_id == left_id and t.right_clip_id == right_id)

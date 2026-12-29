@@ -83,7 +83,7 @@ Audio crossfades are opt-in on the existing transition op and stored in
   "right_clip_id": "clip_b",
   "effect_id": "transition.crossfade",
   "duration_frames": 12,
-  "params": {"audio_crossfade": true}
+  "params": {"audio_crossfade": true, "audio_crossfade_tracks": ["A1"]}
 }
 ```
 

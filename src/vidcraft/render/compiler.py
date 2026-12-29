@@ -168,11 +168,10 @@ def compile_project(p: Project, sequences: dict[str, Project] | None = None,
     # opts into params.audio_crossfade, mix the embedded audio of its V1
     # endpoint clips so the backend can fade it across the video overlap.
     # Default timelines emit nothing new (byte-identical plans).
-    opted_ids = {
-        cid for tr in p.transitions
-        if bool((tr.params or {}).get("audio_crossfade"))
-        for cid in (tr.left_clip_id, tr.right_clip_id)
-    }
+    from vidcraft.render.transitions import applied_audio_crossfade_pairs
+
+    opted_pairs = applied_audio_crossfade_pairs(p)
+    opted_ids = {cid for pair in opted_pairs for cid in pair}
     if opted_ids:
         for c in vclips:
             if c.id not in opted_ids or c.sequence_id or c.vcm is not None:
@@ -182,7 +181,24 @@ def compile_project(p: Project, sequences: dict[str, Project] | None = None,
             info = (asset_meta or {}).get(c.asset_id, {}) or {}
             if info.get("kind") != "video" or not info.get("has_audio"):
                 continue
-            if any(a.id in (c.id, f"{c.id}~audio") for a in audio):
+            if any(node.id in (c.id, f"{c.id}~audio") for node in audio):
+                continue
+            # Avoid doubling the same source audio when an explicit audio
+            # clip already mixes the same asset/window (overlap check).
+            c_end = int(c.start_frame) + int(c.duration_frames)
+            duplicate = False
+            for anode in audio:
+                ap = anode.params or {}
+                if ap.get("overlay_audio", False) or ap.get("asset_id") != c.asset_id:
+                    continue
+                if int(ap.get("src_in", 0) or 0) != int(c.src_in or 0):
+                    continue
+                a_start = int(anode.start_frame)
+                a_end = a_start + int(anode.duration_frames)
+                if a_start < c_end and int(c.start_frame) < a_end:
+                    duplicate = True
+                    break
+            if duplicate:
                 continue
             source_rate = direct_audio_source_rate(c, info)
             seek = timemap.seek_for_node(c, _fps(p)) if source_rate is not None else {}
@@ -205,6 +221,21 @@ def compile_project(p: Project, sequences: dict[str, Project] | None = None,
                 },
                 start_frame=c.start_frame, duration_frames=c.duration_frames,
             ))
+
+    # Explicit audio-track opt-in: mark clips on listed tracks so the backend
+    # crossfades only deliberately linked audio (never unrelated narration
+    # that merely shares a clip window).
+    audio_xfade_tracks = {
+        str(tid)
+        for tr in p.transitions
+        if bool((tr.params or {}).get("audio_crossfade"))
+        for tid in ((tr.params or {}).get("audio_crossfade_tracks") or [])
+    }
+    if audio_xfade_tracks:
+        for anode in audio:
+            ap = anode.params or {}
+            if ap.get("track_id") in audio_xfade_tracks and not ap.get("overlay_audio"):
+                ap["audio_crossfade_linked"] = True
 
     return RenderPlan(
         revision=p.revision, width=p.canvas.width, height=p.canvas.height,

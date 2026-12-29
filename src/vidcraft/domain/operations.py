@@ -88,10 +88,13 @@ class RemoveEffect(BaseModel):
 class SetTransition(BaseModel):
     """Blend between two clips (crossfade/dip/wipe; cut = duration 0).
 
-    Optional ``params`` currently supports ``{"audio_crossfade": true}``:
-    opt-in complementary fades on the affected source audio across the same
-    overlap window as the folded video crossfade (v1 render path). Default
-    ``{}`` keeps the existing video-only crossfade and audio-bed behavior.
+    Optional ``params`` supports ``{"audio_crossfade": true}`` plus an
+    optional ``"audio_crossfade_tracks": ["A1"]`` list of explicit audio-track
+    ids whose clips matching the transition side window should crossfade too:
+    opt-in complementary fades across the same overlap window as the folded
+    video crossfade (v1 render path). Embedded audio of the V1 endpoint clips
+    is always linked when opted in; unrelated audio clips are untouched.
+    Default ``{}`` keeps the existing video-only crossfade/audio-bed behavior.
     """
     op: Literal["set_transition"] = "set_transition"
     left_clip_id: str

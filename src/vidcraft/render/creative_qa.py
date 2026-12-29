@@ -367,6 +367,9 @@ def _caption_style_identity(clip: Clip) -> str:
         "style_id": clip.style_id or "",
         "font_family": getattr(clip, "font_family", "") or "",
         "text_style": style,
+        "transform": getattr(clip, "transform", None) or {},
+        "template_role": getattr(clip, "template_role", "") or "",
+        "template_instance_id": getattr(clip, "template_instance_id", "") or "",
     }, sort_keys=True, ensure_ascii=False, default=str)
 
 
@@ -382,11 +385,41 @@ def detect_caption_timing(project: Project) -> list[CreativeFinding]:
     Sweep-line over start-sorted clips: O(n log n) plus reported overlaps.
     """
     findings: list[CreativeFinding] = []
+    # Folded crossfade transitions shrink the rendered clock; remap caption
+    # windows with the same algorithm as remap_captions so diagnostics match
+    # what the renderer actually burns.
+    from vidcraft.render.transitions import applied_crossfade_transitions
+
+    folds = sorted(
+        (boundary, d)
+        for _l, _r, d, boundary in applied_crossfade_transitions(project)
+    )
+
+    def _remap_clip(clip: Clip) -> Clip:
+        if not folds:
+            return clip
+        start = int(clip.start_frame)
+        end = start + int(clip.duration_frames)
+        shift = 0
+        for boundary, overlap in folds:
+            edge = boundary - shift
+            if start >= edge:
+                start -= overlap
+                end -= overlap
+            elif end > edge:
+                start = min(start, edge - overlap)
+                end = max(edge, end - overlap)
+            shift += overlap
+        return clip.model_copy(update={
+            "start_frame": start,
+            "duration_frames": max(0, end - start),
+        })
+
     text_tracks = [t for t in project.tracks if t.type == "text" and not t.muted]
     clips_by_track: list[tuple[Any, list[Clip]]] = []
     for track in text_tracks:
         clips = sorted(
-            (c for c in track.clips
+            (_remap_clip(c) for c in track.clips
              if c.enabled and c.duration_frames > 0
              and (c.text or "").strip()),
             key=lambda c: (c.start_frame, c.id),
@@ -510,8 +543,9 @@ def detect_caption_timing(project: Project) -> list[CreativeFinding]:
         for clip in track.clips:
             if not clip.enabled or clip.duration_frames <= 0:
                 continue
-            start = int(clip.start_frame)
-            end = start + int(clip.duration_frames)
+            rclip = _remap_clip(clip)
+            start = int(rclip.start_frame)
+            end = start + int(rclip.duration_frames)
             visual_start = start if visual_start is None else min(visual_start, start)
             visual_end = end if visual_end is None else max(visual_end, end)
     if visual_start is not None and visual_end is not None:
@@ -519,53 +553,68 @@ def detect_caption_timing(project: Project) -> list[CreativeFinding]:
             for clip in clips:
                 start = int(clip.start_frame)
                 end = start + int(clip.duration_frames)
-                if end <= visual_end and start >= visual_start:
-                    continue
-                if end > visual_end:
-                    ov_start, ov_end = max(start, visual_end), end
-                    reason = "caption_beyond_visual_boundary"
-                    excess = end - visual_end
-                    suggested = (
-                        f"Trim {clip.id} to end by frame {visual_end} or extend "
-                        "the visual track."
-                    )
-                else:
-                    ov_start, ov_end = start, min(end, visual_start)
-                    reason = "caption_before_visual_start"
-                    excess = visual_start - start
-                    suggested = (
+                sides: list[tuple[int, int, str, int, str]] = []
+                if start < visual_start and end > visual_start:
+                    # Out-of-bounds before visual start.
+                    sides.append((
+                        start, min(end, visual_start),
+                        "caption_before_visual_start",
+                        visual_start - start,
                         f"Move {clip.id} to start at frame {visual_start} or "
-                        "add visual content before it."
-                    )
-                if ov_end <= ov_start:
-                    continue
-                findings.append(CreativeFinding(
-                    code="CREATIVE_CAPTION_BOUNDARY",
-                    category="caption_timing",
-                    severity="advisory",
-                    revision=int(project.revision),
-                    frame=ov_start,
-                    timestamp_sec=frame_to_sec(ov_start, project),
-                    frame_range=[ov_start, ov_end],
-                    time_range_sec=_frame_range_sec(project, ov_start, ov_end),
-                    target_id=f"{track.id}/{clip.id}",
-                    evidence=(
-                        f"Caption {clip.id} on {track.id} spans [{start}, {end}) "
-                        f"outside enabled visual content [{visual_start}, "
-                        f"{visual_end}) by {excess} frame(s)."
-                    ),
-                    measurements={
-                        "reason": reason,
-                        "clip_ids": [clip.id],
-                        "track_ids": [track.id],
-                        "frame_range": [ov_start, ov_end],
-                        "clip_range": [start, end],
-                        "visual_range": [visual_start, visual_end],
-                        "excess_frames": excess,
-                        "suggested_correction": suggested,
-                    },
-                    suggested_op=suggested,
-                ))
+                        "add visual content before it.",
+                    ))
+                elif end <= visual_start:
+                    sides.append((
+                        start, end, "caption_before_visual_start",
+                        end - start,
+                        f"Move {clip.id} to start at frame {visual_start} or "
+                        "add visual content before it.",
+                    ))
+                if end > visual_end and start < visual_end:
+                    sides.append((
+                        max(start, visual_end), end,
+                        "caption_beyond_visual_boundary",
+                        end - visual_end,
+                        f"Trim {clip.id} to end by frame {visual_end} or extend "
+                        "the visual track.",
+                    ))
+                elif start >= visual_end:
+                    sides.append((
+                        start, end, "caption_beyond_visual_boundary",
+                        end - start,
+                        f"Trim {clip.id} to end by frame {visual_end} or extend "
+                        "the visual track.",
+                    ))
+                for ov_start, ov_end, reason, excess, suggested in sides:
+                    if ov_end <= ov_start:
+                        continue
+                    findings.append(CreativeFinding(
+                        code="CREATIVE_CAPTION_BOUNDARY",
+                        category="caption_timing",
+                        severity="advisory",
+                        revision=int(project.revision),
+                        frame=ov_start,
+                        timestamp_sec=frame_to_sec(ov_start, project),
+                        frame_range=[ov_start, ov_end],
+                        time_range_sec=_frame_range_sec(project, ov_start, ov_end),
+                        target_id=f"{track.id}/{clip.id}",
+                        evidence=(
+                            f"Caption {clip.id} on {track.id} spans [{start}, {end}) "
+                            f"outside enabled visual content [{visual_start}, "
+                            f"{visual_end}) by {excess} frame(s)."
+                        ),
+                        measurements={
+                            "reason": reason,
+                            "clip_ids": [clip.id],
+                            "track_ids": [track.id],
+                            "frame_range": [ov_start, ov_end],
+                            "clip_range": [start, end],
+                            "visual_range": [visual_start, visual_end],
+                            "excess_frames": excess,
+                            "suggested_correction": suggested,
+                        },
+                        suggested_op=suggested,
+                    ))
     return findings
 
 
