@@ -40,8 +40,10 @@ render path.
    identical to Phase 6.5B evidence. The Phase 7A VCM run used combined tree
    `9b4d847` (only `docs/STATUS.md` + a one-line comment in
    `preview/signature.py` differ from merged `69a3826`; no VCM code changes)
-   and sandbox Chromium 1255. Replacement/migration remains gated (see
-   `VCM_DEPRECATION_ASSESSMENT.md` G0–G6).
+   and sandbox Chromium 1255. Replacement/migration remains gated by the
+   separate **VCM-G0–VCM-G6** gates (defined in the Phase 7B VCM assessment
+   workstream, not by this record); they are distinct from the
+   **RENDERER-G0–RENDERER-G6** gates in §7.
 6. **No Phase 7B implementation in this change.** No renderer adapter, MCP
    tool, timeline schema change, packaging change or production route is
    added; only research/decision documentation and external POC evidence.
@@ -87,7 +89,7 @@ Reading the matrix:
 | W3 code/explainer animation | Optional HTML engine (HyperFrames first) / FFmpeg fallback | **HyperFrames** | Scripted FFmpeg was slow (13.3 s) and brittle; HyperFrames 8.4 s |
 | W4 product 2.5D motion | FFmpeg for simple 2D; HTML for CSS 3D/layout | HyperFrames (or Remotion if React team) | True GLB 3D stays VCM |
 | W5 long-form crossfades | **FFmpeg** | No | FFmpeg 6.4 s vs HyperFrames 25.2 s vs Remotion 78.2 s |
-| W6 GLB 3D product scene | **VCM (frozen)** | N/A in this evaluation | Only evaluated path; replacement gated by VCM assessment G0–G6 |
+| W6 GLB 3D product scene | **VCM (frozen)** | N/A in this evaluation | Only evaluated path; replacement gated by separate VCM-G0–VCM-G6 gates (not defined here) |
 | W7 data/motion graphics | HTML/SVG recommended; FFmpeg for simple charts | **HyperFrames** | HyperFrames 8.4 s, easy authoring; Remotion 13.8 s |
 | W8 HTML dashboard capture | Browser HTML engine required | **HyperFrames** (Remotion if React needed) | FFmpeg N/A; HyperFrames 9.85 s vs Remotion 14.75 s |
 
@@ -127,11 +129,11 @@ If Phase 7B is approved, preserve these boundaries:
 
 | Risk | Evidence / impact | Mitigation / gate |
 |---|---|---|
-| HyperFrames non-bit-determinism | 362/450 (W2) and 56/300 (W7) decoded frames differed across repeats; PSNR 37.4–96.9 dB | Gate G2: isolate cause (workers=1 / software raster / docker); require bit-exact or QA tolerance; keep FFmpeg as reference |
+| HyperFrames non-bit-determinism | 362/450 (W2) and 56/300 (W7) decoded frames differed across repeats; PSNR 37.4–96.9 dB | Gate RENDERER-G2: isolate cause (workers=1 / software raster / docker); require bit-exact or QA tolerance; keep FFmpeg as reference |
 | Browser memory blow-up | HyperFrames 2.3–4.4 GB, Remotion 1.7–7.7 GB tree RSS at workers=4 | Fixed worker cap, process-tree isolation/monitoring, refuse large jobs or scale workers; document minimum RAM |
 | Remotion license cost | Source-available; company license >3 employees | Keep optional/experimental; not bundled or default; user-provided install/license; no commercial deployment without review |
 | GSAP license / CDN dependency | Templates reference jsDelivr CDN; GSAP Standard license terms | Vendor local file, record license, review commercial terms, forbid runtime CDN in offline mode |
-| HyperFrames loudness/FFmpeg mismatch | `doctor` claims loudness parity only on FFmpeg 8.1.2; host has 8.0.1; NOT_VERIFIED | Gate G3: pin/verify FFmpeg in adapter runtime or disable loudness normalization; compare audio QA |
+| HyperFrames loudness/FFmpeg mismatch | `doctor` claims loudness parity only on FFmpeg 8.1.2; host has 8.0.1; NOT_VERIFIED | Gate RENDERER-G3: pin/verify FFmpeg in adapter runtime or disable loudness normalization; compare audio QA |
 | VCM removal regression | VCM-only GLB path W6; 300f output bit-identical to Phase 6.5 | Keep VCM frozen and covered by trust/isolation tests; no removal until replacement + migration gates |
 | Adapter drift/scope creep | Browser engines support only subset today | Typed refusals, documented subset, no second timeline, contract tests before enablement |
 | Codec/patent licensing | H.264/AAC patents separate from OSS licenses | Legal review before distribution; not solved by software license choice |
@@ -173,15 +175,18 @@ Weighted totals are robust to reasonable weight changes (all totals / 500):
 
 | Gate | Condition | Status |
 |---|---|---|
-| **G0 — Evidence complete** | Fixtures, POCs, benchmarks, raw logs/JSON/MP4/contact sheets, compact+full evidence bundles, independent review recorded | **MET** for Phase 7A (this PR) |
-| **G1 — Architecture decision accepted** | Maintainer accepts two-track decision (FFmpeg primary, HyperFrames candidate, Remotion optional, VCM frozen) | **PROPOSED** — pending review/approval |
-| **G2 — HyperFrames determinism** | Repeat run bit-identical, or documented bounded QA tolerance + root cause; workers/raster config pinned | **OPEN** — measured non-bit-deterministic |
-| **G3 — Runtime/audio parity** | Pin/verify FFmpeg 8.1.2+ (or disable loudness), offline vendored GSAP, sandbox/no-network, audio QA parity | **OPEN / NOT_VERIFIED** |
-| **G4 — Licensing sign-off** | Apache-2.0/GSAP/Remotion/FFmpeg build + codec patent review recorded | **OPEN** |
-| **G5 — Adapter contract** | Thin timeline subset adapter with typed refusals, provenance, QA fixtures, fallback to FFmpeg, no second timeline | **NOT_STARTED** (Phase 7B) |
-| **G6 — Cross-platform CI** | Linux + Windows browser-engine smoke tests; macOS status explicitly documented | **NOT_VERIFIED** (Linux only in Phase 7A) |
+| **RENDERER-G0 — Evidence complete** | Fixtures, POCs, benchmarks, raw logs/JSON/MP4/contact sheets, compact+full evidence bundles, independent review recorded | **MET** for Phase 7A (this PR); archives verified in the Phase 7B evidence root |
+| **RENDERER-G1 — Architecture direction accepted** | Owner accepts direction: FFmpeg primary, HyperFrames experimental pilot candidate, Remotion optional/experimental, VCM `DEPRECATION_CANDIDATE`; no licensing sign-off and no production integration implied | **ACCEPTED (owner direction)** — this does not close RENDERER-G2–G6 |
+| **RENDERER-G2 — HyperFrames determinism** | Repeat run bit-identical, or documented bounded QA tolerance + root cause; workers/raster config pinned | **OPEN** — measured non-bit-deterministic in Phase 7A; investigated in Phase 7B.1 |
+| **RENDERER-G3 — Runtime/audio parity** | Pin/verify FFmpeg 8.1.2+ (or disable loudness), offline vendored GSAP, sandbox/no-network, audio QA parity | **OPEN / NOT_VERIFIED** — investigated in Phase 7B.1 |
+| **RENDERER-G4 — Licensing sign-off** | Apache-2.0/GSAP/Remotion/FFmpeg build + codec patent review recorded | **OPEN** — engineering assessment only, no legal approval |
+| **RENDERER-G5 — Adapter contract** | Thin timeline subset adapter with typed refusals, provenance, QA fixtures, fallback to FFmpeg, no second timeline | **NOT_STARTED** (not authorized) |
+| **RENDERER-G6 — Cross-platform CI** | Linux + Windows browser-engine smoke tests; macOS status explicitly documented | **NOT_VERIFIED** (Linux only in Phase 7A) |
 
-Phase 7B, if approved, should start only with G1–G4; any prototype must remain
+Gate names carry the `RENDERER-` prefix to keep them distinct from the separate
+`VCM-G0–VCM-G6` replacement/migration gates; neither set implies the other.
+
+Phase 7B, if approved, should start only with RENDERER-G1–G4; any prototype must remain
 opt-in and outside the default install. If gates are not met, the safe default
 is to keep the current architecture unchanged (FFmpeg + frozen VCM) — a valid
 outcome of Phase 7A.

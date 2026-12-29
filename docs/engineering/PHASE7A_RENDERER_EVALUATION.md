@@ -356,6 +356,16 @@ Compact and full evidence archives are created beside the evidence root:
 logs/JSON/contact sheets/scripts; node_modules and duplicate hardlinked assets
 are excluded).
 
+Archive verification (Phase 7A finalization audit): both archives are
+host-local under `/data/` and were absent from the previously reported paths
+until regenerated and integrity-checked during finalization. The compact
+archive (3.4 MB, 63 files) holds reports, the consolidated summary JSON,
+determinism evidence, license notes, 38 contact sheets, scripts and the
+independent review — representative results, but **no MP4 videos**. The full
+archive (690 MB, 906 files, 93 MP4s, `unzip -t` clean) holds the rendered
+outputs and raw logs/evidence. Neither archive is committed to the repository;
+they are not directly downloadable by a remote reader of the repository.
+
 ## 11. Conclusion
 
 The measured evidence supports a **two-track decision**, recorded formally in
